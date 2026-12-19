@@ -18,6 +18,7 @@ import compiler::internal::parallel;
 import compiler::internal::parser;
 import compiler::internal::project;
 import compiler::internal::ptx;
+import compiler::internal::sha256;
 import compiler::internal::source;
 import compiler::internal::spirv;
 import compiler::internal::stdfmt;
@@ -29,6 +30,7 @@ import compiler::internal::wasm;
 import std::array;
 import std::fs;
 import std::io;
+import std::map;
 import std::mem;
 import std::path;
 import std::process;
@@ -638,15 +640,34 @@ fn check_target(
     var pool = parallel::new_pool(io);
     defer pool.deinit();
     let session = try open_check_session(io, var r, libraries, file, target_key, cpu_key);
+    var compiler = string::new(var r);
+    session.copy_compiler(var r, var compiler);
+    if compiler.len() == 0 {
+        resolve_compiler_digest_best_effort(io, var r, var compiler);
+    }
+    let compiler_bytes = compiler.as_bytes();
     if session.has_hints() {
         region attempt_r(r) {
-            let warm = try check_attempt(io, var attempt_r, var pool, libraries, file, build_target, cpu, session, true);
+            let warm = try check_attempt(io, var attempt_r, var pool, libraries, file, build_target, cpu, target_key, cpu_key, compiler_bytes, session, true);
             if warm >= 0 {
                 return warm;
             }
         }
     }
-    return check_attempt(io, var r, var pool, libraries, file, build_target, cpu, session, false);
+    return check_attempt(io, var r, var pool, libraries, file, build_target, cpu, target_key, cpu_key, compiler_bytes, session, false);
+}
+
+fn resolve_compiler_digest_best_effort(io: Io, var r: mem::Region, var out: string::String) -> void {
+    if process::executable_path(var r) |executable| {
+        var cache_dir = string::new(var r);
+        buildcache::append_cache_dir_best_effort(io, var r, var cache_dir);
+        let cache_dir_bytes = cache_dir.as_bytes();
+        let executable_bytes = executable.as_bytes();
+        if !buildcache::cached_file_digest(io, var r, cache_dir_bytes, executable_bytes, var out) {
+            out.clear();
+        }
+    } else |_| {}
+    return;
 }
 
 fn open_check_session(
@@ -700,18 +721,27 @@ fn check_attempt(
     file: []u8,
     build_target: stdtarget::Target,
     cpu: stdtarget::Cpu,
+    target_key: []u8,
+    cpu_key: []u8,
+    compiler: []u8,
     session: modcache::CheckSession,
     use_hints: bool
 ) -> CliError!i64 {
     var tree = ast::new(var r);
     var loader = project::loader_with_libraries(io, var r, libraries);
     session.install(var r, var loader);
+    var std_cached = false;
+    if modcache::load_std_iface_cache(io, var r, compiler, target_key, cpu_key, libraries.dir, use_hints) |std_hint| {
+        loader.install_std_hint(move std_hint);
+        std_cached = true;
+    }
     if use_hints {
         session.install_hints(var r, var loader);
+        loader.tracking.check_closure_only = true;
     }
     var package_name = string::new(var r);
     let loaded = try load_target_with_pool(io, var r, var loader, var tree, var pool, file, var package_name, false);
-    let speculative = loader.stubbed_module_count() > 0;
+    let speculative = loader.stubbed_module_count() > 0 or (use_hints and std_cached);
     match loaded {
         Error(failed) => {
             if speculative {
@@ -721,21 +751,6 @@ fn check_attempt(
             return 1;
         },
         Program(program) => {
-            if types::check_for_target_in_region(var r, var tree, program, build_target, cpu) |failed| {
-                if speculative {
-                    return 0 - 1;
-                }
-                try report(io, var r, loader.sources, failed);
-                return 1;
-            }
-            var checker = ownership::new_checker_for_target(var r, tree, program, build_target, cpu);
-            if checker.check_program(var r, var tree, program) |failed| {
-                if speculative {
-                    return 0 - 1;
-                }
-                try report(io, var r, loader.sources, failed);
-                return 1;
-            }
             let codes = try loader.std_error_codes(var r);
             match codes {
                 Error(failed) => {
@@ -746,7 +761,35 @@ fn check_attempt(
                     return 1;
                 },
                 Codes(std_errors) => {
+                    if !std_cached and !use_hints and loader.has_std_graph() {
+                        modcache::save_std_iface_cache(io, var r, compiler, target_key, cpu_key, libraries.dir, loader, std_errors);
+                    }
+                    if speculative and !session.matches_global(var r, loader) {
+                        return 0 - 1;
+                    }
+                    if speculative and loader.tracking.closure_noop {
+                        try io::write_stdout_line(io, "check: ok");
+                        return 0;
+                    }
+                    if types::check_for_target_in_region(var r, var tree, program, build_target, cpu) |failed| {
+                        if speculative {
+                            return 0 - 1;
+                        }
+                        try report(io, var r, loader.sources, failed);
+                        return 1;
+                    }
+                    var checker = ownership::new_checker_for_target(var r, tree, program, build_target, cpu);
+                    if checker.check_program(var r, var tree, program) |failed| {
+                        if speculative {
+                            return 0 - 1;
+                        }
+                        try report(io, var r, loader.sources, failed);
+                        return 1;
+                    }
                     var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, build_target, cpu);
+                    if speculative {
+                        lowerer.skip_stubbed_functions = true;
+                    }
                     if lowerer.lower(var r, var tree, program, std_errors, loader.sources) |failed| {
                         if speculative {
                             return 0 - 1;
@@ -754,15 +797,12 @@ fn check_attempt(
                         try report(io, var r, loader.sources, failed);
                         return 1;
                     }
-                    if package_name.len() > 0 {
+                    if package_name.len() > 0 and !speculative {
                         var entry = string::new(var r);
                         entry.append_string(var r, package_name);
                         entry.append_bytes(var r, "::main");
                         let entry_bytes = entry.as_bytes();
                         if add_package_main(var r, var lowerer.module, entry_bytes) |failed| {
-                            if speculative {
-                                return 0 - 1;
-                            }
                             try report(io, var r, loader.sources, failed);
                             return 1;
                         }
@@ -2189,7 +2229,23 @@ struct TargetLowered {
 
 union TargetLowering {
     Done(i64),
+    Retry,
     Ready(TargetLowered),
+}
+
+fn target_cache_key_for(target: stdtarget::Target) -> []u8 {
+    if target == stdtarget::host() {
+        return "native";
+    }
+    return match target {
+        WasmWasi => "wasm32-wasi",
+        WasmBrowser => "wasm32-browser",
+        GpuMetal => "metal",
+        GpuPtx => "ptx",
+        GpuSpirv => "spirv",
+        FreestandingArm64 => "aarch64-freestanding",
+        _ => "native",
+    };
 }
 
 fn lower_target_frontend(
@@ -2203,9 +2259,61 @@ fn lower_target_frontend(
     build_target: stdtarget::Target,
     cpu: stdtarget::Cpu
 ) -> CliError!TargetLowering in out_r {
+    let target_key = target_cache_key_for(build_target);
+    let cpu_key = if cpu == stdtarget::Cpu::Baseline { "" } else { stdtarget::cpu_name(cpu) };
+    let session = try open_check_session(io, var out_r, libraries, target, target_key, cpu_key);
+    var compiler = string::new(var out_r);
+    session.copy_compiler(var out_r, var compiler);
+    if compiler.len() == 0 {
+        resolve_compiler_digest_best_effort(io, var out_r, var compiler);
+    }
+    let compiler_bytes = compiler.as_bytes();
+    if session.has_hints() {
+        let warm = try lower_target_frontend_attempt(
+            io, var out_r, var pool, libraries, target, opt, output, build_target, cpu,
+            target_key, cpu_key, compiler_bytes, session, true
+        );
+        match warm {
+            Retry => {},
+            _ => return move warm,
+        }
+    }
+    return lower_target_frontend_attempt(
+        io, var out_r, var pool, libraries, target, opt, output, build_target, cpu,
+        target_key, cpu_key, compiler_bytes, session, false
+    );
+}
+
+fn lower_target_frontend_attempt(
+    io: Io,
+    var out_r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    libraries: project::Libraries,
+    target: []u8,
+    opt: ir::OptLevel,
+    output: Output,
+    build_target: stdtarget::Target,
+    cpu: stdtarget::Cpu,
+    target_key: []u8,
+    cpu_key: []u8,
+    compiler: []u8,
+    session: modcache::CheckSession,
+    use_hints: bool
+) -> CliError!TargetLowering in out_r {
     region frontend_r(out_r) {
         var tree = ast::new(var frontend_r);
         var loader = project::loader_with_libraries(io, var frontend_r, libraries);
+        if session.enabled {
+            session.install(var frontend_r, var loader);
+        }
+        var std_cached = false;
+        if modcache::load_std_iface_cache(io, var frontend_r, compiler, target_key, cpu_key, libraries.dir, use_hints) |std_hint| {
+            loader.install_std_hint(move std_hint);
+            std_cached = true;
+        }
+        if use_hints {
+            session.install_hints(var frontend_r, var loader);
+        }
         var package_name = string::new(var frontend_r);
         let loaded = try load_target_with_pool(
             io,
@@ -2219,36 +2327,83 @@ fn lower_target_frontend(
         );
         match loaded {
             Error(failed) => {
+                if use_hints {
+                    return TargetLowering::Retry;
+                }
                 try report(io, var frontend_r, loader.sources, failed);
                 return TargetLowering::Done(1);
             },
             Program(program) => {
-                if types::check_for_target_in_region(
-                    var frontend_r, var tree, program, build_target, cpu
-                ) |failed| {
-                    try report(io, var frontend_r, loader.sources, failed);
-                    return TargetLowering::Done(1);
-                }
-                var checker = ownership::new_checker_for_target(
-                    var frontend_r, tree, program, build_target, cpu
-                );
-                if checker.check_program(var frontend_r, var tree, program) |failed| {
-                    try report(io, var frontend_r, loader.sources, failed);
-                    return TargetLowering::Done(1);
-                }
                 let codes = try loader.std_error_codes(var frontend_r);
                 match codes {
                     Error(failed) => {
+                        if use_hints {
+                            return TargetLowering::Retry;
+                        }
                         try report(io, var frontend_r, loader.sources, failed);
                         return TargetLowering::Done(1);
                     },
                     Codes(std_errors) => {
+                        if use_hints and !session.matches_global(var frontend_r, loader) {
+                            return TargetLowering::Retry;
+                        }
+                        if types::check_for_target_in_region(
+                            var frontend_r, var tree, program, build_target, cpu
+                        ) |failed| {
+                            if use_hints {
+                                return TargetLowering::Retry;
+                            }
+                            try report(io, var frontend_r, loader.sources, failed);
+                            return TargetLowering::Done(1);
+                        }
+                        var checker = ownership::new_checker_for_target(
+                            var frontend_r, tree, program, build_target, cpu
+                        );
+                        if checker.check_program(var frontend_r, var tree, program) |failed| {
+                            if use_hints {
+                                return TargetLowering::Retry;
+                            }
+                            try report(io, var frontend_r, loader.sources, failed);
+                            return TargetLowering::Done(1);
+                        }
                         var lowerer = ir::new_lowerer_for_target(
                             var frontend_r, tree, program, checker, build_target, cpu
                         );
+                        var global_digest = string::new(var frontend_r);
+                        if use_hints {
+                            if !session.copy_recorded_global(var frontend_r, var global_digest) {
+                                return TargetLowering::Retry;
+                            }
+                            let gbytes = global_digest.as_bytes();
+                            if !modcache::load_module_ir_fragments(io, var frontend_r, session, gbytes, loader, var lowerer) {
+                                return TargetLowering::Retry;
+                            }
+                        }
+                        if session.enabled {
+                            modcache::prepare_fragment_recording(var frontend_r, loader, !use_hints, var lowerer);
+                        }
                         if lowerer.lower(var frontend_r, var tree, program, std_errors, loader.sources) |failed| {
+                            if use_hints {
+                                return TargetLowering::Retry;
+                            }
                             try report(io, var frontend_r, loader.sources, failed);
                             return TargetLowering::Done(1);
+                        }
+                        if lowerer.fragment_stitch_failed {
+                            return TargetLowering::Retry;
+                        }
+                        if session.enabled {
+                            if !use_hints {
+                                let _ = session.compute_global(var frontend_r, loader, var global_digest);
+                            }
+                            if !session.commit(io, var frontend_r, loader, use_hints) {
+                                return TargetLowering::Retry;
+                            }
+                            let gbytes = global_digest.as_bytes();
+                            modcache::save_module_ir_fragments(io, var frontend_r, session, gbytes, loader, !use_hints, lowerer);
+                        }
+                        if !std_cached and !use_hints {
+                            modcache::save_std_iface_cache(io, var frontend_r, compiler, target_key, cpu_key, libraries.dir, loader, std_errors);
                         }
                         if output == Output::Check and opt == ir::OptLevel::None {
                             if package_name.len() > 0 {
@@ -2297,6 +2452,7 @@ fn lower_target(
     let lowered = try lower_target_frontend(io, var r, var pool, libraries, target, opt, output, build_target, cpu);
     match lowered {
         Done(code) => return code,
+        Retry => return 1,
         Ready(mut_lowered) => {
             var module = move mut_lowered.module;
             let sources = move mut_lowered.sources;
@@ -2305,9 +2461,26 @@ fn lower_target(
                 keep_gpu_roots(var r, var module);
             }
             let arm64 = output == Output::Mir and stdtarget::evaluate(build_target, cpu, stdtarget::Predicate::IsArm64);
-            if ir::optimize_at_level_with_pool(io, var r, var module, build_target, opt, arm64, var pool) |failed| {
-                try report(io, var r, sources, failed);
-                return 1;
+            if opt != ir::OptLevel::None {
+                region opt_io_r(mem::page_backing()) {
+                    var comp_dig = string::new(var opt_io_r);
+                    resolve_compiler_digest_best_effort(io, var opt_io_r, var comp_dig);
+                    var opt_shard_dir = string::new(var opt_io_r);
+                    var opt_cache = ir::opt_cache_disabled(var opt_io_r);
+                    let comp_bytes = comp_dig.as_bytes();
+                    load_opt_cache_shards(
+                        io, var opt_io_r, module, comp_bytes,
+                        build_target, opt, arm64, var opt_shard_dir, var opt_cache
+                    );
+                    if ir::optimize_with_optcache(
+                        io, var opt_io_r, var r, var module, build_target, opt, arm64,
+                        var pool, var opt_cache
+                    ) |failed| {
+                        try report(io, var r, sources, failed);
+                        return 1;
+                    }
+                    save_opt_cache_shards(io, var opt_io_r, opt_shard_dir, opt_cache);
+                }
             }
             if package_name.len() > 0 {
                 var entry = string::new(var r);
@@ -3723,6 +3896,12 @@ fn collect_filtered_test_names(
     return total;
 }
 
+union NativeLoweringAttempt {
+    Failed(i64),
+    Retry,
+    Ready(ir::Module),
+}
+
 fn lower_native(
     io: Io,
     var out_r: mem::Region,
@@ -3737,12 +3916,60 @@ fn lower_native(
     var std_errors_out: array::Array<project::StdErrorCodes> in out_r,
     var meta_out: array::Array<NativeMeta> in out_r
 ) -> CliError!NativeLowering in ir_r {
+    let include_tests = command == NativeCommand::Test;
+    let can_cache = !options.debug_info and !include_tests;
+    if can_cache {
+        region session_r(ir_r) {
+            var target_key_str = string::new(var session_r);
+            with options.triple.as_bytes() |tb| {
+                if mem::len(tb) > 0 {
+                    target_key_str.append_bytes(var session_r, tb);
+                } else {
+                    target_key_str.append_bytes(var session_r, "native");
+                }
+            }
+            var cpu_key_str = string::new(var session_r);
+            with options.cpu.as_bytes() |cb| {
+                cpu_key_str.append_bytes(var session_r, cb);
+            }
+            let target_key = target_key_str.as_bytes();
+            let cpu_key = cpu_key_str.as_bytes();
+            let session = try open_check_session(io, var session_r, libraries, target, target_key, cpu_key);
+            var compiler = string::new(var session_r);
+            session.copy_compiler(var session_r, var compiler);
+            if compiler.len() == 0 {
+                resolve_compiler_digest_best_effort(io, var session_r, var compiler);
+            }
+            let compiler_bytes = compiler.as_bytes();
+            if session.has_hints() {
+                let warm = try lower_native_warm_attempt(
+                    io, var out_r, var ir_r, var pool, libraries, var inputs, target, command,
+                    var options, build_target, target_key, cpu_key, compiler_bytes, session,
+                    var std_errors_out, var meta_out
+                );
+                match warm {
+                    Failed(code) => return NativeLowering::Failed(code),
+                    Ready(ready) => return NativeLowering::Ready(move ready),
+                    Retry => {},
+                }
+            }
+            let cold = try lower_native_attempt(
+                io, var out_r, var ir_r, var pool, libraries, var inputs, target, command,
+                var options, build_target, target_key, cpu_key, compiler_bytes, session, false,
+                var std_errors_out, var meta_out
+            );
+            match cold {
+                Failed(code) => return NativeLowering::Failed(code),
+                Ready(ready) => return NativeLowering::Ready(move ready),
+                Retry => return NativeLowering::Failed(1),
+            }
+        }
+    }
     region frontend_r(ir_r) {
         var loader = project::loader_with_libraries(io, var frontend_r, libraries);
         loader.inputs.copy_from(var frontend_r, inputs);
         var tree = ast::new(var frontend_r);
         var package_name = string::new(var frontend_r);
-        let include_tests = command == NativeCommand::Test;
         let loaded = try load_target_with_pool(io, var frontend_r, var loader, var tree, var pool, target, var package_name, include_tests);
         match loaded {
             Error(failed) => {
@@ -3796,6 +4023,232 @@ fn lower_native(
                         });
                         let cloned_module = lowerer.module.clone_into(var ir_r);
                         return NativeLowering::Ready(move cloned_module);
+                    },
+                }
+            },
+        }
+    }
+}
+
+fn lower_native_warm_attempt(
+    io: Io,
+    var out_r: mem::Region,
+    var ir_r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    libraries: project::Libraries,
+    var inputs: buildplan::InputLog in out_r,
+    target: []u8,
+    command: NativeCommand,
+    var options: native::Options in out_r,
+    build_target: stdtarget::Target,
+    target_key: []u8,
+    cpu_key: []u8,
+    compiler: []u8,
+    session: modcache::CheckSession,
+    var std_errors_out: array::Array<project::StdErrorCodes> in out_r,
+    var meta_out: array::Array<NativeMeta> in out_r
+) -> CliError!NativeLoweringAttempt in ir_r {
+    var loader = project::loader_with_libraries(io, var ir_r, libraries);
+    loader.inputs.copy_from(var ir_r, inputs);
+    if session.enabled {
+        session.install(var ir_r, var loader);
+    }
+    if modcache::load_std_iface_cache(io, var ir_r, compiler, target_key, cpu_key, libraries.dir, true) |std_hint| {
+        loader.install_std_hint(move std_hint);
+    }
+    session.install_hints(var ir_r, var loader);
+    var tree = ast::new(var ir_r);
+    var package_name = string::new(var ir_r);
+    let loaded = try load_target_with_pool(io, var ir_r, var loader, var tree, var pool, target, var package_name, false);
+    match loaded {
+        Error(_) => return NativeLoweringAttempt::Retry,
+        Program(program) => {
+            let codes = try loader.std_error_codes(var ir_r);
+            match codes {
+                Error(_) => return NativeLoweringAttempt::Retry,
+                Codes(std_errors) => {
+                    if !session.matches_global(var ir_r, loader) {
+                        return NativeLoweringAttempt::Retry;
+                    }
+                    if types::check_for_target_in_region(var ir_r, var tree, program, build_target, options.resolved_cpu) |_| {
+                        return NativeLoweringAttempt::Retry;
+                    }
+                    var checker = ownership::new_checker_for_target(var ir_r, tree, program, build_target, options.resolved_cpu);
+                    if checker.check_program(var ir_r, var tree, program) |_| {
+                        return NativeLoweringAttempt::Retry;
+                    }
+                    var lowerer = ir::new_lowerer_for_target(var ir_r, tree, program, checker, build_target, options.resolved_cpu);
+                    lowerer.lazy_stitch = options.opt == ir::OptLevel::None and !options.debug_info;
+                    var global_digest = string::new(var ir_r);
+                    if !session.copy_recorded_global(var ir_r, var global_digest) {
+                        return NativeLoweringAttempt::Retry;
+                    }
+                    let gbytes = global_digest.as_bytes();
+                    if !modcache::load_module_ir_fragments(io, var ir_r, session, gbytes, loader, var lowerer) {
+                        return NativeLoweringAttempt::Retry;
+                    }
+                    if session.enabled {
+                        modcache::prepare_fragment_recording(var ir_r, loader, false, var lowerer);
+                    }
+                    if lowerer.lower(var ir_r, var tree, program, std_errors, loader.sources) |_| {
+                        return NativeLoweringAttempt::Retry;
+                    }
+                    if lowerer.fragment_stitch_failed {
+                        return NativeLoweringAttempt::Retry;
+                    }
+                    if session.enabled {
+                        if !session.commit(io, var ir_r, loader, true) {
+                            return NativeLoweringAttempt::Retry;
+                        }
+                        modcache::save_module_ir_fragments(io, var ir_r, session, gbytes, loader, false, lowerer);
+                    }
+                    let os = stdtarget::os_name(options.target);
+                    loader.append_package_search(var out_r, os, var options.library_search, var options.framework_search);
+                    inputs.copy_from(var out_r, loader.inputs);
+                    let debug_sources = source::new(var out_r);
+                    let cloned_errors = std_errors.clone(var out_r);
+                    std_errors_out.push(var out_r, move cloned_errors);
+                    let pkg_copy = string::from_bytes(var out_r, package_name.as_bytes());
+                    let filtered_tests = array::new<ir::Name>(var out_r);
+                    meta_out.push(var out_r, NativeMeta {
+                        sources: move debug_sources,
+                        package_name: move pkg_copy,
+                        filtered_tests: move filtered_tests,
+                        filtered_total: 0
+                    });
+                    return NativeLoweringAttempt::Ready(move lowerer.module);
+                },
+            }
+        },
+    }
+}
+
+fn lower_native_attempt(
+    io: Io,
+    var out_r: mem::Region,
+    var ir_r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    libraries: project::Libraries,
+    var inputs: buildplan::InputLog in out_r,
+    target: []u8,
+    command: NativeCommand,
+    var options: native::Options in out_r,
+    build_target: stdtarget::Target,
+    target_key: []u8,
+    cpu_key: []u8,
+    compiler: []u8,
+    session: modcache::CheckSession,
+    use_hints: bool,
+    var std_errors_out: array::Array<project::StdErrorCodes> in out_r,
+    var meta_out: array::Array<NativeMeta> in out_r
+) -> CliError!NativeLoweringAttempt in ir_r {
+    region frontend_r(ir_r) {
+        var loader = project::loader_with_libraries(io, var frontend_r, libraries);
+        loader.inputs.copy_from(var frontend_r, inputs);
+        if session.enabled {
+            session.install(var frontend_r, var loader);
+        }
+        var std_cached = false;
+        if modcache::load_std_iface_cache(io, var frontend_r, compiler, target_key, cpu_key, libraries.dir, use_hints) |std_hint| {
+            loader.install_std_hint(move std_hint);
+            std_cached = true;
+        }
+        if use_hints {
+            session.install_hints(var frontend_r, var loader);
+        }
+        var tree = ast::new(var frontend_r);
+        var package_name = string::new(var frontend_r);
+        let loaded = try load_target_with_pool(io, var frontend_r, var loader, var tree, var pool, target, var package_name, false);
+        match loaded {
+            Error(failed) => {
+                if use_hints {
+                    return NativeLoweringAttempt::Retry;
+                }
+                try report(io, var frontend_r, loader.sources, failed);
+                return NativeLoweringAttempt::Failed(1);
+            },
+            Program(program) => {
+                let codes = try loader.std_error_codes(var frontend_r);
+                match codes {
+                    Error(failed) => {
+                        if use_hints {
+                            return NativeLoweringAttempt::Retry;
+                        }
+                        try report(io, var frontend_r, loader.sources, failed);
+                        return NativeLoweringAttempt::Failed(1);
+                    },
+                    Codes(std_errors) => {
+                        if use_hints and !session.matches_global(var frontend_r, loader) {
+                            return NativeLoweringAttempt::Retry;
+                        }
+                        if types::check_for_target_in_region(var frontend_r, var tree, program, build_target, options.resolved_cpu) |failed| {
+                            if use_hints {
+                                return NativeLoweringAttempt::Retry;
+                            }
+                            try report(io, var frontend_r, loader.sources, failed);
+                            return NativeLoweringAttempt::Failed(1);
+                        }
+                        var checker = ownership::new_checker_for_target(var frontend_r, tree, program, build_target, options.resolved_cpu);
+                        if checker.check_program(var frontend_r, var tree, program) |failed| {
+                            if use_hints {
+                                return NativeLoweringAttempt::Retry;
+                            }
+                            try report(io, var frontend_r, loader.sources, failed);
+                            return NativeLoweringAttempt::Failed(1);
+                        }
+                        var lowerer = ir::new_lowerer_for_target(var frontend_r, tree, program, checker, build_target, options.resolved_cpu);
+                        var global_digest = string::new(var frontend_r);
+                        if use_hints {
+                            if !session.copy_recorded_global(var frontend_r, var global_digest) {
+                                return NativeLoweringAttempt::Retry;
+                            }
+                            let gbytes = global_digest.as_bytes();
+                            if !modcache::load_module_ir_fragments(io, var frontend_r, session, gbytes, loader, var lowerer) {
+                                return NativeLoweringAttempt::Retry;
+                            }
+                        }
+                        if session.enabled {
+                            modcache::prepare_fragment_recording(var frontend_r, loader, !use_hints, var lowerer);
+                        }
+                        if lowerer.lower(var frontend_r, var tree, program, std_errors, loader.sources) |failed| {
+                            if use_hints {
+                                return NativeLoweringAttempt::Retry;
+                            }
+                            try report(io, var frontend_r, loader.sources, failed);
+                            return NativeLoweringAttempt::Failed(1);
+                        }
+                        if lowerer.fragment_stitch_failed {
+                            return NativeLoweringAttempt::Retry;
+                        }
+                        if session.enabled {
+                            if !use_hints {
+                                let _ = session.compute_global(var frontend_r, loader, var global_digest);
+                            }
+                            if !session.commit(io, var frontend_r, loader, use_hints) {
+                                return NativeLoweringAttempt::Retry;
+                            }
+                            let gbytes = global_digest.as_bytes();
+                            modcache::save_module_ir_fragments(io, var frontend_r, session, gbytes, loader, !use_hints, lowerer);
+                        }
+                        if !std_cached and !use_hints {
+                            modcache::save_std_iface_cache(io, var frontend_r, compiler, target_key, cpu_key, libraries.dir, loader, std_errors);
+                        }
+                        let os = stdtarget::os_name(options.target);
+                        loader.append_package_search(var out_r, os, var options.library_search, var options.framework_search);
+                        inputs.copy_from(var out_r, loader.inputs);
+                        let debug_sources = source::new(var out_r);
+                        let cloned_errors = std_errors.clone(var out_r);
+                        std_errors_out.push(var out_r, move cloned_errors);
+                        let pkg_copy = string::from_bytes(var out_r, package_name.as_bytes());
+                        let filtered_tests = array::new<ir::Name>(var out_r);
+                        meta_out.push(var out_r, NativeMeta {
+                            sources: move debug_sources,
+                            package_name: move pkg_copy,
+                            filtered_tests: move filtered_tests,
+                            filtered_total: 0
+                        });
+                        let cloned_module = lowerer.module.clone_into(var ir_r);
+                        return NativeLoweringAttempt::Ready(move cloned_module);
                     },
                 }
             },
@@ -3859,24 +4312,47 @@ fn native_target_with(
                 },
             }
         } else {
-            region stage_a_r(mem::page_backing()) {
-                var stage_a_holder = array::new<ir::StageAOut>(var stage_a_r);
-                region pre_opt_r(mem::page_backing()) {
-                    let lowering = try lower_native(io, var r, var pre_opt_r, var pool, libraries, var inputs, target, command, var options, build_target, var std_errors_holder, var meta_holder);
-                    match lowering {
-                        Failed(code) => return code,
-                        Ready(ready) => {
-                            var pre_module = move ready;
-                            let sa = ir::optimize_stage_a_into(io, var pre_opt_r, var stage_a_r, var pre_module, build_target, options.opt, arm64, var pool);
-                            stage_a_holder.push(var stage_a_r, move sa);
-                        },
+            var comp_dig = string::new(var r);
+            let _ = try compiler_digest(io, var r, var options, var comp_dig);
+            let comp_bytes = comp_dig.as_bytes();
+            region opt_cache_r(mem::page_backing()) {
+                var opt_shard_dir = string::new(var opt_cache_r);
+                var opt_cache = ir::opt_cache_disabled(var opt_cache_r);
+                region stage_a_r(mem::page_backing()) {
+                    var sa_holder = array::new<ir::OptStageAOut>(var stage_a_r);
+                    region pre_opt_r(mem::page_backing()) {
+                        let lowering = try lower_native(io, var r, var pre_opt_r, var pool, libraries, var inputs, target, command, var options, build_target, var std_errors_holder, var meta_holder);
+                        match lowering {
+                            Failed(code) => return code,
+                            Ready(ready) => {
+                                var pre_module = move ready;
+                                load_opt_cache_shards(
+                                    io, var opt_cache_r, pre_module, comp_bytes,
+                                    build_target, options.opt, arm64, var opt_shard_dir, var opt_cache
+                                );
+                                let sa = ir::optcache_stage_a(
+                                    io, var pre_opt_r, var stage_a_r, var opt_cache_r, var module_r,
+                                    var pre_module, build_target, options.opt, arm64,
+                                    var pool, var opt_cache, var final_module
+                                );
+                                sa_holder.push(var stage_a_r, move sa);
+                            },
+                        }
                     }
+                    let sa = sa_holder.pop_or_panic();
+                    ir::optcache_stage_b(
+                        io, var stage_a_r, var module_r, sa,
+                        build_target, options.opt, arm64, var pool, var opt_cache, var final_module
+                    );
                 }
-                var sa = stage_a_holder.pop_or_panic();
-                if ir::optimize_stage_b_into(io, var stage_a_r, var module_r, var sa, build_target, options.opt, arm64, var pool, var final_module) |failed| {
+                if ir::optcache_finish_and_verify(
+                    var opt_cache_r, var module_r, build_target, options.opt, arm64,
+                    var opt_cache, var final_module
+                ) |failed| {
                     try report(io, var module_r, empty_sources, failed);
                     return 1;
                 }
+                save_opt_cache_shards(io, var opt_cache_r, opt_shard_dir, opt_cache);
             }
         }
         let meta = meta_holder.pop_or_panic();
@@ -3909,7 +4385,7 @@ fn native_target_with(
         if !try direct_machine(io, build_target, native::target_is_x86_64(options, host), arm64, var arch, var format) {
             return 1;
         }
-        if try emit_direct_object(io, var r, var pool, final_module, meta.sources, arch, format, var options, var object) |failed| {
+        if try emit_direct_object(io, var r, var module_r, var pool, var final_module, meta.sources, arch, format, var options, var object) |failed| {
             try report(io, var r, empty_sources, failed);
             return 1;
         }
@@ -3977,65 +4453,225 @@ fn direct_machine(
     return true;
 }
 
+fn load_opt_cache_shards(
+    io: Io,
+    var cache_r: mem::Region,
+    module: ir::Module,
+    comp_digest: []u8,
+    build_target: stdtarget::Target,
+    opt: ir::OptLevel,
+    arm64: bool,
+    var shard_dir: string::String in cache_r,
+    var cache: ir::OptCache in cache_r
+) -> void {
+    if mem::len(comp_digest) == 0 or opt == ir::OptLevel::None {
+        return;
+    }
+    region load_r(cache_r) {
+        var cache_dir = string::new(var load_r);
+        buildcache::append_cache_dir_best_effort(io, var load_r, var cache_dir);
+        if cache_dir.len() == 0 {
+            return;
+        }
+        var salt = string::from_bytes(var load_r, "kizu-opt-v1\n");
+        salt.append_bytes(var load_r, comp_digest);
+        salt.append_byte(var load_r, '\n');
+        salt.append_bytes(var load_r, stdtarget::os_name(build_target));
+        salt.append_byte(var load_r, '\n');
+        salt.append_bytes(var load_r, if stdtarget::is_arm64(build_target) { "a64\n" } else { "oth\n" });
+        salt.append_bytes(var load_r, if stdtarget::is_native(build_target) { "nat\n" } else { "non\n" });
+        salt.append_bytes(var load_r, if opt == ir::OptLevel::Size { "size\n" } else { "speed\n" });
+        salt.append_bytes(var load_r, if arm64 { "1\n" } else { "0\n" });
+        salt.append_bytes(var load_r, if module.debug_info { "1\n" } else { "0\n" });
+        let salt_bytes = salt.as_bytes();
+        cache = ir::opt_cache_new(var cache_r, salt_bytes);
+        var tkey = string::new(var load_r);
+        sha256::append_fast_hex_digest_in(var load_r, salt_bytes, var tkey);
+        let cache_dir_bytes = cache_dir.as_bytes();
+        let opt_root = fsutil::path_join(var load_r, cache_dir_bytes, "opt-v1");
+        let opt_root_bytes = opt_root.as_bytes();
+        let tkey_bytes = tkey.as_bytes();
+        let joined = fsutil::path_join(var load_r, opt_root_bytes, tkey_bytes);
+        let joined_bytes = joined.as_bytes();
+        shard_dir.append_bytes(var cache_r, joined_bytes);
+        var seen_mods = map::new<[]u8, bool>(var load_r);
+        var mhash = string::new(var load_r);
+        var fname = string::new(var load_r);
+        let sd_bytes = shard_dir.as_bytes();
+        var fi = 0;
+        while module.functions.get(fi) |function| {
+            fi = fi + 1;
+            let fnode = module.function_nodes.at(function.node);
+            let mtext = ir::name_text(module.names, fnode.module);
+            let raw_mbytes = mtext.as_bytes();
+            let mbytes = if mem::len(raw_mbytes) > 0 { raw_mbytes } else { "_root" };
+            if !seen_mods.contains(mbytes) {
+                let _ = seen_mods.put(var load_r, mbytes, true);
+                mhash.clear();
+                sha256::append_fast_hex_digest_in(var load_r, mbytes, var mhash);
+                fname.clear();
+                fname.append_string(var load_r, mhash);
+                fname.append_bytes(var load_r, ".v1");
+                let fname_bytes = fname.as_bytes();
+                let spath = fsutil::path_join(var load_r, sd_bytes, fname_bytes);
+                let spath_bytes = spath.as_bytes();
+                if fsutil::read_file(io, var load_r, spath_bytes, mem::Limit::Bytes(67108864)) |raw| {
+                    let raw_bytes = raw.as_bytes();
+                    cache.install_raw_shard(var cache_r, raw_bytes);
+                } else |_| {}
+            }
+        }
+    }
+    return;
+}
+
+fn save_opt_cache_shards(
+    io: Io,
+    var scratch_r: mem::Region,
+    shard_dir: string::String,
+    cache: ir::OptCache
+) -> void {
+    let dirty_count = cache.dirty_shard_count();
+    if !cache.enabled or dirty_count == 0 or shard_dir.len() == 0 {
+        return;
+    }
+    let sd_bytes = shard_dir.as_bytes();
+    if fs::create_dir_all(io, sd_bytes) {
+        for 0..dirty_count |di| {
+            region save_r(scratch_r) {
+                var mod_name = string::new(var save_r);
+                var blob = string::new(var save_r);
+                if cache.dirty_shard_at(var save_r, di, var mod_name, var blob) {
+                    let mbytes = mod_name.as_bytes();
+                    var mhash = string::new(var save_r);
+                    sha256::append_fast_hex_digest_in(var save_r, mbytes, var mhash);
+                    let mhash_bytes = mhash.as_bytes();
+                    var fname = string::new(var save_r);
+                    fname.append_bytes(var save_r, mhash_bytes);
+                    fname.append_bytes(var save_r, ".v1");
+                    let fname_bytes = fname.as_bytes();
+                    let spath = fsutil::path_join(var save_r, sd_bytes, fname_bytes);
+                    let spath_bytes = spath.as_bytes();
+                    let blob_bytes = blob.as_bytes();
+                    buildcache::write_sidecar_atomic(
+                        io, var save_r, sd_bytes, ".opt-", mhash_bytes, spath_bytes, blob_bytes
+                    );
+                }
+            }
+        }
+    } else |_| {}
+    return;
+}
+
 fn emit_direct_object(
     io: Io,
     var r: mem::Region,
+    var mod_r: mem::Region,
     var pool: parallel::BuildPool in _,
-    module: ir::Module,
+    var module: ir::Module in mod_r,
     sources: source::SourceMap,
     arch: direct::Arch,
     format: direct::Format,
-    var options: native::Options,
-    var object: string::String
-) -> CliError!?diagnostic::Diagnostic {
+    var options: native::Options in r,
+    var object: string::String in r
+) -> CliError!?diagnostic::Diagnostic in r {
     region emit_r(r) {
-        var reuse = direct::new_reuse(var emit_r);
         if options.debug_info {
+            var reuse = direct::new_reuse(var emit_r);
             let comp_dir = process::env("PWD") orelse "";
             if direct::emit_object_with_pool(io, var r, var emit_r, var pool, module, sources, comp_dir, arch, format, options.resolved_cpu, var reuse, "", var object) |failed| {
                 return move failed;
             }
             return null;
         }
-        var known = string::new(var emit_r);
-        var cache = try buildcache::new(io, var emit_r);
-        var target_spelling = string::from_bytes(var emit_r, "native-fn/");
-        target_spelling.append_bytes(var emit_r, direct::object_target(arch, format));
-        if options.resolved_cpu != stdtarget::Cpu::Baseline {
-            target_spelling.append_byte(var emit_r, '/');
-            target_spelling.append_bytes(var emit_r, stdtarget::cpu_name(options.resolved_cpu));
-        }
-        let target = target_spelling.as_bytes();
+        var cg = direct::new_cg_cache(var emit_r);
+        var shard_dir = string::new(var emit_r);
         var digest = string::new(var r);
         if try compiler_digest(io, var r, var options, var digest) {
-            reuse.salt.append_string(var emit_r, digest);
-            reuse.enabled = true;
-            var stored = string::new(var emit_r);
-            let salt = reuse.salt.as_bytes();
-            if try cache.find_artifact(io, var emit_r, "native-fn", target, salt, var stored) {
-                let stored_bytes = stored.as_bytes();
-                if fsutil::read_file(io, var emit_r, stored_bytes, mem::Limit::Unlimited) |text| {
-                    known.append_string(var emit_r, text);
-                } else |_| {}
+            var cache_dir = string::new(var emit_r);
+            buildcache::append_cache_dir_best_effort(io, var emit_r, var cache_dir);
+            if cache_dir.len() > 0 {
+                cg.salt.append_string(var emit_r, digest);
+                cg.enabled = true;
+                var tkey_in = string::from_bytes(var emit_r, "kizu-cg-target-v1\n");
+                tkey_in.append_string(var emit_r, digest);
+                tkey_in.append_byte(var emit_r, '\n');
+                tkey_in.append_bytes(var emit_r, direct::object_target(arch, format));
+                tkey_in.append_byte(var emit_r, '\n');
+                tkey_in.append_bytes(var emit_r, stdtarget::cpu_name(options.resolved_cpu));
+                tkey_in.append_byte(var emit_r, '\n');
+                tkey_in.append_bytes(var emit_r, if module.optimized { "1\n" } else { "0\n" });
+                var tkey = string::new(var emit_r);
+                let tkey_in_bytes = tkey_in.as_bytes();
+                sha256::append_fast_hex_digest_in(var emit_r, tkey_in_bytes, var tkey);
+                let cache_dir_bytes = cache_dir.as_bytes();
+                let cg_root = fsutil::path_join(var emit_r, cache_dir_bytes, "cg-v1");
+                let cg_root_bytes = cg_root.as_bytes();
+                let tkey_bytes = tkey.as_bytes();
+                let joined = fsutil::path_join(var emit_r, cg_root_bytes, tkey_bytes);
+                let joined_bytes = joined.as_bytes();
+                shard_dir.append_bytes(var emit_r, joined_bytes);
+                region load_r(emit_r) {
+                    var seen_mods = map::new<[]u8, bool>(var load_r);
+                    var mhash = string::new(var load_r);
+                    var fname = string::new(var load_r);
+                    let sd_bytes = shard_dir.as_bytes();
+                    var fi = 0;
+                    while module.functions.get(fi) |function| {
+                        fi = fi + 1;
+                        let fnode = module.function_nodes.at(function.node);
+                        let mtext = ir::name_text(module.names, fnode.module);
+                        let mbytes = mtext.as_bytes();
+                        if !seen_mods.contains(mbytes) {
+                            let _ = seen_mods.put(var load_r, mbytes, true);
+                            mhash.clear();
+                            sha256::append_fast_hex_digest_in(var load_r, mbytes, var mhash);
+                            fname.clear();
+                            fname.append_string(var load_r, mhash);
+                            fname.append_bytes(var load_r, ".v1");
+                            let fname_bytes = fname.as_bytes();
+                            let spath = fsutil::path_join(var load_r, sd_bytes, fname_bytes);
+                            let spath_bytes = spath.as_bytes();
+                            if fsutil::read_file(io, var load_r, spath_bytes, mem::Limit::Bytes(67108864)) |raw| {
+                                let raw_bytes = raw.as_bytes();
+                                cg.install_raw_shard(var emit_r, raw_bytes);
+                            } else |_| {}
+                        }
+                    }
+                }
             }
         }
-        let known_bytes = known.as_bytes();
-        reuse.index_known(var emit_r, known_bytes);
-        if direct::emit_object_with_pool(io, var r, var emit_r, var pool, module, sources, "", arch, format, options.resolved_cpu, var reuse, known_bytes, var object) |failed| {
+        if direct::emit_object_with_cgcache(io, var r, var emit_r, var mod_r, var pool, var module, arch, format, options.resolved_cpu, var cg, var object) |failed| {
             return move failed;
         }
-        if !reuse.enabled or !reuse.changed(known_bytes) {
-            return null;
+        let dirty_count = cg.dirty_shard_count();
+        if cg.enabled and dirty_count > 0 and shard_dir.len() > 0 {
+            let sd_bytes = shard_dir.as_bytes();
+            if fs::create_dir_all(io, sd_bytes) {
+                for 0..dirty_count |di| {
+                    region save_r(emit_r) {
+                        var mod_name = string::new(var save_r);
+                        var blob = string::new(var save_r);
+                        if cg.serialize_dirty_shard(var save_r, di, var mod_name, var blob) {
+                            let mbytes = mod_name.as_bytes();
+                            var mhash = string::new(var save_r);
+                            sha256::append_fast_hex_digest_in(var save_r, mbytes, var mhash);
+                            let mhash_bytes = mhash.as_bytes();
+                            var fname = string::new(var save_r);
+                            fname.append_bytes(var save_r, mhash_bytes);
+                            fname.append_bytes(var save_r, ".v1");
+                            let fname_bytes = fname.as_bytes();
+                            let spath = fsutil::path_join(var save_r, sd_bytes, fname_bytes);
+                            let spath_bytes = spath.as_bytes();
+                            let blob_bytes = blob.as_bytes();
+                            buildcache::write_sidecar_atomic(
+                                io, var save_r, sd_bytes, ".cg-", mhash_bytes, spath_bytes, blob_bytes
+                            );
+                        }
+                    }
+                }
+            } else |_| {}
         }
-        var blob = string::from_bytes(var emit_r, direct::reuse_header());
-        blob.append_byte(var emit_r, '\n');
-        blob.append_string(var emit_r, reuse.kept);
-        let salt = reuse.salt.as_bytes();
-        let pending = try cache.replace_artifact(io, var emit_r, "native-fn", target, salt);
-        let scratch = pending.scratch.as_bytes();
-        let blob_bytes = blob.as_bytes();
-        try fs::write_file(io, scratch, blob_bytes);
-        try cache.finish_artifact(io, var emit_r, pending);
     }
     return null;
 }

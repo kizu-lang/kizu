@@ -1017,3 +1017,303 @@ fn flush_direct_batch(
     }
     return;
 }
+
+struct CgPendingItem {
+    fn_index: i64,
+    batch_primary: i64,
+    batch_thunk: i64,
+    input_digest: string::String,
+    obs_inline_digest: string::String,
+    observed: array::Array<Sym>,
+    inlinable_kind: i64,
+    fn_cpu: stdtarget::Cpu,
+    inline_state_digest: string::String,
+    mfunc_bytes: string::String,
+    lit_base: i64,
+    lit_count: i64,
+    table_base: i64,
+    table_count: i64,
+    fn_invokes: bool,
+    fn_state_invokes: bool,
+    fn_shared_mask: i64,
+    fn_tasks: array::Array<ir::Name>,
+    fn_spawns: array::Array<SpawnInvoke>,
+}
+
+fn replay_record_and_capture(
+    var cap_r: mem::Region,
+    var mem_r: mem::Region,
+    var out: Out in mem_r,
+    var syms: SymTable in mem_r,
+    meta: BatchMeta,
+    state: WorkerDirectState,
+    rec: FnRecord,
+    own_lit_base: i64,
+    own_table_base: i64,
+    cg: CgCache
+) -> CgPreRelaxedCapture in cap_r {
+    begin_symbol_with_blocks(var mem_r, var out, meta.is_main, rec.block_at_len, meta.symbol, meta.exported, syms);
+    let start = out.obj.here();
+    let reloc_start = out.obj.reloc_count();
+    if rec.text_len > 0 {
+        out.obj.mark(var mem_r, true);
+        let all_text = state.text.as_bytes();
+        if out.obj.sections.at_mut(out.obj.current) |section| {
+            if section.align < rec.text_align {
+                section.align = rec.text_align;
+            }
+            section.bytes.append_bytes(var mem_r, all_text[rec.text_start..rec.text_start + rec.text_len]);
+        }
+    }
+    var fp_syms = array::with_capacity<Sym>(var cap_r, rec.fp_len);
+    for 0..rec.fp_len |_i| {
+        fp_syms.push(var cap_r, empty_sym());
+    }
+    var jt_syms = array::with_capacity<Sym>(var cap_r, rec.jt_len);
+    for 0..rec.jt_len |_i| {
+        jt_syms.push(var cap_r, empty_sym());
+    }
+    for 0..rec.events_len |i| {
+        let ev = state.events.get_or_panic(rec.events_start + i);
+        match ev.kind {
+            FpLiteral => {
+                let fp = state.fp_literals.get_or_panic(rec.fp_start + ev.index);
+                fp_syms[ev.index] = fp_literal_symbol(var mem_r, var out, var syms, fp.width, fp.low, fp.high);
+            },
+            JumpTable => {
+                let count = state.jump_tables.get_or_panic(rec.jt_start + ev.index);
+                jt_syms[ev.index] = out.obj.begin_jump_table(var mem_r, var syms, count);
+            },
+            Reloc => {
+                let reloc = state.relocs.get_or_panic(rec.relocs_start + ev.index);
+                let real_sym = resolve_deferred_sym(reloc.sym, fp_syms, jt_syms);
+                let sym_index = out.obj.symbol_of(var mem_r, syms, real_sym);
+                if out.obj.sections.at_mut(out.obj.current) |section| {
+                    section.relocs.push(var mem_r, Reloc {
+                        address: start + reloc.address,
+                        symbol: sym_index,
+                        kind: reloc.kind,
+                        addend: reloc.addend
+                    });
+                }
+            },
+        }
+    }
+    for 0..rec.block_at_len |i| {
+        let at = state.block_at.get_or_panic(rec.block_at_start + i);
+        out.obj.block_at[i] = absolute(at, start);
+    }
+    for 0..rec.local_at_len |i| {
+        let at = state.local_at.get_or_panic(rec.local_at_start + i);
+        out.obj.local_at.push(var mem_r, absolute(at, start));
+    }
+    for 0..rec.jumps_len |i| {
+        let jump = state.jumps.get_or_panic(rec.jumps_start + i);
+        out.obj.jumps.push(var mem_r, X86Jump {
+            at: jump.at + start,
+            cc: jump.cc,
+            target: jump.target,
+            local: jump.local,
+            pad: jump.pad
+        });
+    }
+    for 0..rec.branches_len |i| {
+        let branch = state.branches.get_or_panic(rec.branches_start + i);
+        out.obj.branches.push(var mem_r, Branch {
+            at: branch.at + start,
+            block: branch.block,
+            word: branch.word,
+            wide: branch.wide
+        });
+    }
+    for 0..rec.jt_entries_len |i| {
+        let entry = state.jt_entries.get_or_panic(rec.jt_entries_start + i);
+        out.obj.jump_table_entries.push(var mem_r, JumpTableEntry {
+            anchor: entry.anchor + start,
+            target: entry.target
+        });
+    }
+    if rec.failure_len > 0 {
+        let all_fail = state.failures.as_bytes();
+        out.obj.fail_message(var mem_r, all_fail[rec.failure_start..rec.failure_start + rec.failure_len]);
+    }
+    out.obj.end_function(var mem_r);
+    return cg_capture_pre_relaxed(
+        var cap_r,
+        meta.is_main,
+        rec.text_align,
+        start,
+        reloc_start,
+        fp_syms,
+        jt_syms,
+        state,
+        rec,
+        own_lit_base,
+        own_table_base,
+        syms,
+        out.obj,
+        cg
+    );
+}
+
+fn flush_direct_batch_cg(
+    io: Io,
+    var cg_r: mem::Region,
+    var mem_r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    module: ir::Module,
+    var selector: Selector in mem_r,
+    var out: Out in mem_r,
+    var cg: CgCache in cg_r,
+    arch: Arch,
+    format: Format,
+    move batch: array::Array<BatchItem>,
+    pending: array::Array<CgPendingItem>,
+    var states: array::Array<WorkerDirectState>,
+    allow_parallel: bool
+) -> void {
+    let count = batch.len();
+    if count == 0 {
+        return;
+    }
+    clear_worker_direct_states(var states);
+    region merge_r(mem_r) {
+        var metas = array::with_capacity<BatchMeta>(var merge_r, count);
+        for 0..count |i| {
+            if batch.at(i) |item| {
+                metas.push(var merge_r, BatchMeta {
+                    is_main: item.func.is_main,
+                    blocks_len: item.func.blocks.len(),
+                    symbol: item.symbol,
+                    exported: item.exported,
+                    has_debug: item.has_debug,
+                    debug_name: item.debug_name,
+                    debug_loc_id: item.debug_loc_id
+                });
+            }
+        }
+        let with_lookup = arch == Arch::Amd64Windows;
+        let ctx_syms = selector.syms.clone_read_only(var merge_r, with_lookup);
+        var empty_entries = array::new<ReuseEntry>(var merge_r);
+        run_direct_d2(
+            io, var pool, move ctx_syms, false, "", empty_entries.as_slice(),
+            "", arch, format, out.optimized, move batch, var states, allow_parallel
+        );
+        var slot_worker = array::with_capacity<i64>(var merge_r, count);
+        var slot_record = array::with_capacity<i64>(var merge_r, count);
+        for 0..count |_i| {
+            slot_worker.push(var merge_r, 0 - 1);
+            slot_record.push(var merge_r, 0 - 1);
+        }
+        for 0..states.len() |w| {
+            if states.at(w) |state| {
+                for 0..state.records.len() |r| {
+                    let rec = state.records.get_or_panic(r);
+                    slot_worker[rec.batch_index] = w;
+                    slot_record[rec.batch_index] = r;
+                }
+            }
+        }
+        var pending_by_batch = array::with_capacity<i64>(var merge_r, count);
+        for 0..count |_i| {
+            pending_by_batch.push(var merge_r, -1);
+        }
+        for 0..pending.len() |pi| {
+            if pending.at(pi) |p| {
+                if p.batch_primary >= 0 and p.batch_primary < count {
+                    pending_by_batch[p.batch_primary] = pi;
+                }
+            }
+        }
+        var batch_i = 0;
+        while batch_i < count {
+            let pi = pending_by_batch.get_or_panic(batch_i);
+            if pi < 0 {
+                let w = slot_worker.get_or_panic(batch_i);
+                let r = slot_record.get_or_panic(batch_i);
+                let meta = metas.get_or_panic(batch_i);
+                var dummy_reuse = new_reuse(var merge_r);
+                if states.at(w) |state| {
+                    let rec = state.records.get_or_panic(r);
+                    replay_record_into_out(var merge_r, var mem_r, var out, var selector.syms, var dummy_reuse, "", meta, state, rec);
+                }
+                batch_i = batch_i + 1;
+                continue;
+            }
+            if pending.at(pi) |p| {
+                let w = slot_worker.get_or_panic(batch_i);
+                let r = slot_record.get_or_panic(batch_i);
+                let meta = metas.get_or_panic(batch_i);
+                region cap_r(merge_r) {
+                    var prim_caps = array::new<CgPreRelaxedCapture>(var cap_r);
+                    if states.at(w) |state| {
+                        let rec = state.records.get_or_panic(r);
+                        let cap = replay_record_and_capture(
+                            var cap_r, var mem_r, var out, var selector.syms, meta, state, rec,
+                            p.lit_base, p.table_base, cg
+                        );
+                        prim_caps.push(var cap_r, move cap);
+                    }
+                    var thunk_caps = array::new<CgPreRelaxedCapture>(var cap_r);
+                    let has_thunk = p.batch_thunk >= 0;
+                    if has_thunk {
+                        let tw = slot_worker.get_or_panic(p.batch_thunk);
+                        let tr = slot_record.get_or_panic(p.batch_thunk);
+                        let tmeta = metas.get_or_panic(p.batch_thunk);
+                        if states.at(tw) |tstate| {
+                            let trec = tstate.records.get_or_panic(tr);
+                            let tcap = replay_record_and_capture(
+                                var cap_r, var mem_r, var out, var selector.syms, tmeta, tstate, trec,
+                                p.lit_base, p.table_base, cg
+                            );
+                            thunk_caps.push(var cap_r, move tcap);
+                        }
+                        batch_i = batch_i + 1;
+                    }
+                    if out.obj.failure.len() == 0 {
+                        if prim_caps.pop() |pcap| {
+                            let function = module.functions.get_or_panic(p.fn_index);
+                            let fnode = module.function_nodes.at(function.node);
+                            let mtext = ir::name_text(module.names, fnode.module);
+                            let mbytes = mtext.as_bytes();
+                            let ftext = ir::name_text(module.names, fnode.name);
+                            let fbytes = ftext.as_bytes();
+                            let in_bytes = p.input_digest.as_bytes();
+                            let obs_bytes = p.obs_inline_digest.as_bytes();
+                            let inl_bytes = p.inline_state_digest.as_bytes();
+                            let mf_bytes = p.mfunc_bytes.as_bytes();
+                            cg.store_captured_fn(
+                                var cg_r,
+                                mbytes,
+                                fbytes,
+                                in_bytes,
+                                obs_bytes,
+                                p.observed,
+                                p.inlinable_kind,
+                                p.fn_cpu,
+                                inl_bytes,
+                                mf_bytes,
+                                pcap,
+                                has_thunk,
+                                thunk_caps,
+                                p.lit_base,
+                                p.lit_count,
+                                p.table_base,
+                                p.table_count,
+                                p.fn_invokes,
+                                p.fn_state_invokes,
+                                p.fn_shared_mask,
+                                p.fn_tasks,
+                                p.fn_spawns,
+                                module,
+                                selector
+                            );
+                        }
+                    }
+                }
+            }
+            batch_i = batch_i + 1;
+        }
+    }
+    return;
+}

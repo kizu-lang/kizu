@@ -968,3 +968,294 @@ fn select_batch_parallel(
     }
     return null;
 }
+
+fn merge_select_record_cg(
+    var batch_r: mem::Region,
+    var mem_r: mem::Region,
+    var cg_r: mem::Region,
+    var mod_r: mem::Region,
+    var module: ir::Module in mod_r,
+    fn_index: i64,
+    var selector: Selector in mem_r,
+    var inliner: Inliner in mem_r,
+    var cg: CgCache in cg_r,
+    state: WorkerSelectState,
+    rec: SelectRecord,
+    base_cpu: stdtarget::Cpu,
+    optimized: bool,
+    arch: Arch,
+    format: Format,
+    var batch: array::Array<BatchItem> in batch_r,
+    var pending: array::Array<CgPendingItem> in batch_r
+) -> ?diagnostic::Diagnostic in mem_r {
+    if rec.failed {
+        let all_fail = state.fail_bytes.as_bytes();
+        return diagnostic::from_text_in(
+            var mem_r,
+            diagnostic::Severity::Error,
+            ast::zero_span(),
+            all_fail[rec.fail_start..rec.fail_start + rec.fail_len]
+        );
+    }
+    let lit_base = selector.literals.len();
+    if rec.lits_len > 0 {
+        let all_lit = state.lit_bytes.as_bytes();
+        for 0..rec.lits_len |li| {
+            let s = state.lit_starts.get_or_panic(rec.lits_start + li);
+            let l = state.lit_lens.get_or_panic(rec.lits_start + li);
+            let held = selector.syms.intern(var mem_r, all_lit[s..s + l]);
+            selector.literals.push(var mem_r, held);
+        }
+    }
+    let table_base = selector.table_starts.len();
+    if rec.tbl_starts_len > 0 {
+        let word_base = selector.table_words.len();
+        for 0..rec.tbl_starts_len |ti| {
+            let local_start = state.tbl_starts.get_or_panic(rec.tbl_starts_start + ti);
+            selector.table_starts.push(var mem_r, word_base + local_start);
+        }
+        for 0..rec.tbl_words_len |wi| {
+            selector.table_words.push(var mem_r, state.tbl_words.get_or_panic(rec.tbl_words_start + wi));
+        }
+    }
+    if rec.invokes {
+        selector.invokes = true;
+    }
+    if rec.state_invokes {
+        selector.state_invokes = true;
+    }
+    if rec.shared_invoke_mask != 0 {
+        selector.shared_invoke_mask = selector.shared_invoke_mask | rec.shared_invoke_mask;
+    }
+    var fn_tasks = array::with_capacity<ir::Name>(var batch_r, rec.task_invokes_len);
+    for 0..rec.task_invokes_len |ti| {
+        let tn = state.task_invokes.get_or_panic(rec.task_invokes_start + ti);
+        fn_tasks.push(var batch_r, tn);
+        selector.note_task_invoke(var mem_r, tn);
+    }
+    var fn_spawns = array::with_capacity<SpawnInvoke>(var batch_r, rec.spawn_invokes_len);
+    for 0..rec.spawn_invokes_len |si| {
+        let sp = state.spawn_invokes.get_or_panic(rec.spawn_invokes_start + si);
+        fn_spawns.push(var batch_r, sp);
+        selector.note_spawn_invoke(var mem_r, sp);
+    }
+    region remap_r(batch_r) {
+        var sym_remap = array::with_capacity<Sym>(var remap_r, rec.syms_len + 1);
+        sym_remap.push(var remap_r, empty_sym());
+        let all_syms = state.sym_bytes.as_bytes();
+        var label_buf = string::new(var remap_r);
+        for 0..rec.syms_len |si| {
+            let s = state.sym_starts.get_or_panic(rec.syms_start + si);
+            let l = state.sym_lens.get_or_panic(rec.syms_start + si);
+            let text = all_syms[s..s + l];
+            var mapped = empty_sym();
+            if rec.lits_len > 0 and mem::starts_with(text, "Lkz_str.") {
+                if parse_decimal_suffix(text, 8) |local_idx| {
+                    if local_idx < rec.lits_len {
+                        label_buf.clear();
+                        label_buf.append_bytes(var remap_r, "Lkz_str.");
+                        append_decimal(var remap_r, var label_buf, lit_base + local_idx);
+                        mapped = selector.syms.intern(var mem_r, label_buf.as_bytes());
+                    }
+                }
+            } else if rec.tbl_starts_len > 0 and mem::starts_with(text, "Lkz_table.") {
+                if parse_decimal_suffix(text, 10) |local_idx| {
+                    if local_idx < rec.tbl_starts_len {
+                        label_buf.clear();
+                        label_buf.append_bytes(var remap_r, "Lkz_table.");
+                        append_decimal(var remap_r, var label_buf, table_base + local_idx);
+                        mapped = selector.syms.intern(var mem_r, label_buf.as_bytes());
+                    }
+                }
+            }
+            if is_empty_sym(mapped) {
+                mapped = selector.syms.intern(var mem_r, text);
+            }
+            sym_remap.push(var remap_r, mapped);
+        }
+        var loc_remap = array::with_capacity<u32>(var remap_r, rec.locs_len + 1);
+        loc_remap.push(var remap_r, 0);
+        let symbol = remap_select_sym(rec.symbol, sym_remap);
+        let exported = remap_select_sym(rec.exported, sym_remap);
+        let sym_copy = string::from_bytes(var remap_r, sym_text(selector.syms, symbol));
+        let sym_bytes = sym_copy.as_bytes();
+        cg.record_fn_owners(var cg_r, sym_bytes, lit_base, rec.lits_len, table_base, rec.tbl_starts_len);
+        var func = rebuild_mfunc_from_state(var batch_r, state, rec.main_func_idx, sym_remap, loc_remap);
+        var observed = array::new<Sym>(var batch_r);
+        inliner.inline_into_observing(
+            var batch_r, var mem_r, var cg_r, var mod_r, var func, symbol, rec.fn_cpu,
+            var module, arch, format, var selector, var cg, var observed
+        );
+        var obs_dig = string::new(var batch_r);
+        cg_compute_observed_inline_digest_from_syms(var batch_r, selector.syms, observed, cg, var obs_dig);
+        let kind = inliner.remember_kind(var mem_r, func, symbol, rec.fn_cpu);
+        var mfunc_bytes = string::new(var batch_r);
+        var inline_dig = string::new(var batch_r);
+        if kind != 0 {
+            cg_serialize_mfunc(var batch_r, func, selector.syms, lit_base, table_base, cg, var mfunc_bytes);
+            with mfunc_bytes.as_bytes() |mfb| {
+                cg_inline_state_digest(var batch_r, kind, rec.fn_cpu, mfb, var inline_dig);
+            }
+        }
+        var inline_copy = string::new(var cg_r);
+        with inline_dig.as_bytes() |idb| {
+            inline_copy.append_bytes(var cg_r, idb);
+        }
+        let _ = cg.current_inline_digest.put(var cg_r, sym_bytes, move inline_copy);
+        var input_dig = string::new(var batch_r);
+        with cg.context_digest.as_bytes() |ctx_bytes| {
+            cg_fn_input_digest(var batch_r, ctx_bytes, module, selector, fn_index, var input_dig);
+        }
+        let c_only = optimized and is_x86(arch) and !is_empty_sym(exported) and !selector.called_internally(rec.fn_name);
+        let weight = count_mfunc_weight(func);
+        let batch_primary = batch.len();
+        let empty_slots = array::new<DebugSlot>(var batch_r);
+        batch.push(var batch_r, BatchItem {
+            func: move func,
+            symbol: symbol,
+            exported: exported,
+            cpu: rec.fn_cpu,
+            c_only: c_only,
+            has_debug: false,
+            debug_name: rec.fn_name,
+            debug_loc_id: 0,
+            debug_slots: move empty_slots,
+            weight: weight
+        });
+        var batch_thunk = -1;
+        if rec.has_thunk {
+            let thunk_symbol = remap_select_sym(rec.thunk_symbol, sym_remap);
+            let c_symbol = remap_select_sym(rec.c_symbol, sym_remap);
+            var thunk_func = rebuild_mfunc_from_state(var batch_r, state, rec.thunk_func_idx, sym_remap, loc_remap);
+            inliner.inline_into(var batch_r, var thunk_func, thunk_symbol, base_cpu);
+            inliner.remember(var mem_r, thunk_func, thunk_symbol, base_cpu);
+            let thunk_c_only = optimized and is_x86(arch) and !is_empty_sym(c_symbol) and !selector.called_internally(rec.fn_name);
+            let thunk_weight = count_mfunc_weight(thunk_func);
+            batch_thunk = batch.len();
+            let empty_tslots = array::new<DebugSlot>(var batch_r);
+            batch.push(var batch_r, BatchItem {
+                func: move thunk_func,
+                symbol: thunk_symbol,
+                exported: c_symbol,
+                cpu: base_cpu,
+                c_only: thunk_c_only,
+                has_debug: false,
+                debug_name: ir::empty_name(),
+                debug_loc_id: 0,
+                debug_slots: move empty_tslots,
+                weight: thunk_weight
+            });
+        }
+        pending.push(var batch_r, CgPendingItem {
+            fn_index: fn_index,
+            batch_primary: batch_primary,
+            batch_thunk: batch_thunk,
+            input_digest: move input_dig,
+            obs_inline_digest: move obs_dig,
+            observed: move observed,
+            inlinable_kind: kind,
+            fn_cpu: rec.fn_cpu,
+            inline_state_digest: move inline_dig,
+            mfunc_bytes: move mfunc_bytes,
+            lit_base: lit_base,
+            lit_count: rec.lits_len,
+            table_base: table_base,
+            table_count: rec.tbl_starts_len,
+            fn_invokes: rec.invokes,
+            fn_state_invokes: rec.state_invokes,
+            fn_shared_mask: rec.shared_invoke_mask,
+            fn_tasks: move fn_tasks,
+            fn_spawns: move fn_spawns
+        });
+    }
+    return null;
+}
+
+fn select_batch_parallel_cg(
+    io: Io,
+    var batch_r: mem::Region,
+    var mem_r: mem::Region,
+    var cg_r: mem::Region,
+    var mod_r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    var module: ir::Module in mod_r,
+    order: array::Array<i64>,
+    order_start: i64,
+    select_ctx: DirectSelectCtx,
+    var selector: Selector in mem_r,
+    var inliner: Inliner in mem_r,
+    var cg: CgCache in cg_r,
+    var select_states: array::Array<WorkerSelectState>,
+    base_cpu: stdtarget::Cpu,
+    optimized: bool,
+    arch: Arch,
+    format: Format,
+    var batch: array::Array<BatchItem> in batch_r,
+    var pending: array::Array<CgPendingItem> in batch_r
+) -> ?diagnostic::Diagnostic in mem_r {
+    let count = select_ctx.ir_ctx.bodies.len();
+    clear_worker_select_states(var select_states);
+    var ran_parallel = false;
+    region sched_r(mem::page_backing()) {
+        comptime if std::target::is_native() {
+            let workers = pool.worker_count();
+            if workers > 1 and count >= min_parallel_direct_batch() and select_states.len() == workers {
+                var weighted = array::with_capacity<parallel::WeightedItem>(var sched_r, count);
+                for 0..count |i| {
+                    weighted.push(var sched_r, parallel::WeightedItem {
+                        index: i,
+                        weight: select_ctx.ir_ctx.bodies.get_or_panic(i).weight
+                    });
+                }
+                var schedule = parallel::schedule_lpt(var sched_r, weighted, workers);
+                let order_slice = schedule.order.as_mut_slice();
+                ran_parallel = parallel::run_with_shared<i64, DirectSelectCtx, WorkerSelectState>(
+                    io, var pool, var order_slice, schedule.chunk, select_ctx, var select_states, select_worker
+                );
+            }
+        }
+        if !ran_parallel {
+            clear_worker_select_states(var select_states);
+            if select_states.at_mut(0) |state0| {
+                for 0..count |i| {
+                    region fn_r(sched_r) {
+                        if select_one_into_state(var fn_r, select_ctx, i, var state0) {} else |_| {}
+                    }
+                }
+            }
+        }
+    }
+    region merge_r(batch_r) {
+        var slot_worker = array::with_capacity<i64>(var merge_r, count);
+        var slot_record = array::with_capacity<i64>(var merge_r, count);
+        for 0..count |_i| {
+            slot_worker.push(var merge_r, 0 - 1);
+            slot_record.push(var merge_r, 0 - 1);
+        }
+        for 0..select_states.len() |w| {
+            if select_states.at(w) |state| {
+                for 0..state.records.len() |r| {
+                    let rec = state.records.get_or_panic(r);
+                    slot_worker[rec.batch_pos] = w;
+                    slot_record[rec.batch_pos] = r;
+                }
+            }
+        }
+        for 0..count |i| {
+            let w = slot_worker.get_or_panic(i);
+            let r = slot_record.get_or_panic(i);
+            let fn_index = order.get_or_panic(order_start + i);
+            if select_states.at(w) |state| {
+                let rec = state.records.get_or_panic(r);
+                if merge_select_record_cg(
+                    var batch_r, var mem_r, var cg_r, var mod_r, var module, fn_index,
+                    var selector, var inliner, var cg,
+                    state, rec, base_cpu, optimized, arch, select_ctx.format, var batch, var pending
+                ) |failed| {
+                    return move failed;
+                }
+            }
+        }
+    }
+    return null;
+}

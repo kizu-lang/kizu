@@ -31,8 +31,20 @@ mkdir -p "$pkg/src/users" "$pkg/src/visits" "$pkg/src/report" "$warm_cache" "$tm
 for leaf in 0 1 2 3 4 5 6 7; do
   mkdir -p "$pkg/src/leaf$leaf"
   cat > "$pkg/src/leaf$leaf/leaf$leaf.kizu" <<EOF
+pub fn part_a(x: i64) -> i64 {
+    return x + $leaf;
+}
+
+pub fn part_b(x: i64) -> i64 {
+    return part_a(x) + 1;
+}
+
+pub fn part_c(x: i64) -> i64 {
+    return part_b(x) * 2;
+}
+
 pub fn value() -> i64 {
-    return $leaf;
+    return part_c($leaf);
 }
 EOF
 done
@@ -68,7 +80,13 @@ pub enum Role {
     Member,$3
 }
 
+pub struct TagResult {
+    pub role: Role,
+    pub val: i64,
+}
+
 pub fn label() -> []u8 {
+    $9
     return "$4";
 }
 
@@ -81,6 +99,17 @@ pub fn largest<T>(a: T, b: T) -> T {
 
 pub fn make(id: i64$6) -> User {
     return User { id: id, visits: $7$8 };
+}
+
+pub fn adjust(x: i64) -> i64 {
+    ${10}
+}
+
+pub fn classify(x: i64) -> TagResult {
+    if x > 0 {
+        return TagResult { role: Role::${11}, val: x + 1 };
+    }
+    return TagResult { role: Role::${11}, val: x - 1 };
 }
 EOF
 }
@@ -116,10 +145,22 @@ pub fn score() -> i64 {
     let bob = users::make(2$1);
     let both = visits::total(alice, bob);
     let best = users::largest<i64>(alice.visits, bob.visits);
-    return both + best + visits::weight(users::Role::Admin)$2;
+    let adj = users::adjust(best);
+    let tag = users::classify(adj);
+    var bonus = 0;
+    if tag.role == users::Role::Admin {
+        bonus = 100;
+    } else {
+        bonus = 7;
+    }
+    return both + adj + bonus + visits::weight(users::Role::Admin)$2;
 }
 
 pub fn name() -> []u8 {
+    let tag = "report-tag";
+    if tag[0] == 'z' {
+        return tag;
+    }
     return users::label();
 }
 EOF
@@ -146,8 +187,11 @@ pub fn main() -> void {
 }
 EOF
 
+INLINE_SMALL="return x + 3;"
+INLINE_BIG="var acc = x; acc = acc + 1; acc = acc * 3; acc = acc - 2; acc = acc ^ 7; acc = acc + 5; acc = acc * 2; acc = acc - 9; acc = acc + 11; acc = acc ^ 3; acc = acc + 13; acc = acc * 5; acc = acc - 4; acc = acc + 17; return acc;"
+
 base_state() {
-  write_users 3 "" "" "alice" "a" "" "id * 2" ""
+  write_users 3 "" "" "alice" "a" "" "id * 2" "" "" "$INLINE_SMALL" "Admin"
   write_visits "sum"
   write_report "" ""
 }
@@ -181,10 +225,15 @@ run_all() {
   run_cmd "$mode" check check "$pkg"
   run_cmd "$mode" check-again check "$pkg"
   run_cmd "$mode" ir ir "$pkg"
-  rm -f "$tmp/$mode/unit.o" "$tmp/$mode/app"
+  run_cmd "$mode" ir-opt ir --opt "$pkg"
+  rm -f "$tmp/$mode/unit.o" "$tmp/$mode/unit-opt.o" "$tmp/$mode/unit-linux-arm64.o" "$tmp/$mode/app" "$tmp/$mode/app-opt"
   run_cmd "$mode" unit build --target native --emit unit-obj -o "$tmp/$mode/unit.o" "$pkg"
+  run_cmd "$mode" unit-opt build --target native --opt --emit unit-obj -o "$tmp/$mode/unit-opt.o" "$pkg"
+  run_cmd "$mode" unit-linux-arm64 build --target native --triple linux-arm64 --emit unit-obj -o "$tmp/$mode/unit-linux-arm64.o" "$pkg"
   run_cmd "$mode" exe build --target native -o "$tmp/$mode/app" "$pkg"
   run_cmd "$mode" exe-again build --target native -o "$tmp/$mode/app" "$pkg"
+  run_cmd "$mode" exe-opt build --target native --opt -o "$tmp/$mode/app-opt" "$pkg"
+  run_cmd "$mode" exe-opt-again build --target native --opt -o "$tmp/$mode/app-opt" "$pkg"
 }
 
 same_file() {
@@ -199,12 +248,12 @@ compare_state() {
   state="$1"
   run_all warm
   run_all cold
-  for label in check check-again ir unit exe exe-again; do
+  for label in check check-again ir ir-opt unit unit-opt unit-linux-arm64 exe exe-again exe-opt exe-opt-again; do
     same_file "$tmp/warm/$label.code" "$tmp/cold/$label.code" "$state $label exit code"
     same_file "$tmp/warm/$label.stdout" "$tmp/cold/$label.stdout" "$state $label stdout"
     same_file "$tmp/warm/$label.stderr" "$tmp/cold/$label.stderr" "$state $label stderr"
   done
-  for artifact in unit.o app; do
+  for artifact in unit.o unit-opt.o unit-linux-arm64.o app app-opt; do
     if [ -f "$tmp/cold/$artifact" ] || [ -f "$tmp/warm/$artifact" ]; then
       if [ ! -f "$tmp/cold/$artifact" ] || [ ! -f "$tmp/warm/$artifact" ]; then
         echo "check-incremental-soundness: MISMATCH in $state: $artifact exists on one side only" >&2
@@ -230,26 +279,32 @@ expect_check_code() {
   fi
 }
 
+damage_file() {
+  record="$1"
+  mode="$2"
+  case "$mode" in
+    truncate)
+      head -c 40 "$record" >"$record.tmp"
+      mv "$record.tmp" "$record"
+      ;;
+    flip)
+      LC_ALL=C sed 's/a/b/' "$record" >"$record.tmp"
+      mv "$record.tmp" "$record"
+      ;;
+    version)
+      LC_ALL=C sed '1s/.*/kizu-corrupt-v0/' "$record" >"$record.tmp"
+      mv "$record.tmp" "$record"
+      ;;
+    empty)
+      : >"$record"
+      ;;
+  esac
+}
+
 corrupt_records() {
-  for record in "$warm_cache"/mod-v1/check-*.v1; do
+  for record in "$warm_cache"/mod-v1/*.v1 "$warm_cache"/cg-v1/*/*.v1 "$warm_cache"/opt-v1/*/*.v1; do
     [ -f "$record" ] || continue
-    case "$1" in
-      truncate)
-        head -c 40 "$record" >"$record.tmp"
-        mv "$record.tmp" "$record"
-        ;;
-      flip)
-        sed 's/app::users/app::usert/' "$record" >"$record.tmp"
-        mv "$record.tmp" "$record"
-        ;;
-      version)
-        sed '1s/.*/kizu-modcache-check-v0/' "$record" >"$record.tmp"
-        mv "$record.tmp" "$record"
-        ;;
-      empty)
-        : >"$record"
-        ;;
-    esac
+    damage_file "$record" "$1"
   done
   if [ -f "$warm_cache/size-ledger.v1" ]; then
     printf 'kizu-cache-size-v1 x' >"$warm_cache/size-ledger.v1"
@@ -265,7 +320,25 @@ compare_state body-edit
 expect_check_code body-edit 0
 compare_state body-edit-again
 
-write_users 3 "" "" "alice" "a" ", start: i64" "id * 2 + start" ""
+write_users 3 "" "" "alice" "a" "" "id * 2" "" "" "$INLINE_BIG" "Admin"
+compare_state inline-big
+expect_check_code inline-big 0
+write_users 3 "" "" "alice" "a" "" "id * 2" "" "" "$INLINE_SMALL" "Admin"
+compare_state inline-small-again
+expect_check_code inline-small-again 0
+
+write_users 3 "" "" "alice" "a" "" "id * 2" "" "" "$INLINE_SMALL" "Member"
+compare_state return-field-edit
+expect_check_code return-field-edit 0
+write_users 3 "" "" "alice" "a" "" "id * 2" "" "" "$INLINE_SMALL" "Admin"
+compare_state return-field-restored
+expect_check_code return-field-restored 0
+
+write_users 3 "" "" "alice" "a" "" "id * 2" "" 'let extra = "shift-lit"; if extra[0] == 0 { return extra; }' "$INLINE_SMALL" "Admin"
+compare_state literal-shift
+expect_check_code literal-shift 0
+
+write_users 3 "" "" "alice" "a" ", start: i64" "id * 2 + start" "" "" "$INLINE_SMALL" "Admin"
 compare_state signature-edit
 expect_check_code signature-edit 1
 write_report ", 5" " + 1"
@@ -273,27 +346,27 @@ compare_state signature-fixed
 expect_check_code signature-fixed 0
 
 write_users 3 "
-    pub level: i64," "" "alice" "a" ", start: i64" "id * 2 + start" ", level: 0"
+    pub level: i64," "" "alice" "a" ", start: i64" "id * 2 + start" ", level: 0" "" "$INLINE_SMALL" "Admin"
 compare_state struct-layout
 expect_check_code struct-layout 0
 write_users 3 "
     pub level: i64," "
-    Guest," "alice" "a" ", start: i64" "id * 2 + start" ", level: 0"
+    Guest," "alice" "a" ", start: i64" "id * 2 + start" ", level: 0" "" "$INLINE_SMALL" "Admin"
 compare_state enum-variant
 expect_check_code enum-variant 1
 write_users 3 "
-    pub level: i64," "" "alice" "a" ", start: i64" "id * 2 + start" ", level: 0"
+    pub level: i64," "" "alice" "a" ", start: i64" "id * 2 + start" ", level: 0" "" "$INLINE_SMALL" "Admin"
 compare_state enum-restored
 expect_check_code enum-restored 0
 
 write_users 7 "
-    pub level: i64," "" "alice" "a" ", start: i64" "id * 2 + start" ", level: 0"
+    pub level: i64," "" "alice" "a" ", start: i64" "id * 2 + start" ", level: 0" "" "$INLINE_SMALL" "Admin"
 compare_state const-edit
 write_users 7 "
-    pub level: i64," "" "alice" "a + a" ", start: i64" "id * 2 + start" ", level: 0"
+    pub level: i64," "" "alice" "a + a" ", start: i64" "id * 2 + start" ", level: 0" "" "$INLINE_SMALL" "Admin"
 compare_state generic-body-edit
 write_users 7 "
-    pub level: i64," "" "bob" "a + a" ", start: i64" "id * 2 + start" ", level: 0"
+    pub level: i64," "" "bob" "a + a" ", start: i64" "id * 2 + start" ", level: 0" "" "$INLINE_SMALL" "Admin"
 compare_state static-view-edit
 expect_check_code static-view-edit 0
 
