@@ -1,0 +1,970 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import compiler::internal::ir;
+import compiler::internal::parallel;
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::string;
+
+struct FlatMBlock {
+    insts_start: i64,
+    insts_len: i64,
+    term: Term,
+    cond: Cond,
+    treg: i64,
+    succ0: i64,
+    succ1: i64,
+    cold: bool,
+    loc_id: u32,
+}
+
+struct FlatMFunc {
+    blocks_start: i64,
+    blocks_len: i64,
+    copies_start: i64,
+    copies_len: i64,
+    slots_start: i64,
+    slots_len: i64,
+    wide_start: i64,
+    wide_len: i64,
+    vregs: i64,
+    out_words: i64,
+    ret_words: i64,
+    calls: bool,
+    is_main: bool,
+    c_return: bool,
+    extended_args: bool,
+    loc_id: u32,
+}
+
+struct SelectRecord {
+    batch_pos: i64,
+    failed: bool,
+    fail_start: i64,
+    fail_len: i64,
+    fn_name: ir::Name,
+    fn_cpu: stdtarget::Cpu,
+    symbol: Sym,
+    exported: Sym,
+    c_symbol: Sym,
+    has_thunk: bool,
+    thunk_symbol: Sym,
+    has_debug: bool,
+    debug_loc_id: u32,
+    main_func_idx: i64,
+    thunk_func_idx: i64,
+    syms_start: i64,
+    syms_len: i64,
+    lits_start: i64,
+    lits_len: i64,
+    tbl_starts_start: i64,
+    tbl_starts_len: i64,
+    tbl_words_start: i64,
+    tbl_words_len: i64,
+    locs_start: i64,
+    locs_len: i64,
+    debug_slots_start: i64,
+    debug_slots_len: i64,
+    invokes: bool,
+    state_invokes: bool,
+    shared_invoke_mask: i64,
+    task_invokes_start: i64,
+    task_invokes_len: i64,
+    spawn_invokes_start: i64,
+    spawn_invokes_len: i64,
+}
+
+struct WorkerSelectState {
+    records: array::Array<SelectRecord>,
+    funcs: array::Array<FlatMFunc>,
+    blocks: array::Array<FlatMBlock>,
+    insts: array::Array<MInst>,
+    copies: array::Array<Copy>,
+    m_slots: array::Array<Slot>,
+    wide_regs: array::Array<i64>,
+    sym_bytes: array::Array<u8>,
+    sym_starts: array::Array<i64>,
+    sym_lens: array::Array<i64>,
+    lit_bytes: array::Array<u8>,
+    lit_starts: array::Array<i64>,
+    lit_lens: array::Array<i64>,
+    tbl_starts: array::Array<i64>,
+    tbl_words: array::Array<i64>,
+    locations: array::Array<DebugLocation>,
+    debug_slots: array::Array<DebugSlot>,
+    task_invokes: array::Array<ir::Name>,
+    spawn_invokes: array::Array<SpawnInvoke>,
+    fail_bytes: array::Array<u8>,
+}
+
+struct DirectSelectCtx {
+    ir_ctx: ir::BatchIrCtx,
+    arch: Arch,
+    format: Format,
+    base_cpu: stdtarget::Cpu,
+    oom: i64,
+    oob: i64,
+    main_wraps: bool,
+    freestanding: bool,
+    stacks_variadics: bool,
+    words_variadics: bool,
+    address_taken: array::Array<bool>,
+    internal_calls: array::Array<bool>,
+    terminal_struct: array::Array<bool>,
+    projects_agg: array::Array<bool>,
+    function_spans: array::Array<ast::Span>,
+}
+
+fn new_worker_select_state(allocator: Allocator) -> WorkerSelectState {
+    return WorkerSelectState {
+        records: array::new_alloc<SelectRecord>(allocator),
+        funcs: array::new_alloc<FlatMFunc>(allocator),
+        blocks: array::new_alloc<FlatMBlock>(allocator),
+        insts: array::new_alloc<MInst>(allocator),
+        copies: array::new_alloc<Copy>(allocator),
+        m_slots: array::new_alloc<Slot>(allocator),
+        wide_regs: array::new_alloc<i64>(allocator),
+        sym_bytes: array::new_alloc<u8>(allocator),
+        sym_starts: array::new_alloc<i64>(allocator),
+        sym_lens: array::new_alloc<i64>(allocator),
+        lit_bytes: array::new_alloc<u8>(allocator),
+        lit_starts: array::new_alloc<i64>(allocator),
+        lit_lens: array::new_alloc<i64>(allocator),
+        tbl_starts: array::new_alloc<i64>(allocator),
+        tbl_words: array::new_alloc<i64>(allocator),
+        locations: array::new_alloc<DebugLocation>(allocator),
+        debug_slots: array::new_alloc<DebugSlot>(allocator),
+        task_invokes: array::new_alloc<ir::Name>(allocator),
+        spawn_invokes: array::new_alloc<SpawnInvoke>(allocator),
+        fail_bytes: array::new_alloc<u8>(allocator)
+    };
+}
+
+fn (var self: WorkerSelectState) clear(allocator: Allocator) -> void {
+    self.records.clear(allocator);
+    self.funcs.clear(allocator);
+    self.blocks.clear(allocator);
+    self.insts.clear(allocator);
+    self.copies.clear(allocator);
+    self.m_slots.clear(allocator);
+    self.wide_regs.clear(allocator);
+    self.sym_bytes.clear(allocator);
+    self.sym_starts.clear(allocator);
+    self.sym_lens.clear(allocator);
+    self.lit_bytes.clear(allocator);
+    self.lit_starts.clear(allocator);
+    self.lit_lens.clear(allocator);
+    self.tbl_starts.clear(allocator);
+    self.tbl_words.clear(allocator);
+    self.locations.clear(allocator);
+    self.debug_slots.clear(allocator);
+    self.task_invokes.clear(allocator);
+    self.spawn_invokes.clear(allocator);
+    self.fail_bytes.clear(allocator);
+    return;
+}
+
+fn (move self: WorkerSelectState) free_buffers(allocator: Allocator) -> void {
+    self.records.deinit(allocator);
+    self.funcs.deinit(allocator);
+    self.blocks.deinit(allocator);
+    self.insts.deinit(allocator);
+    self.copies.deinit(allocator);
+    self.m_slots.deinit(allocator);
+    self.wide_regs.deinit(allocator);
+    self.sym_bytes.deinit(allocator);
+    self.sym_starts.deinit(allocator);
+    self.sym_lens.deinit(allocator);
+    self.lit_bytes.deinit(allocator);
+    self.lit_starts.deinit(allocator);
+    self.lit_lens.deinit(allocator);
+    self.tbl_starts.deinit(allocator);
+    self.tbl_words.deinit(allocator);
+    self.locations.deinit(allocator);
+    self.debug_slots.deinit(allocator);
+    self.task_invokes.deinit(allocator);
+    self.spawn_invokes.deinit(allocator);
+    self.fail_bytes.deinit(allocator);
+    return;
+}
+
+fn new_worker_select_states(count: i64) -> array::Array<WorkerSelectState> {
+    let page = mem::page_allocator();
+    var states = array::new_alloc<WorkerSelectState>(page);
+    for 0..count |_i| {
+        let state = new_worker_select_state(page);
+        if states.push_alloc(page, move state) {} else |_| {
+            break;
+        }
+    }
+    return move states;
+}
+
+fn clear_worker_select_states(var states: array::Array<WorkerSelectState>) -> void {
+    let page = mem::page_allocator();
+    for 0..states.len() |i| {
+        if states.at_mut(i) |state| {
+            state.clear(page);
+        }
+    }
+    return;
+}
+
+fn deinit_worker_select_states(move states: array::Array<WorkerSelectState>) -> void {
+    let page = mem::page_allocator();
+    var held = move states;
+    while held.pop() |state| {
+        state.free_buffers(page);
+    }
+    held.deinit(page);
+    return;
+}
+
+fn flatten_mfunc_into_state(func: MFunction, var state: WorkerSelectState) -> parallel::RunError!i64 {
+    let page = mem::page_allocator();
+    let func_idx = state.funcs.len();
+    let blocks_start = state.blocks.len();
+    for 0..func.blocks.len() |bi| {
+        if func.blocks.at(bi) |block| {
+            let insts_start = state.insts.len();
+            for 0..block.insts.len() |ii| {
+                state.insts.push_alloc(page, block.insts.get_or_panic(ii)) catch return parallel::RunError::Failed;
+            }
+            state.blocks.push_alloc(page, FlatMBlock {
+                insts_start: insts_start,
+                insts_len: block.insts.len(),
+                term: block.term,
+                cond: block.cond,
+                treg: block.treg,
+                succ0: block.succ0,
+                succ1: block.succ1,
+                cold: block.cold,
+                loc_id: block.loc_id
+            }) catch return parallel::RunError::Failed;
+        }
+    }
+    let copies_start = state.copies.len();
+    for 0..func.copies.len() |ci| {
+        state.copies.push_alloc(page, func.copies.get_or_panic(ci)) catch return parallel::RunError::Failed;
+    }
+    let slots_start = state.m_slots.len();
+    for 0..func.slots.len() |si| {
+        state.m_slots.push_alloc(page, func.slots.get_or_panic(si)) catch return parallel::RunError::Failed;
+    }
+    let wide_start = state.wide_regs.len();
+    for 0..func.wide_regs.len() |wi| {
+        state.wide_regs.push_alloc(page, func.wide_regs.get_or_panic(wi)) catch return parallel::RunError::Failed;
+    }
+    state.funcs.push_alloc(page, FlatMFunc {
+        blocks_start: blocks_start,
+        blocks_len: func.blocks.len(),
+        copies_start: copies_start,
+        copies_len: func.copies.len(),
+        slots_start: slots_start,
+        slots_len: func.slots.len(),
+        wide_start: wide_start,
+        wide_len: func.wide_regs.len(),
+        vregs: func.vregs,
+        out_words: func.out_words,
+        ret_words: func.ret_words,
+        calls: func.calls,
+        is_main: func.is_main,
+        c_return: func.c_return,
+        extended_args: func.extended_args,
+        loc_id: func.loc_id
+    }) catch return parallel::RunError::Failed;
+    return func_idx;
+}
+
+fn map_local_ir_name(local_to_global: array::Array<ir::Name>, local_name: ir::Name) -> ir::Name {
+    let lid = ir::name_id(local_name);
+    if lid <= 0 {
+        return ir::empty_name();
+    }
+    return local_to_global.get(lid) orelse ir::empty_name();
+}
+
+fn reset_local_selector_for_fn(var r: mem::Region, var local_sel: Selector) -> void {
+    let page = mem::page_allocator();
+    local_sel.syms = new_sym_table(var r);
+    local_sel.literals.clear(page);
+    local_sel.table_words.clear(page);
+    local_sel.table_starts.clear(page);
+    local_sel.locations.clear(page);
+    local_sel.debug_slots.clear(page);
+    local_sel.invokes = false;
+    local_sel.state_invokes = false;
+    local_sel.shared_invoke_mask = 0;
+    local_sel.task_invokes.clear(page);
+    local_sel.spawn_invokes.clear(page);
+    return;
+}
+
+fn select_one_with_hydrator(
+    var r: mem::Region,
+    ctx: DirectSelectCtx,
+    batch_pos: i64,
+    var hydrator: ir::MiniBatchHydrator,
+    var local_sel: Selector,
+    var state: WorkerSelectState in _
+) -> parallel::RunError!void {
+    let page = mem::page_allocator();
+    let function = ir::hydrate_direct_into(var r, ctx.ir_ctx, batch_pos, var hydrator);
+    let function_node = hydrator.module.function_nodes.at(function.node);
+    let global_name = map_local_ir_name(hydrator.local_to_global, function_node.name);
+    let fn_cpu = stdtarget::merge_cpu(is_x86(ctx.arch), !is_x86(ctx.arch), ctx.base_cpu, function_node.cpu);
+    reset_local_selector_for_fn(var r, var local_sel);
+    local_sel.cpu = fn_cpu;
+    local_sel.dotprod = !is_x86(ctx.arch) and (ctx.format == Format::MachO or stdtarget::is_aarch64_dotprod(fn_cpu));
+    local_sel.callees.clear(page);
+    var fn_idx = 0;
+    while hydrator.module.functions.get(fn_idx) |f| {
+        fn_idx = fn_idx + 1;
+        let id = ir::name_id(hydrator.module.function_name(f));
+        grow_to(var r, var local_sel.callees, id);
+        if local_sel.callees.get_or_panic(id) == 0 {
+            local_sel.callees[id] = fn_idx;
+        }
+    }
+    let local_limit = hydrator.local_to_global.len();
+    local_sel.has_callee_facts = hydrator.module.optimized;
+    let prev_limit = local_sel.address_taken.len();
+    if local_limit > prev_limit {
+        local_sel.address_taken.reserve(var r, local_limit - prev_limit);
+        local_sel.internal_calls.reserve(var r, local_limit - prev_limit);
+        local_sel.terminal_struct.reserve(var r, local_limit - prev_limit);
+        local_sel.projects_agg.reserve(var r, local_limit - prev_limit);
+        for prev_limit..local_limit |lid| {
+            let gid = ir::name_id(hydrator.local_to_global.get_or_panic(lid));
+            local_sel.address_taken.push(var r, ctx.address_taken.get(gid) orelse false);
+            local_sel.internal_calls.push(var r, ctx.internal_calls.get(gid) orelse false);
+            local_sel.terminal_struct.push(var r, ctx.terminal_struct.get(gid) orelse false);
+            local_sel.projects_agg.push(var r, ctx.projects_agg.get(gid) orelse false);
+        }
+    }
+    local_sel.shapes.extend(var r, hydrator.module);
+    let local_name = function_node.name;
+    let symbol = local_sel.function_symbol(var r, hydrator.module, local_name);
+    let c_symbol = local_sel.export_symbol(var r, hydrator.module, function_node);
+    let thunk = local_sel.export_has_thunk(hydrator.module, function_node);
+    var exported = c_symbol;
+    if thunk {
+        exported = empty_sym();
+    }
+    if local_sel.select_function(var r, hydrator.module, function) |failed| {
+        let fail_start = state.fail_bytes.len();
+        let msg = failed.message.as_bytes();
+        try push_bytes_page(var state.fail_bytes, msg);
+        state.records.push_alloc(page, SelectRecord {
+            batch_pos: batch_pos,
+            failed: true,
+            fail_start: fail_start,
+            fail_len: mem::len(msg),
+            fn_name: global_name,
+            fn_cpu: fn_cpu,
+            symbol: empty_sym(),
+            exported: empty_sym(),
+            c_symbol: empty_sym(),
+            has_thunk: false,
+            thunk_symbol: empty_sym(),
+            has_debug: false,
+            debug_loc_id: 0,
+            main_func_idx: 0 - 1,
+            thunk_func_idx: 0 - 1,
+            syms_start: 0,
+            syms_len: 0,
+            lits_start: 0,
+            lits_len: 0,
+            tbl_starts_start: 0,
+            tbl_starts_len: 0,
+            tbl_words_start: 0,
+            tbl_words_len: 0,
+            locs_start: 0,
+            locs_len: 0,
+            debug_slots_start: 0,
+            debug_slots_len: 0,
+            invokes: false,
+            state_invokes: false,
+            shared_invoke_mask: 0,
+            task_invokes_start: 0,
+            task_invokes_len: 0,
+            spawn_invokes_start: 0,
+            spawn_invokes_len: 0
+        }) catch return parallel::RunError::Failed;
+        return;
+    }
+    var has_debug = false;
+    var debug_loc_id: u32 = 0;
+    if hydrator.module.debug_info {
+        let gid = ir::name_id(global_name);
+        if ctx.function_spans.get(gid) |span| {
+            let loc_id = local_sel.debug_location(var r, span);
+            if loc_id != 0 {
+                has_debug = true;
+                debug_loc_id = loc_id;
+            }
+        }
+    }
+    local_sel.mark_cold_blocks();
+    let main_func_idx = try flatten_mfunc_into_state(local_sel.func, var state);
+    let debug_slots_start = state.debug_slots.len();
+    var debug_slots_len = 0;
+    if has_debug {
+        debug_slots_len = local_sel.debug_slots.len();
+        for 0..debug_slots_len |si| {
+            let slot = local_sel.debug_slots.get_or_panic(si);
+            state.debug_slots.push_alloc(page, DebugSlot {
+                slot: slot.slot,
+                name: map_local_ir_name(hydrator.local_to_global, slot.name),
+                type_name: map_local_ir_name(hydrator.local_to_global, slot.type_name),
+                loc_id: slot.loc_id,
+                argument: slot.argument
+            }) catch return parallel::RunError::Failed;
+        }
+    }
+    var thunk_func_idx = 0 - 1;
+    var thunk_symbol = empty_sym();
+    if thunk {
+        local_sel.cpu = ctx.base_cpu;
+        local_sel.dotprod = !is_x86(ctx.arch) and (ctx.format == Format::MachO or stdtarget::is_aarch64_dotprod(ctx.base_cpu));
+        local_sel.select_export_thunk(var r, hydrator.module, function_node);
+        thunk_symbol = local_sel.export_thunk_symbol(var r, hydrator.module, local_name);
+        local_sel.mark_cold_blocks();
+        thunk_func_idx = try flatten_mfunc_into_state(local_sel.func, var state);
+    }
+    let syms_start = state.sym_starts.len();
+    let local_sym_count = local_sel.syms.starts.len() - 1;
+    let all_sym_bytes = local_sel.syms.bytes.as_bytes();
+    for 1..local_sel.syms.starts.len() |sid| {
+        let s = local_sel.syms.starts.get_or_panic(sid);
+        let l = local_sel.syms.lens.get_or_panic(sid);
+        let dst_start = state.sym_bytes.len();
+        try push_bytes_page(var state.sym_bytes, all_sym_bytes[s..s + l]);
+        state.sym_starts.push_alloc(page, dst_start) catch return parallel::RunError::Failed;
+        state.sym_lens.push_alloc(page, l) catch return parallel::RunError::Failed;
+    }
+    let lits_start = state.lit_starts.len();
+    let lits_len = local_sel.literals.len();
+    for 0..lits_len |li| {
+        let lit_sym = local_sel.literals.get_or_panic(li);
+        let lit_text = sym_text(local_sel.syms, lit_sym);
+        let dst_start = state.lit_bytes.len();
+        try push_bytes_page(var state.lit_bytes, lit_text);
+        state.lit_starts.push_alloc(page, dst_start) catch return parallel::RunError::Failed;
+        state.lit_lens.push_alloc(page, mem::len(lit_text)) catch return parallel::RunError::Failed;
+    }
+    let tbl_starts_start = state.tbl_starts.len();
+    let tbl_starts_len = local_sel.table_starts.len();
+    for 0..tbl_starts_len |ti| {
+        state.tbl_starts.push_alloc(page, local_sel.table_starts.get_or_panic(ti)) catch return parallel::RunError::Failed;
+    }
+    let tbl_words_start = state.tbl_words.len();
+    let tbl_words_len = local_sel.table_words.len();
+    for 0..tbl_words_len |wi| {
+        state.tbl_words.push_alloc(page, local_sel.table_words.get_or_panic(wi)) catch return parallel::RunError::Failed;
+    }
+    let locs_start = state.locations.len();
+    let locs_len = local_sel.locations.len();
+    for 0..locs_len |li| {
+        state.locations.push_alloc(page, local_sel.locations.get_or_panic(li)) catch return parallel::RunError::Failed;
+    }
+    let task_invokes_start = state.task_invokes.len();
+    let task_invokes_len = local_sel.task_invokes.len();
+    for 0..task_invokes_len |ti| {
+        let g = map_local_ir_name(hydrator.local_to_global, local_sel.task_invokes.get_or_panic(ti));
+        state.task_invokes.push_alloc(page, g) catch return parallel::RunError::Failed;
+    }
+    let spawn_invokes_start = state.spawn_invokes.len();
+    let spawn_invokes_len = local_sel.spawn_invokes.len();
+    for 0..spawn_invokes_len |si| {
+        let sp = local_sel.spawn_invokes.get_or_panic(si);
+        state.spawn_invokes.push_alloc(page, SpawnInvoke {
+            state: map_local_ir_name(hydrator.local_to_global, sp.state),
+            result: map_local_ir_name(hydrator.local_to_global, sp.result),
+            context: map_local_ir_name(hydrator.local_to_global, sp.context)
+        }) catch return parallel::RunError::Failed;
+    }
+    state.records.push_alloc(page, SelectRecord {
+        batch_pos: batch_pos,
+        failed: false,
+        fail_start: 0,
+        fail_len: 0,
+        fn_name: global_name,
+        fn_cpu: fn_cpu,
+        symbol: symbol,
+        exported: exported,
+        c_symbol: c_symbol,
+        has_thunk: thunk,
+        thunk_symbol: thunk_symbol,
+        has_debug: has_debug,
+        debug_loc_id: debug_loc_id,
+        main_func_idx: main_func_idx,
+        thunk_func_idx: thunk_func_idx,
+        syms_start: syms_start,
+        syms_len: local_sym_count,
+        lits_start: lits_start,
+        lits_len: lits_len,
+        tbl_starts_start: tbl_starts_start,
+        tbl_starts_len: tbl_starts_len,
+        tbl_words_start: tbl_words_start,
+        tbl_words_len: tbl_words_len,
+        locs_start: locs_start,
+        locs_len: locs_len,
+        debug_slots_start: debug_slots_start,
+        debug_slots_len: debug_slots_len,
+        invokes: local_sel.invokes,
+        state_invokes: local_sel.state_invokes,
+        shared_invoke_mask: local_sel.shared_invoke_mask,
+        task_invokes_start: task_invokes_start,
+        task_invokes_len: task_invokes_len,
+        spawn_invokes_start: spawn_invokes_start,
+        spawn_invokes_len: spawn_invokes_len
+    }) catch return parallel::RunError::Failed;
+    return;
+}
+
+fn make_worker_selector(var r: mem::Region, ctx: DirectSelectCtx) -> Selector {
+    var local_sel = new_selector(var r, ctx.arch);
+    local_sel.oom = ctx.oom;
+    local_sel.oob = ctx.oob;
+    local_sel.main_wraps = ctx.main_wraps;
+    local_sel.freestanding = ctx.freestanding;
+    local_sel.stacks_variadics = ctx.stacks_variadics;
+    local_sel.words_variadics = ctx.words_variadics;
+    return move local_sel;
+}
+
+fn select_one_into_state(
+    var r: mem::Region,
+    ctx: DirectSelectCtx,
+    batch_pos: i64,
+    var state: WorkerSelectState in _
+) -> parallel::RunError!void {
+    var hydrator = ir::new_mini_hydrator(var r, ctx.ir_ctx.meta);
+    var local_sel = make_worker_selector(var r, ctx);
+    return select_one_with_hydrator(var r, ctx, batch_pos, var hydrator, var local_sel, var state);
+}
+
+fn is_small_select_fn(ctx: DirectSelectCtx, batch_pos: i64) -> bool {
+    let b = ctx.ir_ctx.bodies.get_or_panic(batch_pos);
+    return b.blocks_len <= 64 and b.weight <= 1024;
+}
+
+fn select_worker(
+    ctx: DirectSelectCtx,
+    var state: WorkerSelectState,
+    var chunk: []i64,
+    _chunk_index: i64
+) -> parallel::RunError!void {
+    var i = 0;
+    let count = mem::count<i64>(chunk);
+    while i < count {
+        let batch_pos = chunk[i];
+        if is_small_select_fn(ctx, batch_pos) {
+            region mini_r(mem::page_backing()) {
+                var hydrator = ir::new_mini_hydrator(var mini_r, ctx.ir_ctx.meta);
+                var local_sel = make_worker_selector(var mini_r, ctx);
+                var batch_done = 0;
+                while i < count and batch_done < 64 and mini_r.bytes_reserved() <= 8388608 {
+                    let next_pos = chunk[i];
+                    if !is_small_select_fn(ctx, next_pos) {
+                        break;
+                    }
+                    try select_one_with_hydrator(var mini_r, ctx, next_pos, var hydrator, var local_sel, var state);
+                    i = i + 1;
+                    batch_done = batch_done + 1;
+                }
+            }
+        } else {
+            region fn_r(mem::page_backing()) {
+                try select_one_into_state(var fn_r, ctx, batch_pos, var state);
+            }
+            i = i + 1;
+        }
+    }
+    return;
+}
+
+fn parse_decimal_suffix(bytes: []u8, prefix_len: i64) -> ?i64 {
+    let length = mem::len(bytes);
+    if length <= prefix_len {
+        return null;
+    }
+    var val = 0;
+    for prefix_len..length |i| {
+        let ch = bytes[i];
+        if ch < '0' or ch > '9' {
+            return null;
+        }
+        val = val * 10 + cast<i64>(ch - '0');
+    }
+    return val;
+}
+
+fn remap_select_sym(sym: Sym, sym_remap: array::Array<Sym>) -> Sym {
+    let sid = sym_id(sym);
+    if sid <= 0 {
+        return empty_sym();
+    }
+    return sym_remap.get(sid) orelse empty_sym();
+}
+
+fn remap_select_loc(loc_id: u32, loc_remap: array::Array<u32>) -> u32 {
+    if loc_id == 0 {
+        return 0;
+    }
+    let idx = cast<i64>(loc_id);
+    return loc_remap.get(idx) orelse 0;
+}
+
+fn rebuild_mfunc_from_state(
+    var batch_r: mem::Region,
+    state: WorkerSelectState,
+    func_idx: i64,
+    sym_remap: array::Array<Sym>,
+    loc_remap: array::Array<u32>
+) -> MFunction {
+    let flat = state.funcs.get_or_panic(func_idx);
+    var blocks = array::with_capacity<MBlock>(var batch_r, flat.blocks_len);
+    for 0..flat.blocks_len |bi| {
+        let fb = state.blocks.get_or_panic(flat.blocks_start + bi);
+        var insts = array::with_capacity<MInst>(var batch_r, fb.insts_len);
+        for 0..fb.insts_len |ii| {
+            var inst = state.insts.get_or_panic(fb.insts_start + ii);
+            if !is_empty_sym(inst.sym) {
+                inst.sym = remap_select_sym(inst.sym, sym_remap);
+            }
+            if inst.loc_id != 0 {
+                inst.loc_id = remap_select_loc(inst.loc_id, loc_remap);
+            }
+            insts.push(var batch_r, inst);
+        }
+        blocks.push(var batch_r, MBlock {
+            insts: move insts,
+            term: fb.term,
+            cond: fb.cond,
+            treg: fb.treg,
+            succ0: fb.succ0,
+            succ1: fb.succ1,
+            cold: fb.cold,
+            loc_id: remap_select_loc(fb.loc_id, loc_remap)
+        });
+    }
+    var copies = array::with_capacity<Copy>(var batch_r, flat.copies_len);
+    for 0..flat.copies_len |ci| {
+        copies.push(var batch_r, state.copies.get_or_panic(flat.copies_start + ci));
+    }
+    var slots = array::with_capacity<Slot>(var batch_r, flat.slots_len);
+    for 0..flat.slots_len |si| {
+        slots.push(var batch_r, state.m_slots.get_or_panic(flat.slots_start + si));
+    }
+    var wide_regs = array::with_capacity<i64>(var batch_r, flat.wide_len);
+    for 0..flat.wide_len |wi| {
+        wide_regs.push(var batch_r, state.wide_regs.get_or_panic(flat.wide_start + wi));
+    }
+    return MFunction {
+        blocks: move blocks,
+        block_pool: array::new<MBlock>(var batch_r),
+        copies: move copies,
+        slots: move slots,
+        vregs: flat.vregs,
+        wide_regs: move wide_regs,
+        out_words: flat.out_words,
+        ret_words: flat.ret_words,
+        calls: flat.calls,
+        is_main: flat.is_main,
+        c_return: flat.c_return,
+        extended_args: flat.extended_args,
+        loc_id: remap_select_loc(flat.loc_id, loc_remap)
+    };
+}
+
+fn merge_select_record(
+    var batch_r: mem::Region,
+    var mem_r: mem::Region,
+    var selector: Selector in mem_r,
+    var inliner: Inliner in mem_r,
+    state: WorkerSelectState,
+    rec: SelectRecord,
+    base_cpu: stdtarget::Cpu,
+    optimized: bool,
+    arch: Arch,
+    var batch: array::Array<BatchItem> in batch_r
+) -> ?diagnostic::Diagnostic in mem_r {
+    if rec.failed {
+        let all_fail = state.fail_bytes.as_bytes();
+        return diagnostic::from_text_in(
+            var mem_r,
+            diagnostic::Severity::Error,
+            ast::zero_span(),
+            all_fail[rec.fail_start..rec.fail_start + rec.fail_len]
+        );
+    }
+    let lit_base = selector.literals.len();
+    if rec.lits_len > 0 {
+        let all_lit = state.lit_bytes.as_bytes();
+        for 0..rec.lits_len |li| {
+            let s = state.lit_starts.get_or_panic(rec.lits_start + li);
+            let l = state.lit_lens.get_or_panic(rec.lits_start + li);
+            let held = selector.syms.intern(var mem_r, all_lit[s..s + l]);
+            selector.literals.push(var mem_r, held);
+        }
+    }
+    let table_base = selector.table_starts.len();
+    if rec.tbl_starts_len > 0 {
+        let word_base = selector.table_words.len();
+        for 0..rec.tbl_starts_len |ti| {
+            let local_start = state.tbl_starts.get_or_panic(rec.tbl_starts_start + ti);
+            selector.table_starts.push(var mem_r, word_base + local_start);
+        }
+        for 0..rec.tbl_words_len |wi| {
+            selector.table_words.push(var mem_r, state.tbl_words.get_or_panic(rec.tbl_words_start + wi));
+        }
+    }
+    if rec.invokes {
+        selector.invokes = true;
+    }
+    if rec.state_invokes {
+        selector.state_invokes = true;
+    }
+    if rec.shared_invoke_mask != 0 {
+        selector.shared_invoke_mask = selector.shared_invoke_mask | rec.shared_invoke_mask;
+    }
+    for 0..rec.task_invokes_len |ti| {
+        selector.note_task_invoke(var mem_r, state.task_invokes.get_or_panic(rec.task_invokes_start + ti));
+    }
+    for 0..rec.spawn_invokes_len |si| {
+        let sp = state.spawn_invokes.get_or_panic(rec.spawn_invokes_start + si);
+        var seen = false;
+        var idx = 0;
+        while selector.spawn_invokes.get(idx) |item| {
+            idx = idx + 1;
+            if ir::same_name(item.state, sp.state) and ir::same_name(item.result, sp.result) and ir::same_name(item.context, sp.context) {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            selector.spawn_invokes.push(var mem_r, sp);
+        }
+    }
+    region remap_r(batch_r) {
+        var sym_remap = array::with_capacity<Sym>(var remap_r, rec.syms_len + 1);
+        sym_remap.push(var remap_r, empty_sym());
+        let all_syms = state.sym_bytes.as_bytes();
+        var label_buf = string::new(var remap_r);
+        for 0..rec.syms_len |si| {
+            let s = state.sym_starts.get_or_panic(rec.syms_start + si);
+            let l = state.sym_lens.get_or_panic(rec.syms_start + si);
+            let text = all_syms[s..s + l];
+            var mapped = empty_sym();
+            if rec.lits_len > 0 and mem::starts_with(text, "Lkz_str.") {
+                if parse_decimal_suffix(text, 8) |local_idx| {
+                    if local_idx < rec.lits_len {
+                        label_buf.clear();
+                        label_buf.append_bytes(var remap_r, "Lkz_str.");
+                        append_decimal(var remap_r, var label_buf, lit_base + local_idx);
+                        mapped = selector.syms.intern(var mem_r, label_buf.as_bytes());
+                    }
+                }
+            } else if rec.tbl_starts_len > 0 and mem::starts_with(text, "Lkz_table.") {
+                if parse_decimal_suffix(text, 10) |local_idx| {
+                    if local_idx < rec.tbl_starts_len {
+                        label_buf.clear();
+                        label_buf.append_bytes(var remap_r, "Lkz_table.");
+                        append_decimal(var remap_r, var label_buf, table_base + local_idx);
+                        mapped = selector.syms.intern(var mem_r, label_buf.as_bytes());
+                    }
+                }
+            }
+            if is_empty_sym(mapped) {
+                mapped = selector.syms.intern(var mem_r, text);
+            }
+            sym_remap.push(var remap_r, mapped);
+        }
+        var loc_remap = array::with_capacity<u32>(var remap_r, rec.locs_len + 1);
+        loc_remap.push(var remap_r, 0);
+        for 0..rec.locs_len |li| {
+            let loc = state.locations.get_or_panic(rec.locs_start + li);
+            let global_id = selector.debug_location_from(var mem_r, loc);
+            loc_remap.push(var remap_r, global_id);
+        }
+        let symbol = remap_select_sym(rec.symbol, sym_remap);
+        let exported = remap_select_sym(rec.exported, sym_remap);
+        var func = rebuild_mfunc_from_state(var batch_r, state, rec.main_func_idx, sym_remap, loc_remap);
+        if !rec.has_debug {
+            inliner.inline_into(var batch_r, var func, symbol, rec.fn_cpu);
+            inliner.remember(var mem_r, func, symbol, rec.fn_cpu);
+        }
+        let c_only = optimized and is_x86(arch) and !is_empty_sym(exported) and !selector.called_internally(rec.fn_name);
+        var slots = array::with_capacity<DebugSlot>(var batch_r, rec.debug_slots_len);
+        for 0..rec.debug_slots_len |si| {
+            let slot = state.debug_slots.get_or_panic(rec.debug_slots_start + si);
+            slots.push(var batch_r, DebugSlot {
+                slot: slot.slot,
+                name: slot.name,
+                type_name: slot.type_name,
+                loc_id: remap_select_loc(slot.loc_id, loc_remap),
+                argument: slot.argument
+            });
+        }
+        let weight = count_mfunc_weight(func);
+        batch.push(var batch_r, BatchItem {
+            func: move func,
+            symbol: symbol,
+            exported: exported,
+            cpu: rec.fn_cpu,
+            c_only: c_only,
+            has_debug: rec.has_debug,
+            debug_name: rec.fn_name,
+            debug_loc_id: remap_select_loc(rec.debug_loc_id, loc_remap),
+            debug_slots: move slots,
+            weight: weight
+        });
+        if rec.has_thunk {
+            let thunk_symbol = remap_select_sym(rec.thunk_symbol, sym_remap);
+            let c_symbol = remap_select_sym(rec.c_symbol, sym_remap);
+            var thunk_func = rebuild_mfunc_from_state(var batch_r, state, rec.thunk_func_idx, sym_remap, loc_remap);
+            inliner.inline_into(var batch_r, var thunk_func, thunk_symbol, base_cpu);
+            inliner.remember(var mem_r, thunk_func, thunk_symbol, base_cpu);
+            let thunk_c_only = optimized and is_x86(arch) and !is_empty_sym(c_symbol) and !selector.called_internally(rec.fn_name);
+            let thunk_weight = count_mfunc_weight(thunk_func);
+            let empty_slots = array::new<DebugSlot>(var batch_r);
+            batch.push(var batch_r, BatchItem {
+                func: move thunk_func,
+                symbol: thunk_symbol,
+                exported: c_symbol,
+                cpu: base_cpu,
+                c_only: thunk_c_only,
+                has_debug: false,
+                debug_name: ir::empty_name(),
+                debug_loc_id: 0,
+                debug_slots: move empty_slots,
+                weight: thunk_weight
+            });
+        }
+    }
+    return null;
+}
+
+fn free_select_ctx(move ctx: DirectSelectCtx) -> void {
+    let page = mem::page_allocator();
+    ir::free_batch_ir_ctx(move ctx.ir_ctx);
+    ctx.address_taken.deinit(page);
+    ctx.internal_calls.deinit(page);
+    ctx.terminal_struct.deinit(page);
+    ctx.projects_agg.deinit(page);
+    ctx.function_spans.deinit(page);
+    return;
+}
+
+fn clone_bools_page(src: array::Array<bool>) -> array::Array<bool> {
+    let page = mem::page_allocator();
+    var out = array::new_alloc<bool>(page);
+    for 0..src.len() |i| {
+        if out.push_alloc(page, src.get_or_panic(i)) {} else |_| {}
+    }
+    return move out;
+}
+
+fn build_flat_function_spans_page(module: ir::Module) -> array::Array<ast::Span> {
+    let page = mem::page_allocator();
+    var out = array::new_alloc<ast::Span>(page);
+    if !module.debug_info {
+        return move out;
+    }
+    let limit = module.names.id_limit();
+    for 0..limit |_i| {
+        if out.push_alloc(page, ast::zero_span()) {} else |_| {}
+    }
+    var idx = 0;
+    while module.function_spans.key_at(idx) |key| {
+        idx = idx + 1;
+        if key >= 0 and key < limit {
+            if module.function_spans.get(key) |span| {
+                out[key] = span;
+            }
+        }
+    }
+    return move out;
+}
+
+fn select_batch_parallel(
+    io: Io,
+    var batch_r: mem::Region,
+    var mem_r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    select_ctx: DirectSelectCtx,
+    var selector: Selector in mem_r,
+    var inliner: Inliner in mem_r,
+    var select_states: array::Array<WorkerSelectState>,
+    base_cpu: stdtarget::Cpu,
+    optimized: bool,
+    arch: Arch,
+    var batch: array::Array<BatchItem> in batch_r
+) -> ?diagnostic::Diagnostic in mem_r {
+    let count = select_ctx.ir_ctx.bodies.len();
+    clear_worker_select_states(var select_states);
+    var ran_parallel = false;
+    region sched_r(mem::page_backing()) {
+        comptime if std::target::is_native() {
+            let workers = pool.worker_count();
+            if workers > 1 and count >= min_parallel_direct_batch() and select_states.len() == workers {
+                var weighted = array::with_capacity<parallel::WeightedItem>(var sched_r, count);
+                for 0..count |i| {
+                    weighted.push(var sched_r, parallel::WeightedItem {
+                        index: i,
+                        weight: select_ctx.ir_ctx.bodies.get_or_panic(i).weight
+                    });
+                }
+                var schedule = parallel::schedule_lpt(var sched_r, weighted, workers);
+                let order_slice = schedule.order.as_mut_slice();
+                ran_parallel = parallel::run_with_shared<i64, DirectSelectCtx, WorkerSelectState>(
+                    io, var pool, var order_slice, schedule.chunk, select_ctx, var select_states, select_worker
+                );
+            }
+        }
+        if !ran_parallel {
+            clear_worker_select_states(var select_states);
+            if select_states.at_mut(0) |state0| {
+                for 0..count |i| {
+                    region fn_r(sched_r) {
+                        if select_one_into_state(var fn_r, select_ctx, i, var state0) {} else |_| {}
+                    }
+                }
+            }
+        }
+    }
+    region merge_r(batch_r) {
+        var slot_worker = array::with_capacity<i64>(var merge_r, count);
+        var slot_record = array::with_capacity<i64>(var merge_r, count);
+        for 0..count |_i| {
+            slot_worker.push(var merge_r, 0 - 1);
+            slot_record.push(var merge_r, 0 - 1);
+        }
+        for 0..select_states.len() |w| {
+            if select_states.at(w) |state| {
+                for 0..state.records.len() |r| {
+                    let rec = state.records.get_or_panic(r);
+                    slot_worker[rec.batch_pos] = w;
+                    slot_record[rec.batch_pos] = r;
+                }
+            }
+        }
+        for 0..count |i| {
+            let w = slot_worker.get_or_panic(i);
+            let r = slot_record.get_or_panic(i);
+            if select_states.at(w) |state| {
+                let rec = state.records.get_or_panic(r);
+                if merge_select_record(
+                    var batch_r, var mem_r, var selector, var inliner,
+                    state, rec, base_cpu, optimized, arch, var batch
+                ) |failed| {
+                    return move failed;
+                }
+            }
+        }
+    }
+    return null;
+}

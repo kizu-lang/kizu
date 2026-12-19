@@ -2038,22 +2038,24 @@ union TargetLowering {
 fn lower_target_frontend(
     io: Io,
     var out_r: mem::Region,
+    var pool: parallel::BuildPool in _,
     libraries: project::Libraries,
     target: []u8,
     opt: ir::OptLevel,
     output: Output,
     build_target: stdtarget::Target,
     cpu: stdtarget::Cpu
-) -> CliError!TargetLowering {
+) -> CliError!TargetLowering in out_r {
     region frontend_r(out_r) {
         var tree = ast::new(var frontend_r);
         var loader = project::loader_with_libraries(io, var frontend_r, libraries);
         var package_name = string::new(var frontend_r);
-        let loaded = try load_target(
+        let loaded = try load_target_with_pool(
             io,
             var frontend_r,
             var loader,
             var tree,
+            var pool,
             target,
             var package_name,
             false
@@ -2133,7 +2135,9 @@ fn lower_target(
     build_target: stdtarget::Target,
     cpu: stdtarget::Cpu
 ) -> CliError!i64 {
-    let lowered = try lower_target_frontend(io, var r, libraries, target, opt, output, build_target, cpu);
+    var pool = parallel::new_pool(io);
+    defer pool.deinit();
+    let lowered = try lower_target_frontend(io, var r, var pool, libraries, target, opt, output, build_target, cpu);
     match lowered {
         Done(code) => return code,
         Ready(mut_lowered) => {
@@ -2144,9 +2148,6 @@ fn lower_target(
                 keep_gpu_roots(var r, var module);
             }
             let arm64 = output == Output::Mir and stdtarget::evaluate(build_target, cpu, stdtarget::Predicate::IsArm64);
-            let work_items = if opt == ir::OptLevel::None { 0 } else { module.functions.len() };
-            var pool = parallel::new_pool_for_work(io, work_items);
-            defer pool.deinit();
             if ir::optimize_at_level_with_pool(io, var r, var module, build_target, opt, arm64, var pool) |failed| {
                 try report(io, var r, sources, failed);
                 return 1;
@@ -2391,6 +2392,21 @@ fn load_target(
     var package_name: string::String,
     include_tests: bool
 ) -> CliError!project::LoadResult {
+    var pool = parallel::new_serial_pool();
+    defer pool.deinit();
+    return load_target_with_pool(io, var r, var loader, var tree, var pool, target, var package_name, include_tests);
+}
+
+fn load_target_with_pool(
+    io: Io,
+    var r: mem::Region,
+    var loader: project::Loader in r,
+    var tree: ast::Ast in r,
+    var pool: parallel::BuildPool in _,
+    target: []u8,
+    var package_name: string::String in r,
+    include_tests: bool
+) -> CliError!project::LoadResult in r {
     let package = try is_package_root(io, target);
     if !package {
         return load_one_file(io, var r, var loader, var tree, target);
@@ -2407,7 +2423,7 @@ fn load_target(
         let root_bytes = root.as_bytes();
         if loader.is_std_root(var r, root_bytes) {
             package_name.append_bytes(var r, project::std_root());
-            return loader.load_std_tests(var r, var tree);
+            return loader.load_std_tests_with_pool(var r, var tree, var pool);
         }
     }
     let manifest_bytes = manifest_path.as_bytes();
@@ -2424,6 +2440,7 @@ fn load_target(
                 var r,
                 var loader,
                 var tree,
+                var pool,
                 root,
                 var package_name,
                 include_tests,
@@ -2436,13 +2453,14 @@ fn load_target(
 fn load_manifest_package(
     io: Io,
     var r: mem::Region,
-    var loader: project::Loader,
-    var tree: ast::Ast,
+    var loader: project::Loader in r,
+    var tree: ast::Ast in r,
+    var pool: parallel::BuildPool in _,
     root: string::String,
-    var package_name: string::String,
+    var package_name: string::String in r,
     include_tests: bool,
     text: string::String
-) -> CliError!project::LoadResult {
+) -> CliError!project::LoadResult in r {
     let text_bytes = text.as_bytes();
     let parsed = manifest::parse_manifest_in(var r, text_bytes);
     match parsed {
@@ -2453,9 +2471,9 @@ fn load_manifest_package(
             match resolved {
                 Graph(graph) => {
                     if include_tests {
-                        return loader.load_test_program(var r, var tree, graph);
+                        return loader.load_test_program_with_pool(var r, var tree, graph, var pool);
                     }
-                    return loader.load_program(var r, var tree, graph);
+                    return loader.load_program_with_pool(var r, var tree, graph, var pool);
                 },
                 Error(failed) => return project::LoadResult::Error(move failed),
             }
@@ -3552,6 +3570,7 @@ fn lower_native(
     io: Io,
     var out_r: mem::Region,
     var ir_r: mem::Region,
+    var pool: parallel::BuildPool in _,
     libraries: project::Libraries,
     var inputs: buildplan::InputLog in out_r,
     target: []u8,
@@ -3567,7 +3586,7 @@ fn lower_native(
         var tree = ast::new(var frontend_r);
         var package_name = string::new(var frontend_r);
         let include_tests = command == NativeCommand::Test;
-        let loaded = try load_target(io, var frontend_r, var loader, var tree, target, var package_name, include_tests);
+        let loaded = try load_target_with_pool(io, var frontend_r, var loader, var tree, var pool, target, var package_name, include_tests);
         match loaded {
             Error(failed) => {
                 try report(io, var frontend_r, loader.sources, failed);
@@ -3675,7 +3694,7 @@ fn native_target_with(
     region module_r(r) {
         var final_module = ir::new_module(var module_r);
         if options.opt == ir::OptLevel::None {
-            let lowering = try lower_native(io, var r, var module_r, libraries, var inputs, target, command, var options, build_target, var std_errors_holder, var meta_holder);
+            let lowering = try lower_native(io, var r, var module_r, var pool, libraries, var inputs, target, command, var options, build_target, var std_errors_holder, var meta_holder);
             match lowering {
                 Failed(code) => return code,
                 Ready(ready) => {
@@ -3686,7 +3705,7 @@ fn native_target_with(
             region stage_a_r(mem::page_backing()) {
                 var stage_a_holder = array::new<ir::StageAOut>(var stage_a_r);
                 region pre_opt_r(mem::page_backing()) {
-                    let lowering = try lower_native(io, var r, var pre_opt_r, libraries, var inputs, target, command, var options, build_target, var std_errors_holder, var meta_holder);
+                    let lowering = try lower_native(io, var r, var pre_opt_r, var pool, libraries, var inputs, target, command, var options, build_target, var std_errors_holder, var meta_holder);
                     match lowering {
                         Failed(code) => return code,
                         Ready(ready) => {

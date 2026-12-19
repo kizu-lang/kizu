@@ -12,12 +12,21 @@ struct CorrelatedFacts {
     second: i64,
 }
 
+struct ReturnFieldFact {
+    callee: Name,
+    field: Name,
+    field_type: Name,
+    facts: CorrelatedFacts,
+}
+
 struct CorrelatedGraph {
     blocks: BlockIndex,
     predecessors: array::Array<array::Array<i64>>,
     order: array::Array<i64>,
     dom: DominatorTree,
     definitions: map::Map<i64, CorrelatedDefinition>,
+    return_fields: array::Array<ReturnFieldFact>,
+    use_return_fields: bool,
 }
 
 struct CorrelatedPath {
@@ -32,6 +41,20 @@ struct CorrelatedPath {
 }
 
 fn thread_correlated_branches(var r: mem::Region, var module: Module, function: Function) -> void {
+    region empty_r(r) {
+        let none = array::new<ReturnFieldFact>(var empty_r);
+        thread_correlated_branches_with_facts(var r, var module, function, none, false);
+    }
+    return;
+}
+
+fn thread_correlated_branches_with_facts(
+    var r: mem::Region,
+    var module: Module,
+    function: Function,
+    return_fields: array::Array<ReturnFieldFact>,
+    use_return_fields: bool
+) -> void {
     var branches = 0;
     var index = 0;
     while function_block_at(module, function, index) |block| {
@@ -73,7 +96,13 @@ fn thread_correlated_branches(var r: mem::Region, var module: Module, function: 
                     position = position + 1;
                 }
                 let graph = CorrelatedGraph {
-                    blocks: move blocks, predecessors: move predecessors, order: move order, dom: move dom, definitions: move definitions
+                    blocks: move blocks,
+                    predecessors: move predecessors,
+                    order: move order,
+                    dom: move dom,
+                    definitions: move definitions,
+                    return_fields: return_fields.clone(var cfg),
+                    use_return_fields: use_return_fields
                 };
                 let source = thread_correlated_edge(var r, var cfg, var module, function, graph, next_source) orelse break;
                 next_source = source + 1;
@@ -520,7 +549,7 @@ fn correlated_value(module: Module, graph: CorrelatedGraph, path: CorrelatedPath
         if node.op == Op::Field and module.has_enum_or_error_set(value.type_name) {
             let base = resolve_replacement(path.forwarded, node.args.get_or_panic(0));
             if graph.definitions.get(name_id(base.name)) |producer| {
-                if correlated_return_field(module, producer.instr, node.operand, value.type_name) |facts| {
+                if correlated_return_field(module, graph, producer.instr, node.operand, value.type_name) |facts| {
                     return facts;
                 }
             }
@@ -560,14 +589,27 @@ fn correlated_value(module: Module, graph: CorrelatedGraph, path: CorrelatedPath
     return null;
 }
 
-fn correlated_return_field(module: Module, call: Instr, field: Name, field_type: Name) -> ?CorrelatedFacts {
+fn correlated_return_field(module: Module, graph: CorrelatedGraph, call: Instr, field: Name, field_type: Name) -> ?CorrelatedFacts {
     let node = module.instrs.at(call.node);
     if node.op != Op::Call or !is_empty(node.extern_abi) {
+        return null;
+    }
+    if graph.use_return_fields {
+        for 0..graph.return_fields.len() |i| {
+            let entry = graph.return_fields.get_or_panic(i);
+            if same_name(entry.callee, node.operand) and same_name(entry.field, field) and same_name(entry.field_type, field_type) {
+                return entry.facts;
+            }
+        }
         return null;
     }
     let callee = name_text(module.names, node.operand);
     let bytes = callee.as_bytes();
     let function = module.function_named(bytes) orelse return null;
+    return correlated_return_field_of(module, function, field, field_type);
+}
+
+fn correlated_return_field_of(module: Module, function: Function, field: Name, field_type: Name) -> ?CorrelatedFacts {
     var facts: ?CorrelatedFacts = null;
     var index = 0;
     while function_block_at(module, function, index) |block| {
@@ -585,6 +627,54 @@ fn correlated_return_field(module: Module, call: Instr, field: Name, field_type:
         }
     }
     return facts;
+}
+
+fn collect_return_field_facts_for(
+    var r: mem::Region,
+    module: Module,
+    function: Function,
+    var out: array::Array<ReturnFieldFact>
+) -> void {
+    let fn_name = module.function_name(function);
+    var bidx = 0;
+    while function_block_at(module, function, bidx) |block| {
+        bidx = bidx + 1;
+        let term = module.block_terminator(block);
+        if term.op != TermOp::Return {
+            continue;
+        }
+        if is_empty(term.value.name) {
+            return;
+        }
+        var iidx = 0;
+        while block_instr_at(module, block, iidx) |instr| {
+            iidx = iidx + 1;
+            let node = module.instrs.at(instr.node);
+            if !same_name(node.result.name, term.value.name) {
+                continue;
+            }
+            if node.op != Op::StructNew {
+                return;
+            }
+            for 0..node.fields.len() |fi| {
+                let init = node.fields.get_or_panic(fi);
+                if !module.has_enum_or_error_set(init.value.type_name) {
+                    continue;
+                }
+                if correlated_return_field_of(module, function, init.name, init.value.type_name) |facts| {
+                    out.push(var r, ReturnFieldFact {
+                        callee: fn_name,
+                        field: init.name,
+                        field_type: init.value.type_name,
+                        facts: facts
+                    });
+                }
+            }
+            return;
+        }
+        return;
+    }
+    return;
 }
 
 fn correlated_struct_field(module: Module, block: Block, aggregate: Value, field: Name, field_type: Name) -> ?i64 {
