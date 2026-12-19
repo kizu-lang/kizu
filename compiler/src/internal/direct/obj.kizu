@@ -77,6 +77,30 @@ struct Branch {
     wide: bool,
 }
 
+struct DeferredFpLiteral {
+    width: i64,
+    low: i64,
+    high: i64,
+}
+
+enum DeferredEventKind {
+    FpLiteral,
+    JumpTable,
+    Reloc,
+}
+
+struct DeferredEvent {
+    kind: DeferredEventKind,
+    index: i64,
+}
+
+struct DeferredReloc {
+    address: i64,
+    sym: Sym,
+    kind: i64,
+    addend: i64,
+}
+
 pub struct Obj {
     format: Format,
     x86: bool,
@@ -100,6 +124,12 @@ pub struct Obj {
     debug_functions: array::Array<DebugFunction>,
     debug_variables: array::Array<DebugVariable>,
     debug_frame_distance: i64,
+    deferred: bool,
+    atom_sym: Sym,
+    deferred_events: array::Array<DeferredEvent>,
+    deferred_relocs: array::Array<DeferredReloc>,
+    deferred_fp_literals: array::Array<DeferredFpLiteral>,
+    deferred_jump_tables: array::Array<i64>,
     pub failure: string::String,
 }
 
@@ -127,6 +157,12 @@ pub fn new_obj(var mem_r: mem::Region, format: Format) -> Obj {
         debug_functions: array::new<DebugFunction>(var mem_r),
         debug_variables: array::new<DebugVariable>(var mem_r),
         debug_frame_distance: 0,
+        deferred: false,
+        atom_sym: empty_sym(),
+        deferred_events: array::new<DeferredEvent>(var mem_r),
+        deferred_relocs: array::new<DeferredReloc>(var mem_r),
+        deferred_fp_literals: array::new<DeferredFpLiteral>(var mem_r),
+        deferred_jump_tables: array::new<i64>(var mem_r),
         failure: string::new(var mem_r)
     };
 }
@@ -157,8 +193,7 @@ fn (var self: Obj) symbol_of(var mem_r: mem::Region, syms: SymTable, name: Sym) 
         return known - 1;
     }
     let index = self.symbols.len();
-    let text = sym_text(syms, name);
-    let bytes = text.as_bytes();
+    let bytes = sym_text(syms, name);
     let temp = mem::len(bytes) > 0 and bytes[0] == 'L';
     self.symbols.push(var mem_r, Symbol {
         kind: SymbolKind::Named,
@@ -238,7 +273,7 @@ fn (var self: Obj) start_symbol(var mem_r: mem::Region, var syms: SymTable, inde
 }
 
 fn (var self: Obj) mark(var mem_r: mem::Region, code: bool) -> void {
-    if self.format != Format::Elf or self.x86 {
+    if self.deferred or self.format != Format::Elf or self.x86 {
         return;
     }
     var kind = SymbolKind::Data;
@@ -401,8 +436,17 @@ pub fn (var self: Obj) call(var mem_r: mem::Region, syms: SymTable, name: Sym) -
 
 fn (var self: Obj) branch_symbol(var mem_r: mem::Region, syms: SymTable, name: Sym, link: bool) -> void {
     self.mark(var mem_r, true);
-    let index = self.symbol_of(var mem_r, syms, name);
     let opcode = if link { 0x94000000 } else { 0x14000000 };
+    if self.deferred {
+        if self.format == Format::MachO and !is_empty_sym(self.atom_sym) and same_sym(name, self.atom_sym) {
+            let distance = (0 - self.here()) / 4;
+            return self.little(var mem_r, opcode | (distance & 0x3FFFFFF), 4);
+        }
+        let kind = if !link and self.format != Format::MachO { reloc_jump26() } else { reloc_branch26() };
+        self.relocate(var mem_r, syms, name, kind);
+        return self.little(var mem_r, opcode, 4);
+    }
+    let index = self.symbol_of(var mem_r, syms, name);
     if self.format == Format::MachO and index == self.atom {
         let symbol = self.symbols.get_or_panic(index);
         let distance = (symbol.value - self.here()) / 4;
@@ -419,6 +463,13 @@ pub fn (var self: Obj) relocate(var mem_r: mem::Region, syms: SymTable, name: Sy
 }
 
 fn (var self: Obj) relocate_addend(var mem_r: mem::Region, syms: SymTable, name: Sym, kind: i64, addend: i64) -> void {
+    if self.deferred {
+        let at = self.here();
+        let reloc_index = self.deferred_relocs.len();
+        self.deferred_relocs.push(var mem_r, DeferredReloc { address: at, sym: name, kind: kind, addend: addend });
+        self.deferred_events.push(var mem_r, DeferredEvent { kind: DeferredEventKind::Reloc, index: reloc_index });
+        return;
+    }
     let index = self.symbol_of(var mem_r, syms, name);
     let at = self.here();
     if self.sections.at_mut(self.current) |section| {

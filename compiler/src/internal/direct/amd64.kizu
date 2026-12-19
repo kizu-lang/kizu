@@ -43,12 +43,16 @@ fn amd64_omit_frame_pointer(out: Out, format: Format) -> bool {
 }
 
 pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, allocation: Allocation, var syms: SymTable, arch: Arch, format: Format) -> void {
+    let atom_sym = obj_atom_sym(out.obj);
+    var local_out = new_deferred_out(var mem_r, format, true, out.optimized, out.cpu, out.obj.debug_active, atom_sym, func.blocks.len());
     if func.wide_regs.len() > 0 {
-        bind_fp_literal_symbols(var mem_r, var out, var syms, var func, allocation.order);
+        bind_fp_literal_symbols_deferred(var mem_r, var local_out, var func, allocation.order);
     }
-    var amd = amd64_init_state(out, func, allocation, arch, format);
+    var amd = amd64_init_state(local_out, func, allocation, arch, format);
     amd.plan_frame(var func);
-    return amd64_print_prepared(var mem_r, var out, func, allocation, var syms, arch, format, var amd);
+    amd64_print_prepared(var mem_r, var local_out, func, allocation, syms, arch, format, var amd);
+    replay_deferred_into_out(var mem_r, var out, var syms, local_out);
+    return;
 }
 
 fn amd64_init_state(out: Out, func: MFunction, allocation: Allocation, arch: Arch, format: Format) -> Amd {
@@ -100,7 +104,7 @@ fn amd64_init_state(out: Out, func: MFunction, allocation: Allocation, arch: Arc
     return amd;
 }
 
-fn amd64_print_prepared(var mem_r: mem::Region, var out: Out, func: MFunction, allocation: Allocation, var syms: SymTable, arch: Arch, format: Format, var amd: Amd) -> void {
+fn amd64_print_prepared(var mem_r: mem::Region, var out: Out, func: MFunction, allocation: Allocation, syms: SymTable, arch: Arch, format: Format, var amd: Amd) -> void {
     let call_block = if !out.optimized or allocation.deferred.entry >= 0 { -1 } else { isolated_call_block(func, allocation.order, allocation.saved) };
     if call_block >= 0 {
         amd.needed = false;
@@ -185,9 +189,9 @@ fn amd64_print_prepared(var mem_r: mem::Region, var out: Out, func: MFunction, a
             if amd.uses_ymm {
                 ymm_flags = ymm_plan.get_or_panic(block_id);
             }
-            amd.print_block(var mem_r, var out, func, block, following, allocation.saved, allocation.deferred.volatile_saves, var syms, var restore, var wrap, var reads_buf, after, live_out, tables.has(block_id), tables.tables.len() == 0, byte_test, byte_update, byte_pair, ymm_flags);
+            amd.print_block(var mem_r, var out, func, block, following, allocation.saved, allocation.deferred.volatile_saves, syms, var restore, var wrap, var reads_buf, after, live_out, tables.has(block_id), tables.tables.len() == 0, byte_test, byte_update, byte_pair, ymm_flags);
             if table |dispatch| {
-                amd.jump_table(var mem_r, var out, var syms, dispatch, tables.targets);
+                amd.jump_table(var mem_r, var out, syms, dispatch, tables.targets);
             }
         }
     }
@@ -566,7 +570,7 @@ fn amd64_falls_through(func: MFunction, predecessor: i64, block: i64) -> bool {
     return func.successor(predecessor, 0) == block or func.successor(predecessor, 1) == block;
 }
 
-fn (self: Amd) jump_table(var mem_r: mem::Region, var out: Out, var syms: SymTable, table: JumpTable, targets: array::Array<i64>) -> void {
+fn (self: Amd) jump_table(var mem_r: mem::Region, var out: Out, syms: SymTable, table: JumpTable, targets: array::Array<i64>) -> void {
     let index = scratch0();
     let base = scratch1();
     var idx_reg = index;
@@ -577,7 +581,7 @@ fn (self: Amd) jump_table(var mem_r: mem::Region, var out: Out, var syms: SymTab
     }
     self.ir(var mem_r, var out, "cmpq", table.count - 1, idx_reg, 8);
     self.jcc(var mem_r, var out, Cond::Hi, table.miss);
-    let symbol = out.obj.begin_jump_table(var mem_r, var syms, table.count);
+    let symbol = out.obj.begin_jump_table_deferred(var mem_r, table.count);
     self.sym_address(var mem_r, var out, syms, symbol, base);
     self.mr(var mem_r, var out, "movslq", indexed(base, idx_reg, 2), index);
     let anchor = out.obj.x86_anchor(var mem_r, self.number(base));
@@ -637,7 +641,7 @@ fn loop_heads(var mem_r: mem::Region, func: MFunction, layout: array::Array<i64>
     return;
 }
 
-fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, following: i64, saved: array::Array<i64>, volatile_saves: i64, var syms: SymTable, var restore: array::Array<i64>, var wrap: array::Array<bool>, var reads_buf: array::Array<i64>, after: array::Array<i64>, live_out: i64, dispatch: bool, literal_operands: bool, byte_test: bool, byte_update: MInst, byte_pair: bool, ymm_flags: i64) -> void {
+fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, following: i64, saved: array::Array<i64>, volatile_saves: i64, syms: SymTable, var restore: array::Array<i64>, var wrap: array::Array<bool>, var reads_buf: array::Array<i64>, after: array::Array<i64>, live_out: i64, dispatch: bool, literal_operands: bool, byte_test: bool, byte_update: MInst, byte_pair: bool, ymm_flags: i64) -> void {
     let unsafe_window = plan_flags(var mem_r, block, func.copies, var restore, var wrap, var reads_buf);
     if unsafe_window {
         self.fail(var mem_r, var out, "amd64: flags live across a call");
@@ -785,7 +789,7 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
                 if inst.op == MOp::MovImm and next.op == MOp::FBin and literal_operands and !out.obj.debug_active and
                     next.rm == inst.rd and next.rn != inst.rd and inst.imm != 0 and
                     (next.rd == inst.rd or (after.get_or_panic(inst_index) & reg_bit(inst.rd)) == 0) {
-                    self.float_binary_literal(var mem_r, var out, var syms, next, inst.imm);
+                    self.float_binary_literal(var mem_r, var out, syms, next, inst.imm);
                     inst_index = inst_index + 1;
                     continue;
                 }
@@ -835,8 +839,7 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
                 if !out.obj.debug_active and inst.op == MOp::Call and next.op == MOp::Mov and
                     next.rn == 0 and next.rd != 0 and !is_float_reg(next.rd) and
                     (after.get_or_panic(inst_index) & reg_bit(0)) == 0 {
-                    let text = sym_text(syms, inst.sym);
-                    let bytes = text.as_bytes();
+                    let bytes = sym_text(syms, inst.sym);
                     if !mem::starts_with(bytes, "_kz") {
                         self.realign_bare(var mem_r, var out);
                         self.vzeroupper_if_needed(var mem_r, var out);
@@ -2338,8 +2341,7 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
             self.vzeroupper_if_needed(var mem_r, var out);
             self.call(var mem_r, var out, syms, inst.sym);
             self.restore_call_frame(var mem_r, var out);
-            let text = sym_text(syms, inst.sym);
-            let bytes = text.as_bytes();
+            let bytes = sym_text(syms, inst.sym);
             if mem::starts_with(bytes, "_kz") or (out.optimized and (self.live & reg_bit(0)) == 0) {
                 return;
             }
@@ -5555,7 +5557,7 @@ fn (self: Amd) float_binary_mem(var mem_r: mem::Region, var out: Out, func: MFun
     return self.xmm_result(var mem_r, var out, dest, inst.rd, width);
 }
 
-fn bind_fp_literal_symbols(var mem_r: mem::Region, var out: Out, var syms: SymTable, var func: MFunction, order: array::Array<i64>) -> void {
+fn bind_fp_literal_symbols_deferred(var mem_r: mem::Region, var out: Out in mem_r, var func: MFunction, order: array::Array<i64>) -> void {
     for 0..order.len() |at| {
         let index = order.get_or_panic(at);
         if func.blocks.at_mut(index) |block| {
@@ -5566,12 +5568,19 @@ fn bind_fp_literal_symbols(var mem_r: mem::Region, var out: Out, var syms: SymTa
                     let bits = inst.vec;
                     let hi = inst.disp;
                     let width = inst.width;
-                    inst.sym = fp_literal_symbol(var mem_r, var out, var syms, width, bits, hi);
+                    inst.sym = fp_literal_deferred(var mem_r, var out, width, bits, hi);
                 }
             }
         }
     }
     return;
+}
+
+fn fp_literal_deferred(var mem_r: mem::Region, var out: Out, width: i64, low: i64, high: i64) -> Sym {
+    let fp_index = out.obj.deferred_fp_literals.len();
+    out.obj.deferred_fp_literals.push(var mem_r, DeferredFpLiteral { width: width, low: low, high: high });
+    out.obj.deferred_events.push(var mem_r, DeferredEvent { kind: DeferredEventKind::FpLiteral, index: fp_index });
+    return Sym { id: 0 - 1 - fp_index * 2 };
 }
 
 fn fp_literal_symbol(var mem_r: mem::Region, var out: Out, var syms: SymTable, width: i64, low: i64, high: i64) -> Sym {
@@ -5623,9 +5632,9 @@ fn (self: Amd) float_literal_operand(var mem_r: mem::Region, var out: Out, syms:
     return self.xmm_result(var mem_r, var out, dest, inst.rd, inst.width);
 }
 
-fn (var self: Amd) float_binary_literal(var mem_r: mem::Region, var out: Out, var syms: SymTable, inst: MInst, bits: i64) -> void {
+fn (var self: Amd) float_binary_literal(var mem_r: mem::Region, var out: Out, syms: SymTable, inst: MInst, bits: i64) -> void {
     var literal = inst;
-    literal.sym = fp_literal_symbol(var mem_r, var out, var syms, inst.width, bits, 0);
+    literal.sym = fp_literal_deferred(var mem_r, var out, inst.width, bits, 0);
     self.float_literal_operand(var mem_r, var out, syms, literal);
     self.zf = -1;
     return;
