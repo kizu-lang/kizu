@@ -6,14 +6,13 @@ import std::arena;
 import std::array;
 import std::map;
 import std::mem;
-import std::string;
 
 fn min_parallel_ir_functions() -> i64 {
     return 32;
 }
 
 fn ir_batch_size() -> i64 {
-    return 512;
+    return 1024;
 }
 
 struct FlatStruct {
@@ -79,31 +78,33 @@ struct FlatBlock {
     terminator: Terminator,
 }
 
-struct FlatFuncHeader {
-    name: Name,
-    params_start: i64,
-    params_len: i64,
-    return_type: Name,
-    export_abi: Name,
-    export_name: Name,
-    workgroup_x: i64,
-    workgroup_y: i64,
-    workgroup_z: i64,
-    var_params: u64,
-    module: Name,
-    instance: bool,
-    cpu: stdtarget::Cpu,
-    read_only: bool,
+pub struct FlatFuncHeader {
+    pub name: Name,
+    pub params_start: i64,
+    pub params_len: i64,
+    pub return_type: Name,
+    pub export_abi: Name,
+    pub export_name: Name,
+    pub workgroup_x: i64,
+    pub workgroup_y: i64,
+    pub workgroup_z: i64,
+    pub var_params: u64,
+    pub module: Name,
+    pub instance: bool,
+    pub cpu: stdtarget::Cpu,
+    pub read_only: bool,
+    rf_start: i64,
+    rf_len: i64,
 }
 
-struct FlatFuncBody {
-    fn_index: i64,
-    blocks_start: i64,
-    blocks_len: i64,
-    weight: i64,
+pub struct FlatFuncBody {
+    pub fn_index: i64,
+    pub blocks_start: i64,
+    pub blocks_len: i64,
+    pub weight: i64,
 }
 
-struct SharedIrMeta {
+pub struct SharedIrMeta {
     name_bytes: array::Array<u8>,
     name_starts: array::Array<i64>,
     name_lens: array::Array<i64>,
@@ -134,6 +135,7 @@ struct SharedIrMeta {
     func_by_name_id: array::Array<i64>,
     header_params: array::Array<Param>,
     pure_flags: array::Array<bool>,
+    return_fields: array::Array<ReturnFieldFact>,
     threaded_flags: array::Array<bool>,
     target: stdtarget::Target,
     level: OptLevel,
@@ -141,9 +143,9 @@ struct SharedIrMeta {
     stage_b: bool,
 }
 
-struct BatchIrCtx {
-    meta: SharedIrMeta,
-    bodies: array::Array<FlatFuncBody>,
+pub struct BatchIrCtx {
+    pub meta: SharedIrMeta,
+    pub bodies: array::Array<FlatFuncBody>,
     blocks: array::Array<FlatBlock>,
     instrs: array::Array<FlatInstr>,
     args: array::Array<Value>,
@@ -193,20 +195,6 @@ struct WorkerIrState {
     cleanups: array::Array<FlatCleanup>,
     cleanup_args: array::Array<Value>,
     cleanup_params: array::Array<Param>,
-}
-
-struct WorkerVerifyState {
-    best_fn_index: i64,
-    best_span: ast::Span,
-    best_category: array::Array<u8>,
-    best_message: array::Array<u8>,
-}
-
-struct HydratedFn {
-    module: Module,
-    function: Function,
-    local_to_global: array::Array<Name>,
-    local_pure: map::Map<i64, bool>,
 }
 
 fn new_worker_ir_state(allocator: Allocator) -> WorkerIrState {
@@ -291,34 +279,6 @@ fn deinit_worker_ir_states(move states: array::Array<WorkerIrState>) -> void {
     var held = move states;
     while held.pop() |state| {
         state.free_buffers(page);
-    }
-    held.deinit(page);
-    return;
-}
-
-fn new_worker_verify_states(count: i64) -> array::Array<WorkerVerifyState> {
-    let page = mem::page_allocator();
-    var states = array::new_alloc<WorkerVerifyState>(page);
-    for 0..count |_i| {
-        let state = WorkerVerifyState {
-            best_fn_index: 0 - 1,
-            best_span: ast::zero_span(),
-            best_category: array::new_alloc<u8>(page),
-            best_message: array::new_alloc<u8>(page)
-        };
-        if states.push_alloc(page, move state) {} else |_| {
-            break;
-        }
-    }
-    return move states;
-}
-
-fn deinit_worker_verify_states(move states: array::Array<WorkerVerifyState>) -> void {
-    let page = mem::page_allocator();
-    var held = move states;
-    while held.pop() |state| {
-        state.best_category.deinit(page);
-        state.best_message.deinit(page);
     }
     held.deinit(page);
     return;
@@ -526,6 +486,7 @@ fn build_ir_meta(
     }
     var headers = array::with_capacity<FlatFuncHeader>(var r, module.functions.len());
     var header_params = array::new<Param>(var r);
+    var return_fields = array::new<ReturnFieldFact>(var r);
     for 0..module.functions.len() |fi| {
         let function = module.functions.get_or_panic(fi);
         let fnode = module.function_nodes.at(function.node);
@@ -538,6 +499,11 @@ fn build_ir_meta(
             header_params.push(var r, fnode.params.get_or_panic(pi));
         }
         let ro = if compute_read_only { sink_read_only(module, function) } else { false };
+        let rf_start = return_fields.len();
+        if stage_b {
+            collect_return_field_facts_for(var r, module, function, var return_fields);
+        }
+        let rf_len = return_fields.len() - rf_start;
         headers.push(var r, FlatFuncHeader {
             name: fnode.name,
             params_start: params_start,
@@ -552,7 +518,9 @@ fn build_ir_meta(
             module: fnode.module,
             instance: fnode.instance,
             cpu: fnode.cpu,
-            read_only: ro
+            read_only: ro,
+            rf_start: rf_start,
+            rf_len: rf_len
         });
     }
     return SharedIrMeta {
@@ -586,6 +554,7 @@ fn build_ir_meta(
         func_by_name_id: move func_by_name_id,
         header_params: move header_params,
         pure_flags: move pure_flags,
+        return_fields: move return_fields,
         threaded_flags: threaded_flags.clone(var r),
         target: target,
         level: level,
@@ -594,7 +563,16 @@ fn build_ir_meta(
     };
 }
 
-fn new_batch_ir_ctx(move meta: SharedIrMeta) -> BatchIrCtx {
+pub fn build_direct_ir_meta(var r: mem::Region, module: Module) -> SharedIrMeta {
+    let empty_pure = map::new<i64, bool>(var r);
+    let empty_threaded = array::new<bool>(var r);
+    return build_ir_meta(
+        var r, module, empty_pure, empty_threaded,
+        stdtarget::host(), OptLevel::None, false, false, false
+    );
+}
+
+pub fn new_batch_ir_ctx(move meta: SharedIrMeta) -> BatchIrCtx {
     let page = mem::page_allocator();
     return BatchIrCtx {
         meta: move meta,
@@ -640,8 +618,101 @@ fn (move self: BatchIrCtx) free_buffers(allocator: Allocator) -> void {
     return;
 }
 
-fn free_batch_ir_ctx(move ctx: BatchIrCtx) -> void {
+pub fn free_batch_ir_ctx(move ctx: BatchIrCtx) -> void {
     ctx.free_buffers(mem::page_allocator());
+    return;
+}
+
+fn append_func_to_batch_ctx(module: Module, fi: i64, var ctx: BatchIrCtx) -> void {
+    let page = mem::page_allocator();
+    let function = module.functions.get_or_panic(fi);
+    let fnode = module.function_nodes.at(function.node);
+    let blocks_start = ctx.blocks.len();
+    var weight = fnode.blocks.len();
+    for 0..fnode.blocks.len() |bi| {
+        let block = fnode.blocks.get_or_panic(bi);
+        let bnode = module.blocks.at(block.node);
+        let instrs_start = ctx.instrs.len();
+        weight = weight + bnode.instrs.len();
+        for 0..bnode.instrs.len() |ii| {
+            let instr = bnode.instrs.get_or_panic(ii);
+            let inode = module.instrs.at(instr.node);
+            let args_start = ctx.args.len();
+            for 0..inode.args.len() |ai| {
+                if ctx.args.push_alloc(page, inode.args.get_or_panic(ai)) {} else |_| {}
+            }
+            let cp_start = ctx.call_params.len();
+            for 0..inode.call_params.len() |ci| {
+                if ctx.call_params.push_alloc(page, inode.call_params.get_or_panic(ci)) {} else |_| {}
+            }
+            let fld_start = ctx.fields.len();
+            for 0..inode.fields.len() |fli| {
+                if ctx.fields.push_alloc(page, inode.fields.get_or_panic(fli)) {} else |_| {}
+            }
+            let inc_start = ctx.incoming.len();
+            for 0..inode.incoming.len() |ini| {
+                if ctx.incoming.push_alloc(page, inode.incoming.get_or_panic(ini)) {} else |_| {}
+            }
+            let cl_start = ctx.cleanups.len();
+            for 0..inode.cleanups.len() |cli| {
+                let cl = inode.cleanups.get_or_panic(cli);
+                let local_ca_start = ctx.cleanup_args.len();
+                for 0..cl.args_len |cai| {
+                    if ctx.cleanup_args.push_alloc(page, module.cleanup_args.get_or_panic(cl.args_start + cai)) {} else |_| {}
+                }
+                let local_cp_start = ctx.cleanup_params.len();
+                for 0..cl.params_len |cpi| {
+                    if ctx.cleanup_params.push_alloc(page, module.cleanup_params.get_or_panic(cl.params_start + cpi)) {} else |_| {}
+                }
+                if ctx.cleanups.push_alloc(page, FlatCleanup {
+                    op: cl.op,
+                    operand: cl.operand,
+                    args_start: local_ca_start,
+                    args_len: cl.args_len,
+                    loads: cl.loads,
+                    extern_abi: cl.extern_abi,
+                    extern_name: cl.extern_name,
+                    params_start: local_cp_start,
+                    params_len: cl.params_len,
+                    variadic_fixed: cl.variadic_fixed,
+                    on_error: cl.on_error
+                }) {} else |_| {}
+            }
+            if ctx.instrs.push_alloc(page, FlatInstr {
+                result: inode.result,
+                op: inode.op,
+                operand: inode.operand,
+                args_start: args_start,
+                args_len: inode.args.len(),
+                extern_abi: inode.extern_abi,
+                extern_name: inode.extern_name,
+                call_params_start: cp_start,
+                call_params_len: inode.call_params.len(),
+                variadic_fixed: inode.variadic_fixed,
+                immediate: inode.immediate,
+                fields_start: fld_start,
+                fields_len: inode.fields.len(),
+                incoming_start: inc_start,
+                incoming_len: inode.incoming.len(),
+                cleanups_start: cl_start,
+                cleanups_len: inode.cleanups.len(),
+                span: inode.span,
+                check_flags: inode.check_flags
+            }) {} else |_| {}
+        }
+        if ctx.blocks.push_alloc(page, FlatBlock {
+            name: bnode.name,
+            instrs_start: instrs_start,
+            instrs_len: bnode.instrs.len(),
+            terminator: bnode.terminator
+        }) {} else |_| {}
+    }
+    if ctx.bodies.push_alloc(page, FlatFuncBody {
+        fn_index: fi,
+        blocks_start: blocks_start,
+        blocks_len: fnode.blocks.len(),
+        weight: weight
+    }) {} else |_| {}
     return;
 }
 
@@ -652,96 +723,22 @@ fn fill_batch_ir_ctx(
     var ctx: BatchIrCtx
 ) -> void {
     clear_batch_ir_ctx(var ctx);
-    let page = mem::page_allocator();
     for batch_start..batch_end |fi| {
-        let function = module.functions.get_or_panic(fi);
-        let fnode = module.function_nodes.at(function.node);
-        let blocks_start = ctx.blocks.len();
-        var weight = fnode.blocks.len();
-        for 0..fnode.blocks.len() |bi| {
-            let block = fnode.blocks.get_or_panic(bi);
-            let bnode = module.blocks.at(block.node);
-            let instrs_start = ctx.instrs.len();
-            weight = weight + bnode.instrs.len();
-            for 0..bnode.instrs.len() |ii| {
-                let instr = bnode.instrs.get_or_panic(ii);
-                let inode = module.instrs.at(instr.node);
-                let args_start = ctx.args.len();
-                for 0..inode.args.len() |ai| {
-                    if ctx.args.push_alloc(page, inode.args.get_or_panic(ai)) {} else |_| {}
-                }
-                let cp_start = ctx.call_params.len();
-                for 0..inode.call_params.len() |ci| {
-                    if ctx.call_params.push_alloc(page, inode.call_params.get_or_panic(ci)) {} else |_| {}
-                }
-                let fld_start = ctx.fields.len();
-                for 0..inode.fields.len() |fli| {
-                    if ctx.fields.push_alloc(page, inode.fields.get_or_panic(fli)) {} else |_| {}
-                }
-                let inc_start = ctx.incoming.len();
-                for 0..inode.incoming.len() |ini| {
-                    if ctx.incoming.push_alloc(page, inode.incoming.get_or_panic(ini)) {} else |_| {}
-                }
-                let cl_start = ctx.cleanups.len();
-                for 0..inode.cleanups.len() |cli| {
-                    let cl = inode.cleanups.get_or_panic(cli);
-                    let local_ca_start = ctx.cleanup_args.len();
-                    for 0..cl.args_len |cai| {
-                        if ctx.cleanup_args.push_alloc(page, module.cleanup_args.get_or_panic(cl.args_start + cai)) {} else |_| {}
-                    }
-                    let local_cp_start = ctx.cleanup_params.len();
-                    for 0..cl.params_len |cpi| {
-                        if ctx.cleanup_params.push_alloc(page, module.cleanup_params.get_or_panic(cl.params_start + cpi)) {} else |_| {}
-                    }
-                    if ctx.cleanups.push_alloc(page, FlatCleanup {
-                        op: cl.op,
-                        operand: cl.operand,
-                        args_start: local_ca_start,
-                        args_len: cl.args_len,
-                        loads: cl.loads,
-                        extern_abi: cl.extern_abi,
-                        extern_name: cl.extern_name,
-                        params_start: local_cp_start,
-                        params_len: cl.params_len,
-                        variadic_fixed: cl.variadic_fixed,
-                        on_error: cl.on_error
-                    }) {} else |_| {}
-                }
-                if ctx.instrs.push_alloc(page, FlatInstr {
-                    result: inode.result,
-                    op: inode.op,
-                    operand: inode.operand,
-                    args_start: args_start,
-                    args_len: inode.args.len(),
-                    extern_abi: inode.extern_abi,
-                    extern_name: inode.extern_name,
-                    call_params_start: cp_start,
-                    call_params_len: inode.call_params.len(),
-                    variadic_fixed: inode.variadic_fixed,
-                    immediate: inode.immediate,
-                    fields_start: fld_start,
-                    fields_len: inode.fields.len(),
-                    incoming_start: inc_start,
-                    incoming_len: inode.incoming.len(),
-                    cleanups_start: cl_start,
-                    cleanups_len: inode.cleanups.len(),
-                    span: inode.span,
-                    check_flags: inode.check_flags
-                }) {} else |_| {}
-            }
-            if ctx.blocks.push_alloc(page, FlatBlock {
-                name: bnode.name,
-                instrs_start: instrs_start,
-                instrs_len: bnode.instrs.len(),
-                terminator: bnode.terminator
-            }) {} else |_| {}
-        }
-        if ctx.bodies.push_alloc(page, FlatFuncBody {
-            fn_index: fi,
-            blocks_start: blocks_start,
-            blocks_len: fnode.blocks.len(),
-            weight: weight
-        }) {} else |_| {}
+        append_func_to_batch_ctx(module, fi, var ctx);
+    }
+    return;
+}
+
+pub fn fill_batch_ir_ctx_order(
+    module: Module,
+    order: array::Array<i64>,
+    batch_start: i64,
+    batch_end: i64,
+    var ctx: BatchIrCtx
+) -> void {
+    clear_batch_ir_ctx(var ctx);
+    for batch_start..batch_end |pos| {
+        append_func_to_batch_ctx(module, order.get_or_panic(pos), var ctx);
     }
     return;
 }
@@ -869,9 +866,9 @@ fn hydrate_type_closure(
     var local_module: Module,
     var global_to_local: map::Map<i64, Name>,
     var local_to_global: array::Array<Name>,
+    var visited: map::Map<i64, bool>,
     var type_queue: array::Array<Name>
 ) -> void {
-    var visited = map::new<i64, bool>(var r);
     while type_queue.pop() |gname| {
         let gid = name_id(gname);
         if gid <= 0 or visited.contains(gid) {
@@ -885,13 +882,20 @@ fn hydrate_type_closure(
         }
         if mem::starts_with(bytes, "&var ") {
             enqueue_type_bytes(var r, meta, bytes[5..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
+        } else if mem::starts_with(bytes, "const ") {
+            enqueue_type_bytes(var r, meta, bytes[6..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
         } else if bytes[0] == '&' {
             enqueue_type_bytes(var r, meta, bytes[1..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
+        } else if mem::starts_with(bytes, "?ptr<const ") and bytes[blen - 1] == '>' {
+            enqueue_type_bytes(var r, meta, bytes[1..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
+            enqueue_type_bytes(var r, meta, bytes[11..blen - 1], var local_module, var global_to_local, var local_to_global, var type_queue);
         } else if mem::starts_with(bytes, "?ptr<") and bytes[blen - 1] == '>' {
             enqueue_type_bytes(var r, meta, bytes[1..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
             enqueue_type_bytes(var r, meta, bytes[5..blen - 1], var local_module, var global_to_local, var local_to_global, var type_queue);
         } else if bytes[0] == '?' {
             enqueue_type_bytes(var r, meta, bytes[1..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
+        } else if mem::starts_with(bytes, "ptr<const ") and bytes[blen - 1] == '>' {
+            enqueue_type_bytes(var r, meta, bytes[10..blen - 1], var local_module, var global_to_local, var local_to_global, var type_queue);
         } else if mem::starts_with(bytes, "ptr<") and bytes[blen - 1] == '>' {
             enqueue_type_bytes(var r, meta, bytes[4..blen - 1], var local_module, var global_to_local, var local_to_global, var type_queue);
         } else if mem::starts_with(bytes, "[]") {
@@ -909,6 +913,47 @@ fn hydrate_type_closure(
                 enqueue_type_bytes(var r, meta, bytes[0..bi], var local_module, var global_to_local, var local_to_global, var type_queue);
                 enqueue_type_bytes(var r, meta, bytes[bi + 1..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
                 break;
+            }
+        }
+        if bytes[blen - 1] == '>' {
+            var open = 0 - 1;
+            for 0..blen |bi| {
+                if bytes[bi] == '<' {
+                    open = bi;
+                    break;
+                }
+            }
+            if open >= 0 and open + 1 < blen - 1 {
+                var depth = 0;
+                var seg_start = open + 1;
+                var bi = open + 1;
+                while bi < blen - 1 {
+                    let ch = bytes[bi];
+                    if ch == '<' or ch == '(' or ch == '[' {
+                        depth = depth + 1;
+                    } else if ch == '>' or ch == ')' or ch == ']' {
+                        if depth > 0 {
+                            depth = depth - 1;
+                        }
+                    } else if ch == ',' and depth == 0 {
+                        var trim_s = seg_start;
+                        while trim_s < bi and bytes[trim_s] == ' ' {
+                            trim_s = trim_s + 1;
+                        }
+                        if trim_s < bi {
+                            enqueue_type_bytes(var r, meta, bytes[trim_s..bi], var local_module, var global_to_local, var local_to_global, var type_queue);
+                        }
+                        seg_start = bi + 1;
+                    }
+                    bi = bi + 1;
+                }
+                var trim_s = seg_start;
+                while trim_s < blen - 1 and bytes[trim_s] == ' ' {
+                    trim_s = trim_s + 1;
+                }
+                if trim_s < blen - 1 {
+                    enqueue_type_bytes(var r, meta, bytes[trim_s..blen - 1], var local_module, var global_to_local, var local_to_global, var type_queue);
+                }
             }
         }
         if meta.struct_by_name.get(bytes) |sidx| {
@@ -982,29 +1027,53 @@ fn hydrate_type_closure(
     return;
 }
 
-fn hydrate_batch_function(
-    var r: mem::Region,
-    ctx: BatchIrCtx,
-    batch_pos: i64,
-    include_pure: bool,
-    include_ro_stub: bool
-) -> HydratedFn {
+pub struct MiniBatchHydrator {
+    pub module: Module,
+    global_to_local: map::Map<i64, Name>,
+    pub local_to_global: array::Array<Name>,
+    visited_types: map::Map<i64, bool>,
+    local_pure: map::Map<i64, bool>,
+    local_return_fields: array::Array<ReturnFieldFact>,
+}
+
+pub fn new_mini_hydrator(var r: mem::Region, meta: SharedIrMeta) -> MiniBatchHydrator {
     var local_module = new_module(var r);
-    local_module.has_atomic_cells = ctx.meta.has_atomic_cells;
-    local_module.optimized = ctx.meta.optimized;
-    local_module.debug_info = ctx.meta.debug_info;
+    local_module.has_atomic_cells = meta.has_atomic_cells;
+    local_module.optimized = meta.optimized;
+    local_module.debug_info = meta.debug_info;
     var global_to_local = map::new<i64, Name>(var r);
     var local_to_global = array::new<Name>(var r);
     local_to_global.push(var r, empty_name());
     local_to_global.push(var r, empty_name());
-    if ctx.meta.type_name_by_text.get("usize") |usize_g| {
+    if meta.type_name_by_text.get("usize") |usize_g| {
         local_to_global[1] = usize_g;
         let _ = global_to_local.put(var r, name_id(usize_g), Name { id: 1 });
     }
-    for 0..ctx.meta.base_primitives.len() |pi| {
-        let gprim = ctx.meta.base_primitives.get_or_panic(pi);
-        let _ = map_snap_name(var r, ctx.meta, gprim, var local_module, var global_to_local, var local_to_global);
+    for 0..meta.base_primitives.len() |pi| {
+        let gprim = meta.base_primitives.get_or_panic(pi);
+        let _ = map_snap_name(var r, meta, gprim, var local_module, var global_to_local, var local_to_global);
     }
+    return MiniBatchHydrator {
+        module: move local_module,
+        global_to_local: move global_to_local,
+        local_to_global: move local_to_global,
+        visited_types: map::new<i64, bool>(var r),
+        local_pure: map::new<i64, bool>(var r),
+        local_return_fields: array::new<ReturnFieldFact>(var r)
+    };
+}
+
+fn hydrate_step_into(
+    var r: mem::Region,
+    ctx: BatchIrCtx,
+    batch_pos: i64,
+    include_pure: bool,
+    include_ro_stub: bool,
+    var h: MiniBatchHydrator
+) -> Function {
+    h.module.functions = array::new<Function>(var r);
+    h.local_pure = map::new<i64, bool>(var r);
+    h.local_return_fields = array::new<ReturnFieldFact>(var r);
     var type_queue = array::new<Name>(var r);
     var callee_gids = array::new<i64>(var r);
     var callee_seen = map::new<i64, bool>(var r);
@@ -1014,7 +1083,7 @@ fn hydrate_batch_function(
     var fn_params = array::with_capacity<Param>(var r, hdr.params_len);
     for 0..hdr.params_len |pi| {
         let p = ctx.meta.header_params.get_or_panic(hdr.params_start + pi);
-        let mp = map_snap_param(var r, ctx.meta, p, var local_module, var global_to_local, var local_to_global, var type_queue);
+        let mp = map_snap_param(var r, ctx.meta, p, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
         fn_params.push(var r, mp);
     }
     if !is_empty(hdr.return_type) {
@@ -1026,7 +1095,7 @@ fn hydrate_batch_function(
         var b_instrs = array::with_capacity<Instr>(var r, fb.instrs_len);
         for 0..fb.instrs_len |ii| {
             let fi = ctx.instrs.get_or_panic(fb.instrs_start + ii);
-            let mapped_res = map_snap_value(var r, ctx.meta, fi.result, var local_module, var global_to_local, var local_to_global, var type_queue);
+            let mapped_res = map_snap_value(var r, ctx.meta, fi.result, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
             if (fi.op == Op::Call or fi.op == Op::FuncAddr) and is_empty(fi.extern_abi) {
                 let cgid = name_id(fi.operand);
                 if cgid > 0 and !callee_seen.contains(cgid) {
@@ -1037,31 +1106,34 @@ fn hydrate_batch_function(
             if !is_empty(fi.operand) {
                 type_queue.push(var r, fi.operand);
             }
-            let mapped_op = map_snap_name(var r, ctx.meta, fi.operand, var local_module, var global_to_local, var local_to_global);
+            if !is_empty(fi.immediate) and fi.op != Op::Const {
+                type_queue.push(var r, fi.immediate);
+            }
+            let mapped_op = map_snap_name(var r, ctx.meta, fi.operand, var h.module, var h.global_to_local, var h.local_to_global);
             var i_args = array::with_capacity<Value>(var r, fi.args_len);
             for 0..fi.args_len |ai| {
                 let a = ctx.args.get_or_panic(fi.args_start + ai);
-                let ma = map_snap_value(var r, ctx.meta, a, var local_module, var global_to_local, var local_to_global, var type_queue);
+                let ma = map_snap_value(var r, ctx.meta, a, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
                 i_args.push(var r, ma);
             }
             var i_cp = array::with_capacity<Param>(var r, fi.call_params_len);
             for 0..fi.call_params_len |ci| {
                 let cp = ctx.call_params.get_or_panic(fi.call_params_start + ci);
-                let mcp = map_snap_param(var r, ctx.meta, cp, var local_module, var global_to_local, var local_to_global, var type_queue);
+                let mcp = map_snap_param(var r, ctx.meta, cp, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
                 i_cp.push(var r, mcp);
             }
             var i_fields = array::with_capacity<FieldArg>(var r, fi.fields_len);
             for 0..fi.fields_len |fli| {
                 let fl = ctx.fields.get_or_panic(fi.fields_start + fli);
-                let mfl_name = map_snap_name(var r, ctx.meta, fl.name, var local_module, var global_to_local, var local_to_global);
-                let mfl_val = map_snap_value(var r, ctx.meta, fl.value, var local_module, var global_to_local, var local_to_global, var type_queue);
+                let mfl_name = map_snap_name(var r, ctx.meta, fl.name, var h.module, var h.global_to_local, var h.local_to_global);
+                let mfl_val = map_snap_value(var r, ctx.meta, fl.value, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
                 i_fields.push(var r, FieldArg { name: mfl_name, value: mfl_val });
             }
             var i_inc = array::with_capacity<Incoming>(var r, fi.incoming_len);
             for 0..fi.incoming_len |ini| {
                 let inc = ctx.incoming.get_or_panic(fi.incoming_start + ini);
-                let minc_blk = map_snap_name(var r, ctx.meta, inc.block, var local_module, var global_to_local, var local_to_global);
-                let minc_val = map_snap_value(var r, ctx.meta, inc.value, var local_module, var global_to_local, var local_to_global, var type_queue);
+                let minc_blk = map_snap_name(var r, ctx.meta, inc.block, var h.module, var h.global_to_local, var h.local_to_global);
+                let minc_val = map_snap_value(var r, ctx.meta, inc.value, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
                 i_inc.push(var r, Incoming { block: minc_blk, value: minc_val });
             }
             var i_cleanups = array::with_capacity<Cleanup>(var r, fi.cleanups_len);
@@ -1074,21 +1146,21 @@ fn hydrate_batch_function(
                         callee_gids.push(var r, cgid);
                     }
                 }
-                let local_args_start = local_module.cleanup_args.len();
+                let local_args_start = h.module.cleanup_args.len();
                 for 0..cl.args_len |cai| {
                     let ca = ctx.cleanup_args.get_or_panic(cl.args_start + cai);
-                    let mca = map_snap_value(var r, ctx.meta, ca, var local_module, var global_to_local, var local_to_global, var type_queue);
-                    local_module.cleanup_args.push(var r, mca);
+                    let mca = map_snap_value(var r, ctx.meta, ca, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
+                    h.module.cleanup_args.push(var r, mca);
                 }
-                let local_params_start = local_module.cleanup_params.len();
+                let local_params_start = h.module.cleanup_params.len();
                 for 0..cl.params_len |cpi| {
                     let cp = ctx.cleanup_params.get_or_panic(cl.params_start + cpi);
-                    let mcp = map_snap_param(var r, ctx.meta, cp, var local_module, var global_to_local, var local_to_global, var type_queue);
-                    local_module.cleanup_params.push(var r, mcp);
+                    let mcp = map_snap_param(var r, ctx.meta, cp, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
+                    h.module.cleanup_params.push(var r, mcp);
                 }
-                let mcl_op = map_snap_name(var r, ctx.meta, cl.operand, var local_module, var global_to_local, var local_to_global);
-                let mcl_abi = map_snap_name(var r, ctx.meta, cl.extern_abi, var local_module, var global_to_local, var local_to_global);
-                let mcl_ext = map_snap_name(var r, ctx.meta, cl.extern_name, var local_module, var global_to_local, var local_to_global);
+                let mcl_op = map_snap_name(var r, ctx.meta, cl.operand, var h.module, var h.global_to_local, var h.local_to_global);
+                let mcl_abi = map_snap_name(var r, ctx.meta, cl.extern_abi, var h.module, var h.global_to_local, var h.local_to_global);
+                let mcl_ext = map_snap_name(var r, ctx.meta, cl.extern_name, var h.module, var h.global_to_local, var h.local_to_global);
                 i_cleanups.push(var r, Cleanup {
                     op: cl.op,
                     operand: mcl_op,
@@ -1109,60 +1181,74 @@ fn hydrate_batch_function(
                 op: fi.op,
                 operand: mapped_op,
                 args: move i_args,
-                extern_abi: map_snap_name(var r, ctx.meta, fi.extern_abi, var local_module, var global_to_local, var local_to_global),
-                extern_name: map_snap_name(var r, ctx.meta, fi.extern_name, var local_module, var global_to_local, var local_to_global),
+                extern_abi: map_snap_name(var r, ctx.meta, fi.extern_abi, var h.module, var h.global_to_local, var h.local_to_global),
+                extern_name: map_snap_name(var r, ctx.meta, fi.extern_name, var h.module, var h.global_to_local, var h.local_to_global),
                 call_params: move i_cp,
                 variadic_fixed: fi.variadic_fixed,
-                immediate: map_snap_name(var r, ctx.meta, fi.immediate, var local_module, var global_to_local, var local_to_global),
+                immediate: map_snap_name(var r, ctx.meta, fi.immediate, var h.module, var h.global_to_local, var h.local_to_global),
                 fields: move i_fields,
                 incoming: move i_inc,
                 cleanups: move i_cleanups,
                 span: fi.span,
                 check_flags: fi.check_flags
             };
-            let handle = local_module.instrs.add(var r, move inode);
+            let handle = h.module.instrs.add(var r, move inode);
             b_instrs.push(var r, Instr { node: handle });
         }
         let mapped_term = Terminator {
             span: fb.terminator.span,
             op: fb.terminator.op,
-            value: map_snap_value(var r, ctx.meta, fb.terminator.value, var local_module, var global_to_local, var local_to_global, var type_queue),
-            cond: map_snap_value(var r, ctx.meta, fb.terminator.cond, var local_module, var global_to_local, var local_to_global, var type_queue),
-            target: map_snap_name(var r, ctx.meta, fb.terminator.target, var local_module, var global_to_local, var local_to_global),
-            else_target: map_snap_name(var r, ctx.meta, fb.terminator.else_target, var local_module, var global_to_local, var local_to_global)
+            value: map_snap_value(var r, ctx.meta, fb.terminator.value, var h.module, var h.global_to_local, var h.local_to_global, var type_queue),
+            cond: map_snap_value(var r, ctx.meta, fb.terminator.cond, var h.module, var h.global_to_local, var h.local_to_global, var type_queue),
+            target: map_snap_name(var r, ctx.meta, fb.terminator.target, var h.module, var h.global_to_local, var h.local_to_global),
+            else_target: map_snap_name(var r, ctx.meta, fb.terminator.else_target, var h.module, var h.global_to_local, var h.local_to_global)
         };
         let bnode = BlockNode {
-            name: map_snap_name(var r, ctx.meta, fb.name, var local_module, var global_to_local, var local_to_global),
+            name: map_snap_name(var r, ctx.meta, fb.name, var h.module, var h.global_to_local, var h.local_to_global),
             instrs: move b_instrs,
             terminator: mapped_term
         };
-        let bhandle = local_module.blocks.add(var r, move bnode);
+        let bhandle = h.module.blocks.add(var r, move bnode);
         fn_blocks.push(var r, Block { node: bhandle });
     }
     let fnode = FunctionNode {
-        name: map_snap_name(var r, ctx.meta, hdr.name, var local_module, var global_to_local, var local_to_global),
+        name: map_snap_name(var r, ctx.meta, hdr.name, var h.module, var h.global_to_local, var h.local_to_global),
         params: move fn_params,
-        return_type: map_snap_name(var r, ctx.meta, hdr.return_type, var local_module, var global_to_local, var local_to_global),
+        return_type: map_snap_name(var r, ctx.meta, hdr.return_type, var h.module, var h.global_to_local, var h.local_to_global),
         blocks: move fn_blocks,
-        export_abi: map_snap_name(var r, ctx.meta, hdr.export_abi, var local_module, var global_to_local, var local_to_global),
-        export_name: map_snap_name(var r, ctx.meta, hdr.export_name, var local_module, var global_to_local, var local_to_global),
+        export_abi: map_snap_name(var r, ctx.meta, hdr.export_abi, var h.module, var h.global_to_local, var h.local_to_global),
+        export_name: map_snap_name(var r, ctx.meta, hdr.export_name, var h.module, var h.global_to_local, var h.local_to_global),
         workgroup_x: hdr.workgroup_x,
         workgroup_y: hdr.workgroup_y,
         workgroup_z: hdr.workgroup_z,
         var_params: hdr.var_params,
-        module: map_snap_name(var r, ctx.meta, hdr.module, var local_module, var global_to_local, var local_to_global),
+        module: map_snap_name(var r, ctx.meta, hdr.module, var h.module, var h.global_to_local, var h.local_to_global),
         instance: hdr.instance,
         cpu: hdr.cpu
     };
-    let fhandle = local_module.function_nodes.add(var r, move fnode);
+    let fhandle = h.module.function_nodes.add(var r, move fnode);
     let main_fn = Function { node: fhandle };
-    local_module.functions.push(var r, main_fn);
-    var local_pure = map::new<i64, bool>(var r);
+    h.module.functions.push(var r, main_fn);
     if include_pure {
         let self_gid = name_id(hdr.name);
         if self_gid > 0 and self_gid < ctx.meta.pure_flags.len() and ctx.meta.pure_flags.get_or_panic(self_gid) {
-            if global_to_local.get(self_gid) |loc_self| {
-                let _ = local_pure.put(var r, name_id(loc_self), true);
+            if h.global_to_local.get(self_gid) |loc_self| {
+                let _ = h.local_pure.put(var r, name_id(loc_self), true);
+            }
+        }
+        for 0..hdr.rf_len |rfi| {
+            let rf = ctx.meta.return_fields.get_or_panic(hdr.rf_start + rfi);
+            if h.global_to_local.get(name_id(rf.callee)) |loc_c| {
+                if h.global_to_local.get(name_id(rf.field)) |loc_f| {
+                    if h.global_to_local.get(name_id(rf.field_type)) |loc_t| {
+                        h.local_return_fields.push(var r, ReturnFieldFact {
+                            callee: loc_c,
+                            field: loc_f,
+                            field_type: loc_t,
+                            facts: rf.facts
+                        });
+                    }
+                }
             }
         }
     }
@@ -1175,7 +1261,7 @@ fn hydrate_batch_function(
                 var cparams = array::with_capacity<Param>(var r, callee.params_len);
                 for 0..callee.params_len |pi| {
                     let cp = ctx.meta.header_params.get_or_panic(callee.params_start + pi);
-                    let mcp = map_snap_param(var r, ctx.meta, cp, var local_module, var global_to_local, var local_to_global, var type_queue);
+                    let mcp = map_snap_param(var r, ctx.meta, cp, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
                     cparams.push(var r, mcp);
                 }
                 if !is_empty(callee.return_type) {
@@ -1184,7 +1270,7 @@ fn hydrate_batch_function(
                 var cblocks = array::new<Block>(var r);
                 if include_ro_stub and callee.read_only {
                     let stub_block = BlockNode {
-                        name: local_module.names.intern(var r, "entry"),
+                        name: h.module.names.intern(var r, "entry"),
                         instrs: array::new<Instr>(var r),
                         terminator: Terminator {
                             span: ast::zero_span(),
@@ -1195,40 +1281,59 @@ fn hydrate_batch_function(
                             else_target: empty_name()
                         }
                     };
-                    let sbhandle = local_module.blocks.add(var r, move stub_block);
+                    let sbhandle = h.module.blocks.add(var r, move stub_block);
                     cblocks.push(var r, Block { node: sbhandle });
                 }
-                let loc_cname = map_snap_name(var r, ctx.meta, callee.name, var local_module, var global_to_local, var local_to_global);
-                if include_pure and cgid < ctx.meta.pure_flags.len() and ctx.meta.pure_flags.get_or_panic(cgid) {
-                    let _ = local_pure.put(var r, name_id(loc_cname), true);
+                let loc_cname = map_snap_name(var r, ctx.meta, callee.name, var h.module, var h.global_to_local, var h.local_to_global);
+                if include_pure {
+                    if cgid < ctx.meta.pure_flags.len() and ctx.meta.pure_flags.get_or_panic(cgid) {
+                        let _ = h.local_pure.put(var r, name_id(loc_cname), true);
+                    }
+                    for 0..callee.rf_len |rfi| {
+                        let rf = ctx.meta.return_fields.get_or_panic(callee.rf_start + rfi);
+                        if h.global_to_local.get(name_id(rf.field)) |loc_f| {
+                            if h.global_to_local.get(name_id(rf.field_type)) |loc_t| {
+                                h.local_return_fields.push(var r, ReturnFieldFact {
+                                    callee: loc_cname,
+                                    field: loc_f,
+                                    field_type: loc_t,
+                                    facts: rf.facts
+                                });
+                            }
+                        }
+                    }
                 }
                 let cnode = FunctionNode {
                     name: loc_cname,
                     params: move cparams,
-                    return_type: map_snap_name(var r, ctx.meta, callee.return_type, var local_module, var global_to_local, var local_to_global),
+                    return_type: map_snap_name(var r, ctx.meta, callee.return_type, var h.module, var h.global_to_local, var h.local_to_global),
                     blocks: move cblocks,
-                    export_abi: map_snap_name(var r, ctx.meta, callee.export_abi, var local_module, var global_to_local, var local_to_global),
-                    export_name: map_snap_name(var r, ctx.meta, callee.export_name, var local_module, var global_to_local, var local_to_global),
+                    export_abi: map_snap_name(var r, ctx.meta, callee.export_abi, var h.module, var h.global_to_local, var h.local_to_global),
+                    export_name: map_snap_name(var r, ctx.meta, callee.export_name, var h.module, var h.global_to_local, var h.local_to_global),
                     workgroup_x: callee.workgroup_x,
                     workgroup_y: callee.workgroup_y,
                     workgroup_z: callee.workgroup_z,
                     var_params: callee.var_params,
-                    module: map_snap_name(var r, ctx.meta, callee.module, var local_module, var global_to_local, var local_to_global),
+                    module: map_snap_name(var r, ctx.meta, callee.module, var h.module, var h.global_to_local, var h.local_to_global),
                     instance: callee.instance,
                     cpu: callee.cpu
                 };
-                let chandle = local_module.function_nodes.add(var r, move cnode);
-                local_module.functions.push(var r, Function { node: chandle });
+                let chandle = h.module.function_nodes.add(var r, move cnode);
+                h.module.functions.push(var r, Function { node: chandle });
             }
         }
     }
-    hydrate_type_closure(var r, ctx.meta, var local_module, var global_to_local, var local_to_global, var type_queue);
-    return HydratedFn {
-        module: move local_module,
-        function: main_fn,
-        local_to_global: move local_to_global,
-        local_pure: move local_pure
-    };
+    hydrate_type_closure(var r, ctx.meta, var h.module, var h.global_to_local, var h.local_to_global, var h.visited_types, var type_queue);
+    return main_fn;
+}
+
+pub fn hydrate_direct_into(
+    var r: mem::Region,
+    ctx: BatchIrCtx,
+    batch_pos: i64,
+    var h: MiniBatchHydrator
+) -> Function {
+    return hydrate_step_into(var r, ctx, batch_pos, false, false, var h);
 }
 
 fn encode_local_name_into_state(
@@ -1294,82 +1399,84 @@ fn encode_local_param(
     return Param { name: n, type_name: t, passing: param.passing };
 }
 
-fn dehydrate_hydrated_into_state(
+fn dehydrate_fn_into_state(
     batch_pos: i64,
     fn_index: i64,
     was_threaded: bool,
-    hydrated: HydratedFn,
-    var state: WorkerIrState
+    module: Module,
+    function: Function,
+    local_to_global: array::Array<Name>,
+    var state: WorkerIrState in _
 ) -> parallel::RunError!void {
     let page = mem::page_allocator();
     var new_name_slots = array::new_alloc<i64>(page);
     defer new_name_slots.deinit(page);
     let new_names_base = state.new_name_starts.len();
-    let fnode = hydrated.module.function_nodes.at(hydrated.function.node);
-    let fn_name = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, fnode.name, new_names_base, var new_name_slots, var state);
-    let fn_ret = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, fnode.return_type, new_names_base, var new_name_slots, var state);
-    let fn_exp_abi = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, fnode.export_abi, new_names_base, var new_name_slots, var state);
-    let fn_exp_name = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, fnode.export_name, new_names_base, var new_name_slots, var state);
-    let fn_mod = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, fnode.module, new_names_base, var new_name_slots, var state);
+    let fnode = module.function_nodes.at(function.node);
+    let fn_name = try encode_local_name_into_state(module, local_to_global, fnode.name, new_names_base, var new_name_slots, var state);
+    let fn_ret = try encode_local_name_into_state(module, local_to_global, fnode.return_type, new_names_base, var new_name_slots, var state);
+    let fn_exp_abi = try encode_local_name_into_state(module, local_to_global, fnode.export_abi, new_names_base, var new_name_slots, var state);
+    let fn_exp_name = try encode_local_name_into_state(module, local_to_global, fnode.export_name, new_names_base, var new_name_slots, var state);
+    let fn_mod = try encode_local_name_into_state(module, local_to_global, fnode.module, new_names_base, var new_name_slots, var state);
     let params_start = state.params.len();
     for 0..fnode.params.len() |pi| {
-        let p = try encode_local_param(hydrated.module, hydrated.local_to_global, fnode.params.get_or_panic(pi), new_names_base, var new_name_slots, var state);
+        let p = try encode_local_param(module, local_to_global, fnode.params.get_or_panic(pi), new_names_base, var new_name_slots, var state);
         state.params.push_alloc(page, p) catch return parallel::RunError::Failed;
     }
     let blocks_start = state.blocks.len();
     for 0..fnode.blocks.len() |bi| {
         let block = fnode.blocks.get_or_panic(bi);
-        let bnode = hydrated.module.blocks.at(block.node);
-        let bname = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, bnode.name, new_names_base, var new_name_slots, var state);
+        let bnode = module.blocks.at(block.node);
+        let bname = try encode_local_name_into_state(module, local_to_global, bnode.name, new_names_base, var new_name_slots, var state);
         let instrs_start = state.instrs.len();
         for 0..bnode.instrs.len() |ii| {
             let instr = bnode.instrs.get_or_panic(ii);
-            let inode = hydrated.module.instrs.at(instr.node);
-            let res = try encode_local_value(hydrated.module, hydrated.local_to_global, inode.result, new_names_base, var new_name_slots, var state);
-            let op_name = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, inode.operand, new_names_base, var new_name_slots, var state);
-            let ext_abi = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, inode.extern_abi, new_names_base, var new_name_slots, var state);
-            let ext_name = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, inode.extern_name, new_names_base, var new_name_slots, var state);
-            let imm = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, inode.immediate, new_names_base, var new_name_slots, var state);
+            let inode = module.instrs.at(instr.node);
+            let res = try encode_local_value(module, local_to_global, inode.result, new_names_base, var new_name_slots, var state);
+            let op_name = try encode_local_name_into_state(module, local_to_global, inode.operand, new_names_base, var new_name_slots, var state);
+            let ext_abi = try encode_local_name_into_state(module, local_to_global, inode.extern_abi, new_names_base, var new_name_slots, var state);
+            let ext_name = try encode_local_name_into_state(module, local_to_global, inode.extern_name, new_names_base, var new_name_slots, var state);
+            let imm = try encode_local_name_into_state(module, local_to_global, inode.immediate, new_names_base, var new_name_slots, var state);
             let args_start = state.args.len();
             for 0..inode.args.len() |ai| {
-                let a = try encode_local_value(hydrated.module, hydrated.local_to_global, inode.args.get_or_panic(ai), new_names_base, var new_name_slots, var state);
+                let a = try encode_local_value(module, local_to_global, inode.args.get_or_panic(ai), new_names_base, var new_name_slots, var state);
                 state.args.push_alloc(page, a) catch return parallel::RunError::Failed;
             }
             let cp_start = state.call_params.len();
             for 0..inode.call_params.len() |ci| {
-                let cp = try encode_local_param(hydrated.module, hydrated.local_to_global, inode.call_params.get_or_panic(ci), new_names_base, var new_name_slots, var state);
+                let cp = try encode_local_param(module, local_to_global, inode.call_params.get_or_panic(ci), new_names_base, var new_name_slots, var state);
                 state.call_params.push_alloc(page, cp) catch return parallel::RunError::Failed;
             }
             let fld_start = state.fields.len();
             for 0..inode.fields.len() |fli| {
                 let fl = inode.fields.get_or_panic(fli);
-                let fln = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, fl.name, new_names_base, var new_name_slots, var state);
-                let flv = try encode_local_value(hydrated.module, hydrated.local_to_global, fl.value, new_names_base, var new_name_slots, var state);
+                let fln = try encode_local_name_into_state(module, local_to_global, fl.name, new_names_base, var new_name_slots, var state);
+                let flv = try encode_local_value(module, local_to_global, fl.value, new_names_base, var new_name_slots, var state);
                 state.fields.push_alloc(page, FieldArg { name: fln, value: flv }) catch return parallel::RunError::Failed;
             }
             let inc_start = state.incoming.len();
             for 0..inode.incoming.len() |ini| {
                 let inc = inode.incoming.get_or_panic(ini);
-                let incb = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, inc.block, new_names_base, var new_name_slots, var state);
-                let incv = try encode_local_value(hydrated.module, hydrated.local_to_global, inc.value, new_names_base, var new_name_slots, var state);
+                let incb = try encode_local_name_into_state(module, local_to_global, inc.block, new_names_base, var new_name_slots, var state);
+                let incv = try encode_local_value(module, local_to_global, inc.value, new_names_base, var new_name_slots, var state);
                 state.incoming.push_alloc(page, Incoming { block: incb, value: incv }) catch return parallel::RunError::Failed;
             }
             let cl_start = state.cleanups.len();
             for 0..inode.cleanups.len() |cli| {
                 let cl = inode.cleanups.get_or_panic(cli);
-                let cl_op = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, cl.operand, new_names_base, var new_name_slots, var state);
-                let cl_abi = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, cl.extern_abi, new_names_base, var new_name_slots, var state);
-                let cl_ext = try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, cl.extern_name, new_names_base, var new_name_slots, var state);
+                let cl_op = try encode_local_name_into_state(module, local_to_global, cl.operand, new_names_base, var new_name_slots, var state);
+                let cl_abi = try encode_local_name_into_state(module, local_to_global, cl.extern_abi, new_names_base, var new_name_slots, var state);
+                let cl_ext = try encode_local_name_into_state(module, local_to_global, cl.extern_name, new_names_base, var new_name_slots, var state);
                 let ca_start = state.cleanup_args.len();
                 for 0..cl.args_len |cai| {
-                    let ca = hydrated.module.cleanup_args.get_or_panic(cl.args_start + cai);
-                    let enc_ca = try encode_local_value(hydrated.module, hydrated.local_to_global, ca, new_names_base, var new_name_slots, var state);
+                    let ca = module.cleanup_args.get_or_panic(cl.args_start + cai);
+                    let enc_ca = try encode_local_value(module, local_to_global, ca, new_names_base, var new_name_slots, var state);
                     state.cleanup_args.push_alloc(page, enc_ca) catch return parallel::RunError::Failed;
                 }
                 let cp_cl_start = state.cleanup_params.len();
                 for 0..cl.params_len |cpi| {
-                    let ccp = hydrated.module.cleanup_params.get_or_panic(cl.params_start + cpi);
-                    let enc_cp = try encode_local_param(hydrated.module, hydrated.local_to_global, ccp, new_names_base, var new_name_slots, var state);
+                    let ccp = module.cleanup_params.get_or_panic(cl.params_start + cpi);
+                    let enc_cp = try encode_local_param(module, local_to_global, ccp, new_names_base, var new_name_slots, var state);
                     state.cleanup_params.push_alloc(page, enc_cp) catch return parallel::RunError::Failed;
                 }
                 state.cleanups.push_alloc(page, FlatCleanup {
@@ -1411,10 +1518,10 @@ fn dehydrate_hydrated_into_state(
         let term = Terminator {
             span: bnode.terminator.span,
             op: bnode.terminator.op,
-            value: try encode_local_value(hydrated.module, hydrated.local_to_global, bnode.terminator.value, new_names_base, var new_name_slots, var state),
-            cond: try encode_local_value(hydrated.module, hydrated.local_to_global, bnode.terminator.cond, new_names_base, var new_name_slots, var state),
-            target: try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, bnode.terminator.target, new_names_base, var new_name_slots, var state),
-            else_target: try encode_local_name_into_state(hydrated.module, hydrated.local_to_global, bnode.terminator.else_target, new_names_base, var new_name_slots, var state)
+            value: try encode_local_value(module, local_to_global, bnode.terminator.value, new_names_base, var new_name_slots, var state),
+            cond: try encode_local_value(module, local_to_global, bnode.terminator.cond, new_names_base, var new_name_slots, var state),
+            target: try encode_local_name_into_state(module, local_to_global, bnode.terminator.target, new_names_base, var new_name_slots, var state),
+            else_target: try encode_local_name_into_state(module, local_to_global, bnode.terminator.else_target, new_names_base, var new_name_slots, var state)
         };
         state.blocks.push_alloc(page, FlatBlock {
             name: bname,
@@ -1449,27 +1556,27 @@ fn dehydrate_hydrated_into_state(
     return;
 }
 
-struct OptItemResult {
-    hydrated: HydratedFn,
-    fn_index: i64,
-    was_threaded: bool,
-}
-
-fn run_ir_opt_in_scratch(var r: mem::Region, ctx: BatchIrCtx, batch_pos: i64) -> OptItemResult {
+fn run_ir_opt_with_hydrator(
+    var r: mem::Region,
+    ctx: BatchIrCtx,
+    batch_pos: i64,
+    var h: MiniBatchHydrator,
+    var state: WorkerIrState in _
+) -> parallel::RunError!void {
     let fn_index = ctx.bodies.get_or_panic(batch_pos).fn_index;
     if !ctx.meta.stage_b {
-        var hydrated = hydrate_batch_function(var r, ctx, batch_pos, false, true);
+        let function = hydrate_step_into(var r, ctx, batch_pos, false, true, var h);
         let was_threaded = optimize_function_stage_a(
-            var r, var hydrated.module, hydrated.function, ctx.meta.target, ctx.meta.level, ctx.meta.arm64, ctx.meta.has_f64
+            var r, var h.module, function, ctx.meta.target, ctx.meta.level, ctx.meta.arm64, ctx.meta.has_f64
         );
-        return OptItemResult { hydrated: move hydrated, fn_index: fn_index, was_threaded: was_threaded };
+        return dehydrate_fn_into_state(batch_pos, fn_index, was_threaded, h.module, function, h.local_to_global, var state);
     }
-    var hydrated = hydrate_batch_function(var r, ctx, batch_pos, true, false);
+    let function = hydrate_step_into(var r, ctx, batch_pos, true, false, var h);
     let was_threaded = ctx.meta.threaded_flags.get(fn_index) orelse false;
     optimize_function_stage_b(
-        var r, var hydrated.module, hydrated.function, ctx.meta.target, hydrated.local_pure, was_threaded
+        var r, var h.module, function, ctx.meta.target, h.local_pure, h.local_return_fields, was_threaded
     );
-    return OptItemResult { hydrated: move hydrated, fn_index: fn_index, was_threaded: was_threaded };
+    return dehydrate_fn_into_state(batch_pos, fn_index, was_threaded, h.module, function, h.local_to_global, var state);
 }
 
 fn is_small_batch_ir_fn(ctx: BatchIrCtx, batch_pos: i64) -> bool {
@@ -1489,22 +1596,22 @@ fn ir_opt_worker(
         let batch_pos = chunk[i];
         if is_small_batch_ir_fn(ctx, batch_pos) {
             region mini_r(mem::page_backing()) {
+                var h = new_mini_hydrator(var mini_r, ctx.meta);
                 var batch_done = 0;
-                while i < count and batch_done < 32 and mini_r.bytes_reserved() <= 4194304 {
+                while i < count and batch_done < 64 and mini_r.bytes_reserved() <= 8388608 {
                     let next_pos = chunk[i];
                     if !is_small_batch_ir_fn(ctx, next_pos) {
                         break;
                     }
-                    let res = run_ir_opt_in_scratch(var mini_r, ctx, next_pos);
-                    try dehydrate_hydrated_into_state(next_pos, res.fn_index, res.was_threaded, res.hydrated, var state);
+                    try run_ir_opt_with_hydrator(var mini_r, ctx, next_pos, var h, var state);
                     i = i + 1;
                     batch_done = batch_done + 1;
                 }
             }
         } else {
             region fn_r(mem::page_backing()) {
-                let res = run_ir_opt_in_scratch(var fn_r, ctx, batch_pos);
-                try dehydrate_hydrated_into_state(batch_pos, res.fn_index, res.was_threaded, res.hydrated, var state);
+                var h = new_mini_hydrator(var fn_r, ctx.meta);
+                try run_ir_opt_with_hydrator(var fn_r, ctx, batch_pos, var h, var state);
             }
             i = i + 1;
         }
@@ -1736,12 +1843,12 @@ fn dispatch_ir_opt_batch(
         if !ran_parallel {
             clear_worker_ir_states(var states);
             if states.at_mut(0) |state0| {
+                var order = array::with_capacity<i64>(var sched_r, count);
                 for 0..count |i| {
-                    region fn_r(sched_r) {
-                        let res = run_ir_opt_in_scratch(var fn_r, ctx, i);
-                        if dehydrate_hydrated_into_state(i, res.fn_index, res.was_threaded, res.hydrated, var state0) {} else |_| {}
-                    }
+                    order.push(var sched_r, i);
                 }
+                let order_slice = order.as_mut_slice();
+                if ir_opt_worker(ctx, var state0, var order_slice, 0) {} else |_| {}
             }
         }
     }
@@ -1884,189 +1991,6 @@ fn run_ir_stage_into(
     return;
 }
 
-struct VerifyItemResult {
-    failed: bool,
-    span: ast::Span,
-    category: string::String,
-    message: string::String,
-}
-
-fn run_verify_in_scratch(var r: mem::Region, ctx: BatchIrCtx, batch_pos: i64) -> VerifyItemResult {
-    region v_scratch(r) {
-        let hydrated = hydrate_batch_function(var v_scratch, ctx, batch_pos, false, false);
-        var verifier = new_verifier(var v_scratch, hydrated.module, hydrated.module.names.id_limit(), true);
-        if verifier.verify_function(var r, var v_scratch, hydrated.module, hydrated.function) {
-            if verifier.failed.at(0) |diag| {
-                return VerifyItemResult {
-                    failed: true,
-                    span: diag.span,
-                    category: diag.category.clone(var r),
-                    message: diag.message.clone(var r)
-                };
-            }
-        }
-    }
-    return VerifyItemResult {
-        failed: false,
-        span: ast::zero_span(),
-        category: string::new(var r),
-        message: string::new(var r)
-    };
-}
-
-fn record_verify_failure(fn_index: i64, res: VerifyItemResult, var state: WorkerVerifyState) -> void {
-    if !res.failed {
-        return;
-    }
-    if state.best_fn_index >= 0 and fn_index >= state.best_fn_index {
-        return;
-    }
-    let page = mem::page_allocator();
-    state.best_fn_index = fn_index;
-    state.best_span = res.span;
-    state.best_category.clear(page);
-    state.best_message.clear(page);
-    let cat_bytes = res.category.as_bytes();
-    let msg_bytes = res.message.as_bytes();
-    if state.best_category.push_bytes_alloc(page, cat_bytes) {} else |_| {}
-    if state.best_message.push_bytes_alloc(page, msg_bytes) {} else |_| {}
-    return;
-}
-
-fn verify_worker(
-    ctx: BatchIrCtx,
-    var state: WorkerVerifyState,
-    var chunk: []i64,
-    _chunk_index: i64
-) -> parallel::RunError!void {
-    var i = 0;
-    let count = mem::count<i64>(chunk);
-    while i < count {
-        let batch_pos = chunk[i];
-        let fn_index = ctx.bodies.get_or_panic(batch_pos).fn_index;
-        if is_small_batch_ir_fn(ctx, batch_pos) {
-            region mini_r(mem::page_backing()) {
-                var batch_done = 0;
-                while i < count and batch_done < 32 and mini_r.bytes_reserved() <= 4194304 {
-                    let next_pos = chunk[i];
-                    if !is_small_batch_ir_fn(ctx, next_pos) {
-                        break;
-                    }
-                    let next_fn = ctx.bodies.get_or_panic(next_pos).fn_index;
-                    let res = run_verify_in_scratch(var mini_r, ctx, next_pos);
-                    record_verify_failure(next_fn, res, var state);
-                    i = i + 1;
-                    batch_done = batch_done + 1;
-                }
-            }
-        } else {
-            region fn_r(mem::page_backing()) {
-                let res = run_verify_in_scratch(var fn_r, ctx, batch_pos);
-                record_verify_failure(fn_index, res, var state);
-            }
-            i = i + 1;
-        }
-    }
-    return;
-}
-
-fn dispatch_verify_batch(
-    io: Io,
-    var pool: parallel::BuildPool,
-    ctx: BatchIrCtx,
-    var states: array::Array<WorkerVerifyState>
-) -> void {
-    var ran_parallel = false;
-    region sched_r(mem::page_backing()) {
-        comptime if std::target::is_native() {
-            let count = ctx.bodies.len();
-            let workers = pool.worker_count();
-            if workers > 1 and count >= 4 and states.len() == workers {
-                var weighted = array::with_capacity<parallel::WeightedItem>(var sched_r, count);
-                for 0..count |i| {
-                    weighted.push(var sched_r, parallel::WeightedItem {
-                        index: i,
-                        weight: ctx.bodies.get_or_panic(i).weight
-                    });
-                }
-                var schedule = parallel::schedule_lpt(var sched_r, weighted, workers);
-                let order_slice = schedule.order.as_mut_slice();
-                ran_parallel = parallel::run_with_shared<i64, BatchIrCtx, WorkerVerifyState>(
-                    io, var pool, var order_slice, schedule.chunk, ctx, var states, verify_worker
-                );
-            }
-        }
-        if !ran_parallel {
-            if states.at_mut(0) |state0| {
-                for 0..ctx.bodies.len() |i| {
-                    region fn_r(sched_r) {
-                        let fn_index = ctx.bodies.get_or_panic(i).fn_index;
-                        let res = run_verify_in_scratch(var fn_r, ctx, i);
-                        record_verify_failure(fn_index, res, var state0);
-                    }
-                }
-            }
-        }
-    }
-    return;
-}
-
-pub fn verify_in_region_with_pool(
-    io: Io,
-    var r: mem::Region,
-    module: Module,
-    var pool: parallel::BuildPool in _
-) -> ?diagnostic::Diagnostic {
-    comptime if !std::target::is_native() {
-        return verify_in_region(var r, module);
-    } else {
-        let count = module.functions.len();
-        if count < min_parallel_ir_functions() or pool.worker_count() <= 1 {
-            return verify_in_region(var r, module);
-        }
-        var states = new_worker_verify_states(pool.worker_count());
-        defer deinit_worker_verify_states(move states);
-        region meta_r(mem::page_backing()) {
-            let empty_pure = map::new<i64, bool>(var meta_r);
-            let empty_threaded = array::new<bool>(var meta_r);
-            let meta = build_ir_meta(
-                var meta_r, module, empty_pure, empty_threaded,
-                stdtarget::host(), OptLevel::None, false, false, false
-            );
-            var ctx = new_batch_ir_ctx(move meta);
-            defer free_batch_ir_ctx(move ctx);
-            var start = 0;
-            while start < count {
-                var end = start + ir_batch_size();
-                if end > count {
-                    end = count;
-                }
-                fill_batch_ir_ctx(module, start, end, var ctx);
-                dispatch_verify_batch(io, var pool, ctx, var states);
-                start = end;
-            }
-        }
-        var best_worker = 0 - 1;
-        var best_fn = 0 - 1;
-        for 0..states.len() |w| {
-            if states.at(w) |state| {
-                if state.best_fn_index >= 0 and (best_fn < 0 or state.best_fn_index < best_fn) {
-                    best_fn = state.best_fn_index;
-                    best_worker = w;
-                }
-            }
-        }
-        if best_worker >= 0 {
-            if states.at(best_worker) |state| {
-                let cat = state.best_category.as_bytes();
-                let msg = state.best_message.as_bytes();
-                return diagnostic::new_in(var r, diagnostic::Severity::Error, cat, state.best_span, msg);
-            }
-        }
-        return null;
-    }
-}
-
 pub struct StageAOut {
     pub ran_stage_a: bool,
     pub module: Module,
@@ -2173,11 +2097,6 @@ pub fn optimize_stage_b_into(
             io, var out_r, stage_a.module, var out_module, empty_remap, pure,
             var stage_a.threaded_flags, target, level, arm64, true, var pool
         );
-        var index = 0;
-        while out_module.functions.get(index) |function| {
-            index = index + 1;
-            thread_correlated_branches(var out_r, var out_module, function);
-        }
         if !stdtarget::is_native(target) and target != stdtarget::Target::FreestandingArm64 {
             let is_wasm = target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser;
             let vectorize = is_wasm;
@@ -2197,7 +2116,7 @@ pub fn optimize_stage_b_into(
             }
             pack_recursive_parameters(var out_r, var out_module, rebuilt_recursive);
         }
-        return verify_in_region_with_pool(io, var out_r, out_module, var pool);
+        return verify_in_region(var out_r, out_module);
     }
 }
 
@@ -2275,11 +2194,6 @@ pub fn optimize_at_level_with_pool(
                 var threaded_flags, target, level, arm64, true, var pool
             );
         }
-        var index = 0;
-        while module.functions.get(index) |function| {
-            index = index + 1;
-            thread_correlated_branches(var r, var module, function);
-        }
         if !stdtarget::is_native(target) and target != stdtarget::Target::FreestandingArm64 {
             let is_wasm = target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser;
             let vectorize = is_wasm;
@@ -2299,6 +2213,6 @@ pub fn optimize_at_level_with_pool(
             }
             pack_recursive_parameters(var r, var module, rebuilt_recursive);
         }
-        return verify_in_region_with_pool(io, var r, module, var pool);
+        return verify_in_region(var r, module);
     }
 }
