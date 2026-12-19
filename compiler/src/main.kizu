@@ -2023,6 +2023,102 @@ fn write_browser_esm(
     return true;
 }
 
+struct TargetLowered {
+    module: ir::Module,
+    sources: source::SourceMap,
+    package_name: string::String,
+}
+
+union TargetLowering {
+    Done(i64),
+    Ready(TargetLowered),
+}
+
+fn lower_target_frontend(
+    io: Io,
+    var out_r: mem::Region,
+    libraries: project::Libraries,
+    target: []u8,
+    opt: ir::OptLevel,
+    output: Output,
+    build_target: stdtarget::Target,
+    cpu: stdtarget::Cpu
+) -> CliError!TargetLowering {
+    region frontend_r(out_r) {
+        var tree = ast::new(var frontend_r);
+        var loader = project::loader_with_libraries(io, var frontend_r, libraries);
+        var package_name = string::new(var frontend_r);
+        let loaded = try load_target(
+            io,
+            var frontend_r,
+            var loader,
+            var tree,
+            target,
+            var package_name,
+            false
+        );
+        match loaded {
+            Error(failed) => {
+                try report(io, var frontend_r, loader.sources, failed);
+                return TargetLowering::Done(1);
+            },
+            Program(program) => {
+                if types::check_for_target_in_region(
+                    var frontend_r, var tree, program, build_target, cpu
+                ) |failed| {
+                    try report(io, var frontend_r, loader.sources, failed);
+                    return TargetLowering::Done(1);
+                }
+                var checker = ownership::new_checker_for_target(
+                    var frontend_r, tree, program, build_target, cpu
+                );
+                if checker.check_program(var frontend_r, var tree, program) |failed| {
+                    try report(io, var frontend_r, loader.sources, failed);
+                    return TargetLowering::Done(1);
+                }
+                let codes = try loader.std_error_codes(var frontend_r);
+                match codes {
+                    Error(failed) => {
+                        try report(io, var frontend_r, loader.sources, failed);
+                        return TargetLowering::Done(1);
+                    },
+                    Codes(std_errors) => {
+                        var lowerer = ir::new_lowerer_for_target(
+                            var frontend_r, tree, program, checker, build_target, cpu
+                        );
+                        if lowerer.lower(var frontend_r, var tree, program, std_errors, loader.sources) |failed| {
+                            try report(io, var frontend_r, loader.sources, failed);
+                            return TargetLowering::Done(1);
+                        }
+                        if output == Output::Check and opt == ir::OptLevel::None {
+                            if package_name.len() > 0 {
+                                var entry = string::new(var frontend_r);
+                                entry.append_string(var frontend_r, package_name);
+                                entry.append_bytes(var frontend_r, "::main");
+                                let entry_bytes = entry.as_bytes();
+                                if add_package_main(var frontend_r, var lowerer.module, entry_bytes) |failed| {
+                                    try report(io, var frontend_r, loader.sources, failed);
+                                    return TargetLowering::Done(1);
+                                }
+                            }
+                            try io::write_stdout_line(io, "check: ok");
+                            return TargetLowering::Done(0);
+                        }
+                        let cloned_module = lowerer.module.clone_into(var out_r);
+                        let cloned_sources = loader.sources.clone_paths_only(var out_r);
+                        let pkg_copy = string::from_bytes(var out_r, package_name.as_bytes());
+                        return TargetLowering::Ready(TargetLowered {
+                            module: move cloned_module,
+                            sources: move cloned_sources,
+                            package_name: move pkg_copy
+                        });
+                    },
+                }
+            },
+        }
+    }
+}
+
 fn lower_target(
     io: Io,
     var r: mem::Region,
@@ -2036,196 +2132,156 @@ fn lower_target(
     build_target: stdtarget::Target,
     cpu: stdtarget::Cpu
 ) -> CliError!i64 {
-    var tree = ast::new(var r);
-    var loader = project::loader_with_libraries(io, var r, libraries);
-    var package_name = string::new(var r);
-    let loaded = try load_target(
-        io,
-        var r,
-        var loader,
-        var tree,
-        target,
-        var package_name,
-        false
-    );
-    match loaded {
-        Error(failed) => {
-            try report(io, var r, loader.sources, failed);
-            return 1;
-        },
-        Program(program) => {
-            if types::check_for_target_in_region(
-                var r, var tree, program, build_target, cpu
-            ) |failed| {
-                try report(io, var r, loader.sources, failed);
+    let lowered = try lower_target_frontend(io, var r, libraries, target, opt, output, build_target, cpu);
+    match lowered {
+        Done(code) => return code,
+        Ready(mut_lowered) => {
+            var module = move mut_lowered.module;
+            let sources = move mut_lowered.sources;
+            let package_name = move mut_lowered.package_name;
+            if output == Output::Metal or output == Output::Spirv or output == Output::Ptx {
+                keep_gpu_roots(var r, var module);
+            }
+            let arm64 = output == Output::Mir and stdtarget::evaluate(build_target, cpu, stdtarget::Predicate::IsArm64);
+            if ir::optimize_at_level(var r, var module, build_target, opt, arm64) |failed| {
+                try report(io, var r, sources, failed);
                 return 1;
             }
-            var checker = ownership::new_checker_for_target(
-                var r, tree, program, build_target, cpu
-            );
-            if checker.check_program(var r, var tree, program) |failed| {
-                try report(io, var r, loader.sources, failed);
-                return 1;
-            }
-            let codes = try loader.std_error_codes(var r);
-            match codes {
-                Error(failed) => {
-                    try report(io, var r, loader.sources, failed);
+            if package_name.len() > 0 {
+                var entry = string::new(var r);
+                entry.append_string(var r, package_name);
+                entry.append_bytes(var r, "::main");
+                let entry_bytes = entry.as_bytes();
+                if add_package_main(var r, var module, entry_bytes) |failed| {
+                    try report(io, var r, sources, failed);
                     return 1;
-                },
-                Codes(std_errors) => {
-                    var lowerer = ir::new_lowerer_for_target(
-                        var r, tree, program, checker, build_target, cpu
-                    );
-                    if lowerer.lower(var r, var tree, program, std_errors, loader.sources) |failed| {
-                        try report(io, var r, loader.sources, failed);
+                }
+            }
+            if output == Output::Check {
+                try io::write_stdout_line(io, "check: ok");
+                return 0;
+            }
+            if output == Output::Wasm or output == Output::WasmBinary or
+                output == Output::WasmBrowser or
+                output == Output::WasmBrowserBinary or
+                output == Output::WasmBrowserEsm {
+                var export_abi = "";
+                if output == Output::WasmBrowser or
+                    output == Output::WasmBrowserBinary or
+                    output == Output::WasmBrowserEsm {
+                    export_abi = "browser";
+                }
+                keep_target_program(
+                    var r, var module, export_abi
+                );
+                var text = string::new(var r);
+                if output == Output::WasmBrowserBinary or
+                    output == Output::WasmBrowserEsm {
+                    if wasm::emit_browser_binary_in_region(
+                        var r,
+                        module,
+                        var text
+                    ) |failed| {
+                        try report(io, var r, sources, failed);
                         return 1;
                     }
-                    if output == Output::Metal or output == Output::Spirv or output == Output::Ptx {
-                        keep_gpu_roots(var r, var lowerer.module);
-                    }
-                    let arm64 = output == Output::Mir and stdtarget::evaluate(build_target, cpu, stdtarget::Predicate::IsArm64);
-                    if ir::optimize_at_level(var r, var lowerer.module, build_target, opt, arm64) |failed| {
-                        try report(io, var r, loader.sources, failed);
-                        return 1;
-                    }
-                    if package_name.len() > 0 {
-                        var entry = string::new(var r);
-                        entry.append_string(var r, package_name);
-                        entry.append_bytes(var r, "::main");
-                        let entry_bytes = entry.as_bytes();
-                        if add_package_main(var r, var lowerer.module, entry_bytes) |failed| {
-                            try report(io, var r, loader.sources, failed);
+                } else {
+                    if output == Output::WasmBrowser {
+                        if wasm::emit_browser_in_region(
+                            var r,
+                            module,
+                            var text
+                        ) |failed| {
+                            try report(io, var r, sources, failed);
                             return 1;
                         }
-                    }
-                    if output == Output::Check {
-                        try io::write_stdout_line(io, "check: ok");
-                        return 0;
-                    }
-                    if output == Output::Wasm or output == Output::WasmBinary or
-                        output == Output::WasmBrowser or
-                        output == Output::WasmBrowserBinary or
-                        output == Output::WasmBrowserEsm {
-                        var export_abi = "";
-                        if output == Output::WasmBrowser or
-                            output == Output::WasmBrowserBinary or
-                            output == Output::WasmBrowserEsm {
-                            export_abi = "browser";
-                        }
-                        keep_target_program(
-                            var r, var lowerer.module, export_abi
-                        );
-                        var text = string::new(var r);
-                        if output == Output::WasmBrowserBinary or
-                            output == Output::WasmBrowserEsm {
-                            if wasm::emit_browser_binary_in_region(
+                    } else {
+                        if output == Output::WasmBinary {
+                            if wasm::emit_binary_in_region(
                                 var r,
-                                lowerer.module,
+                                module,
                                 var text
                             ) |failed| {
-                                try report(io, var r, loader.sources, failed);
+                                try report(io, var r, sources, failed);
                                 return 1;
                             }
                         } else {
-                            if output == Output::WasmBrowser {
-                                if wasm::emit_browser_in_region(
-                                    var r,
-                                    lowerer.module,
-                                    var text
-                                ) |failed| {
-                                    try report(io, var r, loader.sources, failed);
-                                    return 1;
-                                }
-                            } else {
-                                if output == Output::WasmBinary {
-                                    if wasm::emit_binary_in_region(
-                                        var r,
-                                        lowerer.module,
-                                        var text
-                                    ) |failed| {
-                                        try report(io, var r, loader.sources, failed);
-                                        return 1;
-                                    }
-                                } else {
-                                    if wasm::emit_in_region(
-                                        var r,
-                                        lowerer.module,
-                                        var text
-                                    ) |failed| {
-                                        try report(io, var r, loader.sources, failed);
-                                        return 1;
-                                    }
-                                }
+                            if wasm::emit_in_region(
+                                var r,
+                                module,
+                                var text
+                            ) |failed| {
+                                try report(io, var r, sources, failed);
+                                return 1;
                             }
                         }
-                        let text_bytes = text.as_bytes();
-                        if output == Output::WasmBrowserEsm {
-                            if try write_browser_esm(
-                                io, var r, libraries.dir, output_file, text_bytes
-                            ) {
-                                return 0;
-                            }
-                            return 1;
-                        }
-                        if mem::len(output_file) > 0 {
-                            try fs::write_file(io, output_file, text_bytes);
-                            return 0;
-                        }
-                        try io::write_stdout_line(io, text_bytes);
+                    }
+                }
+                let text_bytes = text.as_bytes();
+                if output == Output::WasmBrowserEsm {
+                    if try write_browser_esm(
+                        io, var r, libraries.dir, output_file, text_bytes
+                    ) {
                         return 0;
                     }
-                    if output == Output::Metal {
-                        keep_gpu_roots(var r, var lowerer.module);
-                        var text = string::new(var r);
-                        if msl::emit_in_region_opt(var r, lowerer.module, var text, gpu_unchecked) |failed| {
-                            try report(io, var r, loader.sources, failed);
-                            return 1;
-                        }
-                        let text_bytes = text.as_bytes();
-                        if mem::len(output_file) > 0 {
-                            try fs::write_file(io, output_file, text_bytes);
-                            return 0;
-                        }
-                        try io::write_stdout_line(io, text_bytes);
-                        return 0;
-                    }
-                    if output == Output::Spirv {
-                        keep_gpu_roots(var r, var lowerer.module);
-                        var words = string::new(var r);
-                        if spirv::emit_in_region_opt(var r, lowerer.module, var words, gpu_unchecked) |failed| {
-                            try report(io, var r, loader.sources, failed);
-                            return 1;
-                        }
-                        let word_bytes = words.as_bytes();
-                        try fs::write_file(io, output_file, word_bytes);
-                        return 0;
-                    }
-                    if output == Output::Ptx {
-                        keep_gpu_roots(var r, var lowerer.module);
-                        var text = string::new(var r);
-                        if ptx::emit_in_region_opt(var r, lowerer.module, var text, gpu_unchecked, gpu_arch) |failed| {
-                            try report(io, var r, loader.sources, failed);
-                            return 1;
-                        }
-                        let text_bytes = text.as_bytes();
-                        if mem::len(output_file) > 0 {
-                            try fs::write_file(io, output_file, text_bytes);
-                            return 0;
-                        }
-                        try io::write_stdout_line(io, text_bytes);
-                        return 0;
-                    }
-                    keep_target_program(var r, var lowerer.module, "c");
-                    if output == Output::Mir {
-                        return try print_mir(io, var r, lowerer.module, loader.sources, build_target, cpu);
-                    }
-                    let rendered = ir::render_in_region(var r, lowerer.module);
-                    let rendered_bytes = rendered.as_bytes();
-                    try io::write_stdout_line(io, rendered_bytes);
+                    return 1;
+                }
+                if mem::len(output_file) > 0 {
+                    try fs::write_file(io, output_file, text_bytes);
                     return 0;
-                },
+                }
+                try io::write_stdout_line(io, text_bytes);
+                return 0;
             }
+            if output == Output::Metal {
+                keep_gpu_roots(var r, var module);
+                var text = string::new(var r);
+                if msl::emit_in_region_opt(var r, module, var text, gpu_unchecked) |failed| {
+                    try report(io, var r, sources, failed);
+                    return 1;
+                }
+                let text_bytes = text.as_bytes();
+                if mem::len(output_file) > 0 {
+                    try fs::write_file(io, output_file, text_bytes);
+                    return 0;
+                }
+                try io::write_stdout_line(io, text_bytes);
+                return 0;
+            }
+            if output == Output::Spirv {
+                keep_gpu_roots(var r, var module);
+                var words = string::new(var r);
+                if spirv::emit_in_region_opt(var r, module, var words, gpu_unchecked) |failed| {
+                    try report(io, var r, sources, failed);
+                    return 1;
+                }
+                let word_bytes = words.as_bytes();
+                try fs::write_file(io, output_file, word_bytes);
+                return 0;
+            }
+            if output == Output::Ptx {
+                keep_gpu_roots(var r, var module);
+                var text = string::new(var r);
+                if ptx::emit_in_region_opt(var r, module, var text, gpu_unchecked, gpu_arch) |failed| {
+                    try report(io, var r, sources, failed);
+                    return 1;
+                }
+                let text_bytes = text.as_bytes();
+                if mem::len(output_file) > 0 {
+                    try fs::write_file(io, output_file, text_bytes);
+                    return 0;
+                }
+                try io::write_stdout_line(io, text_bytes);
+                return 0;
+            }
+            keep_target_program(var r, var module, "c");
+            if output == Output::Mir {
+                return try print_mir(io, var r, module, sources, build_target, cpu);
+            }
+            let rendered = ir::render_in_region(var r, module);
+            let rendered_bytes = rendered.as_bytes();
+            try io::write_stdout_line(io, rendered_bytes);
+            return 0;
         },
     }
 }
@@ -3045,24 +3101,24 @@ fn planned_native_build(
     var options: native::Options,
     seed: ?i64
 ) -> CliError!i64 {
-    var loader = project::loader_with_libraries(io, var r, libraries);
+    var inputs = buildplan::new_log(io, var r, false);
     var request = string::new(var r);
     if !try native_build_request(io, var r, libraries, target, command, var options, seed, var request) {
-        return native_target_with(io, var r, var loader, target, command, var options, seed, 0, 0, "");
+        return native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, 0, 0, "");
     }
     var cache = try buildcache::new(io, var r);
     let request_bytes = request.as_bytes();
     var output = string::new(var r);
     output.append_string(var r, options.output);
     let output_bytes = output.as_bytes();
-    if try buildplan::restore_with_log(io, var r, var cache, request_bytes, output_bytes, var loader.inputs) {
+    if try buildplan::restore_with_log(io, var r, var cache, request_bytes, output_bytes, var inputs) {
         try io::write_stdout_line(io, output_bytes);
         return 0;
     }
-    loader.inputs.enabled = true;
-    let code = try native_target_with(io, var r, var loader, target, command, var options, seed, 0, 0, "");
+    inputs.enabled = true;
+    let code = try native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, 0, 0, "");
     if code == 0 and native::links_only_system(options) {
-        try buildplan::store(io, var r, var cache, request_bytes, loader.inputs, output_bytes);
+        try buildplan::store(io, var r, var cache, request_bytes, inputs, output_bytes);
     }
     return code;
 }
@@ -3078,15 +3134,15 @@ fn planned_native_exec(
     child_start: i64,
     child_count: i64
 ) -> CliError!i64 {
-    var loader = project::loader_with_libraries(io, var r, libraries);
+    var inputs = buildplan::new_log(io, var r, false);
     var request = string::new(var r);
     if !try native_exec_request(io, var r, libraries, target, command, var options, seed, var request) {
-        return native_target_with(io, var r, var loader, target, command, var options, seed, child_start, child_count, "");
+        return native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, child_start, child_count, "");
     }
     var cache = try buildcache::new(io, var r);
     let request_bytes = request.as_bytes();
     var cached_exe = string::new(var r);
-    if try buildplan::restore_exec_with_log(io, var r, var cache, request_bytes, var cached_exe, var loader.inputs) {
+    if try buildplan::restore_exec_with_log(io, var r, var cache, request_bytes, var cached_exe, var inputs) {
         let exe_bytes = cached_exe.as_bytes();
         let code = try execute_built(io, var r, exe_bytes, child_start, child_count);
         if code != 0 {
@@ -3097,8 +3153,8 @@ fn planned_native_exec(
         }
         return 0;
     }
-    loader.inputs.enabled = true;
-    return native_target_with(io, var r, var loader, target, command, var options, seed, child_start, child_count, request_bytes);
+    inputs.enabled = true;
+    return native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, child_start, child_count, request_bytes);
 }
 
 fn append_command_and_seed(
@@ -3440,57 +3496,12 @@ fn append_native_output(
     return;
 }
 
-fn prepare_native_module(
-    io: Io,
-    var r: mem::Region,
-    var tree: ast::Ast,
-    program: ast::Program,
-    loader: project::Loader,
-    var lowerer: ir::Lowerer,
-    std_errors: project::StdErrorCodes,
-    command: NativeCommand,
-    options: native::Options,
-    seed: ?i64,
-    build_target: stdtarget::Target,
-    package_name: string::String,
-    arm64: bool
-) -> CliError!bool {
-    if lowerer.lower(var r, var tree, program, std_errors, loader.sources) |failed| {
-        try report(io, var r, loader.sources, failed);
-        return false;
-    }
-    if ir::optimize_at_level(var r, var lowerer.module, build_target, options.opt, arm64) |failed| {
-        try report(io, var r, loader.sources, failed);
-        return false;
-    }
-    if command != NativeCommand::Test and package_name.len() > 0 {
-        var entry = string::new(var r);
-        entry.append_string(var r, package_name);
-        entry.append_bytes(var r, "::main");
-        let entry_bytes = entry.as_bytes();
-        if add_package_main(var r, var lowerer.module, entry_bytes) |failed| {
-            try report(io, var r, loader.sources, failed);
-            return false;
-        }
-    }
-    if command == NativeCommand::Test {
-        let pattern = options.test_filter.as_bytes();
-        if try add_test_main(io, var r, tree, program, var lowerer.module, seed, pattern, options.test_filter_set) |failed| {
-            try report(io, var r, loader.sources, failed);
-            return false;
-        }
-    }
-    let emit = options.emit.as_bytes();
-    if keep_native_roots(var r, var lowerer.module, emit) |failed| {
-        try report(io, var r, loader.sources, failed);
-        return false;
-    }
-    return true;
-}
-
 struct NativeLowered {
     module: ir::Module,
-    std_errors: project::StdErrorCodes,
+    sources: source::SourceMap,
+    package_name: string::String,
+    filtered_tests: array::Array<ir::Name>,
+    filtered_total: i64,
 }
 
 union NativeLowering {
@@ -3498,62 +3509,122 @@ union NativeLowering {
     Failed(i64),
 }
 
+fn collect_filtered_test_names(
+    var module_r: mem::Region,
+    tree: ast::Ast,
+    program: ast::Program,
+    module: ir::Module,
+    pattern: []u8,
+    var test_names: array::Array<ir::Name> in module_r
+) -> i64 {
+    var total = 0;
+    var index = 0;
+    region scratch(module_r) {
+        while program.declarations.get(index) |declaration| {
+            index = index + 1;
+            match tree.declarations.at(declaration.node) {
+                Test(test) => {
+                    let retained = tree.texts.at(test.name.node);
+                    let name = retained.as_bytes();
+                    if matches_test_filter(name, pattern) {
+                        let symbol = ir::test_function_name(var scratch, total, name);
+                        let bytes = symbol.as_bytes();
+                        if module.names.lookup(bytes) |selected| {
+                            test_names.push(var module_r, selected);
+                        }
+                    }
+                    total = total + 1;
+                },
+                _ => {},
+            }
+        }
+    }
+    return total;
+}
+
 fn lower_native(
     io: Io,
-    var r: mem::Region,
-    var loader: project::Loader,
+    var out_r: mem::Region,
+    var module_r: mem::Region,
+    libraries: project::Libraries,
+    var inputs: buildplan::InputLog in out_r,
     target: []u8,
     command: NativeCommand,
-    options: native::Options,
-    seed: ?i64,
+    var options: native::Options in out_r,
     build_target: stdtarget::Target,
-    arm64: bool
-) -> CliError!NativeLowering {
-    var tree = ast::new(var r);
-    var package_name = string::new(var r);
-    let include_tests = command == NativeCommand::Test;
-    let loaded = try load_target(io, var r, var loader, var tree, target, var package_name, include_tests);
-    match loaded {
-        Error(failed) => {
-            try report(io, var r, loader.sources, failed);
-            return NativeLowering::Failed(1);
-        },
-        Program(program) => {
-            if types::check_for_target_in_region(var r, var tree, program, build_target, options.resolved_cpu) |failed| {
-                try report(io, var r, loader.sources, failed);
+    var std_errors_out: array::Array<project::StdErrorCodes> in out_r
+) -> CliError!NativeLowering in module_r {
+    region frontend_r(module_r) {
+        var loader = project::loader_with_libraries(io, var frontend_r, libraries);
+        loader.inputs.copy_from(var frontend_r, inputs);
+        var tree = ast::new(var frontend_r);
+        var package_name = string::new(var frontend_r);
+        let include_tests = command == NativeCommand::Test;
+        let loaded = try load_target(io, var frontend_r, var loader, var tree, target, var package_name, include_tests);
+        match loaded {
+            Error(failed) => {
+                try report(io, var frontend_r, loader.sources, failed);
                 return NativeLowering::Failed(1);
-            }
-            var checker = ownership::new_checker_for_target(var r, tree, program, build_target, options.resolved_cpu);
-            if checker.check_program(var r, var tree, program) |failed| {
-                try report(io, var r, loader.sources, failed);
-                return NativeLowering::Failed(1);
-            }
-            var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, build_target, options.resolved_cpu);
-            lowerer.module.debug_info = options.debug_info;
-            let codes = try loader.std_error_codes(var r);
-            match codes {
-                Error(failed) => {
-                    try report(io, var r, loader.sources, failed);
+            },
+            Program(program) => {
+                if types::check_for_target_in_region(var frontend_r, var tree, program, build_target, options.resolved_cpu) |failed| {
+                    try report(io, var frontend_r, loader.sources, failed);
                     return NativeLowering::Failed(1);
-                },
-                Codes(std_errors) => {
-                    if !try prepare_native_module(io, var r, var tree, program, loader, var lowerer, std_errors, command, options, seed, build_target, package_name, arm64) {
+                }
+                var checker = ownership::new_checker_for_target(var frontend_r, tree, program, build_target, options.resolved_cpu);
+                if checker.check_program(var frontend_r, var tree, program) |failed| {
+                    try report(io, var frontend_r, loader.sources, failed);
+                    return NativeLowering::Failed(1);
+                }
+                var lowerer = ir::new_lowerer_for_target(var frontend_r, tree, program, checker, build_target, options.resolved_cpu);
+                lowerer.module.debug_info = options.debug_info;
+                let codes = try loader.std_error_codes(var frontend_r);
+                match codes {
+                    Error(failed) => {
+                        try report(io, var frontend_r, loader.sources, failed);
                         return NativeLowering::Failed(1);
-                    }
-                    return NativeLowering::Ready(NativeLowered {
-                        module: move lowerer.module,
-                        std_errors: move std_errors
-                    });
-                },
-            }
-        },
+                    },
+                    Codes(std_errors) => {
+                        if lowerer.lower(var frontend_r, var tree, program, std_errors, loader.sources) |failed| {
+                            try report(io, var frontend_r, loader.sources, failed);
+                            return NativeLowering::Failed(1);
+                        }
+                        var filtered_tests = array::new<ir::Name>(var module_r);
+                        var filtered_total = 0;
+                        if command == NativeCommand::Test and options.test_filter_set {
+                            let pattern = options.test_filter.as_bytes();
+                            filtered_total = collect_filtered_test_names(var module_r, tree, program, lowerer.module, pattern, var filtered_tests);
+                        }
+                        let os = stdtarget::os_name(options.target);
+                        loader.append_package_search(var out_r, os, var options.library_search, var options.framework_search);
+                        inputs.copy_from(var out_r, loader.inputs);
+                        var debug_sources = source::new(var module_r);
+                        if options.debug_info {
+                            debug_sources = loader.sources.clone_paths_only(var module_r);
+                        }
+                        let cloned_errors = std_errors.clone(var out_r);
+                        std_errors_out.push(var out_r, move cloned_errors);
+                        let pkg_copy = string::from_bytes(var module_r, package_name.as_bytes());
+                        let cloned_module = lowerer.module.clone_into(var module_r);
+                        return NativeLowering::Ready(NativeLowered {
+                            module: move cloned_module,
+                            sources: move debug_sources,
+                            package_name: move pkg_copy,
+                            filtered_tests: move filtered_tests,
+                            filtered_total: filtered_total
+                        });
+                    },
+                }
+            },
+        }
     }
 }
 
 fn native_target_with(
     io: Io,
     var r: mem::Region,
-    var loader: project::Loader,
+    libraries: project::Libraries,
+    var inputs: buildplan::InputLog,
     target: []u8,
     command: NativeCommand,
     var options: native::Options,
@@ -3562,17 +3633,18 @@ fn native_target_with(
     child_count: i64,
     exec_plan_request: []u8
 ) -> CliError!i64 {
+    let empty_sources = source::new(var r);
     var build_target = stdtarget::host();
     with options.triple.as_bytes() |triple| {
         if native::target_for(var r, triple, var build_target) |failed| {
-            try report(io, var r, loader.sources, failed);
+            try report(io, var r, empty_sources, failed);
             return 1;
         }
     }
     options.target = build_target;
     var host = string::new(var r);
     if native::host_key(var r, var host) |failed| {
-        try report(io, var r, loader.sources, failed);
+        try report(io, var r, empty_sources, failed);
         return 1;
     }
     let arm64 = native::target_is_arm64(options, host);
@@ -3581,68 +3653,96 @@ fn native_target_with(
         let host_bytes = host.as_bytes();
         with options.cpu.as_bytes() |cpu_bytes| {
             if native::resolve_cpu(var r, cpu_bytes, x86_64, arm64, host_bytes, var options.resolved_cpu) |failed| {
-                try report(io, var r, loader.sources, failed);
+                try report(io, var r, empty_sources, failed);
                 return 1;
             }
         }
     }
-    let lowering = try lower_native(io, var r, var loader, target, command, options, seed, build_target, arm64);
-    match lowering {
-        Failed(code) => return code,
-        Ready(ready) => {
-            var lowered = move ready;
-            if try set_link_inputs(io, var r, lowered.module, target, var options) |failed| {
-                try report(io, var r, loader.sources, failed);
-                return 1;
-            }
-            let os = stdtarget::os_name(options.target);
-            loader.append_package_search(var r, os, var options.library_search, var options.framework_search);
-            var arch = direct::Arch::Arm64;
-            var format = direct::Format::MachO;
-            if !try direct_machine(io, build_target, native::target_is_x86_64(options, host), arm64, var arch, var format) {
-                return 1;
-            }
-            var object = string::new(var r);
-            if try emit_direct_object(io, var r, lowered.module, loader.sources, arch, format, var options, var object) |failed| {
-                try report(io, var r, loader.sources, failed);
-                return 1;
-            }
-            if options.compiler.len() == 0 {
-                var digest = string::new(var r);
-                let _ = try compiler_digest(io, var r, var options, var digest);
-            }
-            let machine = native::Machine { arch: arch, format: format, cpu: options.resolved_cpu };
-            if options.output.len() > 0 {
-                if try native::build(io, var r, options, machine, host, object, lowered.std_errors.sets) |failed| {
-                    try report(io, var r, loader.sources, failed);
+    var arch = direct::Arch::Arm64;
+    var format = direct::Format::MachO;
+    var object = string::new(var r);
+    var std_errors_holder = array::new<project::StdErrorCodes>(var r);
+    region module_r(r) {
+        let lowering = try lower_native(io, var r, var module_r, libraries, var inputs, target, command, var options, build_target, var std_errors_holder);
+        match lowering {
+            Failed(code) => return code,
+            Ready(ready) => {
+                var lowered = move ready;
+                if ir::optimize_at_level(var module_r, var lowered.module, build_target, options.opt, arm64) |failed| {
+                    try report(io, var module_r, empty_sources, failed);
                     return 1;
                 }
-                let output = options.output.as_bytes();
-                try io::write_stdout_line(io, output);
-                return 0;
-            }
-            var exe = string::new(var r);
-            var exe_key = string::new(var r);
-            if try native::executable_with_key(io, var r, options, machine, host, object, lowered.std_errors.sets, var exe, var exe_key) |failed| {
-                try report(io, var r, loader.sources, failed);
-                return 1;
-            }
-            if mem::len(exec_plan_request) > 0 and native::links_only_system(options) {
-                var plan_cache = try buildcache::new(io, var r);
-                let exe_key_bytes = exe_key.as_bytes();
-                try buildplan::store_exec(io, var r, var plan_cache, exec_plan_request, loader.inputs, exe_key_bytes);
-            }
-            let exe_bytes = exe.as_bytes();
-            let code = try execute_built(io, var r, exe_bytes, child_start, child_count);
-            if code != 0 {
-                return code;
-            }
-            if command == NativeCommand::Test {
-                try io::write_stdout_line(io, "test: ok");
-            }
-            return 0;
-        },
+                if command != NativeCommand::Test and lowered.package_name.len() > 0 {
+                    var entry = string::new(var module_r);
+                    entry.append_string(var module_r, lowered.package_name);
+                    entry.append_bytes(var module_r, "::main");
+                    let entry_bytes = entry.as_bytes();
+                    if add_package_main(var module_r, var lowered.module, entry_bytes) |failed| {
+                        try report(io, var module_r, empty_sources, failed);
+                        return 1;
+                    }
+                }
+                if command == NativeCommand::Test {
+                    if try add_test_main(io, var module_r, var lowered.module, seed, lowered.filtered_tests, lowered.filtered_total, options.test_filter_set) |failed| {
+                        try report(io, var module_r, empty_sources, failed);
+                        return 1;
+                    }
+                }
+                with options.emit.as_bytes() |emit| {
+                    if keep_native_roots(var module_r, var lowered.module, emit) |failed| {
+                        try report(io, var module_r, empty_sources, failed);
+                        return 1;
+                    }
+                }
+                if try set_link_inputs(io, var r, lowered.module, target, var options) |failed| {
+                    try report(io, var r, empty_sources, failed);
+                    return 1;
+                }
+                if !try direct_machine(io, build_target, native::target_is_x86_64(options, host), arm64, var arch, var format) {
+                    return 1;
+                }
+                if try emit_direct_object(io, var r, lowered.module, lowered.sources, arch, format, var options, var object) |failed| {
+                    try report(io, var r, empty_sources, failed);
+                    return 1;
+                }
+            },
+        }
     }
+    let std_errors = std_errors_holder.pop_or_panic();
+    if options.compiler.len() == 0 {
+        var digest = string::new(var r);
+        let _ = try compiler_digest(io, var r, var options, var digest);
+    }
+    let machine = native::Machine { arch: arch, format: format, cpu: options.resolved_cpu };
+    if options.output.len() > 0 {
+        if try native::build(io, var r, options, machine, host, object, std_errors.sets) |failed| {
+            try report(io, var r, empty_sources, failed);
+            return 1;
+        }
+        let output = options.output.as_bytes();
+        try io::write_stdout_line(io, output);
+        return 0;
+    }
+    var exe = string::new(var r);
+    var exe_key = string::new(var r);
+    if try native::executable_with_key(io, var r, options, machine, host, object, std_errors.sets, var exe, var exe_key) |failed| {
+        try report(io, var r, empty_sources, failed);
+        return 1;
+    }
+    if mem::len(exec_plan_request) > 0 and native::links_only_system(options) {
+        var plan_cache = try buildcache::new(io, var r);
+        let exe_key_bytes = exe_key.as_bytes();
+        try buildplan::store_exec(io, var r, var plan_cache, exec_plan_request, inputs, exe_key_bytes);
+    }
+    let exe_bytes = exe.as_bytes();
+    let code = try execute_built(io, var r, exe_bytes, child_start, child_count);
+    if code != 0 {
+        return code;
+    }
+    if command == NativeCommand::Test {
+        try io::write_stdout_line(io, "test: ok");
+    }
+    return 0;
 }
 
 fn direct_machine(
@@ -3681,48 +3781,55 @@ fn emit_direct_object(
     var options: native::Options,
     var object: string::String
 ) -> CliError!?diagnostic::Diagnostic {
-    var reuse = direct::new_reuse(var r);
-    if options.debug_info {
-        let comp_dir = process::env("PWD") orelse "";
-        return direct::emit_object(var r, module, sources, comp_dir, arch, format, options.resolved_cpu, var reuse, "", var object);
-    }
-    var known = string::new(var r);
-    var cache = try buildcache::new(io, var r);
-    var target_spelling = string::from_bytes(var r, "native-fn/");
-    target_spelling.append_bytes(var r, direct::object_target(arch, format));
-    if options.resolved_cpu != stdtarget::Cpu::Baseline {
-        target_spelling.append_byte(var r, '/');
-        target_spelling.append_bytes(var r, stdtarget::cpu_name(options.resolved_cpu));
-    }
-    let target = target_spelling.as_bytes();
-    if try compiler_digest(io, var r, var options, var reuse.salt) {
-        reuse.enabled = true;
-        var stored = string::new(var r);
-        let salt = reuse.salt.as_bytes();
-        if try cache.find_artifact(io, var r, "native-fn", target, salt, var stored) {
-            let stored_bytes = stored.as_bytes();
-            if fsutil::read_file(io, var r, stored_bytes, mem::Limit::Unlimited) |text| {
-                known.append_string(var r, text);
-            } else |_| {}
+    region emit_r(r) {
+        var reuse = direct::new_reuse(var emit_r);
+        if options.debug_info {
+            let comp_dir = process::env("PWD") orelse "";
+            if direct::emit_object(var r, var emit_r, module, sources, comp_dir, arch, format, options.resolved_cpu, var reuse, "", var object) |failed| {
+                return move failed;
+            }
+            return null;
         }
+        var known = string::new(var emit_r);
+        var cache = try buildcache::new(io, var emit_r);
+        var target_spelling = string::from_bytes(var emit_r, "native-fn/");
+        target_spelling.append_bytes(var emit_r, direct::object_target(arch, format));
+        if options.resolved_cpu != stdtarget::Cpu::Baseline {
+            target_spelling.append_byte(var emit_r, '/');
+            target_spelling.append_bytes(var emit_r, stdtarget::cpu_name(options.resolved_cpu));
+        }
+        let target = target_spelling.as_bytes();
+        var digest = string::new(var r);
+        if try compiler_digest(io, var r, var options, var digest) {
+            reuse.salt.append_string(var emit_r, digest);
+            reuse.enabled = true;
+            var stored = string::new(var emit_r);
+            let salt = reuse.salt.as_bytes();
+            if try cache.find_artifact(io, var emit_r, "native-fn", target, salt, var stored) {
+                let stored_bytes = stored.as_bytes();
+                if fsutil::read_file(io, var emit_r, stored_bytes, mem::Limit::Unlimited) |text| {
+                    known.append_string(var emit_r, text);
+                } else |_| {}
+            }
+        }
+        let known_bytes = known.as_bytes();
+        reuse.index_known(var emit_r, known_bytes);
+        if direct::emit_object(var r, var emit_r, module, sources, "", arch, format, options.resolved_cpu, var reuse, known_bytes, var object) |failed| {
+            return move failed;
+        }
+        if !reuse.enabled or !reuse.changed(known_bytes) {
+            return null;
+        }
+        var blob = string::from_bytes(var emit_r, direct::reuse_header());
+        blob.append_byte(var emit_r, '\n');
+        blob.append_string(var emit_r, reuse.kept);
+        let salt = reuse.salt.as_bytes();
+        let pending = try cache.replace_artifact(io, var emit_r, "native-fn", target, salt);
+        let scratch = pending.scratch.as_bytes();
+        let blob_bytes = blob.as_bytes();
+        try fs::write_file(io, scratch, blob_bytes);
+        try cache.finish_artifact(io, var emit_r, pending);
     }
-    let known_bytes = known.as_bytes();
-    reuse.index_known(var r, known_bytes);
-    if direct::emit_object(var r, module, sources, "", arch, format, options.resolved_cpu, var reuse, known_bytes, var object) |failed| {
-        return move failed;
-    }
-    if !reuse.enabled or !reuse.changed(known_bytes) {
-        return null;
-    }
-    var blob = string::from_bytes(var r, direct::reuse_header());
-    blob.append_byte(var r, '\n');
-    blob.append_string(var r, reuse.kept);
-    let salt = reuse.salt.as_bytes();
-    let pending = try cache.replace_artifact(io, var r, "native-fn", target, salt);
-    let scratch = pending.scratch.as_bytes();
-    let blob_bytes = blob.as_bytes();
-    try fs::write_file(io, scratch, blob_bytes);
-    try cache.finish_artifact(io, var r, pending);
     return null;
 }
 
@@ -3740,31 +3847,13 @@ fn matches_test_filter(name: []u8, pattern: []u8) -> bool {
 }
 
 fn add_test_main(
-    io: Io, var r: mem::Region, tree: ast::Ast, program: ast::Program, var module: ir::Module,
-    seed: ?i64, pattern: []u8, filter_set: bool
+    io: Io, var r: mem::Region, var module: ir::Module,
+    seed: ?i64, filtered_tests: array::Array<ir::Name>, filtered_total: i64, filter_set: bool
 ) -> CliError!?diagnostic::Diagnostic {
     var test_names = array::new<ir::Name>(var r);
-    var total = 0;
+    var total = filtered_total;
     if filter_set {
-        var index = 0;
-        while program.declarations.get(index) |declaration| {
-            index = index + 1;
-            match tree.declarations.at(declaration.node) {
-                Test(test) => {
-                    let retained = tree.texts.at(test.name.node);
-                    let name = retained.as_bytes();
-                    if matches_test_filter(name, pattern) {
-                        let symbol = ir::test_function_name(var r, total, name);
-                        let bytes = symbol.as_bytes();
-                        if module.names.lookup(bytes) |selected| {
-                            test_names.push(var r, selected);
-                        }
-                    }
-                    total = total + 1;
-                },
-                _ => {},
-            }
-        }
+        test_names = filtered_tests.clone(var r);
     } else {
         ir::test_function_names(var r, module, var test_names);
         total = test_names.len();

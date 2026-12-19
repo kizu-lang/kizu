@@ -511,8 +511,8 @@ fn propagation_rounds() -> i64 {
 }
 
 fn fold_slice_len_const(
-    var r: mem::Region, var module: Module, instr: Instr, types: ConstantTypes,
-    slice_lens: map::Map<i64, i64>, var consts: map::Map<i64, i64>
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, instr: Instr, types: ConstantTypes,
+    slice_lens: map::Map<i64, i64>, var consts: map::Map<i64, i64> in scratch
 ) -> bool {
     var arg_id = 0 - 1;
     var res_type = empty_name();
@@ -528,91 +528,93 @@ fn fold_slice_len_const(
     }
     let count = slice_lens.get(arg_id) orelse return false;
     let kind = int_kind_of(types, module.scalar_type(res_type)) orelse return false;
-    return set_typed_int_constant(var r, var module, instr, count, kind, var consts);
+    return set_typed_int_constant(var r, var scratch, var module, instr, count, kind, var consts);
 }
 
 fn fold_constants_in_mode(var r: mem::Region, var module: Module, function: Function, types: ConstantTypes, fold_casts: bool) -> bool {
-    var scalar_defs = map::new<i64, Instr>(var r);
-    if module.has_constrained_types {
-        fill_instr_definitions(var r, module, function, var scalar_defs);
-    }
-    var consts = map::new<i64, i64>(var r);
-    var floats = map::new<i64, f64>(var r);
-    var slice_lens = map::new<i64, i64>(var r);
-    var block_index = 0;
-    while function_block_at(module, function, block_index) |block| {
-        block_index = block_index + 1;
-        let block_node = module.blocks.at(block.node);
-        var instr_index = 0;
-        while block_node.instrs.get(instr_index) |instr| {
-            instr_index = instr_index + 1;
-            let node = module.instrs.at(instr.node);
-            if node.op == Op::BufferAsBytes and node.args.len() == 1 {
-                if buffer_as_bytes_length(module, node) |count| {
-                    let _ = slice_lens.put(var r, name_id(node.result.name), count);
+    var folded = false;
+    var phis_folded = false;
+    region scratch(r) {
+        var scalar_defs = map::new<i64, Instr>(var scratch);
+        if module.has_constrained_types {
+            fill_instr_definitions(var scratch, module, function, var scalar_defs);
+        }
+        var consts = map::new<i64, i64>(var scratch);
+        var floats = map::new<i64, f64>(var scratch);
+        var slice_lens = map::new<i64, i64>(var scratch);
+        var block_index = 0;
+        while function_block_at(module, function, block_index) |block| {
+            block_index = block_index + 1;
+            let block_node = module.blocks.at(block.node);
+            var instr_index = 0;
+            while block_node.instrs.get(instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let node = module.instrs.at(instr.node);
+                if node.op == Op::BufferAsBytes and node.args.len() == 1 {
+                    if buffer_as_bytes_length(module, node) |count| {
+                        let _ = slice_lens.put(var scratch, name_id(node.result.name), count);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if node.op != Op::Const {
-                continue;
-            }
-            if int_kind_of(types, module.scalar_type(node.result.type_name)) |kind| {
-                record_int_literal(var r, module.names, node.result.name, node.immediate, kind, var consts);
-            } else if same_name(node.result.type_name, types.float) {
-                record_float_constant(var r, module.names, node.result.name, node.immediate, var floats);
-            } else if module.names.is(node.result.type_name, "[]u8") {
-                let text = name_text(module.names, node.immediate);
-                let text_bytes = text.as_bytes();
-                if bytes_literal_length(text_bytes) |count| {
-                    let _ = slice_lens.put(var r, name_id(node.result.name), count);
+                if node.op != Op::Const {
+                    continue;
+                }
+                if int_kind_of(types, module.scalar_type(node.result.type_name)) |kind| {
+                    record_int_literal(var scratch, module.names, node.result.name, node.immediate, kind, var consts);
+                } else if same_name(node.result.type_name, types.float) {
+                    record_float_constant(var scratch, module.names, node.result.name, node.immediate, var floats);
+                } else if module.names.is(node.result.type_name, "[]u8") {
+                    let text = name_text(module.names, node.immediate);
+                    let text_bytes = text.as_bytes();
+                    if bytes_literal_length(text_bytes) |count| {
+                        let _ = slice_lens.put(var scratch, name_id(node.result.name), count);
+                    }
                 }
             }
         }
-    }
-    if slice_lens.len() > 0 {
-        propagate_fixed_slice_lens(var r, module, function, var slice_lens);
-    }
-    var folded = false;
-    var phis_folded = false;
-    var changed = true;
-    while changed {
-        changed = false;
-        block_index = 0;
-        while function_block_at(module, function, block_index) |block| {
-            block_index = block_index + 1;
-            var instr_index = 0;
-            while block_instr_at(module, block, instr_index) |instr| {
-                instr_index = instr_index + 1;
-                let op = module.instrs.at(instr.node).op;
-                if op == Op::Phi {
-                    if fold_phi(var r, var module, instr, types, var consts, var floats) {
-                        changed = true;
-                        phis_folded = true;
-                    }
-                } else if op == Op::SliceLen and slice_lens.len() > 0 {
-                    if fold_slice_len_const(var r, var module, instr, types, slice_lens, var consts) {
-                        changed = true;
-                    }
-                } else if op == Op::Binary and fold_instr(var r, var module, instr, types, var consts) {
-                    changed = true;
-                } else if op == Op::Binary and module.has_constrained_types and
-                    fold_scalar_comparison(var r, var module, scalar_defs, instr, types, consts) {
-                    changed = true;
-                } else if op == Op::Unary and fold_unary_int(var r, var module, instr, types, var consts) {
-                    changed = true;
-                } else if fold_casts and op == Op::Cast and fold_cast_int(var r, var module, instr, types, var consts) {
-                    changed = true;
-                } else if is_float_fold_candidate(op) {
-                    if floats.len() > 0 or (op == Op::Cast and same_name(module.instr_result(instr).type_name, types.float)) {
-                        if fold_float_instr(var r, var module, instr, var consts, var floats) {
+        if slice_lens.len() > 0 {
+            propagate_fixed_slice_lens(var scratch, module, function, var slice_lens);
+        }
+        var changed = true;
+        while changed {
+            changed = false;
+            block_index = 0;
+            while function_block_at(module, function, block_index) |block| {
+                block_index = block_index + 1;
+                var instr_index = 0;
+                while block_instr_at(module, block, instr_index) |instr| {
+                    instr_index = instr_index + 1;
+                    let op = module.instrs.at(instr.node).op;
+                    if op == Op::Phi {
+                        if fold_phi(var r, var scratch, var module, instr, types, var consts, var floats) {
                             changed = true;
+                            phis_folded = true;
+                        }
+                    } else if op == Op::SliceLen and slice_lens.len() > 0 {
+                        if fold_slice_len_const(var r, var scratch, var module, instr, types, slice_lens, var consts) {
+                            changed = true;
+                        }
+                    } else if op == Op::Binary and fold_instr(var r, var scratch, var module, instr, types, var consts) {
+                        changed = true;
+                    } else if op == Op::Binary and module.has_constrained_types and
+                        fold_scalar_comparison(var r, var module, scalar_defs, instr, types, consts) {
+                        changed = true;
+                    } else if op == Op::Unary and fold_unary_int(var r, var scratch, var module, instr, types, var consts) {
+                        changed = true;
+                    } else if fold_casts and op == Op::Cast and fold_cast_int(var r, var scratch, var module, instr, types, var consts) {
+                        changed = true;
+                    } else if is_float_fold_candidate(op) {
+                        if floats.len() > 0 or (op == Op::Cast and same_name(module.instr_result(instr).type_name, types.float)) {
+                            if fold_float_instr(var r, var scratch, var module, instr, var consts, var floats) {
+                                changed = true;
+                            }
                         }
                     }
                 }
             }
-        }
-        if changed {
-            folded = true;
+            if changed {
+                folded = true;
+            }
         }
     }
     if phis_folded {
@@ -959,10 +961,11 @@ fn record_float_constant(var r: mem::Region, names: NameTable, name: Name, immed
 
 fn fold_float_instr(
     var r: mem::Region,
-    var module: Module,
+    var scratch: mem::Region,
+    var module: Module in r,
     instr: Instr,
-    var consts: map::Map<i64, i64>,
-    var floats: map::Map<i64, f64>
+    var consts: map::Map<i64, i64> in scratch,
+    var floats: map::Map<i64, f64> in scratch
 ) -> bool {
     var op = Op::Const;
     var operand = empty_name();
@@ -996,7 +999,7 @@ fn fold_float_instr(
         let right = floats.get(name_id(second_name)) orelse return false;
         if module.names.is(result.type_name, "f64") {
             let value = float_binary(module, operand, left, right) orelse return false;
-            return set_float_constant(var r, var module, instr, value, var floats);
+            return set_float_constant(var r, var scratch, var module, instr, value, var floats);
         }
         if module.names.is(result.type_name, "bool") {
             let holds = float_compare(module, operand, left, right) orelse return false;
@@ -1007,21 +1010,21 @@ fn fold_float_instr(
     if op == Op::Cast {
         if module.names.is(result.type_name, "f64") and module.names.is(first_type, "i64") {
             let integer = consts.get(name_id(first_name)) orelse return false;
-            return set_float_constant(var r, var module, instr, cast<f64>(integer), var floats);
+            return set_float_constant(var r, var scratch, var module, instr, cast<f64>(integer), var floats);
         }
         if !module.names.is(first_type, "f64") {
             return false;
         }
         let value = floats.get(name_id(first_name)) orelse return false;
         let integer = truncated_integer(module, result.type_name, value) orelse return false;
-        return set_integer_constant(var r, var module, instr, integer, var consts);
+        return set_integer_constant(var r, var scratch, var module, instr, integer, var consts);
     }
     if !module.names.is(result.type_name, "f64") or !module.names.is(first_type, "f64") {
         return false;
     }
     let value = floats.get(name_id(first_name)) orelse return false;
     let computed = float_unary(module, op, operand, value) orelse return false;
-    return set_float_constant(var r, var module, instr, computed, var floats);
+    return set_float_constant(var r, var scratch, var module, instr, computed, var floats);
 }
 
 fn float_binary(module: Module, operand: Name, left: f64, right: f64) -> ?f64 {
@@ -1099,21 +1102,22 @@ fn truncated_integer(module: Module, type_name: Name, value: f64) -> ?i64 {
 
 fn fold_phi(
     var r: mem::Region,
-    var module: Module,
+    var scratch: mem::Region,
+    var module: Module in r,
     instr: Instr,
     types: ConstantTypes,
-    var consts: map::Map<i64, i64>,
-    var floats: map::Map<i64, f64>
+    var consts: map::Map<i64, i64> in scratch,
+    var floats: map::Map<i64, f64> in scratch
 ) -> bool {
     if floats.len() > 0 {
         if phi_float(module, instr, floats) |known| {
-            return set_float_constant(var r, var module, instr, known, var floats);
+            return set_float_constant(var r, var scratch, var module, instr, known, var floats);
         }
     }
     if consts.len() > 0 {
         if int_kind_of(types, module.scalar_type(module.instr_result(instr).type_name)) |kind| {
             if phi_integer(module, instr, consts) |known| {
-                return set_typed_int_constant(var r, var module, instr, known, kind, var consts);
+                return set_typed_int_constant(var r, var scratch, var module, instr, known, kind, var consts);
             }
         }
     }
@@ -1157,35 +1161,35 @@ fn phi_integer(module: Module, instr: Instr, consts: map::Map<i64, i64>) -> ?i64
 }
 
 fn set_typed_int_constant(
-    var r: mem::Region, var module: Module, instr: Instr, value: i64, kind: IntKind,
-    var consts: map::Map<i64, i64>
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, instr: Instr, value: i64, kind: IntKind,
+    var consts: map::Map<i64, i64> in scratch
 ) -> bool {
     let normalized = norm_int(value, kind);
     let immediate = intern_int_constant(var r, var module.names, normalized, kind);
     let result = module.instr_result(instr);
-    let _ = consts.put(var r, name_id(result.name), normalized);
+    let _ = consts.put(var scratch, name_id(result.name), normalized);
     become_constant(var module, instr, immediate);
     return true;
 }
 
-fn set_float_constant(var r: mem::Region, var module: Module, instr: Instr, value: f64, var floats: map::Map<i64, f64>) -> bool {
+fn set_float_constant(var r: mem::Region, var scratch: mem::Region, var module: Module in r, instr: Instr, value: f64, var floats: map::Map<i64, f64> in scratch) -> bool {
     if !stdmath::finite(value) {
         return false;
     }
-    let spelled = stdmath::literal(var r, value);
+    let spelled = stdmath::literal(var scratch, value);
     let spelled_bytes = spelled.as_bytes();
     let immediate = module.names.intern(var r, spelled_bytes);
     let result = module.instr_result(instr);
-    let _ = floats.put(var r, name_id(result.name), value);
+    let _ = floats.put(var scratch, name_id(result.name), value);
     become_constant(var module, instr, immediate);
     return true;
 }
 
-fn set_integer_constant(var r: mem::Region, var module: Module, instr: Instr, value: i64, var consts: map::Map<i64, i64>) -> bool {
+fn set_integer_constant(var r: mem::Region, var scratch: mem::Region, var module: Module in r, instr: Instr, value: i64, var consts: map::Map<i64, i64> in scratch) -> bool {
     let immediate = module.names.intern_i64(var r, value);
     let result = module.instr_result(instr);
     if module.names.is(result.type_name, "i64") {
-        let _ = consts.put(var r, name_id(result.name), value);
+        let _ = consts.put(var scratch, name_id(result.name), value);
     }
     become_constant(var module, instr, immediate);
     return true;
@@ -1332,8 +1336,8 @@ fn typed_int_operand(module: Module, name: Name, kind: IntKind, consts: map::Map
 }
 
 fn fold_unary_int(
-    var r: mem::Region, var module: Module, instr: Instr, types: ConstantTypes,
-    var consts: map::Map<i64, i64>
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, instr: Instr, types: ConstantTypes,
+    var consts: map::Map<i64, i64> in scratch
 ) -> bool {
     var arg = empty_value();
     var result = empty_value();
@@ -1357,12 +1361,12 @@ fn fold_unary_int(
     } else {
         return false;
     }
-    return set_typed_int_constant(var r, var module, instr, out, kind, var consts);
+    return set_typed_int_constant(var r, var scratch, var module, instr, out, kind, var consts);
 }
 
 fn fold_cast_int(
-    var r: mem::Region, var module: Module, instr: Instr, types: ConstantTypes,
-    var consts: map::Map<i64, i64>
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, instr: Instr, types: ConstantTypes,
+    var consts: map::Map<i64, i64> in scratch
 ) -> bool {
     var arg = empty_value();
     var result = empty_value();
@@ -1374,12 +1378,12 @@ fn fold_cast_int(
     let from_kind = int_kind_of(types, module.scalar_type(arg.type_name)) orelse return false;
     let to_kind = int_kind_of(types, module.scalar_type(result.type_name)) orelse return false;
     let val = typed_int_operand(module, arg.name, from_kind, consts) orelse return false;
-    return set_typed_int_constant(var r, var module, instr, norm_int(val, to_kind), to_kind, var consts);
+    return set_typed_int_constant(var r, var scratch, var module, instr, norm_int(val, to_kind), to_kind, var consts);
 }
 
 fn fold_instr(
-    var r: mem::Region, var module: Module, instr: Instr, types: ConstantTypes,
-    var consts: map::Map<i64, i64>
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, instr: Instr, types: ConstantTypes,
+    var consts: map::Map<i64, i64> in scratch
 ) -> bool {
     var left_arg = empty_value();
     var right_arg = empty_value();
@@ -1408,7 +1412,7 @@ fn fold_instr(
     if integer_result {
         let value = fold_binary_typed(module, operand, left, right, left_kind, right_kind) orelse return false;
         immediate = intern_int_constant(var r, var module.names, value, left_kind);
-        let _ = consts.put(var r, name_id(result.name), value);
+        let _ = consts.put(var scratch, name_id(result.name), value);
     } else {
         let holds = fold_comparison_typed(module, operand, left, right, left_kind.signed) orelse return false;
         if holds {
