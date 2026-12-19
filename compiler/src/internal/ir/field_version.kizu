@@ -15,6 +15,7 @@ struct FieldScan {
     forwarded: map::Map<i64, Value>,
     unequal: map::Map<i64, Name>,
     readonly: bool,
+    exit_on_true: bool,
 }
 
 fn field_scan(
@@ -48,19 +49,32 @@ fn field_scan(
     if cond.op != Op::Binary or cond.args.len() != 2 {
         return null;
     }
-    var unequal = compare.target;
-    if module.names.is(cond.operand, "==") {
-        unequal = compare.else_target;
-    } else if !module.names.is(cond.operand, "!=") {
-        return null;
-    }
     let first = cond.args.get_or_panic(0);
     let second = cond.args.get_or_panic(1);
     var limit = field;
+    var direct = false;
     if field_scan_end(module, field, defs, first, second) |found| {
         limit = found;
+        direct = true;
     } else {
         limit = field_scan_end(module, field, defs, second, first) orelse return null;
+    }
+    var unequal = compare.target;
+    var exit_on_true = false;
+    if module.names.is(cond.operand, "==") {
+        unequal = compare.else_target;
+        exit_on_true = true;
+    } else if module.names.is(cond.operand, "!=") {
+        unequal = compare.target;
+    } else if (direct and module.names.is(cond.operand, "<")) or
+        (!direct and module.names.is(cond.operand, ">")) {
+        unequal = compare.target;
+    } else if (direct and module.names.is(cond.operand, ">=")) or
+        (!direct and module.names.is(cond.operand, "<=")) {
+        unequal = compare.else_target;
+        exit_on_true = true;
+    } else {
+        return null;
     }
     let compare_block = blocks.block_at(at);
     let _ = block_last_definition(module, compare_block, compare.cond.name) orelse return null;
@@ -80,10 +94,15 @@ fn field_scan(
         position: field, end: limit, compare: at, advance: test, check: test, input: empty_value(),
         slices: array::new<Value>(var scratch), dirty: map::new<i64, bool>(var scratch),
         skipped: map::new<i64, bool>(var scratch), forwarded: map::new<i64, Value>(var scratch),
-        unequal: map::new<i64, Name>(var scratch), readonly: false
+        unequal: map::new<i64, Name>(var scratch), readonly: false, exit_on_true: exit_on_true
     };
     if !scan.find_advance(var scratch, module, blocks, loop, defs, unequal) and
         !scan.find_readonly_advance(var scratch, module, blocks, loop, defs, unequal, var prefix_defs) {
+        return null;
+    }
+    if scan.readonly and !has_phi(module, blocks.block_at(loop.header)) and
+        scan.skipped.len() <= 1 and scan.forwarded.len() == 0 and scan.unequal.len() == 0 and
+        scan_exit_reloads_position(module, blocks, loop, scan.position) {
         return null;
     }
     if !scan.collect_slices(var scratch, module, blocks, loop, defs) or
@@ -91,6 +110,53 @@ fn field_scan(
         return null;
     }
     return move scan;
+}
+
+fn scan_exit_reloads_position(module: Module, blocks: BlockIndex, loop: FieldLoop, field: LoopField) -> bool {
+    var pos = 0;
+    while pos < blocks.len() {
+        let at = pos;
+        pos = pos + 1;
+        if !loop.inside.contains(at) {
+            continue;
+        }
+        let term = module.block_terminator(blocks.block_at(at));
+        var edge = 0;
+        while term.successor(edge) |target| {
+            edge = edge + 1;
+            let dest = blocks.position_of(target) orelse continue;
+            if loop.inside.contains(dest) {
+                continue;
+            }
+            var cur = dest;
+            var hops = 0;
+            while hops < 4 {
+                hops = hops + 1;
+                let block = blocks.block_at(cur);
+                var idx = 0;
+                var empty = true;
+                while block_instr_at(module, block, idx) |instr| {
+                    idx = idx + 1;
+                    empty = false;
+                    if field.access(module, instr) == FieldAccessKind::Read {
+                        return true;
+                    }
+                    if field.access(module, instr) == FieldAccessKind::Write or field.barrier(module, instr) {
+                        break;
+                    }
+                }
+                if !empty {
+                    break;
+                }
+                let next_term = module.block_terminator(block);
+                if next_term.op != TermOp::Jump {
+                    break;
+                }
+                cur = blocks.position_of(next_term.target) orelse break;
+            }
+        }
+    }
+    return false;
 }
 
 fn scan_record_definitions(var scratch: mem::Region, module: Module, block: Block, var defs: map::Map<i64, bool>) -> void {
@@ -327,10 +393,14 @@ fn (self: FieldScan) repeated_scan_unequal(
     if !direct and !reversed {
         return null;
     }
-    if module.names.is(test.operand, "==") {
+    if module.names.is(test.operand, "==") or
+        (direct and module.names.is(test.operand, ">=")) or
+        (reversed and module.names.is(test.operand, "<=")) {
         return term.else_target;
     }
-    if module.names.is(test.operand, "!=") {
+    if module.names.is(test.operand, "!=") or
+        (direct and module.names.is(test.operand, "<")) or
+        (reversed and module.names.is(test.operand, ">")) {
         return term.target;
     }
     return null;
@@ -338,7 +408,10 @@ fn (self: FieldScan) repeated_scan_unequal(
 
 fn (self: FieldScan) removes_edge(module: Module, block: Block, at: i64, term: Terminator, target: Name) -> bool {
     if at == self.compare {
-        return scan_skip_edge(module, block, term, target);
+        if self.exit_on_true {
+            return same_name(target, term.target);
+        }
+        return same_name(target, term.else_target);
     }
     if self.unequal.get(at) |unequal| {
         return !same_name(unequal, target);
@@ -1040,9 +1113,8 @@ fn write_scan_version(
         if condition {
             let unsigned_pos = w.emit_cast_u64(var r, var module, block, "upos", current);
             let unsigned_end = w.emit_cast_u64(var r, var module, block, "uend", initial.limit);
-            let test = plan.defs.get(name_id(source_term.cond.name)) orelse return;
             equal_edge = 1;
-            if module.names.is(module.instrs.at(test.node).operand, "==") {
+            if scan.exit_on_true {
                 equal_edge = 0;
                 term.cond = w.scan_binary(var r, var module, block, "outside", ">=", "bool", unsigned_pos, unsigned_end);
             } else {
@@ -1057,7 +1129,7 @@ fn write_scan_version(
                 edge = edge + 1;
                 continue;
             }
-            let bailout = edge == equal_edge;
+            let bailout = edge == equal_edge and (!scan.readonly or plan.is_inside(target));
             if !plan.is_inside(target) or bailout {
                 var dest = target;
                 if bailout {
@@ -1250,14 +1322,6 @@ fn retarget_scan_phis(var module: Module, blocks: array::Array<Block>, sources: 
         }
     }
     return;
-}
-
-fn scan_skip_edge(module: Module, block: Block, term: Terminator, target: Name) -> bool {
-    let test = block_last_definition(module, block, term.cond.name) orelse return false;
-    if module.names.is(module.instrs.at(test.node).operand, "==") {
-        return same_name(target, term.target);
-    }
-    return same_name(target, term.else_target);
 }
 
 fn (var self: VersionWriter) scan_exit(
