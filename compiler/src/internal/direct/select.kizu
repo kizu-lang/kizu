@@ -243,6 +243,8 @@ pub struct Selector {
     bit_index: i64,
     pub cpu: stdtarget::Cpu,
     pub dotprod: bool,
+    scratch_text: string::String,
+    scratch_moved: array::Array<MInst>,
 }
 
 pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
@@ -309,7 +311,9 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         bit_base: reg_none(),
         bit_index: reg_none(),
         cpu: stdtarget::Cpu::Baseline,
-        dotprod: false
+        dotprod: false,
+        scratch_text: string::new(var mem_r),
+        scratch_moved: array::new<MInst>(var mem_r)
     };
 }
 
@@ -1249,101 +1253,103 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         }
     }
     self.mark_sret_builds(module, node);
-    var order = array::new<i64>(var mem_r);
-    self.reverse_postorder(var mem_r, module, node, var order);
-    if self.divides {
-        self.find_ranges(var mem_r, module, node, order);
-    }
-    self.start_block(0);
-    if self.select_params(var mem_r, module, node) |failed| {
-        return move failed;
-    }
-    if self.func.blocks.at(0) |entry| {
-        self.entry_after_params = entry.insts.len();
-    }
-    var order_index = 0;
-    while order.get(order_index) |mir| {
-        order_index = order_index + 1;
-        if self.absorbed.get_or_panic(mir) {
-            continue;
+    region rpo_r(mem_r) {
+        var order = array::new<i64>(var rpo_r);
+        self.reverse_postorder(var rpo_r, module, node, var order);
+        if self.divides {
+            self.find_ranges(var mem_r, module, node, order);
         }
-        if mir != 0 {
-            self.start_block(mir);
+        self.start_block(0);
+        if self.select_params(var mem_r, module, node) |failed| {
+            return move failed;
         }
-        let block = node.blocks.get_or_panic(mir);
-        let block_node = module.blocks.at(block.node);
-        var stopped = false;
-        var instr_index = 0;
-        while block_node.instrs.get(instr_index) |instr| {
-            instr_index = instr_index + 1;
-            let instr_node = module.instrs.at(instr.node);
-            if module.optimized {
-                self.set_def(var mem_r, instr_node.result.name, instr);
-            }
-            if module.optimized and instr_node.op == ir::Op::SliceIndex {
-                if self.slice_update(module, block_node.instrs, instr_index, instr_node) |update| {
-                    let source = instr_node.args.get_or_panic(0);
-                    let index = instr_node.args.get_or_panic(1);
-                    let regs = self.slice_regs(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, instr_node);
-                    let shape = self.shapes.of(module, instr_node.result.type_name);
-                    let address = self.element_addr(var mem_r, module, regs.reg, index, shape.size) orelse return self.fail_op(var mem_r, module, instr_node);
-                    if !self.store_value(var mem_r, module, update.value, update.place.shape, address, update.place.offset) {
-                        return self.fail_op(var mem_r, module, instr_node);
-                    }
-                    instr_index = update.end;
-                    continue;
-                }
-            }
-            var next = ir::empty_value();
-            var next_op = ir::Op::Id;
-            if block_node.instrs.get(instr_index) |following| {
-                let following_node = module.instrs.at(following.node);
-                next = following_node.result;
-                next_op = following_node.op;
-                if self.forwarding_callee(module, instr_node, following_node) |callee| {
-                    let pointer = following_node.args.get_or_panic(0);
-                    let dest = self.reg_nz(var mem_r, module, pointer) orelse return self.fail_op(var mem_r, module, following_node);
-                    if self.select_internal_call_to(var mem_r, module, instr_node, callee, dest) |failed| {
-                        return move failed;
-                    }
-                    instr_index = instr_index + 1;
-                    continue;
-                }
-                if following_node.op == ir::Op::CondFail {
-                    next = following_node.args.get(0) orelse ir::empty_value();
-                } else if following_node.op == ir::Op::ArrayAppend {
-                    next = following_node.args.get(1) orelse ir::empty_value();
-                }
-            } else {
-                if self.returned_call(module, instr_node, block_node.terminator) |callee| {
-                    let dest = self.sret;
-                    if self.select_internal_call_to(var mem_r, module, instr_node, callee, dest) |failed| {
-                        return move failed;
-                    }
-                    continue;
-                }
-                next = block_node.terminator.cond;
-                next_op = ir::Op::CondFail;
-            }
-            if self.select_instr(var mem_r, module, instr_node, next, next_op) |failed| {
-                return move failed;
-            }
-            if is_c_noreturn_call(module, instr_node) and
-                (instr_index == block_node.instrs.len() or
-                block_node.terminator.op == ir::TermOp::Return or
-                block_node.terminator.op == ir::TermOp::Unreachable) {
-                self.inst(var mem_r, blank(MOp::Trap));
-                if self.current != 0 {
-                    self.cold[self.current] = true;
-                }
-                self.func.end(self.current, Term::Stop, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
-                stopped = true;
-                break;
-            }
+        if self.func.blocks.at(0) |entry| {
+            self.entry_after_params = entry.insts.len();
         }
-        if !stopped {
-            if self.select_terminator(var mem_r, module, block_node.name, block_node.terminator) |failed| {
-                return move failed;
+        var order_index = 0;
+        while order.get(order_index) |mir| {
+            order_index = order_index + 1;
+            if self.absorbed.get_or_panic(mir) {
+                continue;
+            }
+            if mir != 0 {
+                self.start_block(mir);
+            }
+            let block = node.blocks.get_or_panic(mir);
+            let block_node = module.blocks.at(block.node);
+            var stopped = false;
+            var instr_index = 0;
+            while block_node.instrs.get(instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let instr_node = module.instrs.at(instr.node);
+                if module.optimized {
+                    self.set_def(var mem_r, instr_node.result.name, instr);
+                }
+                if module.optimized and instr_node.op == ir::Op::SliceIndex {
+                    if self.slice_update(module, block_node.instrs, instr_index, instr_node) |update| {
+                        let source = instr_node.args.get_or_panic(0);
+                        let index = instr_node.args.get_or_panic(1);
+                        let regs = self.slice_regs(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, instr_node);
+                        let shape = self.shapes.of(module, instr_node.result.type_name);
+                        let address = self.element_addr(var mem_r, module, regs.reg, index, shape.size) orelse return self.fail_op(var mem_r, module, instr_node);
+                        if !self.store_value(var mem_r, module, update.value, update.place.shape, address, update.place.offset) {
+                            return self.fail_op(var mem_r, module, instr_node);
+                        }
+                        instr_index = update.end;
+                        continue;
+                    }
+                }
+                var next = ir::empty_value();
+                var next_op = ir::Op::Id;
+                if block_node.instrs.get(instr_index) |following| {
+                    let following_node = module.instrs.at(following.node);
+                    next = following_node.result;
+                    next_op = following_node.op;
+                    if self.forwarding_callee(module, instr_node, following_node) |callee| {
+                        let pointer = following_node.args.get_or_panic(0);
+                        let dest = self.reg_nz(var mem_r, module, pointer) orelse return self.fail_op(var mem_r, module, following_node);
+                        if self.select_internal_call_to(var mem_r, module, instr_node, callee, dest) |failed| {
+                            return move failed;
+                        }
+                        instr_index = instr_index + 1;
+                        continue;
+                    }
+                    if following_node.op == ir::Op::CondFail {
+                        next = following_node.args.get(0) orelse ir::empty_value();
+                    } else if following_node.op == ir::Op::ArrayAppend {
+                        next = following_node.args.get(1) orelse ir::empty_value();
+                    }
+                } else {
+                    if self.returned_call(module, instr_node, block_node.terminator) |callee| {
+                        let dest = self.sret;
+                        if self.select_internal_call_to(var mem_r, module, instr_node, callee, dest) |failed| {
+                            return move failed;
+                        }
+                        continue;
+                    }
+                    next = block_node.terminator.cond;
+                    next_op = ir::Op::CondFail;
+                }
+                if self.select_instr(var mem_r, module, instr_node, next, next_op) |failed| {
+                    return move failed;
+                }
+                if is_c_noreturn_call(module, instr_node) and
+                    (instr_index == block_node.instrs.len() or
+                    block_node.terminator.op == ir::TermOp::Return or
+                    block_node.terminator.op == ir::TermOp::Unreachable) {
+                    self.inst(var mem_r, blank(MOp::Trap));
+                    if self.current != 0 {
+                        self.cold[self.current] = true;
+                    }
+                    self.func.end(self.current, Term::Stop, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+                    stopped = true;
+                    break;
+                }
+            }
+            if !stopped {
+                if self.select_terminator(var mem_r, module, block_node.name, block_node.terminator) |failed| {
+                    return move failed;
+                }
             }
         }
     }
@@ -1372,7 +1378,7 @@ fn (var self: Selector) place_entry_constants(var mem_r: mem::Region) -> void {
         return;
     }
     if self.func.blocks.at_mut(0) |entry| {
-        var moved = array::new<MInst>(var mem_r);
+        self.scratch_moved.clear(mem::page_allocator());
         var split = self.entry_after_params;
         if split < 0 {
             split = 0;
@@ -1383,7 +1389,7 @@ fn (var self: Selector) place_entry_constants(var mem_r: mem::Region) -> void {
         var rest = 0;
         while rest < split {
             if entry.insts.get(rest) |inst| {
-                moved.push(var mem_r, inst);
+                self.scratch_moved.push(var mem_r, inst);
             }
             rest = rest + 1;
         }
@@ -1392,21 +1398,21 @@ fn (var self: Selector) place_entry_constants(var mem_r: mem::Region) -> void {
             var inst = blank(MOp::MovImm);
             inst.rd = self.entry_reg.get_or_panic(index);
             inst.imm = imm;
-            moved.push(var mem_r, inst);
+            self.scratch_moved.push(var mem_r, inst);
             index = index + 1;
         }
         index = 0;
         while self.entry_splat_inst.get(index) |splat| {
-            moved.push(var mem_r, splat);
+            self.scratch_moved.push(var mem_r, splat);
             index = index + 1;
         }
         while entry.insts.get(rest) |inst| {
             rest = rest + 1;
-            moved.push(var mem_r, inst);
+            self.scratch_moved.push(var mem_r, inst);
         }
         entry.insts.clear(mem::page_allocator());
         var at = 0;
-        while moved.get(at) |inst| {
+        while self.scratch_moved.get(at) |inst| {
             at = at + 1;
             entry.insts.push(var mem_r, inst);
         }
@@ -1414,7 +1420,7 @@ fn (var self: Selector) place_entry_constants(var mem_r: mem::Region) -> void {
     return;
 }
 
-fn (var self: Selector) reverse_postorder(var mem_r: mem::Region, module: ir::Module, node: ir::FunctionNode, var order: array::Array<i64>) -> void {
+fn (self: Selector) reverse_postorder(var mem_r: mem::Region, module: ir::Module, node: ir::FunctionNode, var order: array::Array<i64>) -> void {
     let count = node.blocks.len();
     var state = array::new<i64>(var mem_r);
     var post = array::new<i64>(var mem_r);
@@ -1723,10 +1729,13 @@ fn (var self: Selector) param_word_at(var mem_r: mem::Region, word: i64, count: 
 }
 
 fn (var self: Selector) call_c(var mem_r: mem::Region, name: []u8, count: i64) -> void {
-    var symbol = string::from_bytes(var mem_r, "_");
-    symbol.append_bytes(var mem_r, name);
-    let bytes = symbol.as_bytes();
-    let sym = self.syms.intern(var mem_r, bytes);
+    self.scratch_text.clear();
+    self.scratch_text.append_bytes(var mem_r, "_");
+    self.scratch_text.append_bytes(var mem_r, name);
+    var sym = empty_sym();
+    with self.scratch_text.as_bytes() |bytes| {
+        sym = self.syms.intern(var mem_r, bytes);
+    }
     return self.call_sym(var mem_r, sym, count, reg_none());
 }
 
@@ -2115,29 +2124,32 @@ fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: 
 }
 
 pub fn (var self: Selector) function_symbol(var mem_r: mem::Region, module: ir::Module, name: ir::Name) -> Sym {
-    var out = string::new(var mem_r);
+    self.scratch_text.clear();
     if module.names.is(name, "main") and !self.main_wraps {
-        out.append_bytes(var mem_r, "_main");
+        self.scratch_text.append_bytes(var mem_r, "_main");
     } else {
-        out.append_bytes(var mem_r, "_kz_");
+        self.scratch_text.append_bytes(var mem_r, "_kz_");
         let text = ir::name_text(module.names, name);
         let bytes = text.as_bytes();
-        append_mangled(var mem_r, var out, bytes);
+        append_mangled(var mem_r, var self.scratch_text, bytes);
     }
-    let out_bytes = out.as_bytes();
-    return self.syms.intern(var mem_r, out_bytes);
+    with self.scratch_text.as_bytes() |out_bytes| {
+        return self.syms.intern(var mem_r, out_bytes);
+    }
 }
 
 pub fn (var self: Selector) export_symbol(var mem_r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> Sym {
     if !module.names.is(node.export_abi, "c") {
         return empty_sym();
     }
-    var out = string::from_bytes(var mem_r, "_");
+    self.scratch_text.clear();
+    self.scratch_text.append_bytes(var mem_r, "_");
     let exp_text = ir::name_text(module.names, node.export_name);
     let exp_bytes = exp_text.as_bytes();
-    out.append_bytes(var mem_r, exp_bytes);
-    let out_bytes = out.as_bytes();
-    return self.syms.intern(var mem_r, out_bytes);
+    self.scratch_text.append_bytes(var mem_r, exp_bytes);
+    with self.scratch_text.as_bytes() |out_bytes| {
+        return self.syms.intern(var mem_r, out_bytes);
+    }
 }
 
 fn append_mangled(var mem_r: mem::Region, var out: string::String, bytes: []u8) -> void {
@@ -2299,12 +2311,14 @@ fn (var self: Selector) select_hosted_call(var mem_r: mem::Region, module: ir::M
         }
     }
     let count = self.place_words(var mem_r, words);
-    var symbol = string::new(var mem_r);
+    self.scratch_text.clear();
     let name_text = ir::name_text(module.names, node.operand);
     let name_bytes = name_text.as_bytes();
-    append_c_symbol(var mem_r, var symbol, name_bytes);
-    let symbol_bytes = symbol.as_bytes();
-    let sym = self.syms.intern(var mem_r, symbol_bytes);
+    append_c_symbol(var mem_r, var self.scratch_text, name_bytes);
+    var sym = empty_sym();
+    with self.scratch_text.as_bytes() |symbol_bytes| {
+        sym = self.syms.intern(var mem_r, symbol_bytes);
+    }
     self.call_sym(var mem_r, sym, count, reg_none());
     let loaded = self.load_value(var mem_r, module, node.result.type_name, result, 0, false) orelse return self.fail_op(var mem_r, module, node);
     var held = loaded;

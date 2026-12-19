@@ -242,6 +242,9 @@ perf-cache-isolated:
     trap 'rm -rf "$tmp"' EXIT; \
     KIZU_CACHE_DIR="$tmp/cache" scripts/measure-cache.sh
 
+perf-rss:
+    scripts/measure-rss.sh
+
 # Exercise opt-in IR optimization through IR and build commands.
 opt-smoke file="examples/arithmetic.kizu": stage1
     {{kizu}} ir --opt {{file}} >/dev/null
