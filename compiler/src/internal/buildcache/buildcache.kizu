@@ -249,15 +249,15 @@ pub fn (self: Cache) finish_artifact(
     var r: mem::Region,
     pending: PendingArtifact
 ) -> Error!void {
-    try self.install_artifact(io, var r, pending);
-    return self.enforce_limit(io, var r);
+    let added = try self.install_artifact(io, var r, pending);
+    return self.enforce_limit_after(io, var r, added);
 }
 
 fn (self: Cache) install_artifact(
     io: Io,
     var r: mem::Region,
     pending: PendingArtifact
-) -> Error!void {
+) -> Error!i64 {
     let scratch_bytes = pending.scratch.as_bytes();
     let info = try fs::metadata(io, scratch_bytes);
     let output_bytes = pending.output.as_bytes();
@@ -273,7 +273,8 @@ fn (self: Cache) install_artifact(
     }
     try fs::rename(io, scratch_bytes, output_bytes);
     let stored_bytes = pending.stored.as_bytes();
-    return self.write_meta(io, var r, pending.input, stored_bytes, size);
+    try self.write_meta(io, var r, pending.input, stored_bytes, size);
+    return size;
 }
 
 fn (self: Cache) mark_used(io: Io, var r: mem::Region, key: string::String) -> Error!void {
@@ -669,15 +670,108 @@ pub fn (self: Cache) prune(io: Io, var r: mem::Region) -> Error!PruneResult {
         }
         let dir_bytes = self.dir.as_bytes();
         try remove_digest_sidecars(io, var scratch, dir_bytes);
+        let module_dir = fsutil::path_join(var scratch, dir_bytes, "mod-v1");
+        let module_dir_bytes = module_dir.as_bytes();
+        try remove_digest_sidecars(io, var scratch, module_dir_bytes);
         let count = all.len();
         return PruneResult { entries: count, bytes: bytes };
     }
+}
+
+fn ledger_header() -> []u8 {
+    return "kizu-cache-size-v1";
+}
+
+fn ledger_rescan_interval() -> i64 {
+    return 64;
+}
+
+struct SizeLedger {
+    bytes: i64,
+    updates: i64,
+}
+
+fn (self: Cache) ledger_path(var r: mem::Region) -> string::String {
+    let dir_bytes = self.dir.as_bytes();
+    return fsutil::path_join(var r, dir_bytes, "size-ledger.v1");
+}
+
+fn (self: Cache) read_ledger(io: Io, var r: mem::Region) -> ?SizeLedger {
+    let file = self.ledger_path(var r);
+    let file_bytes = file.as_bytes();
+    let text = fsutil::read_file(io, var r, file_bytes, mem::Limit::Bytes(128)) catch return null;
+    let bytes = text.as_bytes();
+    let prefix = ledger_header();
+    let length = mem::len(bytes);
+    if length < mem::len(prefix) + 4 or bytes[length - 1] != '\n' {
+        return null;
+    }
+    if !mem::starts_with(bytes, prefix) or bytes[mem::len(prefix)] != ' ' {
+        return null;
+    }
+    let fields = bytes[mem::len(prefix) + 1..length - 1];
+    var split = 0;
+    while split < mem::len(fields) and fields[split] != ' ' {
+        split = split + 1;
+    }
+    if split >= mem::len(fields) {
+        return null;
+    }
+    let total = parse_ledger_count(fields[0..split]) orelse return null;
+    let updates = parse_ledger_count(fields[split + 1..mem::len(fields)]) orelse return null;
+    return SizeLedger { bytes: total, updates: updates };
+}
+
+fn parse_ledger_count(text: []u8) -> ?i64 {
+    if mem::len(text) == 0 or mem::len(text) > 18 {
+        return null;
+    }
+    var value = 0;
+    for 0..mem::len(text) |index| {
+        let byte = text[index];
+        if byte < '0' or byte > '9' {
+            return null;
+        }
+        value = value * 10 + cast<i64>(byte - '0');
+    }
+    return value;
+}
+
+fn (self: Cache) write_ledger(io: Io, var r: mem::Region, total: i64, updates: i64) -> void {
+    region scratch(r) {
+        var payload = string::from_bytes(var scratch, ledger_header());
+        payload.append_byte(var scratch, ' ');
+        stdfmt::append_i64(var scratch, var payload, total);
+        payload.append_byte(var scratch, ' ');
+        stdfmt::append_i64(var scratch, var payload, updates);
+        payload.append_byte(var scratch, '\n');
+        let payload_bytes = payload.as_bytes();
+        let file = self.ledger_path(var scratch);
+        let file_bytes = file.as_bytes();
+        let dir_bytes = self.dir.as_bytes();
+        write_sidecar_atomic(io, var scratch, dir_bytes, ".size-ledger-", "v1", file_bytes, payload_bytes);
+    }
+    return;
+}
+
+fn (self: Cache) enforce_limit_after(io: Io, var r: mem::Region, added: i64) -> Error!void {
+    region scratch(r) {
+        if self.read_ledger(io, var scratch) |ledger| {
+            let total = ledger.bytes + added;
+            if ledger.updates < ledger_rescan_interval() and total <= self.max_bytes and total >= ledger.bytes {
+                self.write_ledger(io, var scratch, total, ledger.updates + 1);
+                return;
+            }
+        }
+    }
+    return self.enforce_limit(io, var r);
 }
 
 pub fn (self: Cache) enforce_limit(io: Io, var r: mem::Region) -> Error!void {
     region scratch(r) {
         let stored = try self.stored_bytes(io, var scratch);
         if stored <= self.max_bytes {
+            self.write_ledger(io, var scratch, stored, 0);
             return;
         }
         var all = array::new<Entry>(var scratch);
@@ -708,11 +802,12 @@ pub fn (self: Cache) enforce_limit(io: Io, var r: mem::Region) -> Error!void {
         while all.at(index) |entry| {
             index = index + 1;
             if size <= self.max_bytes {
-                return;
+                break;
             }
             size = size - entry.size_bytes;
             try self.remove_entry_files(io, var scratch, entry);
         }
+        self.write_ledger(io, var scratch, size, 0);
     }
     return;
 }

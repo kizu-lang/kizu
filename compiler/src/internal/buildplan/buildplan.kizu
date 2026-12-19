@@ -25,8 +25,12 @@ fn exec_target() -> []u8 {
     return "native-plan/exec";
 }
 
+fn payload_target() -> []u8 {
+    return "native-plan/payload";
+}
+
 fn header() -> []u8 {
-    return "kizu-native-plan-2";
+    return "kizu-native-plan-3";
 }
 
 fn exec_header() -> []u8 {
@@ -362,6 +366,64 @@ pub fn (var self: InputLog) merge(var r: mem::Region, other: InputLog) -> void {
     return;
 }
 
+pub fn (self: InputLog) append_fingerprint(
+    var r: mem::Region,
+    excluded_files: map::Map<[]u8, bool>,
+    var out: string::String
+) -> bool {
+    if !self.enabled or !self.stable {
+        return false;
+    }
+    var complete = true;
+    region scratch(r) {
+        var lines = array::new<string::String>(var scratch);
+        complete = fingerprint_lines(var scratch, "f ", self.files, excluded_files, var lines) and
+            fingerprint_lines(var scratch, "d ", self.dirs, excluded_files, var lines) and
+            fingerprint_lines(var scratch, "p ", self.paths, excluded_files, var lines);
+        if sort::strings(var lines) {} else |_| {
+            complete = false;
+        }
+        var index = 0;
+        while lines.at(index) |line| {
+            index = index + 1;
+            out.append_string(var r, line);
+            out.append_byte(var r, '\n');
+        }
+    }
+    return complete;
+}
+
+fn fingerprint_lines(
+    var r: mem::Region,
+    kind: []u8,
+    entries: map::Map<[]u8, string::String>,
+    excluded: map::Map<[]u8, bool>,
+    var lines: array::Array<string::String>
+) -> bool {
+    var index = 0;
+    while entries.key_at(index) |name| {
+        index = index + 1;
+        if excluded.contains(name) {
+            continue;
+        }
+        if has_newline(name) {
+            return false;
+        }
+        if entries.at(name) |value| {
+            let value_bytes = value.as_bytes();
+            if has_newline(value_bytes) {
+                return false;
+            }
+            var line = string::from_bytes(var r, kind);
+            line.append_bytes(var r, name);
+            line.append_byte(var r, ' ');
+            line.append_bytes(var r, value_bytes);
+            lines.push(var r, move line);
+        }
+    }
+    return true;
+}
+
 fn merge_into(
     var r: mem::Region,
     var into: map::Map<[]u8, string::String>,
@@ -617,7 +679,10 @@ fn store_at(
         let metadata_text = metadata.as_bytes();
         append_section(var scratch, "meta", metadata_text, var plan);
         let executable_bytes = executable.as_bytes();
-        append_section(var scratch, "exe", executable_bytes, var plan);
+        var payload_digest = string::new(var r);
+        try store_payload(io, var r, var cache, executable_bytes, var payload_digest);
+        let payload_digest_bytes = payload_digest.as_bytes();
+        append_payload_ref(var scratch, payload_digest_bytes, mem::len(executable_bytes), var plan);
         let pending = try cache.replace_artifact(io, var r, artifact_name(), artifact_target(), request);
         let scratch_path = pending.scratch.as_bytes();
         let plan_bytes = plan.as_bytes();
@@ -814,8 +879,74 @@ fn has_valid_build_footer(bytes: []u8, from: i64) -> bool {
         return false;
     }
     let metadata_at = section_at(bytes, at, "meta") orelse return false;
-    let executable_at = section_at(bytes, metadata_at.end, "exe") orelse return false;
-    return executable_at.end == mem::len(bytes);
+    if payload_ref_at(bytes, metadata_at.end) |_| {
+        return true;
+    }
+    return false;
+}
+
+struct PayloadRef {
+    digest_start: i64,
+    digest_end: i64,
+    length: i64,
+}
+
+fn payload_ref_at(bytes: []u8, at: i64) -> ?PayloadRef {
+    let end = line_end(bytes, at);
+    let prefix = "exe ";
+    if end < 0 or end + 1 != mem::len(bytes) or end - at < mem::len(prefix) + 66 {
+        return null;
+    }
+    if !mem::equal_bytes(bytes[at..at + mem::len(prefix)], prefix) {
+        return null;
+    }
+    let digest_start = at + mem::len(prefix);
+    let digest_end = digest_start + 64;
+    if !buildcache::is_lower_hex_64(bytes[digest_start..digest_end]) or bytes[digest_end] != ' ' {
+        return null;
+    }
+    let length = parse_length(bytes[digest_end + 1..end]);
+    if length < 0 {
+        return null;
+    }
+    return PayloadRef { digest_start: digest_start, digest_end: digest_end, length: length };
+}
+
+fn store_payload(
+    io: Io,
+    var r: mem::Region,
+    var cache: buildcache::Cache,
+    executable: []u8,
+    var digest: string::String
+) -> buildcache::Error!void {
+    sha256::append_hex_digest_in(var r, executable, var digest);
+    let digest_bytes = digest.as_bytes();
+    var existing = string::new(var r);
+    var present = try cache.find_artifact(io, var r, artifact_name(), payload_target(), digest_bytes, var existing);
+    if present {
+        let existing_bytes = existing.as_bytes();
+        if fs::metadata(io, existing_bytes) |info| {
+            present = info.size == mem::len(executable);
+        } else |_| {
+            present = false;
+        }
+    }
+    if !present {
+        let pending = try cache.replace_artifact(io, var r, artifact_name(), payload_target(), digest_bytes);
+        let scratch_path = pending.scratch.as_bytes();
+        try fs::write_file(io, scratch_path, executable);
+        try cache.finish_artifact(io, var r, pending);
+    }
+    return;
+}
+
+fn append_payload_ref(var r: mem::Region, digest: []u8, length: i64, var plan: string::String) -> void {
+    plan.append_bytes(var r, "exe ");
+    plan.append_bytes(var r, digest);
+    plan.append_byte(var r, ' ');
+    stdfmt::append_i64(var r, var plan, length);
+    plan.append_byte(var r, '\n');
+    return;
 }
 
 fn has_valid_exec_footer(bytes: []u8, from: i64) -> bool {
@@ -1006,12 +1137,19 @@ fn restore_plan_at(
             at = end + 1;
         }
         let metadata_at = section_at(plan_bytes, at, "meta") orelse return false;
-        let executable_at = section_at(plan_bytes, metadata_at.end, "exe") orelse return false;
-        if executable_at.end != mem::len(plan_bytes) {
+        let payload = payload_ref_at(plan_bytes, metadata_at.end) orelse return false;
+        let metadata = plan_bytes[metadata_at.start..metadata_at.end];
+        var payload_path = string::new(var scratch);
+        let payload_digest = plan_bytes[payload.digest_start..payload.digest_end];
+        if !try cache.find_artifact(io, var scratch, artifact_name(), payload_target(), payload_digest, var payload_path) {
             return false;
         }
-        let metadata = plan_bytes[metadata_at.start..metadata_at.end];
-        let executable = plan_bytes[executable_at.start..executable_at.end];
+        let payload_path_bytes = payload_path.as_bytes();
+        let stored_executable = fsutil::read_file(io, var scratch, payload_path_bytes, mem::Limit::Unlimited) catch return false;
+        let executable = stored_executable.as_bytes();
+        if mem::len(executable) != payload.length {
+            return false;
+        }
         try fsutil::create_dir_all(io, path::dirname(output));
         try install(io, var scratch, output, executable, true);
         let metadata_file = metadata_path(var scratch, output);
