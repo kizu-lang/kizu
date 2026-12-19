@@ -4,7 +4,7 @@ import std::mem;
 import std::string;
 
 fn eliminate_bounds_checks_in_region(
-    var r: mem::Region, var scratch: mem::Region, var module: Module in r, var candidates: array::Array<Function> in scratch
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, var candidates: array::Array<Function> in scratch, ptr_bits: i64
 ) -> void {
     var index = 0;
     while module.functions.get(index) |function| {
@@ -12,7 +12,7 @@ fn eliminate_bounds_checks_in_region(
         if !has_bounds_work(module, function) {
             continue;
         }
-        eliminate_bounds_checks_in(var r, var module, function);
+        eliminate_bounds_checks_for(var r, var module, function, ptr_bits);
         if function_block_count(module, function) >= 4 {
             candidates.push(var scratch, function);
         }
@@ -566,6 +566,8 @@ fn (self: LoopCounters) floor_of(name: Name) -> i64 {
 
 struct BoundsWalker {
     function: Function,
+    ptr_bits: i64,
+    has_constrained: bool,
     defs: map::Map<i64, Instr>,
     def_pos: map::Map<i64, i64>,
     equivalent: map::Map<i64, Name>,
@@ -604,6 +606,10 @@ fn has_bounds_work(module: Module, function: Function) -> bool {
 }
 
 fn eliminate_bounds_checks_in(var r: mem::Region, var module: Module, function: Function) -> void {
+    return eliminate_bounds_checks_for(var r, var module, function, 64);
+}
+
+fn eliminate_bounds_checks_for(var r: mem::Region, var module: Module, function: Function, ptr_bits: i64) -> void {
     region scratch(r) {
         let defs = instr_definitions(var scratch, module, function);
         let def_pos = instr_def_positions(var scratch, module, function);
@@ -614,6 +620,8 @@ fn eliminate_bounds_checks_in(var r: mem::Region, var module: Module, function: 
         let tree = build_dominator_tree_from_order(var scratch, blocks.len(), order, preds);
         let w = BoundsWalker {
             function: function,
+            ptr_bits: ptr_bits,
+            has_constrained: function_has_constrained(module, function),
             defs: move defs,
             def_pos: move def_pos,
             equivalent: move equivalent,
@@ -1797,9 +1805,19 @@ fn (self: BoundsWalker) learn_condition(
                     let _ = facts.lower_const.put(var r, name_id(high), c);
                 }
                 if self.defs.get(name_id(right.name)) |right_instr| {
-                    if module.instr_op(right_instr) == Op::SliceLen {
+                    let rop = module.instr_op(right_instr);
+                    if rop == Op::SliceLen or rop == Op::ArrayLen {
                         if c > (facts.length_floor.get(name_id(high)) orelse 0) {
                             let _ = facts.length_floor.put(var r, name_id(high), c);
+                        }
+                        if rop == Op::SliceLen {
+                            let rnode = module.instrs.at(right_instr.node);
+                            if rnode.args.len() == 1 {
+                                let slice_id = name_id(rnode.args.get_or_panic(0).name);
+                                if c > (facts.slice_length_floor.get(slice_id) orelse 0) {
+                                    let _ = facts.slice_length_floor.put(var r, slice_id, c);
+                                }
+                            }
                         }
                     }
                 }
@@ -1816,9 +1834,19 @@ fn (self: BoundsWalker) learn_condition(
                     let _ = facts.lower_const.put(var r, name_id(low), c);
                 }
                 if self.defs.get(name_id(left.name)) |left_instr| {
-                    if module.instr_op(left_instr) == Op::SliceLen {
+                    let lop = module.instr_op(left_instr);
+                    if lop == Op::SliceLen or lop == Op::ArrayLen {
                         if c > (facts.length_floor.get(name_id(low)) orelse 0) {
                             let _ = facts.length_floor.put(var r, name_id(low), c);
+                        }
+                        if lop == Op::SliceLen {
+                            let lnode = module.instrs.at(left_instr.node);
+                            if lnode.args.len() == 1 {
+                                let slice_id = name_id(lnode.args.get_or_panic(0).name);
+                                if c > (facts.slice_length_floor.get(slice_id) orelse 0) {
+                                    let _ = facts.slice_length_floor.put(var r, slice_id, c);
+                                }
+                            }
                         }
                     }
                 }
@@ -1946,20 +1974,62 @@ fn (self: BoundsWalker) learn_less(
                 let _ = facts.lower_const.put(var r, name_id(high), least);
             }
             if self.defs.get(name_id(high_arg.name)) |high_instr| {
-                if module.instr_op(high_instr) == Op::SliceLen {
+                let hop = module.instr_op(high_instr);
+                if hop == Op::SliceLen or hop == Op::ArrayLen {
                     if least > (facts.length_floor.get(name_id(high)) orelse 0) {
                         let _ = facts.length_floor.put(var r, name_id(high), least);
                     }
+                    if hop == Op::SliceLen {
+                        let hnode = module.instrs.at(high_instr.node);
+                        if hnode.args.len() == 1 {
+                            let slice_id = name_id(hnode.args.get_or_panic(0).name);
+                            if least > (facts.slice_length_floor.get(slice_id) orelse 0) {
+                                let _ = facts.slice_length_floor.put(var r, slice_id, least);
+                            }
+                        }
+                    }
                 }
             }
-        } else if !non_negative_constant(module, high_arg, self.defs) {
-            var margin = 0;
-            if strict {
-                margin = 1;
+        } else {
+            if self.has_constrained {
+                if scalar_range(module, self.defs, low_arg, self.ptr_bits) |range| {
+                    if range.signed_lower_bound() |floor| {
+                        var least = floor;
+                        if strict and least < 9223372036854775807 {
+                            least = least + 1;
+                        }
+                        if least > 0 and least > (facts.lower_const.get(name_id(high)) orelse 0) {
+                            let _ = facts.lower_const.put(var r, name_id(high), least);
+                        }
+                        if self.defs.get(name_id(high_arg.name)) |high_instr| {
+                            let hop = module.instr_op(high_instr);
+                            if hop == Op::SliceLen or hop == Op::ArrayLen {
+                                if least > (facts.length_floor.get(name_id(high)) orelse 0) {
+                                    let _ = facts.length_floor.put(var r, name_id(high), least);
+                                }
+                                if hop == Op::SliceLen {
+                                    let hnode = module.instrs.at(high_instr.node);
+                                    if hnode.args.len() == 1 {
+                                        let slice_id = name_id(hnode.args.get_or_panic(0).name);
+                                        if least > (facts.slice_length_floor.get(slice_id) orelse 0) {
+                                            let _ = facts.slice_length_floor.put(var r, slice_id, least);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            facts.add_upper(var r, low, high, margin);
-            if !strict {
-                let _ = facts.at_most.put(var r, pair_key(low, high), true);
+            if !non_negative_constant(module, high_arg, self.defs) {
+                var margin = 0;
+                if strict {
+                    margin = 1;
+                }
+                facts.add_upper(var r, low, high, margin);
+                if !strict {
+                    let _ = facts.at_most.put(var r, pair_key(low, high), true);
+                }
             }
         }
     }
@@ -2616,7 +2686,7 @@ fn (self: BoundsWalker) visit_cond_fail(
     let tested = node.args.get_or_panic(0);
     if self.defs.get(name_id(tested.name)) |cond| {
         let cond_node = module.instrs.at(cond.node);
-        if module.has_constrained_types and cond_node.op == Op::Const and module.names.is(cond_node.immediate, "false") {
+        if cond_node.op == Op::Const and module.names.is(cond_node.immediate, "false") {
             let _ = plan.drops.put(var plan_r, key, true);
             return;
         }
@@ -2633,6 +2703,16 @@ fn (self: BoundsWalker) visit_cond_fail(
                     if integer_immediate(module, left, self.defs) |const_idx| {
                         if const_idx >= 0 {
                             self.visit_unsigned_const_check(var plan_r, var facts_r, module, counters, var plan, var facts, const_idx, length, key);
+                            return;
+                        }
+                    }
+                }
+            }
+            if cond_node.op == Op::Binary and module.names.is(cond_node.operand, ">") {
+                if unsigned_of(module, self.defs, left) |index| {
+                    if unsigned_of(module, self.defs, right) |length| {
+                        if self.unsigned_at_most(module, counters, plan, facts, index, length) {
+                            let _ = plan.drops.put(var plan_r, key, true);
                             return;
                         }
                     }
@@ -2668,6 +2748,50 @@ fn (self: BoundsWalker) visit_cond_fail(
     }
     self.learn_condition(var facts_r, module, counters, plan, var facts, tested, false);
     return;
+}
+
+fn (self: BoundsWalker) unsigned_at_most(
+    module: Module,
+    counters: LoopCounters,
+    plan: BoundsPlan,
+    facts: BoundsFacts,
+    index: Value,
+    length: Value
+) -> bool {
+    if !self.non_negative(module, counters, plan, facts, index) {
+        return false;
+    }
+    let length_name = self.fact_name(plan, length.name);
+    var least = constant_length(module, self.function, self.defs, length) orelse
+        (facts.length_floor.get(name_id(length_name)) orelse 0);
+    let lower_c = facts.lower_const.get(name_id(length_name)) orelse 0;
+    if lower_c > least {
+        least = lower_c;
+    }
+    if self.defs.get(name_id(length.name)) |len_instr| {
+        let len_node = module.instrs.at(len_instr.node);
+        if len_node.op == Op::SliceLen and len_node.args.len() == 1 {
+            let slice_floor = facts.slice_length_floor.get(name_id(len_node.args.get_or_panic(0).name)) orelse 0;
+            if slice_floor > least {
+                least = slice_floor;
+            }
+        }
+    }
+    if self.has_constrained {
+        if scalar_range(module, self.defs, length, self.ptr_bits) |range| {
+            if range.signed_lower_bound() |lo| {
+                if lo > least {
+                    least = lo;
+                }
+            }
+        }
+    }
+    if self.upper_bound_in(module, counters, plan, facts, index, 0) |most| {
+        if most <= least {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn (self: BoundsWalker) fact_name(plan: BoundsPlan, name: Name) -> Name {
@@ -2998,10 +3122,12 @@ fn (self: BoundsWalker) proven_at_least(
     if constant_value(module, value, self.defs) |number| {
         return number >= floor;
     }
-    if module.has_constrained_types {
-        if scalar_hull(module, self.defs, value, 32) |hull| {
-            if hull.lower >= floor {
-                return true;
+    if self.has_constrained {
+        if scalar_range(module, self.defs, value, self.ptr_bits) |range| {
+            if range.signed_lower_bound() |lo| {
+                if lo >= floor {
+                    return true;
+                }
             }
         }
     }
@@ -3032,10 +3158,12 @@ fn (self: BoundsWalker) direct_non_negative(
     facts: BoundsFacts,
     value: Value
 ) -> bool {
-    if module.has_constrained_types {
-        if scalar_hull(module, self.defs, value, 32) |hull| {
-            if hull.lower >= 0 {
-                return true;
+    if self.has_constrained {
+        if scalar_range(module, self.defs, value, self.ptr_bits) |range| {
+            if range.signed_lower_bound() |lo| {
+                if lo >= 0 {
+                    return true;
+                }
             }
         }
     }
@@ -3189,7 +3317,22 @@ fn (self: BoundsWalker) visit_array_check(
     var answered = facts.is_checked(pair);
     if !answered and self.non_negative(module, counters, plan, facts, index) {
         if facts.length_of(container.name) |length| {
-            answered = facts.proves_less(self.fact_name(plan, index.name), self.fact_name(plan, length.name));
+            let len_name = self.fact_name(plan, length.name);
+            answered = facts.proves_less(self.fact_name(plan, index.name), len_name);
+            if !answered {
+                var least = facts.length_floor.get(name_id(len_name)) orelse 0;
+                let lower_c = facts.lower_const.get(name_id(len_name)) orelse 0;
+                if lower_c > least {
+                    least = lower_c;
+                }
+                if least > 0 {
+                    if self.upper_bound_in(module, counters, plan, facts, index, 0) |most| {
+                        if most < least {
+                            answered = true;
+                        }
+                    }
+                }
+            }
         }
     }
     if answered and module.names.starts_with(container.type_name, "&") {
@@ -3486,14 +3629,20 @@ fn (self: BoundsWalker) upper_bound_in(
     value: Value,
     depth: i64
 ) -> ?i64 {
-    if module.has_constrained_types {
-        if scalar_hull(module, self.defs, value, 32) |hull| {
+    var limit = unsigned_max(module, value.type_name);
+    if self.has_constrained {
+        if scalar_hull(module, self.defs, value, self.ptr_bits) |hull| {
             if hull.lower >= 0 {
-                return hull.upper;
+                if limit |existing| {
+                    if hull.upper < existing {
+                        limit = hull.upper;
+                    }
+                } else {
+                    limit = hull.upper;
+                }
             }
         }
     }
-    var limit = unsigned_max(module, value.type_name);
     if self.direct_non_negative(module, counters, plan, facts, value) {
         let fact = self.fact_name(plan, value.name);
         if facts.less_const.get(name_id(fact)) |bound| {
@@ -3547,9 +3696,18 @@ fn (self: BoundsWalker) upper_bound_in(
     let left = node.args.get_or_panic(0);
     let right = node.args.get_or_panic(1);
     if module.names.is(node.operand, "%") {
-        if constant_length(module, self.function, self.defs, right) |divisor| {
-            if divisor > 0 and self.non_negative(module, counters, plan, facts, left) {
-                return self.tighten_upper_bound(plan, facts, value, divisor - 1, limit);
+        if self.non_negative(module, counters, plan, facts, left) {
+            if constant_length(module, self.function, self.defs, right) |divisor| {
+                if divisor > 0 {
+                    return self.tighten_upper_bound(plan, facts, value, divisor - 1, limit);
+                }
+            }
+            if self.proven_at_least(module, counters, plan, facts, right, 1, false) {
+                if self.upper_bound_in(module, counters, plan, facts, right, depth + 1) |max_div| {
+                    if max_div > 0 {
+                        return self.tighten_upper_bound(plan, facts, value, max_div - 1, limit);
+                    }
+                }
             }
         }
         return limit;
@@ -3708,7 +3866,15 @@ fn fixed_view_length(module: Module, function: Function, defs: map::Map<i64, Ins
     }
     if node.op == Op::SliceSlice and node.args.len() == 3 {
         let start = node.args.get_or_panic(1);
-        let end_instr = defs.get(name_id(node.args.get_or_panic(2).name)) orelse return null;
+        let end = node.args.get_or_panic(2);
+        if constant_value(module, start, defs) |s| {
+            if constant_value(module, end, defs) |e| {
+                if s >= 0 and e >= s {
+                    return e - s;
+                }
+            }
+        }
+        let end_instr = defs.get(name_id(end.name)) orelse return null;
         let end_node = module.instrs.at(end_instr.node);
         if end_node.op != Op::Binary or end_node.args.len() != 2 or !module.names.is(end_node.operand, "+") {
             return null;

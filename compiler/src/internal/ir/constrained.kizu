@@ -240,59 +240,761 @@ pub struct IntegerHull {
     pub upper: i64,
 }
 
-pub fn (self: Module) constraint_hull(name: Name) -> ?IntegerHull {
+pub struct ScalarRange {
+    pub signed: bool,
+    pub lower: u64,
+    pub upper: u64,
+    pub excludes_zero: bool,
+    pub excludes_neg_one: bool,
+}
+
+pub fn (self: ScalarRange) to_integer_hull() -> ?IntegerHull {
+    if self.signed {
+        return IntegerHull {
+            lower: constrained::signed_value(self.lower),
+            upper: constrained::signed_value(self.upper)
+        };
+    }
+    if self.upper > 9223372036854775807 {
+        return null;
+    }
+    return IntegerHull { lower: cast<i64>(self.lower), upper: cast<i64>(self.upper) };
+}
+
+pub fn (self: ScalarRange) signed_lower_bound() -> ?i64 {
+    if self.signed {
+        return constrained::signed_value(self.lower);
+    }
+    if self.lower > 9223372036854775807 {
+        return 9223372036854775807;
+    }
+    return cast<i64>(self.lower);
+}
+
+pub fn signed_scalar_range(lower: i64, upper: i64) -> ScalarRange {
+    return scalar_range_from_keys(true, constrained::signed_key(lower), constrained::signed_key(upper));
+}
+
+fn scalar_range_from_keys(signed: bool, lower: u64, upper: u64) -> ScalarRange {
+    let zero_key = if signed { constrained::signed_key(0) } else { cast<u64>(0) };
+    let neg_one_key = constrained::signed_key(-1);
+    return ScalarRange {
+        signed: signed,
+        lower: lower,
+        upper: upper,
+        excludes_zero: lower > zero_key or upper < zero_key,
+        excludes_neg_one: !signed or lower > neg_one_key or upper < neg_one_key
+    };
+}
+
+fn scalar_range_singleton(signed: bool, key: u64) -> ScalarRange {
+    return scalar_range_from_keys(signed, key, key);
+}
+
+fn scalar_range_full(domain: constrained::Domain) -> ScalarRange {
+    let full = domain.full_interval();
+    return scalar_range_from_keys(domain.kind == constrained::NumericKind::Signed, full.lower, full.upper);
+}
+
+fn scalar_range_join(a: ScalarRange, b: ScalarRange) -> ?ScalarRange {
+    if a.signed != b.signed {
+        return null;
+    }
+    let lo = if a.lower < b.lower { a.lower } else { b.lower };
+    let hi = if a.upper > b.upper { a.upper } else { b.upper };
+    var out = scalar_range_from_keys(a.signed, lo, hi);
+    out.excludes_zero = out.excludes_zero or (a.excludes_zero and b.excludes_zero);
+    out.excludes_neg_one = out.excludes_neg_one or (a.excludes_neg_one and b.excludes_neg_one);
+    return out;
+}
+
+fn scalar_range_intersect(a: ScalarRange, b: ScalarRange) -> ?ScalarRange {
+    if a.signed != b.signed {
+        return null;
+    }
+    let lo = if a.lower > b.lower { a.lower } else { b.lower };
+    let hi = if a.upper < b.upper { a.upper } else { b.upper };
+    if lo > hi {
+        return null;
+    }
+    var out = scalar_range_from_keys(a.signed, lo, hi);
+    out.excludes_zero = out.excludes_zero or a.excludes_zero or b.excludes_zero;
+    out.excludes_neg_one = out.excludes_neg_one or a.excludes_neg_one or b.excludes_neg_one;
+    return out;
+}
+
+fn scalar_domain_of(module: Module, type_name: Name, ptr_bits: i64) -> ?constrained::Domain {
+    let text = name_text(module.names, module.scalar_type(type_name));
+    let bytes = text.as_bytes();
+    let domain = constrained::primitive_domain(bytes, ptr_bits) orelse return null;
+    if domain.kind == constrained::NumericKind::Float {
+        return null;
+    }
+    return domain;
+}
+
+pub fn (self: Module) constraint_range(name: Name) -> ?ScalarRange {
     let info = self.constraint_of(name) orelse return null;
     if !info.has_interval or info.domain.kind == constrained::NumericKind::Float or info.intervals.count == 0 {
         return null;
     }
+    let signed = info.domain.kind == constrained::NumericKind::Signed;
     let lower = info.intervals.intervals[0].lower;
     let upper = info.intervals.intervals[info.intervals.count - 1].upper;
-    if info.domain.kind == constrained::NumericKind::Signed {
-        return IntegerHull { lower: constrained::signed_value(lower), upper: constrained::signed_value(upper) };
+    var range = scalar_range_from_keys(signed, lower, upper);
+    if !info.intervals.contains(info.domain.zero_key()) {
+        range.excludes_zero = true;
     }
-    if upper > 9223372036854775807 {
-        return null;
+    if signed and !info.intervals.contains(constrained::signed_key(-1)) {
+        range.excludes_neg_one = true;
     }
-    return IntegerHull { lower: cast<i64>(lower), upper: cast<i64>(upper) };
+    return range;
+}
+
+pub fn (self: Module) constraint_hull(name: Name) -> ?IntegerHull {
+    let range = self.constraint_range(name) orelse return null;
+    return range.to_integer_hull();
+}
+
+fn function_has_constrained(module: Module, function: Function) -> bool {
+    if !module.has_constrained_types {
+        return false;
+    }
+    let fn_node = module.function_nodes.at(function.node);
+    var pi = 0;
+    while fn_node.params.get(pi) |param| {
+        pi = pi + 1;
+        if module.constraint_of(param.type_name) |_| {
+            return true;
+        }
+    }
+    var bi = 0;
+    while fn_node.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let block_node = module.blocks.at(block.node);
+        var ii = 0;
+        while block_node.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            if module.constraint_of(module.instrs.at(instr.node).result.type_name) |_| {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fn scalar_range(module: Module, defs: map::Map<i64, Instr>, value: Value, ptr_bits: i64) -> ?ScalarRange {
+    var active = [8]i64{};
+    var budget: i64 = 24;
+    return scalar_range_at(module, defs, value, ptr_bits, var active, 0, var budget);
 }
 
 pub fn scalar_hull(module: Module, defs: map::Map<i64, Instr>, value: Value, ptr_bits: i64) -> ?IntegerHull {
-    return scalar_hull_at(module, defs, value, ptr_bits, 0);
+    let range = scalar_range(module, defs, value, ptr_bits) orelse return null;
+    return range.to_integer_hull();
 }
 
-fn scalar_hull_at(module: Module, defs: map::Map<i64, Instr>, value: Value, ptr_bits: i64, depth: i64) -> ?IntegerHull {
-    if module.constraint_hull(value.type_name) |hull| {
-        return hull;
+fn scalar_add_i64(a: i64, b: i64) -> ?i64 {
+    let sum = a + b;
+    if a >= 0 and b >= 0 and sum < 0 {
+        return null;
+    }
+    if a < 0 and b < 0 and sum >= 0 {
+        return null;
+    }
+    return sum;
+}
+
+fn scalar_sub_i64(a: i64, b: i64) -> ?i64 {
+    let diff = a - b;
+    if a >= 0 and b < 0 and diff < 0 {
+        return null;
+    }
+    if a < 0 and b >= 0 and diff >= 0 {
+        return null;
+    }
+    return diff;
+}
+
+fn scalar_mul_i64(a: i64, b: i64) -> ?i64 {
+    if a == 0 or b == 0 {
+        return 0;
+    }
+    let min_i64 = i64::MIN;
+    if a == -1 {
+        if b == min_i64 {
+            return null;
+        }
+        return 0 - b;
+    }
+    if b == -1 {
+        if a == min_i64 {
+            return null;
+        }
+        return 0 - a;
+    }
+    let product = a * b;
+    if product / b != a {
+        return null;
+    }
+    return product;
+}
+
+fn scalar_ones_through(value: u64) -> u64 {
+    var mask: u64 = 0;
+    while mask < value {
+        mask = (mask << 1) | 1;
+    }
+    return mask;
+}
+
+fn scalar_range_cast(from: ScalarRange, src_domain: constrained::Domain, dst_domain: constrained::Domain) -> ScalarRange {
+    let dst_signed = dst_domain.kind == constrained::NumericKind::Signed;
+    let full = dst_domain.full_interval();
+    if from.signed and dst_signed {
+        if from.lower >= full.lower and from.upper <= full.upper {
+            return from;
+        }
+        return scalar_range_from_keys(true, full.lower, full.upper);
+    }
+    if !from.signed and !dst_signed {
+        if from.upper <= full.upper {
+            return from;
+        }
+        return scalar_range_from_keys(false, full.lower, full.upper);
+    }
+    if from.signed and !dst_signed {
+        let lo_s = constrained::signed_value(from.lower);
+        let hi_s = constrained::signed_value(from.upper);
+        if lo_s >= 0 and cast<u64>(hi_s) <= full.upper {
+            return scalar_range_from_keys(false, cast<u64>(lo_s), cast<u64>(hi_s));
+        }
+        var out = scalar_range_from_keys(false, full.lower, full.upper);
+        if from.excludes_zero and dst_domain.width >= src_domain.width {
+            out.excludes_zero = true;
+        }
+        return out;
+    }
+    let max_signed = cast<u64>(constrained::signed_value(full.upper));
+    if from.upper <= max_signed {
+        let lo = constrained::signed_key(cast<i64>(from.lower));
+        let hi = constrained::signed_key(cast<i64>(from.upper));
+        return scalar_range_from_keys(true, lo, hi);
+    }
+    var out = scalar_range_from_keys(true, full.lower, full.upper);
+    if from.excludes_zero and dst_domain.width >= src_domain.width {
+        out.excludes_zero = true;
+    }
+    return out;
+}
+
+fn scalar_range_unary(module: Module, op: Name, domain: constrained::Domain, from: ScalarRange) -> ?ScalarRange {
+    if domain.kind != constrained::NumericKind::Signed or !module.names.is(op, "-") {
+        return null;
+    }
+    let full = domain.full_interval();
+    if from.lower > full.lower {
+        let lo = 0 - constrained::signed_value(from.upper);
+        let hi = 0 - constrained::signed_value(from.lower);
+        let lo_key = constrained::signed_key(lo);
+        let hi_key = constrained::signed_key(hi);
+        if lo_key >= full.lower and hi_key <= full.upper {
+            var out = scalar_range_from_keys(true, lo_key, hi_key);
+            out.excludes_zero = out.excludes_zero or from.excludes_zero;
+            return out;
+        }
+    }
+    if from.excludes_zero {
+        var out = scalar_range_from_keys(true, full.lower, full.upper);
+        out.excludes_zero = true;
+        return out;
+    }
+    return null;
+}
+
+fn scalar_range_binary(
+    module: Module, op: Name, domain: constrained::Domain, left_opt: ?ScalarRange, right_opt: ?ScalarRange
+) -> ?ScalarRange {
+    let signed = domain.kind == constrained::NumericKind::Signed;
+    let full = domain.full_interval();
+    if module.names.is(op, "+") {
+        let left = left_opt orelse return null;
+        let right = right_opt orelse return null;
+        if left.signed != signed or right.signed != signed {
+            return null;
+        }
+        if !signed {
+            if left.upper > full.upper - right.upper {
+                return null;
+            }
+            return scalar_range_from_keys(false, left.lower + right.lower, left.upper + right.upper);
+        }
+        let lo = scalar_add_i64(constrained::signed_value(left.lower), constrained::signed_value(right.lower)) orelse return null;
+        let hi = scalar_add_i64(constrained::signed_value(left.upper), constrained::signed_value(right.upper)) orelse return null;
+        let lo_key = constrained::signed_key(lo);
+        let hi_key = constrained::signed_key(hi);
+        if lo_key < full.lower or hi_key > full.upper {
+            return null;
+        }
+        return scalar_range_from_keys(true, lo_key, hi_key);
+    }
+    if module.names.is(op, "-") {
+        let left = left_opt orelse return null;
+        let right = right_opt orelse return null;
+        if left.signed != signed or right.signed != signed {
+            return null;
+        }
+        if !signed {
+            if left.lower < right.upper {
+                if left.lower == 0 and left.upper == 0 and right.excludes_zero {
+                    var out = scalar_range_from_keys(false, full.lower, full.upper);
+                    out.excludes_zero = true;
+                    return out;
+                }
+                return null;
+            }
+            return scalar_range_from_keys(false, left.lower - right.upper, left.upper - right.lower);
+        }
+        let zero_key = constrained::signed_key(0);
+        let zero_left = left.lower == zero_key and left.upper == zero_key;
+        let lo_opt = scalar_sub_i64(constrained::signed_value(left.lower), constrained::signed_value(right.upper));
+        let hi_opt = scalar_sub_i64(constrained::signed_value(left.upper), constrained::signed_value(right.lower));
+        if lo_opt |lo| {
+            if hi_opt |hi| {
+                let lo_key = constrained::signed_key(lo);
+                let hi_key = constrained::signed_key(hi);
+                if lo_key >= full.lower and hi_key <= full.upper {
+                    var out = scalar_range_from_keys(true, lo_key, hi_key);
+                    if zero_left and right.excludes_zero {
+                        out.excludes_zero = true;
+                    }
+                    return out;
+                }
+            }
+        }
+        if zero_left and right.excludes_zero {
+            var out = scalar_range_from_keys(true, full.lower, full.upper);
+            out.excludes_zero = true;
+            return out;
+        }
+        return null;
+    }
+    if module.names.is(op, "*") {
+        let left = left_opt orelse return null;
+        let right = right_opt orelse return null;
+        if left.signed != signed or right.signed != signed {
+            return null;
+        }
+        if !signed {
+            if left.upper == 0 or right.upper == 0 {
+                return scalar_range_singleton(false, 0);
+            }
+            if left.upper > full.upper / right.upper {
+                return null;
+            }
+            return scalar_range_from_keys(false, left.lower * right.lower, left.upper * right.upper);
+        }
+        let l0 = constrained::signed_value(left.lower);
+        let l1 = constrained::signed_value(left.upper);
+        let r0 = constrained::signed_value(right.lower);
+        let r1 = constrained::signed_value(right.upper);
+        let p0 = scalar_mul_i64(l0, r0) orelse return null;
+        let p1 = scalar_mul_i64(l0, r1) orelse return null;
+        let p2 = scalar_mul_i64(l1, r0) orelse return null;
+        let p3 = scalar_mul_i64(l1, r1) orelse return null;
+        var lo = p0;
+        if p1 < lo { lo = p1; }
+        if p2 < lo { lo = p2; }
+        if p3 < lo { lo = p3; }
+        var hi = p0;
+        if p1 > hi { hi = p1; }
+        if p2 > hi { hi = p2; }
+        if p3 > hi { hi = p3; }
+        let lo_key = constrained::signed_key(lo);
+        let hi_key = constrained::signed_key(hi);
+        if lo_key < full.lower or hi_key > full.upper {
+            return null;
+        }
+        return scalar_range_from_keys(true, lo_key, hi_key);
+    }
+    if module.names.is(op, "&") {
+        if !signed {
+            var have = false;
+            var hi: u64 = 0;
+            if left_opt |left| {
+                if !left.signed {
+                    hi = left.upper;
+                    have = true;
+                }
+            }
+            if right_opt |right| {
+                if !right.signed and (!have or right.upper < hi) {
+                    hi = right.upper;
+                    have = true;
+                }
+            }
+            if !have {
+                return null;
+            }
+            return scalar_range_from_keys(false, 0, hi);
+        }
+        var have = false;
+        var hi: i64 = 0;
+        if left_opt |left| {
+            if left.signed and constrained::signed_value(left.lower) >= 0 {
+                hi = constrained::signed_value(left.upper);
+                have = true;
+            }
+        }
+        if right_opt |right| {
+            if right.signed and constrained::signed_value(right.lower) >= 0 {
+                let rhi = constrained::signed_value(right.upper);
+                if !have or rhi < hi {
+                    hi = rhi;
+                    have = true;
+                }
+            }
+        }
+        if !have {
+            return null;
+        }
+        return scalar_range_from_keys(true, constrained::signed_key(0), constrained::signed_key(hi));
+    }
+    if module.names.is(op, "|") {
+        var nz = false;
+        if left_opt |left| {
+            nz = nz or left.excludes_zero;
+        }
+        if right_opt |right| {
+            nz = nz or right.excludes_zero;
+        }
+        if left_opt |left| {
+            if right_opt |right| {
+                if left.signed == signed and right.signed == signed {
+                    if !signed {
+                        let lo = if left.lower > right.lower { left.lower } else { right.lower };
+                        let top = if left.upper > right.upper { left.upper } else { right.upper };
+                        let hi = scalar_ones_through(top);
+                        if hi <= full.upper {
+                            var out = scalar_range_from_keys(false, lo, hi);
+                            out.excludes_zero = out.excludes_zero or nz;
+                            return out;
+                        }
+                    } else {
+                        let l0 = constrained::signed_value(left.lower);
+                        let r0 = constrained::signed_value(right.lower);
+                        if l0 >= 0 and r0 >= 0 {
+                            let l1 = constrained::signed_value(left.upper);
+                            let r1 = constrained::signed_value(right.upper);
+                            let lo = if l0 > r0 { l0 } else { r0 };
+                            let top = cast<u64>(if l1 > r1 { l1 } else { r1 });
+                            let hi_u = scalar_ones_through(top);
+                            let max_s = cast<u64>(constrained::signed_value(full.upper));
+                            if hi_u <= max_s {
+                                var out = scalar_range_from_keys(true, constrained::signed_key(lo), constrained::signed_key(cast<i64>(hi_u)));
+                                out.excludes_zero = out.excludes_zero or nz;
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if nz {
+            var out = scalar_range_from_keys(signed, full.lower, full.upper);
+            out.excludes_zero = true;
+            return out;
+        }
+        return null;
+    }
+    if module.names.is(op, ">>") {
+        let right = right_opt orelse return null;
+        var shift_lo: i64 = 0;
+        var shift_hi: i64 = 0;
+        if right.signed {
+            shift_lo = constrained::signed_value(right.lower);
+            shift_hi = constrained::signed_value(right.upper);
+        } else {
+            if right.upper >= cast<u64>(domain.width) {
+                return null;
+            }
+            shift_lo = cast<i64>(right.lower);
+            shift_hi = cast<i64>(right.upper);
+        }
+        if shift_lo < 0 or shift_hi >= domain.width {
+            return null;
+        }
+        if !signed {
+            let left = left_opt orelse scalar_range_full(domain);
+            if left.signed {
+                return null;
+            }
+            return scalar_range_from_keys(false, left.lower >> cast<u64>(shift_hi), left.upper >> cast<u64>(shift_lo));
+        }
+        let left = left_opt orelse return null;
+        if !left.signed {
+            return null;
+        }
+        let l0 = constrained::signed_value(left.lower);
+        let l1 = constrained::signed_value(left.upper);
+        let lo = if l0 >= 0 { l0 >> shift_hi } else { l0 >> shift_lo };
+        let hi = if l1 >= 0 { l1 >> shift_lo } else { l1 >> shift_hi };
+        return scalar_range_from_keys(true, constrained::signed_key(lo), constrained::signed_key(hi));
+    }
+    if module.names.is(op, "%") {
+        let right = right_opt orelse return null;
+        if right.signed != signed {
+            return null;
+        }
+        if !signed {
+            if right.lower < 1 {
+                return null;
+            }
+            var hi = right.upper - 1;
+            if left_opt |left| {
+                if !left.signed and left.upper < hi {
+                    hi = left.upper;
+                }
+            }
+            return scalar_range_from_keys(false, 0, hi);
+        }
+        let r0 = constrained::signed_value(right.lower);
+        let r1 = constrained::signed_value(right.upper);
+        if r0 < 1 {
+            return null;
+        }
+        let bound = r1 - 1;
+        if left_opt |left| {
+            if left.signed {
+                let l0 = constrained::signed_value(left.lower);
+                let l1 = constrained::signed_value(left.upper);
+                if l0 >= 0 {
+                    let hi = if l1 < bound { l1 } else { bound };
+                    return scalar_range_from_keys(true, constrained::signed_key(0), constrained::signed_key(hi));
+                }
+            }
+        }
+        return scalar_range_from_keys(true, constrained::signed_key(0 - bound), constrained::signed_key(bound));
+    }
+    if module.names.is(op, "/") {
+        let right = right_opt orelse return null;
+        if right.signed != signed {
+            return null;
+        }
+        if !signed {
+            if right.lower < 1 {
+                return null;
+            }
+            let left = left_opt orelse scalar_range_full(domain);
+            if left.signed {
+                return null;
+            }
+            return scalar_range_from_keys(false, left.lower / right.upper, left.upper / right.lower);
+        }
+        let r0 = constrained::signed_value(right.lower);
+        let r1 = constrained::signed_value(right.upper);
+        if r0 < 1 {
+            return null;
+        }
+        let left = left_opt orelse return null;
+        if !left.signed {
+            return null;
+        }
+        let l0 = constrained::signed_value(left.lower);
+        let l1 = constrained::signed_value(left.upper);
+        let lo = if l0 >= 0 { l0 / r1 } else { l0 / r0 };
+        let hi = if l1 >= 0 { l1 / r0 } else { l1 / r1 };
+        return scalar_range_from_keys(true, constrained::signed_key(lo), constrained::signed_key(hi));
+    }
+    return null;
+}
+
+fn scalar_range_at(
+    module: Module, defs: map::Map<i64, Instr>, value: Value, ptr_bits: i64, var active: [8]i64, depth: i64, var budget: i64
+) -> ?ScalarRange {
+    let nominal = module.constraint_range(value.type_name);
+    if depth >= 8 or budget <= 0 {
+        return nominal;
+    }
+    budget = budget - 1;
+    let id = name_id(value.name);
+    var seen = 0;
+    while seen < depth {
+        if active[seen] == id {
+            return nominal;
+        }
+        seen = seen + 1;
+    }
+    let instr = defs.get(id) orelse return nominal;
+    let node = module.instrs.at(instr.node);
+    active[depth] = id;
+    var computed: ?ScalarRange = null;
+    match node.op {
+        Const => {
+            if scalar_domain_of(module, value.type_name, ptr_bits) |domain| {
+                let kind = IntKind { bits: domain.width, signed: domain.kind == constrained::NumericKind::Signed };
+                let text = name_text(module.names, node.immediate);
+                let bytes = text.as_bytes();
+                if parse_int_literal(bytes, kind) |parsed| {
+                    let key = if kind.signed { constrained::signed_key(parsed) } else { cast<u64>(parsed) };
+                    computed = scalar_range_singleton(kind.signed, key);
+                }
+            }
+        },
+        Id => {
+            if node.args.get(0) |source| {
+                computed = scalar_range_at(module, defs, source, ptr_bits, var active, depth + 1, var budget);
+            }
+        },
+        Cast => {
+            if node.args.get(0) |source| {
+                if scalar_domain_of(module, value.type_name, ptr_bits) |dst_domain| {
+                    if scalar_domain_of(module, source.type_name, ptr_bits) |src_domain| {
+                        let from = scalar_range_at(module, defs, source, ptr_bits, var active, depth + 1, var budget);
+                        if from |from_range| {
+                            computed = scalar_range_cast(from_range, src_domain, dst_domain);
+                        } else if src_domain.width < dst_domain.width {
+                            computed = scalar_range_cast(scalar_range_full(src_domain), src_domain, dst_domain);
+                        }
+                    }
+                }
+            }
+        },
+        Phi => {
+            if node.incoming.len() > 0 {
+                var joined: ?ScalarRange = null;
+                var ok = true;
+                var idx = 0;
+                while node.incoming.get(idx) |edge| {
+                    idx = idx + 1;
+                    let arm = scalar_range_at(module, defs, edge.value, ptr_bits, var active, depth + 1, var budget);
+                    if arm |arm_range| {
+                        if joined |prev| {
+                            if scalar_range_join(prev, arm_range) |merged| {
+                                joined = merged;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            joined = arm_range;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    computed = joined;
+                }
+            }
+        },
+        Unary => {
+            if node.args.get(0) |source| {
+                if scalar_domain_of(module, value.type_name, ptr_bits) |domain| {
+                    if scalar_range_at(module, defs, source, ptr_bits, var active, depth + 1, var budget) |from| {
+                        computed = scalar_range_unary(module, node.operand, domain, from);
+                    }
+                }
+            }
+        },
+        Binary => {
+            if node.args.len() == 2 {
+                if scalar_domain_of(module, value.type_name, ptr_bits) |domain| {
+                    let left = scalar_range_at(module, defs, node.args.get_or_panic(0), ptr_bits, var active, depth + 1, var budget);
+                    let right = scalar_range_at(module, defs, node.args.get_or_panic(1), ptr_bits, var active, depth + 1, var budget);
+                    computed = scalar_range_binary(module, node.operand, domain, left, right);
+                }
+            }
+        },
+        _ => {},
+    }
+    if nominal |nom| {
+        if computed |comp| {
+            if scalar_range_intersect(nom, comp) |tight| {
+                return tight;
+            }
+        }
+        return nom;
+    }
+    return computed;
+}
+
+fn direct_constraint_excludes(
+    module: Module, defs: map::Map<i64, Instr>, value: Value, ptr_bits: i64,
+    target_domain: constrained::Domain, key: u64, depth: i64
+) -> bool {
+    if module.constraint_of(value.type_name) |info| {
+        if info.has_interval and info.domain.kind != constrained::NumericKind::Float and info.intervals.count > 0 {
+            if map_key_to_domain(target_domain, info.domain, key) |mapped| {
+                if !info.intervals.contains(mapped) {
+                    return true;
+                }
+            }
+        }
     }
     if depth >= 8 {
-        return null;
+        return false;
     }
-    let instr = defs.get(name_id(value.name)) orelse return null;
+    let instr = defs.get(name_id(value.name)) orelse return false;
     let node = module.instrs.at(instr.node);
-    if node.op != Op::Cast and node.op != Op::Id {
+    if node.op == Op::Id {
+        if node.args.get(0) |source| {
+            return direct_constraint_excludes(module, defs, source, ptr_bits, target_domain, key, depth + 1);
+        }
+        return false;
+    }
+    if node.op == Op::Cast {
+        if node.args.get(0) |source| {
+            let src_domain = scalar_domain_of(module, source.type_name, ptr_bits) orelse return false;
+            if !domain_fits_in(src_domain, target_domain) {
+                return false;
+            }
+            let mapped = map_key_to_domain(target_domain, src_domain, key) orelse return true;
+            return direct_constraint_excludes(module, defs, source, ptr_bits, src_domain, mapped, depth + 1);
+        }
+    }
+    return false;
+}
+
+fn domain_fits_in(src: constrained::Domain, dst: constrained::Domain) -> bool {
+    let sfull = src.full_interval();
+    let dfull = dst.full_interval();
+    if src.kind == dst.kind {
+        return sfull.lower >= dfull.lower and sfull.upper <= dfull.upper;
+    }
+    if src.kind == constrained::NumericKind::Unsigned and dst.kind == constrained::NumericKind::Signed {
+        let max_s = cast<u64>(constrained::signed_value(dfull.upper));
+        return sfull.upper <= max_s;
+    }
+    return false;
+}
+
+fn map_key_to_domain(from: constrained::Domain, to: constrained::Domain, key: u64) -> ?u64 {
+    let to_full = to.full_interval();
+    if from.kind == to.kind {
+        if key >= to_full.lower and key <= to_full.upper {
+            return key;
+        }
         return null;
     }
-    let source = node.args.get(0) orelse return null;
-    let hull = scalar_hull_at(module, defs, source, ptr_bits, depth + 1) orelse return null;
-    if node.op == Op::Id {
-        return hull;
+    if from.kind == constrained::NumericKind::Signed and to.kind == constrained::NumericKind::Unsigned {
+        let val = constrained::signed_value(key);
+        if val < 0 {
+            return null;
+        }
+        let uval = cast<u64>(val);
+        if uval <= to_full.upper {
+            return uval;
+        }
+        return null;
     }
-    let text = name_text(module.names, module.scalar_type(value.type_name));
-    let bytes = text.as_bytes();
-    let domain = constrained::primitive_domain(bytes, ptr_bits) orelse return null;
-    let full = domain.full_interval();
-    match domain.kind {
-        Signed => {
-            if constrained::signed_key(hull.lower) >= full.lower and constrained::signed_key(hull.upper) <= full.upper {
-                return hull;
-            }
-        },
-        Unsigned => {
-            if hull.lower >= 0 and cast<u64>(hull.upper) <= full.upper {
-                return hull;
-            }
-        },
-        Float => {},
+    if from.kind == constrained::NumericKind::Unsigned and to.kind == constrained::NumericKind::Signed {
+        let max_s = cast<u64>(constrained::signed_value(to_full.upper));
+        if key <= max_s {
+            return constrained::signed_key(cast<i64>(key));
+        }
+        return null;
     }
     return null;
 }
@@ -318,24 +1020,48 @@ fn scalar_comparison_result(
         return null;
     }
     let kind = int_kind_of(types, module.scalar_type(left.type_name)) orelse return null;
-    let lhs = comparison_hull(module, defs, left, types.ptr_bits, kind, consts) orelse return null;
-    let rhs = comparison_hull(module, defs, right, types.ptr_bits, kind, consts) orelse return null;
-    return compare_hulls(module.names, node.operand, lhs, rhs);
-}
-
-fn comparison_hull(
-    module: Module, defs: map::Map<i64, Instr>, value: Value, ptr_bits: i64,
-    kind: IntKind, consts: map::Map<i64, i64>
-) -> ?IntegerHull {
-    if typed_int_operand(module, value.name, kind, consts) |constant| {
-        if kind.signed or constant >= 0 {
-            return IntegerHull { lower: constant, upper: constant };
+    let lhs = comparison_range(module, defs, left, types.ptr_bits, kind, consts);
+    let rhs = comparison_range(module, defs, right, types.ptr_bits, kind, consts);
+    if lhs |l| {
+        if rhs |r| {
+            if compare_ranges(module.names, node.operand, l, r) |answer| {
+                return answer;
+            }
         }
     }
-    return scalar_hull(module, defs, value, ptr_bits);
+    if module.names.is(node.operand, "==") or module.names.is(node.operand, "!=") {
+        let equality = module.names.is(node.operand, "==");
+        if scalar_domain_of(module, left.type_name, types.ptr_bits) |domain| {
+            if rhs |r| {
+                if r.lower == r.upper and direct_constraint_excludes(module, defs, left, types.ptr_bits, domain, r.lower, 0) {
+                    return !equality;
+                }
+            }
+            if lhs |l| {
+                if l.lower == l.upper and direct_constraint_excludes(module, defs, right, types.ptr_bits, domain, l.lower, 0) {
+                    return !equality;
+                }
+            }
+        }
+    }
+    return null;
 }
 
-fn compare_hulls(names: NameTable, operator: Name, left: IntegerHull, right: IntegerHull) -> ?bool {
+fn comparison_range(
+    module: Module, defs: map::Map<i64, Instr>, value: Value, ptr_bits: i64,
+    kind: IntKind, consts: map::Map<i64, i64>
+) -> ?ScalarRange {
+    if typed_int_operand(module, value.name, kind, consts) |constant| {
+        let key = if kind.signed { constrained::signed_key(constant) } else { cast<u64>(constant) };
+        return scalar_range_singleton(kind.signed, key);
+    }
+    return scalar_range(module, defs, value, ptr_bits);
+}
+
+fn compare_ranges(names: NameTable, operator: Name, left: ScalarRange, right: ScalarRange) -> ?bool {
+    if left.signed != right.signed {
+        return null;
+    }
     if names.is(operator, "<") {
         if left.upper < right.lower {
             return true;
@@ -351,9 +1077,9 @@ fn compare_hulls(names: NameTable, operator: Name, left: IntegerHull, right: Int
             return false;
         }
     } else if names.is(operator, ">") {
-        return compare_hulls_swapped(names, operator, right, left);
+        return compare_ranges_swapped(names, operator, right, left);
     } else if names.is(operator, ">=") {
-        return compare_hulls_swapped(names, operator, right, left);
+        return compare_ranges_swapped(names, operator, right, left);
     } else if names.is(operator, "==") or names.is(operator, "!=") {
         let equality = names.is(operator, "==");
         if left.upper < right.lower or right.upper < left.lower {
@@ -362,11 +1088,23 @@ fn compare_hulls(names: NameTable, operator: Name, left: IntegerHull, right: Int
         if left.lower == left.upper and right.lower == right.upper {
             return equality == (left.lower == right.lower);
         }
+        let zero_key = if left.signed { constrained::signed_key(0) } else { cast<u64>(0) };
+        if (left.excludes_zero and right.lower == zero_key and right.upper == zero_key) or
+            (right.excludes_zero and left.lower == zero_key and left.upper == zero_key) {
+            return !equality;
+        }
+        if left.signed {
+            let neg_one_key = constrained::signed_key(-1);
+            if (left.excludes_neg_one and right.lower == neg_one_key and right.upper == neg_one_key) or
+                (right.excludes_neg_one and left.lower == neg_one_key and left.upper == neg_one_key) {
+                return !equality;
+            }
+        }
     }
     return null;
 }
 
-fn compare_hulls_swapped(names: NameTable, op: Name, left: IntegerHull, right: IntegerHull) -> ?bool {
+fn compare_ranges_swapped(names: NameTable, op: Name, left: ScalarRange, right: ScalarRange) -> ?bool {
     let inclusive = names.is(op, ">=");
     if left.upper < right.lower or (inclusive and left.upper == right.lower) {
         return true;

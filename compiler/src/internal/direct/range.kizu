@@ -1,3 +1,4 @@
+import compiler::internal::constrained;
 import compiler::internal::ir;
 import std::array;
 import std::mem;
@@ -8,6 +9,7 @@ struct Range {
     lo: i64,
     hi: i64,
     excludes_zero: bool,
+    excludes_neg_one: bool,
 }
 
 enum RangeKind {
@@ -76,15 +78,22 @@ fn i64_max() -> i64 {
 }
 
 fn bottom() -> Range {
-    return Range { gen: 0, kind: RangeKind::Bottom, lo: 0, hi: 0, excludes_zero: false };
+    return Range { gen: 0, kind: RangeKind::Bottom, lo: 0, hi: 0, excludes_zero: false, excludes_neg_one: false };
 }
 
 fn unknown() -> Range {
-    return Range { gen: 0, kind: RangeKind::Unknown, lo: 0, hi: 0, excludes_zero: false };
+    return Range { gen: 0, kind: RangeKind::Unknown, lo: 0, hi: 0, excludes_zero: false, excludes_neg_one: false };
 }
 
 fn interval(lo: i64, hi: i64) -> Range {
-    return Range { gen: 0, kind: RangeKind::Known, lo: lo, hi: hi, excludes_zero: lo > 0 or hi < 0 };
+    return Range {
+        gen: 0,
+        kind: RangeKind::Known,
+        lo: lo,
+        hi: hi,
+        excludes_zero: lo > 0 or hi<0,
+            excludes_neg_one: lo> -1 or hi < -1
+    };
 }
 
 fn int_type(module: ir::Module, nominal: ir::Name) -> IntType {
@@ -211,11 +220,12 @@ fn max(a: i64, b: i64) -> i64 {
 }
 
 fn ones_through(value: i64) -> i64 {
-    var mask = 0;
-    while mask < value {
-        mask = mask * 2 + 1;
+    var mask: u64 = 0;
+    let limit = cast<u64>(value);
+    while mask < limit {
+        mask = (mask << 1) | 1;
     }
-    return mask;
+    return cast<i64>(mask);
 }
 
 fn join(a: Range, b: Range) -> Range {
@@ -230,11 +240,12 @@ fn join(a: Range, b: Range) -> Range {
         joined = interval(min(a.lo, b.lo), max(a.hi, b.hi));
     }
     joined.excludes_zero = a.excludes_zero and b.excludes_zero;
+    joined.excludes_neg_one = a.excludes_neg_one and b.excludes_neg_one;
     return joined;
 }
 
 fn same_range(a: Range, b: Range) -> bool {
-    if a.kind != b.kind or a.excludes_zero != b.excludes_zero {
+    if a.kind != b.kind or a.excludes_zero != b.excludes_zero or a.excludes_neg_one != b.excludes_neg_one {
         return false;
     }
     if a.kind != RangeKind::Known {
@@ -297,7 +308,7 @@ fn (self: ValueRanges) division_cannot_overflow(result: ir::Name) -> bool {
         }
     }
     if self.stored(self.divisors, result) |right| {
-        return right.kind == RangeKind::Known and (right.lo >= 0 or right.hi <= -2);
+        return right.excludes_neg_one or (right.kind == RangeKind::Known and (right.lo >= 0 or right.hi <= -2));
     }
     return false;
 }
@@ -369,6 +380,9 @@ fn (var self: Selector) find_ranges(var mem_r: mem::Region, module: ir::Module, 
                 } else {
                     next = self.instr_range(var mem_r, module, instr_node, mir, ty);
                 }
+                if module.has_constrained_types {
+                    next = constrain_range(module, instr_node.result.type_name, ty, next);
+                }
                 if !same_range(old, next) {
                     changed = true;
                     self.ranges.store(var mem_r, var self.ranges.values, instr_node.result.name, next);
@@ -388,6 +402,7 @@ fn widened(ty: IntType, old: Range, next: Range) -> Range {
         if next.hi > old.hi {
             var result = unknown();
             result.excludes_zero = next.excludes_zero;
+            result.excludes_neg_one = next.excludes_neg_one;
             return result;
         }
         return next;
@@ -402,6 +417,7 @@ fn widened(ty: IntType, old: Range, next: Range) -> Range {
     }
     var result = interval(lo, hi);
     result.excludes_zero = next.excludes_zero;
+    result.excludes_neg_one = next.excludes_neg_one;
     return result;
 }
 
@@ -561,24 +577,43 @@ fn (self: ValueRanges) meet(left: i64, right: i64) -> i64 {
     return a;
 }
 
-fn (self: Selector) plain_range(module: ir::Module, value: ir::Value, ty: IntType) -> Range {
-    let stored = self.ranges.stored(self.ranges.values, value.name);
-    var range = stored orelse whole(ty);
-    if module.constraint_hull(value.type_name) |hull| {
+fn constrain_range(module: ir::Module, type_name: ir::Name, ty: IntType, initial: Range) -> Range {
+    if initial.kind == RangeKind::Bottom {
+        return initial;
+    }
+    var range = initial;
+    if module.constraint_hull(type_name) |hull| {
         let lo = if range.kind == RangeKind::Known { max(range.lo, hull.lower) } else { hull.lower };
         let hi = if range.kind == RangeKind::Known { min(range.hi, hull.upper) } else { hull.upper };
         if lo > hi {
             return bottom();
         }
-        var constrained = fitted(ty, lo, hi);
-        constrained.excludes_zero = constrained.excludes_zero or range.excludes_zero;
-        range = constrained;
+        var constrained_val = fitted(ty, lo, hi);
+        constrained_val.excludes_zero = constrained_val.excludes_zero or range.excludes_zero;
+        constrained_val.excludes_neg_one = constrained_val.excludes_neg_one or range.excludes_neg_one;
+        range = constrained_val;
     }
-    if module.constraint_of(value.type_name) |info| {
-        if info.has_interval and !info.intervals.contains(info.domain.zero_key()) {
-            range.excludes_zero = true;
+    if module.constraint_of(type_name) |info| {
+        if info.has_interval {
+            if !info.intervals.contains(info.domain.zero_key()) {
+                range.excludes_zero = true;
+            }
+            if ty.signed and !info.intervals.contains(constrained::signed_key(-1)) {
+                range.excludes_neg_one = true;
+            }
         }
-        return range;
+    }
+    return range;
+}
+
+fn (self: Selector) plain_range(module: ir::Module, value: ir::Value, ty: IntType) -> Range {
+    let stored = self.ranges.stored(self.ranges.values, value.name);
+    var range = stored orelse whole(ty);
+    if module.has_constrained_types {
+        range = constrain_range(module, value.type_name, ty, range);
+        if module.constraint_of(value.type_name) |_| {
+            return range;
+        }
     }
     if stored |_| {
         return range;
@@ -698,6 +733,9 @@ fn narrowed(range: Range, relation: Relation, bound: Range) -> Range {
     if relation == Relation::NotEqual and bound.lo == 0 and bound.hi == 0 {
         inherited.excludes_zero = true;
     }
+    if relation == Relation::NotEqual and bound.lo == -1 and bound.hi == -1 {
+        inherited.excludes_neg_one = true;
+    }
     var lo = range.lo;
     var hi = range.hi;
     if range.kind == RangeKind::Unknown {
@@ -747,6 +785,7 @@ fn narrowed(range: Range, relation: Relation, bound: Range) -> Range {
     }
     var result = interval(lo, hi);
     result.excludes_zero = result.excludes_zero or inherited.excludes_zero;
+    result.excludes_neg_one = result.excludes_neg_one or inherited.excludes_neg_one;
     return result;
 }
 
@@ -768,7 +807,10 @@ fn (self: Selector) phi_range(module: ir::Module, node: ir::InstrNode, mir: i64,
         range = join(range, self.range_under(module, incoming.value, head));
     }
     if range.kind == RangeKind::Known {
-        return fitted(ty, range.lo, range.hi);
+        var out = fitted(ty, range.lo, range.hi);
+        out.excludes_zero = out.excludes_zero or range.excludes_zero;
+        out.excludes_neg_one = out.excludes_neg_one or range.excludes_neg_one;
+        return out;
     }
     return range;
 }
@@ -801,12 +843,19 @@ fn (var self: Selector) instr_range(var mem_r: mem::Region, module: ir::Module, 
             if from.kind == RangeKind::Bottom {
                 return from;
             }
+            let src_ty = int_type(module, source.type_name);
             var range = whole(ty);
             if from.kind == RangeKind::Known {
                 range = fitted(ty, from.lo, from.hi);
             }
-            if from.excludes_zero and ty.bits >= int_type(module, source.type_name).bits {
+            if from.excludes_zero and ty.bits >= src_ty.bits {
                 range.excludes_zero = true;
+            }
+            if from.excludes_neg_one and ty.signed and src_ty.signed and ty.bits >= src_ty.bits {
+                range.excludes_neg_one = true;
+            }
+            if !src_ty.signed and ty.signed and ty.bits > src_ty.bits {
+                range.excludes_neg_one = true;
             }
             return range;
         },
@@ -816,11 +865,18 @@ fn (var self: Selector) instr_range(var mem_r: mem::Region, module: ir::Module, 
             if from.kind == RangeKind::Bottom {
                 return from;
             }
+            if module.names.is(node.operand, "-") and ty.signed {
+                if from.kind == RangeKind::Known and from.lo != i64_min() {
+                    var out = fitted(ty, 0 - from.hi, 0 - from.lo);
+                    out.excludes_zero = out.excludes_zero or from.excludes_zero;
+                    return out;
+                }
+                var out = whole(ty);
+                out.excludes_zero = from.excludes_zero;
+                return out;
+            }
             if from.kind != RangeKind::Known or !ty.signed {
                 return whole(ty);
-            }
-            if module.names.is(node.operand, "-") and from.lo != i64_min() {
-                return fitted(ty, 0 - from.hi, 0 - from.lo);
             }
             if module.names.is(node.operand, "~") {
                 return fitted(ty, 0 - from.hi - 1, 0 - from.lo - 1);
@@ -863,9 +919,23 @@ fn binary_range(module: ir::Module, op: ir::Name, ty: IntType, left: Range, righ
         if !known {
             return whole(ty);
         }
-        let lo = sub_checked(left.lo, right.hi) orelse return whole(ty);
-        let hi = sub_checked(left.hi, right.lo) orelse return whole(ty);
-        return fitted(ty, lo, hi);
+        let zero_left = left.lo == 0 and left.hi == 0;
+        let lo = sub_checked(left.lo, right.hi);
+        let hi = sub_checked(left.hi, right.lo);
+        if lo |lo_val| {
+            if hi |hi_val| {
+                var out = fitted(ty, lo_val, hi_val);
+                if zero_left and right.excludes_zero {
+                    out.excludes_zero = true;
+                }
+                return out;
+            }
+        }
+        var out = whole(ty);
+        if zero_left and right.excludes_zero {
+            out.excludes_zero = true;
+        }
+        return out;
     }
     if module.names.is(op, "*") {
         if !known {
@@ -896,7 +966,18 @@ fn binary_range(module: ir::Module, op: ir::Name, ty: IntType, left: Range, righ
         }
         return interval(0, hi);
     }
-    if module.names.is(op, "|") or module.names.is(op, "^") {
+    if module.names.is(op, "|") {
+        let nz = left.excludes_zero or right.excludes_zero;
+        if known and left.lo >= 0 and right.lo >= 0 {
+            var out = fitted(ty, max(left.lo, right.lo), ones_through(max(left.hi, right.hi)));
+            out.excludes_zero = out.excludes_zero or nz;
+            return out;
+        }
+        var out = whole(ty);
+        out.excludes_zero = out.excludes_zero or nz;
+        return out;
+    }
+    if module.names.is(op, "^") {
         if !known or left.lo < 0 or right.lo < 0 {
             return whole(ty);
         }
@@ -957,11 +1038,11 @@ fn quotient_range(ty: IntType, left: Range, right: Range) -> Range {
 fn remainder_range(ty: IntType, left: Range, right: Range) -> Range {
     let constant = right.kind == RangeKind::Known and right.lo == right.hi;
     if !ty.signed {
-        if constant and right.lo > 0 {
+        if right.kind == RangeKind::Known and right.lo >= 1 {
             if left.kind == RangeKind::Known {
-                return interval(0, min(left.hi, right.lo - 1));
+                return interval(0, min(left.hi, right.hi - 1));
             }
-            return interval(0, right.lo - 1);
+            return interval(0, right.hi - 1);
         }
         if left.kind == RangeKind::Known {
             return interval(0, left.hi);
@@ -973,6 +1054,9 @@ fn remainder_range(ty: IntType, left: Range, right: Range) -> Range {
     }
     if !constant or right.lo == 0 or right.lo == i64_min() {
         if left.lo >= 0 {
+            if right.kind == RangeKind::Known and right.lo >= 1 {
+                return interval(0, min(left.hi, right.hi - 1));
+            }
             return interval(0, left.hi);
         }
         return whole(ty);
