@@ -44,6 +44,9 @@ Short-lived, request-scoped standard library APIs generally take a
 `Region`, with `*_alloc` variants where they offer an explicit `Allocator`.
 Use a `BoundedRegion` and its `try_*` APIs when a memory budget can be
 exhausted. [Bounded region example](../examples/region_bounded_try.kizu)
+When many objects of mixed sizes are freed one at a time over a long run,
+`mem::slab` reuses emptied memory across sizes and hands it back to its
+backing. [Slab example](../examples/std_mem_slab.kizu)
 
 HTTP's `http::get_in`, `http::headers_new_in`, and `http::parse_url_in`
 take `(io, var r, ...)` and store their results in the caller's region.
