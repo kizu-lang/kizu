@@ -1,0 +1,484 @@
+struct SlabTreeNode {
+    left: ?std::mem::Box<SlabTreeNode>,
+    right: ?std::mem::Box<SlabTreeNode>,
+}
+
+fn (move self: SlabTreeNode) deinit(allocator: Allocator) -> void {
+    if self.left |left| {
+        left.deinit(allocator);
+    }
+    if self.right |right| {
+        right.deinit(allocator);
+    }
+    return;
+}
+
+fn slab_test_tree(allocator: Allocator, depth: i64) -> std::mem::Error!SlabTreeNode {
+    if depth == 0 {
+        return SlabTreeNode { left: null, right: null };
+    }
+    let left_node = try slab_test_tree(allocator, depth - 1);
+    let left = try std::mem::box<SlabTreeNode>(allocator, move left_node);
+    errdefer left.deinit(allocator);
+    let right_node = try slab_test_tree(allocator, depth - 1);
+    let right = try std::mem::box<SlabTreeNode>(allocator, move right_node);
+    return SlabTreeNode { left: move left, right: move right };
+}
+
+fn slab_test_count(node: SlabTreeNode) -> i64 {
+    var total = 1;
+    if node.left |left| {
+        total = total + slab_test_count(left.borrow());
+    }
+    if node.right |right| {
+        total = total + slab_test_count(right.borrow());
+    }
+    return total;
+}
+
+fn slab_test_addr(block: ptr<u8>) -> usize {
+    return unsafe int_from_ptr<usize>(block);
+}
+
+fn slab_test_alignment(size: i64) -> usize {
+    var align: usize = 16;
+    while cast<i64>(align) > 1 and size % cast<i64>(align) != 0 {
+        align = align / 2;
+    }
+    return align;
+}
+
+fn slab_test_block_alignment(size: i64) -> usize {
+    if size > slab_small_max {
+        return 16;
+    }
+    return slab_test_alignment(slab_class_bytes(slab_class_of(size)));
+}
+
+fn slab_test_fill(block: ptr<u8>, size: i64, seed: i64) -> void {
+    let addr = slab_test_addr(block);
+    var index = 0;
+    while index < size {
+        unsafe ptr_from_int<ptr<u8>>(addr + cast<usize>(index)).* = cast<u8>((seed + index) & 255);
+        index = index + 1;
+    }
+    return;
+}
+
+fn slab_test_intact(block: ptr<u8>, size: i64, seed: i64) -> bool {
+    let addr = slab_test_addr(block);
+    var index = 0;
+    while index < size {
+        if unsafe ptr_from_int<ptr<u8>>(addr + cast<usize>(index)).* != cast<u8>((seed + index) & 255) {
+            return false;
+        }
+        index = index + 1;
+    }
+    return true;
+}
+
+test "Slab reserves nothing until the first allocation" {
+    var s = slab(page_backing());
+    defer s.deinit();
+    std::testing::expect_equal<i64>(0, s.bytes_reserved());
+    std::testing::expect_equal<i64>(0, s.bytes_live());
+    std::testing::expect_equal<i64>(0, s.slab_count());
+    std::testing::expect_equal<i64>(0, s.large_block_count());
+    std::testing::expect_equal<i64>(0, s.trim());
+}
+
+test "Slab serves every small class from its own aligned, densely packed slab" {
+    var s = slab(page_backing());
+    defer s.deinit();
+    var firsts = [36]usize{};
+    var seconds = [36]usize{};
+    for 0..36 |class| {
+        let size = slab_class_bytes(class);
+        let first = s.alloc_bytes(size);
+        let second = s.alloc_bytes(size);
+        let first_addr = slab_test_addr(first);
+        let second_addr = slab_test_addr(second);
+        std::testing::expect(first_addr % slab_test_alignment(size) == 0);
+        std::testing::expect(cast<i64>(second_addr - first_addr) == size);
+        std::testing::expect((first_addr & ~cast<usize>(slab_mask)) == (second_addr & ~cast<usize>(slab_mask)));
+        slab_test_fill(first, size, class);
+        slab_test_fill(second, size, class + 7);
+        firsts[class] = first_addr;
+        seconds[class] = second_addr;
+    }
+    std::testing::expect_equal<i64>(36, s.slab_count());
+    std::testing::expect_equal<i64>(3 * slab_segment_bytes, s.bytes_reserved());
+    for 0..36 |class| {
+        let size = slab_class_bytes(class);
+        let first = unsafe ptr_from_int<ptr<u8>>(firsts[class]);
+        let second = unsafe ptr_from_int<ptr<u8>>(seconds[class]);
+        std::testing::expect(slab_test_intact(first, size, class));
+        std::testing::expect(slab_test_intact(second, size, class + 7));
+        unsafe s.free_bytes(first, size);
+        unsafe s.free_bytes(second, size);
+    }
+    std::testing::expect_equal<i64>(0, s.slab_count());
+    std::testing::expect_equal<i64>(0, s.bytes_live());
+    std::testing::expect_equal<i64>(slab_segment_bytes, s.bytes_reserved());
+    std::testing::expect_equal<i64>(slab_segment_bytes, s.trim());
+    std::testing::expect_equal<i64>(0, s.bytes_reserved());
+}
+
+test "Slab rounds requests up to their class and reuses the last freed slot first" {
+    var s = slab(page_backing());
+    defer s.deinit();
+    let a = s.alloc_bytes(17);
+    let b = s.alloc_bytes(24);
+    std::testing::expect_equal<i64>(24, cast<i64>(slab_test_addr(b) - slab_test_addr(a)));
+    let zero = s.alloc_bytes(0);
+    std::testing::expect(slab_test_addr(zero) != 0);
+    unsafe s.free_bytes(a, 17);
+    let again = s.alloc_bytes(20);
+    std::testing::expect(slab_test_addr(again) == slab_test_addr(a));
+    std::testing::expect_equal<i64>(44, s.bytes_live());
+    unsafe s.free_bytes(again, 20);
+    unsafe s.free_bytes(b, 24);
+    unsafe s.free_bytes(zero, 0);
+    std::testing::expect_equal<i64>(0, s.bytes_live());
+    if s.try_alloc_bytes(-1) |_| {
+        std::testing::expect(false);
+    } else |failure| {
+        std::testing::expect(failure == Error::OutOfMemory);
+    }
+}
+
+test "Slab packs 16-byte blocks back to back and opens a second slab when one fills" {
+    var s = slab(page_backing());
+    defer s.deinit();
+    let per_slab = (slab_bytes - slab_header_bytes) / 16;
+    let first = slab_test_addr(s.alloc_bytes(16));
+    var previous = first;
+    for 1..per_slab |_| {
+        let next = slab_test_addr(s.alloc_bytes(16));
+        std::testing::expect(next == previous + 16);
+        previous = next;
+    }
+    std::testing::expect_equal<i64>(1, s.slab_count());
+    let overflow = slab_test_addr(s.alloc_bytes(16));
+    std::testing::expect_equal<i64>(2, s.slab_count());
+    std::testing::expect((overflow & ~cast<usize>(slab_mask)) != (first & ~cast<usize>(slab_mask)));
+    for 0..per_slab |index| {
+        unsafe s.free_bytes(unsafe ptr_from_int<ptr<u8>>(first + cast<usize>(index * 16)), 16);
+    }
+    std::testing::expect_equal<i64>(1, s.slab_count());
+    unsafe s.free_bytes(unsafe ptr_from_int<ptr<u8>>(overflow), 16);
+    std::testing::expect_equal<i64>(0, s.slab_count());
+    std::testing::expect_equal<i64>(0, s.bytes_live());
+}
+
+test "Slab hands a slab emptied by one class to another class without growing" {
+    let alloc = page_allocator();
+    var s = slab(page_backing());
+    defer s.deinit();
+    var blocks = std::array::new_alloc<usize>(alloc);
+    defer blocks.deinit(alloc);
+    let small_per_slab = (slab_bytes - slab_header_bytes) / 32;
+    let total = small_per_slab * 15;
+    for 0..total |_| {
+        blocks.push_alloc(alloc, slab_test_addr(s.alloc_bytes(32))) catch std::testing::expect(false);
+    }
+    std::testing::expect_equal<i64>(15, s.slab_count());
+    std::testing::expect_equal<i64>(slab_segment_bytes, s.bytes_reserved());
+    while blocks.pop() |addr| {
+        unsafe s.free_bytes(unsafe ptr_from_int<ptr<u8>>(addr), 32);
+    }
+    std::testing::expect_equal<i64>(0, s.slab_count());
+    let large_per_slab = (slab_bytes - slab_header_bytes) / 256;
+    for 0..large_per_slab * 15 |_| {
+        blocks.push_alloc(alloc, slab_test_addr(s.alloc_bytes(256))) catch std::testing::expect(false);
+    }
+    std::testing::expect_equal<i64>(15, s.slab_count());
+    std::testing::expect_equal<i64>(slab_segment_bytes, s.bytes_reserved());
+    while blocks.pop() |addr| {
+        unsafe s.free_bytes(unsafe ptr_from_int<ptr<u8>>(addr), 256);
+    }
+    std::testing::expect_equal<i64>(0, s.bytes_live());
+}
+
+test "Slab keeps one empty segment warm, returns the rest, and trims to zero" {
+    let alloc = page_allocator();
+    var s = slab(page_backing());
+    defer s.deinit();
+    var blocks = std::array::new_alloc<usize>(alloc);
+    defer blocks.deinit(alloc);
+    for 0..48 |_| {
+        blocks.push_alloc(alloc, slab_test_addr(s.alloc_bytes(4096))) catch std::testing::expect(false);
+    }
+    std::testing::expect_equal<i64>(16, s.slab_count());
+    std::testing::expect_equal<i64>(2 * slab_segment_bytes, s.bytes_reserved());
+    while blocks.pop() |addr| {
+        unsafe s.free_bytes(unsafe ptr_from_int<ptr<u8>>(addr), 4096);
+    }
+    std::testing::expect_equal<i64>(slab_segment_bytes, s.bytes_reserved());
+    for 0..48 |_| {
+        blocks.push_alloc(alloc, slab_test_addr(s.alloc_bytes(4096))) catch std::testing::expect(false);
+    }
+    std::testing::expect_equal<i64>(2 * slab_segment_bytes, s.bytes_reserved());
+    std::testing::expect_equal<i64>(0, s.trim());
+    while blocks.pop() |addr| {
+        unsafe s.free_bytes(unsafe ptr_from_int<ptr<u8>>(addr), 4096);
+    }
+    std::testing::expect_equal<i64>(slab_segment_bytes, s.trim());
+    std::testing::expect_equal<i64>(0, s.bytes_reserved());
+    let after = s.alloc_bytes(64);
+    std::testing::expect_equal<i64>(slab_segment_bytes, s.bytes_reserved());
+    unsafe s.free_bytes(after, 64);
+}
+
+test "Slab caches up to four medium blocks per class and returns large blocks at once" {
+    var s = slab(page_backing());
+    defer s.deinit();
+    let medium = s.alloc_bytes(5000);
+    slab_test_fill(medium, 5000, 3);
+    std::testing::expect_equal<i64>(1, s.large_block_count());
+    let reserved = s.bytes_reserved();
+    std::testing::expect(reserved >= 8192);
+    unsafe s.free_bytes(medium, 5000);
+    std::testing::expect_equal<i64>(0, s.large_block_count());
+    std::testing::expect_equal<i64>(reserved, s.bytes_reserved());
+    let reused = s.alloc_bytes(8000);
+    std::testing::expect(slab_test_addr(reused) == slab_test_addr(medium));
+    unsafe s.free_bytes(reused, 8000);
+    var held = [6]usize{};
+    for 0..6 |index| {
+        held[index] = slab_test_addr(s.alloc_bytes(60000));
+    }
+    std::testing::expect_equal<i64>(6, s.large_block_count());
+    for 0..6 |index| {
+        unsafe s.free_bytes(unsafe ptr_from_int<ptr<u8>>(held[index]), 60000);
+    }
+    std::testing::expect_equal<i64>(0, s.large_block_count());
+    let cached = s.bytes_reserved();
+    let large = s.alloc_bytes(200000);
+    slab_test_fill(large, 200000, 9);
+    std::testing::expect(slab_test_intact(large, 200000, 9));
+    std::testing::expect_equal<i64>(1, s.large_block_count());
+    std::testing::expect(s.bytes_reserved() >= cached + 200000);
+    unsafe s.free_bytes(large, 200000);
+    std::testing::expect_equal<i64>(cached, s.bytes_reserved());
+    std::testing::expect_equal<i64>(cached, s.trim());
+    std::testing::expect_equal<i64>(0, s.bytes_reserved());
+    std::testing::expect_equal<i64>(0, s.bytes_live());
+}
+
+test "Slab over a small fixed buffer serves every size and recovers from exhaustion" {
+    var buffer = [2048]u8{};
+    let view = buffer.as_mut_bytes();
+    var s = slab(fixed_backing(var view));
+    defer s.deinit();
+    std::testing::expect(s.fallback);
+    let first = s.try_alloc_bytes(64) catch unsafe ptr_from_int<ptr<u8>>(0);
+    std::testing::expect(slab_test_addr(first) != 0);
+    slab_test_fill(first, 64, 5);
+    var count = 0;
+    var exhausted = false;
+    while !exhausted {
+        if s.try_alloc_bytes(64) |_| {
+            count = count + 1;
+        } else |failure| {
+            std::testing::expect(failure == Error::OutOfMemory);
+            exhausted = true;
+        }
+    }
+    std::testing::expect(count > 0);
+    std::testing::expect(slab_test_intact(first, 64, 5));
+    unsafe s.free_bytes(first, 64);
+    let again = s.try_alloc_bytes(64) catch unsafe ptr_from_int<ptr<u8>>(0);
+    std::testing::expect(slab_test_addr(again) == slab_test_addr(first));
+}
+
+test "Slab over a fixed buffer carves aligned slabs and recovers from exhaustion" {
+    let alloc = page_allocator();
+    var storage = std::array::new_alloc<u8>(alloc);
+    defer storage.deinit(alloc);
+    storage.reserve_alloc(alloc, 70000) catch std::testing::expect(false);
+    for 0..70000 |_| {
+        storage.push_alloc(alloc, 0) catch std::testing::expect(false);
+    }
+    let view = storage.as_mut_bytes();
+    var s = slab(fixed_backing(var view));
+    defer s.deinit();
+    std::testing::expect(!s.fallback);
+    var blocks = std::array::new_alloc<usize>(alloc);
+    defer blocks.deinit(alloc);
+    var exhausted = false;
+    while !exhausted {
+        if s.try_alloc_bytes(48) |block| {
+            slab_test_fill(block, 48, blocks.len());
+            blocks.push_alloc(alloc, slab_test_addr(block)) catch std::testing::expect(false);
+        } else |failure| {
+            std::testing::expect(failure == Error::OutOfMemory);
+            exhausted = true;
+        }
+    }
+    let per_slab = (slab_bytes - slab_header_bytes) / 48;
+    std::testing::expect(blocks.len() >= per_slab * 2);
+    std::testing::expect(blocks.len() % per_slab == 0);
+    std::testing::expect_equal<i64>(blocks.len() / per_slab, s.slab_count());
+    if s.try_alloc_bytes(100000) |_| {
+        std::testing::expect(false);
+    } else |failure| {
+        std::testing::expect(failure == Error::OutOfMemory);
+    }
+    for 0..blocks.len() |index| {
+        let addr = blocks.get_or_panic(index);
+        std::testing::expect(slab_test_intact(unsafe ptr_from_int<ptr<u8>>(addr), 48, index));
+    }
+    let last = blocks.pop_or_panic();
+    unsafe s.free_bytes(unsafe ptr_from_int<ptr<u8>>(last), 48);
+    let refill = s.try_alloc_bytes(45) catch unsafe ptr_from_int<ptr<u8>>(0);
+    std::testing::expect(slab_test_addr(refill) == last);
+    blocks.push_alloc(alloc, last) catch std::testing::expect(false);
+    while blocks.pop() |addr| {
+        unsafe s.free_bytes(unsafe ptr_from_int<ptr<u8>>(addr), 48);
+    }
+    std::testing::expect_equal<i64>(0, s.slab_count());
+}
+
+test "slab_try_allocator reports exhaustion to containers without trapping" {
+    var buffer = [4096]u8{};
+    let view = buffer.as_mut_bytes();
+    var s = slab(fixed_backing(var view));
+    defer s.deinit();
+    let alloc = slab_try_allocator(var s);
+    var numbers = std::array::new_alloc<i64>(alloc);
+    defer numbers.deinit(alloc);
+    var failed = false;
+    for 0..100000 |index| {
+        if !failed {
+            if numbers.push_alloc(alloc, index) {} else |failure| {
+                std::testing::expect(failure == Error::OutOfMemory);
+                failed = true;
+            }
+        }
+    }
+    std::testing::expect(failed);
+    std::testing::expect(numbers.len() > 0);
+    std::testing::expect_equal<i64>(numbers.len() - 1, numbers.get_or_panic(numbers.len() - 1));
+}
+
+fn slab_test_trap_trees(var s: std::mem::Slab) -> void {
+    let trap = slab_allocator(var s);
+    for 0..4 |round| {
+        let tree = slab_test_tree(trap, 9 + round) catch SlabTreeNode { left: null, right: null };
+        std::testing::expect_equal<i64>((2 << (9 + round)) - 1, slab_test_count(tree));
+        tree.deinit(trap);
+    }
+    return;
+}
+
+fn slab_test_try_trees(var s: std::mem::Slab) -> void {
+    let recover = slab_try_allocator(var s);
+    let small = slab_test_tree(recover, 6) catch SlabTreeNode { left: null, right: null };
+    let wide = slab_test_tree(recover, 11) catch SlabTreeNode { left: null, right: null };
+    std::testing::expect_equal<i64>(127 + 4095, slab_test_count(small) + slab_test_count(wide));
+    small.deinit(recover);
+    wide.deinit(recover);
+    return;
+}
+
+test "Box trees through slab allocators keep their shape and leave nothing live" {
+    var s = slab(page_backing());
+    defer s.deinit();
+    slab_test_trap_trees(var s);
+    std::testing::expect_equal<i64>(0, s.bytes_live());
+    slab_test_try_trees(var s);
+    std::testing::expect_equal<i64>(0, s.bytes_live());
+    std::testing::expect_equal<i64>(0, s.slab_count());
+    std::testing::expect_equal<i64>(slab_segment_bytes, s.trim());
+    std::testing::expect_equal<i64>(0, s.bytes_reserved());
+}
+
+fn slab_test_over(var bounded: std::mem::BoundedRegion) -> void {
+    let backing_alloc = bounded_region_try_allocator(var bounded);
+    var s = slab(allocator_backing(backing_alloc));
+    var held = [64]usize{};
+    for 0..64 |index| {
+        let size = 8 + index * 1500;
+        held[index] = slab_test_addr(s.alloc_bytes(size));
+        slab_test_fill(unsafe ptr_from_int<ptr<u8>>(held[index]), size, index);
+    }
+    for 0..64 |index| {
+        let size = 8 + index * 1500;
+        std::testing::expect(slab_test_intact(unsafe ptr_from_int<ptr<u8>>(held[index]), size, index));
+        unsafe s.free_bytes(unsafe ptr_from_int<ptr<u8>>(held[index]), size);
+    }
+    let _ = s.trim();
+    std::testing::expect_equal<i64>(0, s.bytes_reserved());
+    std::testing::expect_equal<i64>(0, s.bytes_live());
+    for 0..64 |index| {
+        let _ = s.alloc_bytes(8 + index * 1500);
+    }
+    s.deinit();
+    return;
+}
+
+test "Slab returns everything to its backing on trim and deinit" {
+    var bounded = bounded_region(page_backing(), 16777216);
+    defer bounded.deinit();
+    slab_test_over(var bounded);
+    std::testing::expect_equal<i64>(0, bounded.used_bytes());
+}
+
+test "Slab keeps every live block intact through a seeded mixed workload" {
+    let alloc = page_allocator();
+    var s = slab(page_backing());
+    defer s.deinit();
+    var addrs = std::array::new_alloc<usize>(alloc);
+    defer addrs.deinit(alloc);
+    var sizes = std::array::new_alloc<i64>(alloc);
+    defer sizes.deinit(alloc);
+    var state = 2449;
+    for 0..6000 |step| {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        let pick = state / 16;
+        if addrs.len() > 0 and pick % 3 == 0 {
+            let index = (pick / 3) % addrs.len();
+            let last = addrs.len() - 1;
+            addrs.swap(index, last) catch std::testing::expect(false);
+            sizes.swap(index, last) catch std::testing::expect(false);
+            let addr = addrs.pop_or_panic();
+            let size = sizes.pop_or_panic();
+            let block = unsafe ptr_from_int<ptr<u8>>(addr);
+            std::testing::expect(slab_test_intact(block, size, cast<i64>(addr & 255)));
+            unsafe s.free_bytes(block, size);
+        } else {
+            let tier = pick % 16;
+            var size = (pick / 16) % 257;
+            if tier == 0 {
+                size = (pick / 16) % 70000;
+            } else if tier < 3 {
+                size = (pick / 16) % 4097;
+            }
+            let block = s.alloc_bytes(size);
+            let addr = slab_test_addr(block);
+            std::testing::expect(addr % slab_test_block_alignment(size) == 0);
+            slab_test_fill(block, size, cast<i64>(addr & 255));
+            addrs.push_alloc(alloc, addr) catch std::testing::expect(false);
+            sizes.push_alloc(alloc, size) catch std::testing::expect(false);
+        }
+        if step % 2000 == 1999 {
+            var live = 0;
+            for 0..sizes.len() |index| {
+                live = live + sizes.get_or_panic(index);
+            }
+            std::testing::expect_equal<i64>(live, s.bytes_live());
+        }
+    }
+    while addrs.pop() |addr| {
+        let size = sizes.pop_or_panic();
+        let block = unsafe ptr_from_int<ptr<u8>>(addr);
+        std::testing::expect(slab_test_intact(block, size, cast<i64>(addr & 255)));
+        unsafe s.free_bytes(block, size);
+    }
+    std::testing::expect_equal<i64>(0, s.bytes_live());
+    std::testing::expect_equal<i64>(0, s.slab_count());
+    std::testing::expect_equal<i64>(0, s.large_block_count());
+    let _ = s.trim();
+    std::testing::expect_equal<i64>(0, s.bytes_reserved());
+}

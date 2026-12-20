@@ -14,6 +14,7 @@ scripts/machine-lean              その JSON を spec/Tls.lean や spec/CoreSaf
 spec/tls_client.tla, tls_server.tla  同じ JSON から scripts/machine-tla が作る TLA+ の機械
 spec/tls_*_properties.tla         その機械が守る性質(手書き)と、TLC に渡す `.cfg`
 spec/registry.txt                 表の生成・鮮度検査、TLC の検査、Lean の trace の登録(下の「登録」)
+spec/mem/                         std::mem::Slab の slab・segment 状態機械(slot 会計、class 間の slab 再利用、空 segment の保持上限、trim と deinit の回収)の素の TLA+ 仕様と 4 mutant の TLC 検査
 spec/core/                        Kizu v1.0 Core(region・MVS 排他・lexical freeze・制御フロー・linear resource)の素の TLA+ 仕様と 6 mutant の TLC 検査
 spec/ir/                          internal/ir の slot 判定・index check・defer 配置の Quint モデルと、lowerer に当てるプログラムの生成(README.md)
 spec/ownership/                   ownership checker の Quint モデルと、checker に当てるプログラムの生成(README.md)
@@ -63,7 +64,7 @@ trace は checked in なので、example を走らせるのに Lean は要りま
 ```sh
 just spec-table        # 登録した表の program を読んで Lean の block と TLA+ の機械を作り直し、spec-verify tls を流す
 just spec-verify       # 登録した TLC の検査を全部流す(tlc か nix が要る)
-just spec-verify tls   # 対象を名指しする(tls、core、http2、http3、quic、sync)
+just spec-verify tls   # 対象を名指しする(tls、core、http2、http3、quic、sync、mem)
 just spec-sync         # spec-verify sync と同じ。spec-core、spec-http2、spec-http3、spec-quic も同じ形
 just spec-trace        # 登録した trace を lean --run で作り直す
 just spec-ir        # internal/ir モデルの quint test と性質の探索、compiler/tests/mbt の fixture の再生成
@@ -82,7 +83,7 @@ Lean と TLA+ は役割が違います。Lean は上限のない列について�
 要りません。生成する `.tla` は `TypeOK` を持つ素の TLA+ なので、TLAPS で証明を足せる
 形です。`Connected` に届かない機械は `Connected` についての性質を素通りするので、
 `notConnected` が破れなければ検査は失敗します。`spec/core`、`spec/http2`、`spec/http3`、
-`spec/quic`、`spec/sync` も同じ経路で、全到達状態の性質、到達性 witness、1 規則ずつ外した
+`spec/quic`、`spec/sync`、`spec/mem` も同じ経路で、全到達状態の性質、到達性 witness、1 規則ずつ外した
 mutant(`.cfg`)の反例検出まで確かめます。
 
 ## 登録
