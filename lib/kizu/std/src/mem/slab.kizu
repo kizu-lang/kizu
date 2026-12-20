@@ -1,0 +1,547 @@
+const slab_segment_bytes = 262144;
+const slab_bytes = 16384;
+const slab_mask = 16383;
+const slab_header_bytes = 64;
+const slab_record_bytes = 64;
+const slab_small_max = 4096;
+const slab_medium_max = 65536;
+const slab_medium_cache_limit = 4;
+const slab_retained_segments = 1;
+const slab_fixed_min = 32768;
+
+struct SlabSegment {
+    storage: std::array::Array<[8192]u64>,
+    header_addr: usize,
+    size: i64,
+}
+
+struct SlabLayout {
+    record: usize,
+    first: usize,
+    total: i64,
+}
+
+/// Explicit single-threaded size-class slab allocator over a Backing. Blocks
+/// of up to 4,096 bytes come from 16 KiB slabs carved out of 256 KiB segments
+/// and carry no per-block header; a slab that empties can serve any size
+/// class, and an emptied segment goes back to the backing once one empty
+/// segment is already kept warm. Blocks of up to 65,536 bytes keep a small
+/// cache per power-of-two class; larger blocks go back to the backing when
+/// freed. A block is aligned to 16 bytes, or to the largest power of two
+/// dividing its size class when that is smaller, which covers any value of
+/// that size. A fixed backing too small to hold one slab serves every size
+/// from a Region instead, which counts only blocks over 65,536 bytes as large.
+pub resource struct Slab {
+    header: std::mem::AllocatorHeader,
+    backing: std::mem::Backing,
+    blocks: std::mem::Region,
+    segment_owners: std::array::Array<SlabSegment>,
+    available: [36]usize,
+    empty_slabs: usize,
+    segments: usize,
+    medium_cache: [4]usize,
+    medium_cached: [4]i64,
+    fallback: bool,
+    segment_bytes: i64,
+    empty_segments: i64,
+    slabs_in_use: i64,
+    live_bytes: i64,
+}
+
+/// Creates a lazily empty Slab over the given Backing. No memory is requested
+/// from the backing until the first allocation.
+pub fn slab(move backing: std::mem::Backing) -> std::mem::Slab {
+    let alloc = backing.allocator;
+    var fallback = false;
+    if backing_is_fixed(backing) {
+        fallback = fixed_available(backing.fixed_header) < slab_fixed_min;
+    }
+    return std::mem::Slab {
+        header: std::mem::allocator_header(),
+        blocks: std::mem::region(backing_copy(backing)),
+        backing: move backing,
+        segment_owners: std::array::new_alloc<SlabSegment>(alloc),
+        available: [36]usize{},
+        empty_slabs: 0,
+        segments: 0,
+        medium_cache: [4]usize{},
+        medium_cached: [4]i64{},
+        fallback: fallback,
+        segment_bytes: 0,
+        empty_segments: 0,
+        slabs_in_use: 0,
+        live_bytes: 0,
+    };
+}
+
+/// Allocates size bytes from this slab allocator, trapping fatally on out of
+/// memory.
+pub fn (var self: Slab) alloc_bytes(size: i64) -> ptr<u8> {
+    if slab_try_alloc_raw(var self, size) |block| {
+        return block;
+    }
+    std::internal::builtin::panic("std::mem::Slab: out of memory");
+    return unsafe ptr_from_int<ptr<u8>>(0);
+}
+
+/// Allocates size bytes from this slab allocator, returning
+/// Error::OutOfMemory when the backing cannot satisfy the request.
+pub fn (var self: Slab) try_alloc_bytes(size: i64) -> std::mem::Error!ptr<u8> {
+    if slab_try_alloc_raw(var self, size) |block| {
+        return block;
+    }
+    return std::mem::Error::OutOfMemory;
+}
+
+/// Returns a block this slab allocator handed out, with the size it was asked
+/// for. Its slot is reused first by the next allocation of its class; a slab
+/// left empty becomes available to every class.
+pub unsafe fn(var self: std::mem::Slab) free_bytes(block: ptr<u8>, size: i64) -> void {
+    slab_free_raw(var self, block, size);
+    return;
+}
+
+/// Returns every empty segment and every cached medium block to the backing
+/// and answers how many bytes that released. With nothing live the slab then
+/// reserves nothing.
+pub fn (var self: Slab) trim() -> i64 {
+    let before = slab_reserved(self);
+    for 0..4 |class| {
+        while self.medium_cache[class] != 0 {
+            let block = self.medium_cache[class];
+            self.medium_cache[class] = slab_word(block, 0);
+            region_free_large(var self.blocks, unsafe ptr_from_int<ptr<u8>>(block));
+        }
+        self.medium_cached[class] = 0;
+    }
+    var segment = self.segments;
+    while segment != 0 {
+        let next = slab_word(segment, 48);
+        if slab_int(segment, 24) == 0 {
+            slab_release_segment(var self, segment);
+        }
+        segment = next;
+    }
+    self.empty_segments = 0;
+    return before - slab_reserved(self);
+}
+
+/// Returns every segment and block this slab allocator holds to the backing,
+/// including blocks still live.
+pub fn (move self: Slab) deinit() -> void {
+    let alloc = self.backing.allocator;
+    if backing_is_fixed(self.backing) {
+        var segment = self.segments;
+        while segment != 0 {
+            let next = slab_word(segment, 48);
+            fixed_free_raw(self.backing.fixed_header, slab_word(segment, 8), slab_int(segment, 16));
+            segment = next;
+        }
+    }
+    self.blocks.deinit();
+    self.segment_owners.deinit(alloc);
+    return;
+}
+
+/// Returns the bytes currently reserved from the backing: segments, live and
+/// cached medium blocks, and live large blocks.
+pub fn (self: Slab) bytes_reserved() -> i64 {
+    return slab_reserved(self);
+}
+
+/// Returns the sum of the sizes of the blocks currently allocated.
+pub fn (self: Slab) bytes_live() -> i64 {
+    return self.live_bytes;
+}
+
+/// Returns how many 16 KiB slabs currently serve a size class.
+pub fn (self: Slab) slab_count() -> i64 {
+    return self.slabs_in_use;
+}
+
+/// Returns how many blocks larger than 4,096 bytes are currently allocated.
+pub fn (self: Slab) large_block_count() -> i64 {
+    var cached = 0;
+    for 0..4 |class| {
+        cached = cached + self.medium_cached[class];
+    }
+    return self.blocks.large_owned - cached;
+}
+
+/// Returns an Allocator tied to this slab allocator that traps fatally on out
+/// of memory.
+pub fn slab_allocator(var slab: std::mem::Slab) -> Allocator {
+    return std::mem::allocator_from<std::mem::Slab>(var slab, slab_alloc_trap_cb, slab_free_cb);
+}
+
+/// Returns an Allocator tied to this slab allocator that reports out of
+/// memory as Error::OutOfMemory instead of trapping.
+pub fn slab_try_allocator(var slab: std::mem::Slab) -> Allocator {
+    return std::mem::allocator_from<std::mem::Slab>(var slab, slab_alloc_try_cb, slab_free_cb);
+}
+
+fn slab_storage_base(var storage: std::array::Array<[8192]u64>) -> usize {
+    let view = storage.as_mut_slice();
+    return unsafe int_from_ptr<usize>(mut_ptr_of(view));
+}
+
+fn slab_reserved(self: std::mem::Slab) -> i64 {
+    return self.segment_bytes + self.blocks.reserved_bytes;
+}
+
+fn slab_word(addr: usize, offset: usize) -> usize {
+    return cast<usize>(unsafe ptr_from_int<ptr<u64>>(addr + offset).*);
+}
+
+fn slab_set_word(addr: usize, offset: usize, value: usize) -> void {
+    unsafe ptr_from_int<ptr<u64>>(addr + offset).* = cast<u64>(value);
+    return;
+}
+
+fn slab_int(addr: usize, offset: usize) -> i64 {
+    return unsafe ptr_from_int<ptr<i64>>(addr + offset).*;
+}
+
+fn slab_set_int(addr: usize, offset: usize, value: i64) -> void {
+    unsafe ptr_from_int<ptr<i64>>(addr + offset).* = value;
+    return;
+}
+
+fn slab_list_push(head: usize, node: usize, prev: usize, next: usize) -> usize {
+    slab_set_word(node, prev, 0);
+    slab_set_word(node, next, head);
+    if head != 0 {
+        slab_set_word(head, prev, node);
+    }
+    return node;
+}
+
+fn slab_list_unlink(head: usize, node: usize, prev: usize, next: usize) -> usize {
+    let before = slab_word(node, prev);
+    let after = slab_word(node, next);
+    if before != 0 {
+        slab_set_word(before, next, after);
+    }
+    if after != 0 {
+        slab_set_word(after, prev, before);
+    }
+    slab_set_word(node, prev, 0);
+    slab_set_word(node, next, 0);
+    if head == node {
+        return after;
+    }
+    return head;
+}
+
+fn slab_class_of(size: i64) -> i64 {
+    if size <= 0 {
+        return 0;
+    }
+    if size <= 256 {
+        return (size - 1) / 8;
+    }
+    if size <= 512 {
+        return 32;
+    }
+    if size <= 1024 {
+        return 33;
+    }
+    if size <= 2048 {
+        return 34;
+    }
+    return 35;
+}
+
+fn slab_class_bytes(class: i64) -> i64 {
+    if class < 32 {
+        return (class + 1) * 8;
+    }
+    return 512 << (class - 32);
+}
+
+fn slab_medium_class_of(size: i64) -> i64 {
+    if size <= 8192 {
+        return 0;
+    }
+    if size <= 16384 {
+        return 1;
+    }
+    if size <= 32768 {
+        return 2;
+    }
+    return 3;
+}
+
+fn slab_layout(raw: usize, bytes: i64) -> SlabLayout {
+    let none = SlabLayout { record: 0, first: 0, total: 0 };
+    let start = cast<usize>(align_up_u64(cast<u64>(raw), 16));
+    let end = raw + cast<usize>(bytes);
+    let first = cast<usize>(align_up_u64(cast<u64>(start), cast<u64>(slab_bytes)));
+    if first >= end {
+        return none;
+    }
+    var total = cast<i64>((end - first) / cast<usize>(slab_bytes));
+    var record = start;
+    if first - start < cast<usize>(slab_record_bytes) {
+        record = first + cast<usize>(total * slab_bytes);
+        if end - record < cast<usize>(slab_record_bytes) {
+            total = total - 1;
+            record = first + cast<usize>(total * slab_bytes);
+        }
+    }
+    if total <= 0 {
+        return none;
+    }
+    return SlabLayout { record: record, first: first, total: total };
+}
+
+fn slab_link_segment(var self: std::mem::Slab, layout: SlabLayout, raw: usize, bytes: i64, owner: i64) -> void {
+    let record = layout.record;
+    slab_set_int(record, 0, owner);
+    slab_set_word(record, 8, raw);
+    slab_set_int(record, 16, bytes);
+    slab_set_int(record, 24, 0);
+    slab_set_int(record, 32, layout.total);
+    slab_set_word(record, 40, layout.first);
+    self.segments = slab_list_push(self.segments, record, 56, 48);
+    var index = layout.total;
+    while index > 0 {
+        index = index - 1;
+        let slab = layout.first + cast<usize>(index * slab_bytes);
+        slab_set_word(slab, 40, record);
+        slab_set_int(slab, 48, 0);
+        slab_set_int(slab, 56, -1);
+        self.empty_slabs = slab_list_push(self.empty_slabs, slab, 24, 32);
+    }
+    self.segment_bytes = self.segment_bytes + bytes;
+    self.empty_segments = self.empty_segments + 1;
+    return;
+}
+
+fn slab_grow_segment(var self: std::mem::Slab) -> bool {
+    if backing_is_fixed(self.backing) {
+        let header = self.backing.fixed_header;
+        var want = fixed_available(header);
+        if want > slab_segment_bytes {
+            want = slab_segment_bytes;
+        }
+        if want < slab_bytes {
+            return false;
+        }
+        let raw = fixed_alloc_raw(header, want);
+        if raw == 0 {
+            return false;
+        }
+        let layout = slab_layout(raw, want);
+        if layout.total == 0 {
+            fixed_free_raw(header, raw, want);
+            return false;
+        }
+        slab_link_segment(var self, layout, raw, want, -1);
+        return true;
+    }
+    let alloc = self.backing.allocator;
+    if self.segment_owners.reserve_alloc(alloc, 1) {} else |_| {
+        return false;
+    }
+    var storage = std::array::new_alloc<[8192]u64>(alloc);
+    if storage.reserve_alloc(alloc, 1) {} else |_| {
+        storage.deinit(alloc);
+        return false;
+    }
+    let bytes = storage.capacity() * 65536;
+    let raw = slab_storage_base(var storage);
+    let layout = slab_layout(raw, bytes);
+    if layout.total == 0 {
+        storage.deinit(alloc);
+        return false;
+    }
+    let owner = self.segment_owners.len();
+    let entry = SlabSegment {
+        storage: move storage,
+        header_addr: layout.record,
+        size: bytes,
+    };
+    if self.segment_owners.push_alloc(alloc, move entry) {} else |_| {
+        return false;
+    }
+    slab_link_segment(var self, layout, raw, bytes, owner);
+    return true;
+}
+
+fn slab_release_segment(var self: std::mem::Slab, segment: usize) -> void {
+    let first = slab_word(segment, 40);
+    let total = slab_int(segment, 32);
+    for 0..total |index| {
+        let slab = first + cast<usize>(index * slab_bytes);
+        self.empty_slabs = slab_list_unlink(self.empty_slabs, slab, 24, 32);
+    }
+    self.segments = slab_list_unlink(self.segments, segment, 56, 48);
+    let bytes = slab_int(segment, 16);
+    self.segment_bytes = self.segment_bytes - bytes;
+    if backing_is_fixed(self.backing) {
+        fixed_free_raw(self.backing.fixed_header, slab_word(segment, 8), bytes);
+        return;
+    }
+    let _ = release_block_entry<SlabSegment>(var self.segment_owners, self.backing.allocator, segment);
+    return;
+}
+
+fn slab_acquire(var self: std::mem::Slab, class: i64) -> usize {
+    if self.empty_slabs == 0 {
+        if !slab_grow_segment(var self) {
+            return 0;
+        }
+    }
+    let slab = self.empty_slabs;
+    self.empty_slabs = slab_list_unlink(self.empty_slabs, slab, 24, 32);
+    let segment = slab_word(slab, 40);
+    let active = slab_int(segment, 24);
+    if active == 0 {
+        self.empty_segments = self.empty_segments - 1;
+    }
+    slab_set_int(segment, 24, active + 1);
+    self.slabs_in_use = self.slabs_in_use + 1;
+    let size = slab_class_bytes(class);
+    let capacity = (slab_bytes - slab_header_bytes) / size;
+    slab_set_word(slab, 0, 0);
+    slab_set_word(slab, 8, slab + cast<usize>(slab_header_bytes));
+    slab_set_word(slab, 16, slab + cast<usize>(slab_header_bytes + capacity * size));
+    slab_set_int(slab, 48, 0);
+    slab_set_int(slab, 56, class);
+    self.available[class] = slab_list_push(self.available[class], slab, 24, 32);
+    return slab;
+}
+
+fn slab_retire(var self: std::mem::Slab, slab: usize) -> void {
+    slab_set_int(slab, 56, -1);
+    self.empty_slabs = slab_list_push(self.empty_slabs, slab, 24, 32);
+    self.slabs_in_use = self.slabs_in_use - 1;
+    let segment = slab_word(slab, 40);
+    let active = slab_int(segment, 24) - 1;
+    slab_set_int(segment, 24, active);
+    if active != 0 {
+        return;
+    }
+    if self.empty_segments >= slab_retained_segments {
+        slab_release_segment(var self, segment);
+        return;
+    }
+    self.empty_segments = self.empty_segments + 1;
+    return;
+}
+
+fn slab_alloc_block(var self: std::mem::Slab, size: i64) -> ?ptr<u8> {
+    if size > slab_medium_max {
+        return region_alloc_large(var self.blocks, size);
+    }
+    let class = slab_medium_class_of(size);
+    let head = self.medium_cache[class];
+    if head == 0 {
+        return region_alloc_large(var self.blocks, 8192 << class);
+    }
+    self.medium_cache[class] = slab_word(head, 0);
+    self.medium_cached[class] = self.medium_cached[class] - 1;
+    return unsafe ptr_from_int<ptr<u8>>(head);
+}
+
+fn slab_free_block(var self: std::mem::Slab, block: ptr<u8>, size: i64) -> void {
+    if size <= slab_medium_max {
+        let class = slab_medium_class_of(size);
+        if self.medium_cached[class] < slab_medium_cache_limit {
+            let addr = unsafe int_from_ptr<usize>(block);
+            slab_set_word(addr, 0, self.medium_cache[class]);
+            self.medium_cache[class] = addr;
+            self.medium_cached[class] = self.medium_cached[class] + 1;
+            return;
+        }
+    }
+    region_free_large(var self.blocks, block);
+    return;
+}
+
+fn slab_try_alloc_raw(var self: std::mem::Slab, size: i64) -> ?ptr<u8> {
+    if size < 0 {
+        return null;
+    }
+    if self.fallback {
+        let block = region_try_alloc_raw(var self.blocks, size) orelse return null;
+        self.live_bytes = self.live_bytes + size;
+        return block;
+    }
+    if size > slab_small_max {
+        let block = slab_alloc_block(var self, size) orelse return null;
+        self.live_bytes = self.live_bytes + size;
+        return block;
+    }
+    let class = slab_class_of(size);
+    var slab = self.available[class];
+    if slab == 0 {
+        slab = slab_acquire(var self, class);
+        if slab == 0 {
+            return null;
+        }
+    }
+    var out = slab_word(slab, 0);
+    if out != 0 {
+        slab_set_word(slab, 0, slab_word(out, 0));
+    } else {
+        out = slab_word(slab, 8);
+        slab_set_word(slab, 8, out + cast<usize>(slab_class_bytes(class)));
+    }
+    slab_set_int(slab, 48, slab_int(slab, 48) + 1);
+    if slab_word(slab, 0) == 0 and slab_word(slab, 8) == slab_word(slab, 16) {
+        self.available[class] = slab_list_unlink(self.available[class], slab, 24, 32);
+    }
+    self.live_bytes = self.live_bytes + size;
+    return unsafe ptr_from_int<ptr<u8>>(out);
+}
+
+fn slab_free_raw(var self: std::mem::Slab, block: ptr<u8>, size: i64) -> void {
+    let addr = unsafe int_from_ptr<usize>(block);
+    if addr == 0 or size < 0 {
+        return;
+    }
+    self.live_bytes = self.live_bytes - size;
+    if self.fallback {
+        region_free_raw(var self.blocks, block, size);
+        return;
+    }
+    if size > slab_small_max {
+        slab_free_block(var self, block, size);
+        return;
+    }
+    let slab = addr & ~cast<usize>(slab_mask);
+    let class = slab_int(slab, 56);
+    let head = slab_word(slab, 0);
+    let was_full = head == 0 and slab_word(slab, 8) == slab_word(slab, 16);
+    slab_set_word(addr, 0, head);
+    slab_set_word(slab, 0, addr);
+    let used = slab_int(slab, 48) - 1;
+    slab_set_int(slab, 48, used);
+    if used == 0 {
+        if !was_full {
+            self.available[class] = slab_list_unlink(self.available[class], slab, 24, 32);
+        }
+        slab_retire(var self, slab);
+        return;
+    }
+    if was_full {
+        self.available[class] = slab_list_push(self.available[class], slab, 24, 32);
+    }
+    return;
+}
+unsafe fn slab_alloc_trap_cb(var self: std::mem::Slab, size: i64) -> ?ptr<u8> {
+    if slab_try_alloc_raw(var self, size) |block| {
+        return block;
+    }
+    std::internal::builtin::panic("std::mem::Slab: out of memory");
+    return null;
+}
+unsafe fn slab_alloc_try_cb(var self: std::mem::Slab, size: i64) -> ?ptr<u8> {
+    return slab_try_alloc_raw(var self, size);
+}
+unsafe fn slab_free_cb(var self: std::mem::Slab, block: ptr<u8>, size: i64) -> void {
+    slab_free_raw(var self, block, size);
+    return;
+}
