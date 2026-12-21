@@ -101,7 +101,7 @@ difftest-wasm: stage1
     scripts/difftest-wasm.sh {{kizu}}
     scripts/difftest-generated-wasm.sh {{kizu}}
 
-# Prove with Z3 that --opt and --opt=size keep scalar SSA functions equivalent to the unoptimized IR; dev and nightly only.
+# Prove with Z3 that --opt and --opt=size keep SSA functions equivalent to the unoptimized IR; CI runs `just tv-ssa --ci --self-test`.
 tv-ssa *args: stage1
     scripts/tv-ssa.sh {{kizu}} {{args}}
 
