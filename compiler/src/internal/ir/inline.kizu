@@ -24,6 +24,18 @@ fn constant_leaf_sites() -> i64 {
     return 64;
 }
 
+fn constant_leaf_loop_caller_blocks() -> i64 {
+    return 16;
+}
+
+fn constant_leaf_single_site_caller_blocks() -> i64 {
+    return 64;
+}
+
+fn constant_leaf_acyclic_caller_blocks() -> i64 {
+    return 96;
+}
+
 fn size_single_site_blocks() -> i64 {
     return 20;
 }
@@ -36,6 +48,7 @@ struct CalleeShape {
     other_calls: bool,
     error_try: bool,
     has_buffer_or_io: bool,
+    has_loop: bool,
     scalar_ref_write: bool,
     wraps_scalar_ref_write: bool,
     eligible: bool,
@@ -782,7 +795,16 @@ fn inline_callee(
         limit = leaf_inline_limit();
         if shape.eligible and !unlimited and shape.size > limit and shape.size <= constant_leaf_inline_limit() and
             constant_sites > 0 and constants.has_argument(var r, module, function, node.args, results) {
-            limit = constant_leaf_inline_limit();
+            let caller_blocks = caller_node.blocks.len();
+            if !shape.has_loop {
+                if caller_blocks <= constant_leaf_acyclic_caller_blocks() {
+                    limit = constant_leaf_inline_limit();
+                }
+            } else if (sites == 1 and caller_blocks <= constant_leaf_single_site_caller_blocks()) or
+                (caller_blocks <= constant_leaf_loop_caller_blocks() and
+                constant_folds_entry_branch(module, callee, node.args, results, constants)) {
+                limit = constant_leaf_inline_limit();
+            }
         }
     } else if !shape.other_calls and shape.external_calls == 0 and shape.builtin_calls <= 1 and (sites <= 24 or in_loop) {
         limit = builtin_leaf_inline_limit();
@@ -804,7 +826,7 @@ fn inline_callee(
         (in_loop or shape.error_try or has_ref_param(module, callee_node.params)) and
         same_name(callers.get(name_id(node.operand)) orelse empty_name(), caller_name) and
         has_small_inline_arguments(module, callee_node.params) and
-        (in_loop or shape.error_try or !callee_has_loop(module, callee)) {
+        (in_loop or shape.error_try or !shape.has_loop) {
         if caller_size < 0 {
             caller_size = function_instr_count(module, function);
         }
@@ -1089,9 +1111,67 @@ fn callee_has_loop(module: Module, callee: Function) -> bool {
     return false;
 }
 
+fn is_constant_call_param(
+    callee_node: FunctionNode,
+    args: array::Array<Value>,
+    results: map::Map<i64, Value>,
+    constants: InlineConstants,
+    value_name: Name
+) -> bool {
+    var index = 0;
+    while callee_node.params.get(index) |param| {
+        if same_name(param.name, value_name) {
+            let arg = args.get(index) orelse return false;
+            return constants.values.contains(name_id(resolve_replacement(results, arg).name));
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn constant_folds_entry_branch(
+    module: Module,
+    callee: Function,
+    args: array::Array<Value>,
+    results: map::Map<i64, Value>,
+    constants: InlineConstants
+) -> bool {
+    let callee_node = module.function_nodes.at(callee.node);
+    let entry = callee_node.blocks.get(0) orelse return false;
+    let term = module.block_terminator(entry);
+    if term.op != TermOp::Branch {
+        return false;
+    }
+    if is_constant_call_param(callee_node, args, results, constants, term.cond.name) {
+        return true;
+    }
+    let cond_instr = block_last_definition(module, entry, term.cond.name) orelse return false;
+    let cond_node = module.instrs.at(cond_instr.node);
+    if cond_node.op != Op::Unary and cond_node.op != Op::Binary {
+        return false;
+    }
+    if cond_node.args.len() == 0 {
+        return false;
+    }
+    var uses_param = false;
+    var index = 0;
+    while cond_node.args.get(index) |arg| {
+        index = index + 1;
+        if is_constant_call_param(callee_node, args, results, constants, arg.name) {
+            uses_param = true;
+            continue;
+        }
+        let arg_def = block_last_definition(module, entry, arg.name) orelse return false;
+        if module.instr_op(arg_def) != Op::Const {
+            return false;
+        }
+    }
+    return uses_param;
+}
+
 fn callee_shape(module: Module, callee: Function) -> CalleeShape {
     var shape = CalleeShape {
-        size: 0, calls: false, external_calls: 0, builtin_calls: 0, other_calls: false, error_try: false, has_buffer_or_io: false, scalar_ref_write: false, wraps_scalar_ref_write: false, eligible: false
+        size: 0, calls: false, external_calls: 0, builtin_calls: 0, other_calls: false, error_try: false, has_buffer_or_io: false, has_loop: false, scalar_ref_write: false, wraps_scalar_ref_write: false, eligible: false
     };
     let callee_node = module.function_nodes.at(callee.node);
     let entry = callee_node.blocks.get(0) orelse return shape;
@@ -1156,6 +1236,9 @@ fn callee_shape(module: Module, callee: Function) -> CalleeShape {
         }
     }
     shape.eligible = returns > 0;
+    if shape.eligible {
+        shape.has_loop = callee_has_loop(module, callee);
+    }
     return shape;
 }
 
