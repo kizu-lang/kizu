@@ -45,3 +45,157 @@ test "copy_facts_with_lengths drops stale checked facts after header mutation" {
         testing::expect(!merged.checked.contains(42));
     }
 }
+
+fn bounds_test_emit_check(
+    var r: mem::Region, var module: Module, block: Block, idx: Value, len: Value, tag: []u8
+) -> void {
+    let u64_ty = module.names.intern(var r, "u64");
+    let ui = Value { name: module.names.intern(var r, tag), type_name: u64_ty };
+    let ul = Value { name: module.names.wrapped(var r, "", ui.name, ".l"), type_name: u64_ty };
+    let cmp = Value { name: module.names.wrapped(var r, "", ui.name, ".c"), type_name: module.names.intern(var r, "bool") };
+    let _ = module.emit_instr1(var r, block, ui, Op::Cast, empty_name(), u64_ty, idx);
+    let _ = module.emit_instr1(var r, block, ul, Op::Cast, empty_name(), u64_ty, len);
+    let ge = module.names.intern(var r, ">=");
+    let _ = module.emit_instr2(var r, block, cmp, Op::Binary, ge, empty_name(), ui, ul);
+    let void_ty = module.names.intern(var r, "void");
+    let bounds_kind = module.names.intern(var r, "bounds");
+    var cf = blank_instr_in(var r, Value { name: empty_name(), type_name: void_ty }, Op::CondFail, empty_name(), bounds_kind);
+    cf.args.push(var r, cmp);
+    cf.args.push(var r, idx);
+    cf.args.push(var r, len);
+    let _ = module.add_instr(var r, block, move cf);
+    return;
+}
+
+fn bounds_test_count_op(module: Module, function: Function, op: Op) -> i64 {
+    var total = 0;
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            if module.instr_op(instr) == op {
+                total = total + 1;
+            }
+        }
+    }
+    return total;
+}
+
+test "coalesce_bounds_windows collapses contiguous constant checks into one" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "i64");
+        let function = module.functions.get_or_panic(0);
+        let slice_p = field_test_value(var r, var module, "%s", "[]i64");
+        field_test_param(var r, var module, function, slice_p);
+        let entry = entry_block(module);
+        let len_v = field_test_value(var r, var module, "%len", "i64");
+        let _ = module.emit_instr1(var r, entry, len_v, Op::SliceLen, empty_name(), empty_name(), slice_p);
+        let c0 = field_test_value(var r, var module, "%c0", "i64");
+        let c1 = field_test_value(var r, var module, "%c1", "i64");
+        let c2 = field_test_value(var r, var module, "%c2", "i64");
+        let c3 = field_test_value(var r, var module, "%c3", "i64");
+        let n0 = module.names.intern(var r, "0");
+        let n1 = module.names.intern(var r, "1");
+        let n2 = module.names.intern(var r, "2");
+        let n3 = module.names.intern(var r, "3");
+        add_new_instr(var r, var module, entry, c0, Op::Const, empty_name(), n0, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, c1, Op::Const, empty_name(), n1, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, c2, Op::Const, empty_name(), n2, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, c3, Op::Const, empty_name(), n3, 0, empty_value(), empty_value());
+        bounds_test_emit_check(var r, var module, entry, c0, len_v, "%k0");
+        bounds_test_emit_check(var r, var module, entry, c1, len_v, "%k1");
+        bounds_test_emit_check(var r, var module, entry, c2, len_v, "%k2");
+        bounds_test_emit_check(var r, var module, entry, c3, len_v, "%k3");
+        module.set_terminator(entry, return_terminator(len_v));
+
+        coalesce_bounds_windows_in(var r, var module, function);
+        testing::expect_equal<i64>(0, field_test_count(module, entry, Op::CondFail));
+        testing::expect_equal<i64>(3, function_block_count(module, function));
+        if verify_in_region(var r, module) |_| {
+            testing::fail("coalesced constant window failed IR verify");
+        }
+    }
+}
+
+test "coalesce_bounds_windows respects call barrier and replays non-contiguous windows" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "i64");
+        let function = module.functions.get_or_panic(0);
+        let slice_p = field_test_value(var r, var module, "%s", "[]i64");
+        let base_p = field_test_value(var r, var module, "%base", "i64");
+        field_test_param(var r, var module, function, slice_p);
+        field_test_param(var r, var module, function, base_p);
+        let entry = entry_block(module);
+        let len_v = field_test_value(var r, var module, "%len", "i64");
+        let _ = module.emit_instr1(var r, entry, len_v, Op::SliceLen, empty_name(), empty_name(), slice_p);
+        let two = field_test_value(var r, var module, "%two", "i64");
+        let b2 = field_test_value(var r, var module, "%b2", "i64");
+        let plus = module.names.intern(var r, "+");
+        let lit2 = module.names.intern(var r, "2");
+        add_new_instr(var r, var module, entry, two, Op::Const, empty_name(), lit2, 0, empty_value(), empty_value());
+        let _ = module.emit_instr2(var r, entry, b2, Op::Binary, plus, empty_name(), base_p, two);
+        bounds_test_emit_check(var r, var module, entry, b2, len_v, "%k0");
+        bounds_test_emit_check(var r, var module, entry, base_p, len_v, "%k1");
+        let callee = module.names.intern(var r, "side_effect");
+        let call = blank_instr_in(var r, empty_value(), Op::Call, callee, empty_name());
+        let _ = module.add_instr(var r, entry, move call);
+        bounds_test_emit_check(var r, var module, entry, base_p, len_v, "%k2");
+        module.set_terminator(entry, return_terminator(len_v));
+
+        coalesce_bounds_windows_in(var r, var module, function);
+        testing::expect_equal<i64>(3, bounds_test_count_op(module, function, Op::CondFail));
+        testing::expect(function_block_count(module, function) >= 4);
+        if verify_in_region(var r, module) |_| {
+            testing::fail("coalesced non-contiguous window with barrier failed IR verify");
+        }
+    }
+}
+
+test "bitmask and right-shift narrowing eliminate proven bounds checks" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "i64");
+        let function = module.functions.get_or_panic(0);
+        let slice_p = field_test_value(var r, var module, "%s", "[]i64");
+        let idx_p = field_test_value(var r, var module, "%idx", "i64");
+        field_test_param(var r, var module, function, slice_p);
+        field_test_param(var r, var module, function, idx_p);
+        let entry = entry_block(module);
+        let ok_name = module.names.intern(var r, "ok");
+        let done_name = module.names.intern(var r, "done");
+        let ok_b = module.add_block(var r, function, ok_name);
+        let done_b = module.add_block(var r, function, done_name);
+        let len_v = field_test_value(var r, var module, "%len", "i64");
+        let _ = module.emit_instr1(var r, entry, len_v, Op::SliceLen, empty_name(), empty_name(), slice_p);
+        let eight = field_test_value(var r, var module, "%eight", "i64");
+        let enough = field_test_value(var r, var module, "%enough", "bool");
+        let lit8 = module.names.intern(var r, "8");
+        let op_ge = module.names.intern(var r, ">=");
+        add_new_instr(var r, var module, entry, eight, Op::Const, empty_name(), lit8, 0, empty_value(), empty_value());
+        let _ = module.emit_instr2(var r, entry, enough, Op::Binary, op_ge, empty_name(), len_v, eight);
+        module.set_terminator(entry, branch_terminator(enough, ok_name, done_name));
+        let seven = field_test_value(var r, var module, "%seven", "i64");
+        let masked = field_test_value(var r, var module, "%masked", "i64");
+        let lit7 = module.names.intern(var r, "7");
+        let op_and = module.names.intern(var r, "&");
+        add_new_instr(var r, var module, ok_b, seven, Op::Const, empty_name(), lit7, 0, empty_value(), empty_value());
+        let _ = module.emit_instr2(var r, ok_b, masked, Op::Binary, op_and, empty_name(), idx_p, seven);
+        bounds_test_emit_check(var r, var module, ok_b, masked, len_v, "%m0");
+        let one = field_test_value(var r, var module, "%one", "i64");
+        let shifted = field_test_value(var r, var module, "%shifted", "i64");
+        let lit1 = module.names.intern(var r, "1");
+        let op_shr = module.names.intern(var r, ">>");
+        add_new_instr(var r, var module, ok_b, one, Op::Const, empty_name(), lit1, 0, empty_value(), empty_value());
+        let _ = module.emit_instr2(var r, ok_b, shifted, Op::Binary, op_shr, empty_name(), masked, one);
+        bounds_test_emit_check(var r, var module, ok_b, shifted, len_v, "%m1");
+        module.set_terminator(ok_b, return_terminator(shifted));
+        module.set_terminator(done_b, return_terminator(len_v));
+
+        eliminate_bounds_checks_in(var r, var module, function);
+        testing::expect_equal<i64>(0, bounds_test_count_op(module, function, Op::CondFail));
+        if verify_in_region(var r, module) |_| {
+            testing::fail("bitmask and right-shift BCE failed IR verify");
+        }
+    }
+}
