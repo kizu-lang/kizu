@@ -1,0 +1,240 @@
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn inline_test_fn(var r: mem::Region, var module: Module, name_bytes: []u8, ret_bytes: []u8) -> Function {
+    let name = module.names.intern(var r, name_bytes);
+    let ret_ty = module.names.intern(var r, ret_bytes);
+    let fn_node = FunctionNode {
+        name: name,
+        params: array::new<Param>(var r),
+        return_type: ret_ty,
+        blocks: array::new<Block>(var r),
+        export_abi: empty_name(),
+        export_name: empty_name(),
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
+        var_params: 0,
+        module: empty_name(),
+        instance: false,
+        cpu: stdtarget::Cpu::Baseline
+    };
+    let function = Function {
+        node: module.function_nodes.add(var r, move fn_node)
+    };
+    module.functions.push(var r, function);
+    return function;
+}
+
+fn inline_test_add_param(var r: mem::Region, var module: Module, function: Function, pname: []u8, pty: []u8) -> Value {
+    let v = Value { name: module.names.intern(var r, pname), type_name: module.names.intern(var r, pty) };
+    if module.function_nodes.at_mut(function.node) |node| {
+        node.params.push(var r, Param { name: v.name, type_name: v.type_name, passing: Passing::Value });
+    }
+    return v;
+}
+
+fn inline_test_name_num(var r: mem::Region, var module: Module, prefix: []u8, n: i64) -> Name {
+    region scratch(r) {
+        var s = string::from_bytes(var scratch, prefix);
+        append_i64(var scratch, var s, n);
+        return module.names.intern(var r, s.as_bytes());
+    }
+}
+
+fn inline_test_emit_pad(
+    var r: mem::Region, var module: Module, block: Block, start: Value, count: i64, prefix: []u8
+) -> Value {
+    let i64_ty = module.names.intern(var r, "i64");
+    let plus = module.names.intern(var r, "+");
+    let one = Value { name: inline_test_name_num(var r, var module, "%one_", count), type_name: i64_ty };
+    let lit_one = module.names.intern(var r, "1");
+    let _ = module.emit_instr0(var r, block, one, Op::Const, empty_name(), lit_one);
+    var cur = start;
+    for 0..count |i| {
+        let next = Value { name: inline_test_name_num(var r, var module, prefix, i), type_name: i64_ty };
+        let _ = module.emit_instr2(var r, block, next, Op::Binary, plus, empty_name(), cur, one);
+        cur = next;
+    }
+    return cur;
+}
+
+fn inline_test_build_loop_callee(
+    var r: mem::Region, var module: Module, fn_name: []u8, pad_ops: i64, entry_branch_on_flag: bool
+) -> Function {
+    let f = inline_test_fn(var r, var module, fn_name, "i64");
+    let p_n = inline_test_add_param(var r, var module, f, "%n", "i64");
+    let p_flag = inline_test_add_param(var r, var module, f, "%flag", "bool");
+    let i64_ty = module.names.intern(var r, "i64");
+    let bool_ty = module.names.intern(var r, "bool");
+    let entry_name = module.names.intern(var r, "entry");
+    let header_name = module.names.intern(var r, "header");
+    let body_name = module.names.intern(var r, "body");
+    let exit_name = module.names.intern(var r, "exit");
+    let entry = module.add_block(var r, f, entry_name);
+    let header = module.add_block(var r, f, header_name);
+    let body = module.add_block(var r, f, body_name);
+    let exit = module.add_block(var r, f, exit_name);
+
+    let zero = Value { name: module.names.intern(var r, "%z"), type_name: i64_ty };
+    let lit_zero = module.names.intern(var r, "0");
+    let _ = module.emit_instr0(var r, entry, zero, Op::Const, empty_name(), lit_zero);
+    if entry_branch_on_flag {
+        module.set_terminator(entry, branch_terminator(p_flag, header_name, exit_name));
+    } else {
+        module.set_terminator(entry, jump_terminator(header_name));
+    }
+
+    let iv = Value { name: module.names.intern(var r, "%iv"), type_name: i64_ty };
+    let iv_next = Value { name: module.names.intern(var r, "%iv_next"), type_name: i64_ty };
+    var phi = blank_instr_in(var r, iv, Op::Phi, empty_name(), empty_name());
+    phi.incoming.push(var r, Incoming { block: entry_name, value: zero });
+    phi.incoming.push(var r, Incoming { block: body_name, value: iv_next });
+    let _ = module.add_instr(var r, header, move phi);
+    let cond = Value { name: module.names.intern(var r, "%cond"), type_name: bool_ty };
+    let lt_op = module.names.intern(var r, "<");
+    let _ = module.emit_instr2(var r, header, cond, Op::Binary, lt_op, empty_name(), iv, p_n);
+    module.set_terminator(header, branch_terminator(cond, body_name, exit_name));
+
+    let padded = inline_test_emit_pad(var r, var module, body, iv, pad_ops, "%p_");
+    let _ = module.emit_instr1(var r, body, iv_next, Op::Id, empty_name(), empty_name(), padded);
+    module.set_terminator(body, jump_terminator(header_name));
+
+    let ret_val = Value { name: module.names.intern(var r, "%ret"), type_name: i64_ty };
+    var ret_phi = blank_instr_in(var r, ret_val, Op::Phi, empty_name(), empty_name());
+    if entry_branch_on_flag {
+        ret_phi.incoming.push(var r, Incoming { block: entry_name, value: zero });
+    }
+    ret_phi.incoming.push(var r, Incoming { block: header_name, value: iv });
+    let _ = module.add_instr(var r, exit, move ret_phi);
+    module.set_terminator(exit, return_terminator(ret_val));
+    return f;
+}
+
+fn inline_test_count_calls(module: Module, function: Function, target: []u8) -> i64 {
+    var count = 0;
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Call and module.names.is(node.operand, target) {
+                count = count + 1;
+            }
+        }
+    }
+    return count;
+}
+
+test "loop-aware constant-leaf guard stops multi-site loop duplication while keeping acyclic and small helpers inlined" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let loop_callee = inline_test_build_loop_callee(var r, var module, "big_loop", 140, false);
+        let small_callee = inline_test_build_loop_callee(var r, var module, "small_loop", 4, false);
+        let acyclic_callee = inline_test_fn(var r, var module, "acyclic_leaf", "i64");
+        let ap = inline_test_add_param(var r, var module, acyclic_callee, "%x", "i64");
+        let aentry_name = module.names.intern(var r, "entry");
+        let aentry = module.add_block(var r, acyclic_callee, aentry_name);
+        let ares = inline_test_emit_pad(var r, var module, aentry, ap, 140, "%a_");
+        module.set_terminator(aentry, return_terminator(ares));
+
+        let caller = inline_test_fn(var r, var module, "caller", "i64");
+        let centry_name = module.names.intern(var r, "entry");
+        let centry = module.add_block(var r, caller, centry_name);
+        let i64_ty = module.names.intern(var r, "i64");
+        let bool_ty = module.names.intern(var r, "bool");
+        let c100 = Value { name: module.names.intern(var r, "%c100"), type_name: i64_ty };
+        let ctrue = Value { name: module.names.intern(var r, "%ctrue"), type_name: bool_ty };
+        let lit_100 = module.names.intern(var r, "100");
+        let lit_true = module.names.intern(var r, "true");
+        let _ = module.emit_instr0(var r, centry, c100, Op::Const, empty_name(), lit_100);
+        let _ = module.emit_instr0(var r, centry, ctrue, Op::Const, empty_name(), lit_true);
+
+        let loop_name = module.function_name(loop_callee);
+        let small_name = module.function_name(small_callee);
+        let acyclic_name = module.function_name(acyclic_callee);
+        let r1 = Value { name: module.names.intern(var r, "%r1"), type_name: i64_ty };
+        let _ = module.emit_instr2(var r, centry, r1, Op::Call, loop_name, empty_name(), c100, ctrue);
+        let r2 = Value { name: module.names.intern(var r, "%r2"), type_name: i64_ty };
+        let _ = module.emit_instr2(var r, centry, r2, Op::Call, loop_name, empty_name(), c100, ctrue);
+        let r3 = Value { name: module.names.intern(var r, "%r3"), type_name: i64_ty };
+        let _ = module.emit_instr2(var r, centry, r3, Op::Call, small_name, empty_name(), c100, ctrue);
+        let r4 = Value { name: module.names.intern(var r, "%r4"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, centry, r4, Op::Call, acyclic_name, empty_name(), c100);
+        let s1 = Value { name: module.names.intern(var r, "%s1"), type_name: i64_ty };
+        let s2 = Value { name: module.names.intern(var r, "%s2"), type_name: i64_ty };
+        let s3 = Value { name: module.names.intern(var r, "%s3"), type_name: i64_ty };
+        let plus = module.names.intern(var r, "+");
+        let _ = module.emit_instr2(var r, centry, s1, Op::Binary, plus, empty_name(), r1, r2);
+        let _ = module.emit_instr2(var r, centry, s2, Op::Binary, plus, empty_name(), s1, r3);
+        let _ = module.emit_instr2(var r, centry, s3, Op::Binary, plus, empty_name(), s2, r4);
+        module.set_terminator(centry, return_terminator(s3));
+
+        var recursive = array::new<Function>(var r);
+        inline_calls_in_region(var r, var module, false, false, OptLevel::Speed, var recursive);
+
+        testing::expect_equal<i64>(2, inline_test_count_calls(module, caller, "big_loop"));
+        testing::expect_equal<i64>(0, inline_test_count_calls(module, caller, "small_loop"));
+        testing::expect_equal<i64>(0, inline_test_count_calls(module, caller, "acyclic_leaf"));
+    }
+}
+
+test "loop-aware constant-leaf guard blocks high-pressure callers and allows constant-folded entry branches in small callers" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let guarded = inline_test_build_loop_callee(var r, var module, "guarded_loop", 140, false);
+        let folded = inline_test_build_loop_callee(var r, var module, "folded_loop", 140, true);
+
+        let big_caller = inline_test_fn(var r, var module, "big_caller", "i64");
+        let i64_ty = module.names.intern(var r, "i64");
+        let bool_ty = module.names.intern(var r, "bool");
+        let b0_name = module.names.intern(var r, "b0");
+        let b_entry = module.add_block(var r, big_caller, b0_name);
+        let cn = Value { name: module.names.intern(var r, "%cn"), type_name: i64_ty };
+        let cf = Value { name: module.names.intern(var r, "%cf"), type_name: bool_ty };
+        let lit_100 = module.names.intern(var r, "100");
+        let lit_true = module.names.intern(var r, "true");
+        let _ = module.emit_instr0(var r, b_entry, cn, Op::Const, empty_name(), lit_100);
+        let _ = module.emit_instr0(var r, b_entry, cf, Op::Const, empty_name(), lit_true);
+        var prev_block = b_entry;
+        for 1..70 |bi| {
+            let next_name = inline_test_name_num(var r, var module, "b", bi);
+            let next_block = module.add_block(var r, big_caller, next_name);
+            module.set_terminator(prev_block, jump_terminator(next_name));
+            prev_block = next_block;
+        }
+        let guarded_name = module.function_name(guarded);
+        let big_res = Value { name: module.names.intern(var r, "%big_res"), type_name: i64_ty };
+        let _ = module.emit_instr2(var r, prev_block, big_res, Op::Call, guarded_name, empty_name(), cn, cf);
+        module.set_terminator(prev_block, return_terminator(big_res));
+
+        let small_caller = inline_test_fn(var r, var module, "small_caller", "i64");
+        let sentry_name = module.names.intern(var r, "entry");
+        let s_entry = module.add_block(var r, small_caller, sentry_name);
+        let sn = Value { name: module.names.intern(var r, "%sn"), type_name: i64_ty };
+        let sf = Value { name: module.names.intern(var r, "%sf"), type_name: bool_ty };
+        let lit_false = module.names.intern(var r, "false");
+        let _ = module.emit_instr0(var r, s_entry, sn, Op::Const, empty_name(), lit_100);
+        let _ = module.emit_instr0(var r, s_entry, sf, Op::Const, empty_name(), lit_false);
+        let folded_name = module.function_name(folded);
+        let plus_op = module.names.intern(var r, "+");
+        let sm1 = Value { name: module.names.intern(var r, "%sm1"), type_name: i64_ty };
+        let sm2 = Value { name: module.names.intern(var r, "%sm2"), type_name: i64_ty };
+        let sm_sum = Value { name: module.names.intern(var r, "%sm_sum"), type_name: i64_ty };
+        let _ = module.emit_instr2(var r, s_entry, sm1, Op::Call, folded_name, empty_name(), sn, sf);
+        let _ = module.emit_instr2(var r, s_entry, sm2, Op::Call, folded_name, empty_name(), sn, sf);
+        let _ = module.emit_instr2(var r, s_entry, sm_sum, Op::Binary, plus_op, empty_name(), sm1, sm2);
+        module.set_terminator(s_entry, return_terminator(sm_sum));
+
+        var recursive = array::new<Function>(var r);
+        inline_calls_in_region(var r, var module, false, false, OptLevel::Speed, var recursive);
+
+        testing::expect_equal<i64>(1, inline_test_count_calls(module, big_caller, "guarded_loop"));
+        testing::expect_equal<i64>(0, inline_test_count_calls(module, small_caller, "folded_loop"));
+    }
+}
