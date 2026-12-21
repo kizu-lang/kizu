@@ -4223,3 +4223,294 @@ test "SDiv and UDiv live ranges shun rdx on SysV and Win64 when other registers 
         }
     }
 }
+
+fn count_frame_mem_in_block(func: MFunction, block_id: i64) -> i64 {
+    var count = 0;
+    if func.blocks.at(block_id) |blk| {
+        for 0..blk.insts.len() |i| {
+            let ins = blk.insts.get_or_panic(i);
+            if (ins.op == MOp::Load or ins.op == MOp::Store) and ins.rn == reg_frame() {
+                count = count + 1;
+            }
+            if ins.op == MOp::FBinMem and ins.rm == reg_frame() {
+                count = count + 1;
+            }
+        }
+    }
+    return count;
+}
+
+fn encode_test_function(var mem_r: mem::Region, var func: MFunction, alloc: Allocation, arch: Arch) -> void {
+    let format = if arch == Arch::Amd64Windows {
+        Format::Coff
+    } else if arch == Arch::Amd64 {
+        Format::Elf
+    } else {
+        Format::MachO
+    };
+    var syms = new_sym_table(var mem_r);
+    let sym = syms.intern(var mem_r, "_kz_split_test");
+    var out = new_out(var mem_r, format);
+    out.obj.x86 = is_x86(arch);
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    begin_symbol(var mem_r, var out, func, sym, empty_sym(), syms);
+    if is_x86(arch) {
+        amd64_print_function(var mem_r, var out, var func, alloc, var syms, arch, format);
+    } else {
+        print_function(var mem_r, var out, var func, alloc, var syms);
+    }
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    return;
+}
+
+test "loop_split promotes spilled 128-bit vector across call-free inner loop with 16B alignment" {
+    region mem_r(mem::page_backing()) {
+        for 0..3 |ai| {
+            let arch = if ai == 0 { Arch::Amd64 } else if ai == 1 { Arch::Amd64Windows } else { Arch::Arm64 };
+            var syms = new_sym_table(var mem_r);
+            let ext = syms.intern(var mem_r, "_ext_prep");
+            var func = new_function(var mem_r);
+            func.calls = true;
+            let b0 = func.add_block(var mem_r);
+            let b1 = func.add_block(var mem_r);
+            let b2 = func.add_block(var mem_r);
+
+            let ptr = func.new_vreg();
+            let cnt = func.new_vreg();
+            let vec_acc = func.new_vector(var mem_r);
+            let vec_step = func.new_vector(var mem_r);
+            let vec_next = func.new_vector(var mem_r);
+
+            func.emit(var mem_r, b0, mov_reg_inst(ptr, 0));
+            func.emit(var mem_r, b0, mov_reg_inst(cnt, 1));
+            var ld0 = blank(MOp::PackedLoadF64);
+            ld0.rd = vec_acc;
+            ld0.rn = ptr;
+            ld0.width = 16;
+            func.emit(var mem_r, b0, ld0);
+            var ld1 = blank(MOp::PackedLoadF64);
+            ld1.rd = vec_step;
+            ld1.rn = ptr;
+            ld1.imm = 16;
+            ld1.width = 16;
+            func.emit(var mem_r, b0, ld1);
+            var call = blank(MOp::Call);
+            call.sym = ext;
+            func.emit(var mem_r, b0, call);
+            func.end(b0, Term::Jump, Cond::Eq, reg_none(), b1, -1);
+
+            var fadd = blank(MOp::PackedFBin);
+            fadd.rd = vec_next;
+            fadd.rn = vec_acc;
+            fadd.rm = vec_step;
+            fadd.imm = float_add();
+            fadd.width = 16;
+            func.emit(var mem_r, b1, fadd);
+            var fmul = blank(MOp::PackedFBin);
+            fmul.rd = vec_acc;
+            fmul.rn = vec_next;
+            fmul.rm = vec_step;
+            fmul.imm = float_mul();
+            fmul.width = 16;
+            func.emit(var mem_r, b1, fmul);
+            var dec = blank(MOp::SubImm);
+            dec.rd = cnt;
+            dec.rn = cnt;
+            dec.imm = 1;
+            func.emit(var mem_r, b1, dec);
+            func.end(b1, Term::NonZero, Cond::Ne, cnt, b1, b2);
+
+            var st = blank(MOp::PackedStore);
+            st.rd = vec_acc;
+            st.rn = ptr;
+            st.width = 16;
+            func.emit(var mem_r, b2, st);
+            func.end(b2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            let alloc = allocate_for_frame(var mem_r, var func, arch, empty_sym(), false, false, true, false);
+            testing::expect_equal<i64>(0, count_frame_mem_in_block(func, b1));
+            for 0..func.slots.len() |si| {
+                let slot = func.slots.get_or_panic(si);
+                if slot.size == 16 {
+                    testing::expect_equal<i64>(16, slot.align);
+                }
+            }
+            encode_test_function(var mem_r, var func, alloc, arch);
+        }
+    }
+}
+
+test "loop_split loans outer-live registers across multi-exit inner loop and restores on every exit" {
+    region mem_r(mem::page_backing()) {
+        for 0..3 |ai| {
+            let arch = if ai == 0 { Arch::Amd64 } else if ai == 1 { Arch::Amd64Windows } else { Arch::Arm64 };
+            var syms = new_sym_table(var mem_r);
+            let ext = syms.intern(var mem_r, "_ext_barrier");
+            var func = new_function(var mem_r);
+            func.calls = true;
+            let b0 = func.add_block(var mem_r);
+            let b1 = func.add_block(var mem_r);
+            let b_exit1 = func.add_block(var mem_r);
+            let b_exit2 = func.add_block(var mem_r);
+
+            let ptr = func.new_vreg();
+            let cnt = func.new_vreg();
+            let flag = func.new_vreg();
+            func.emit(var mem_r, b0, mov_reg_inst(ptr, 0));
+            func.emit(var mem_r, b0, mov_reg_inst(cnt, 1));
+            func.emit(var mem_r, b0, mov_reg_inst(flag, 2));
+
+            var outer_vals = array::new<i64>(var mem_r);
+            for 0..14 |k| {
+                let ov = func.new_vreg();
+                var ld = blank(MOp::Load);
+                ld.rd = ov;
+                ld.rn = ptr;
+                ld.imm = k * 8;
+                ld.width = 8;
+                func.emit(var mem_r, b0, ld);
+                outer_vals.push(var mem_r, ov);
+            }
+            let hot_a = func.new_vreg();
+            let hot_b = func.new_vreg();
+            var lha = blank(MOp::Load);
+            lha.rd = hot_a;
+            lha.rn = ptr;
+            lha.imm = 120;
+            lha.width = 8;
+            func.emit(var mem_r, b0, lha);
+            var lhb = blank(MOp::Load);
+            lhb.rd = hot_b;
+            lhb.rn = ptr;
+            lhb.imm = 128;
+            lhb.width = 8;
+            func.emit(var mem_r, b0, lhb);
+            var call = blank(MOp::Call);
+            call.sym = ext;
+            func.emit(var mem_r, b0, call);
+            func.end(b0, Term::Jump, Cond::Eq, reg_none(), b1, -1);
+
+            let t1 = func.new_vreg();
+            func.emit(var mem_r, b1, add_inst(t1, hot_a, hot_b));
+            func.emit(var mem_r, b1, add_inst(hot_a, t1, cnt));
+            var dec = blank(MOp::SubImm);
+            dec.rd = cnt;
+            dec.rn = cnt;
+            dec.imm = 1;
+            func.emit(var mem_r, b1, dec);
+            let b_check = func.add_block(var mem_r);
+            func.end(b1, Term::Zero, Cond::Eq, flag, b_exit1, b_check);
+            func.end(b_check, Term::NonZero, Cond::Ne, cnt, b1, b_exit2);
+
+            var acc1 = hot_a;
+            for 0..14 |k| {
+                let nxt = func.new_vreg();
+                func.emit(var mem_r, b_exit1, add_inst(nxt, acc1, outer_vals.get_or_panic(k)));
+                acc1 = nxt;
+            }
+            func.emit(var mem_r, b_exit1, mov_reg_inst(0, acc1));
+            func.end(b_exit1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            var acc2 = hot_b;
+            for 0..14 |k| {
+                let nxt = func.new_vreg();
+                func.emit(var mem_r, b_exit2, add_inst(nxt, acc2, outer_vals.get_or_panic(k)));
+                acc2 = nxt;
+            }
+            func.emit(var mem_r, b_exit2, mov_reg_inst(0, acc2));
+            func.end(b_exit2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            let alloc = allocate_for_frame(var mem_r, var func, arch, empty_sym(), false, false, true, false);
+            testing::expect_equal<i64>(0, count_frame_mem_in_block(func, b1));
+            encode_test_function(var mem_r, var func, alloc, arch);
+        }
+    }
+}
+
+test "loop_split promotes spilled scalar f64 across call-free inner loop on all arches" {
+    region mem_r(mem::page_backing()) {
+        for 0..3 |ai| {
+            let arch = if ai == 0 { Arch::Amd64 } else if ai == 1 { Arch::Amd64Windows } else { Arch::Arm64 };
+            var syms = new_sym_table(var mem_r);
+            let ext = syms.intern(var mem_r, "_ext_fp");
+            var func = new_function(var mem_r);
+            func.calls = true;
+            let b0 = func.add_block(var mem_r);
+            let b1 = func.add_block(var mem_r);
+            let b2 = func.add_block(var mem_r);
+
+            let ptr = func.new_vreg();
+            let cnt = func.new_vreg();
+            func.emit(var mem_r, b0, mov_reg_inst(ptr, 0));
+            func.emit(var mem_r, b0, mov_reg_inst(cnt, 1));
+
+            var outer_fps = array::new<i64>(var mem_r);
+            for 0..10 |k| {
+                let fv = func.new_vreg();
+                var ld = blank(MOp::Load);
+                ld.rd = fv;
+                ld.rn = ptr;
+                ld.imm = k * 8;
+                ld.width = 8;
+                func.emit(var mem_r, b0, ld);
+                outer_fps.push(var mem_r, fv);
+            }
+            let acc = func.new_vreg();
+            let step = func.new_vreg();
+            var la = blank(MOp::Load);
+            la.rd = acc;
+            la.rn = ptr;
+            la.imm = 80;
+            la.width = 8;
+            func.emit(var mem_r, b0, la);
+            var ls = blank(MOp::Load);
+            ls.rd = step;
+            ls.rn = ptr;
+            ls.imm = 88;
+            ls.width = 8;
+            func.emit(var mem_r, b0, ls);
+            var call = blank(MOp::Call);
+            call.sym = ext;
+            func.emit(var mem_r, b0, call);
+            func.end(b0, Term::Jump, Cond::Eq, reg_none(), b1, -1);
+
+            var fadd = blank(MOp::FBin);
+            fadd.rd = acc;
+            fadd.rn = acc;
+            fadd.rm = step;
+            fadd.imm = float_add();
+            fadd.width = 8;
+            func.emit(var mem_r, b1, fadd);
+            var dec = blank(MOp::SubImm);
+            dec.rd = cnt;
+            dec.rn = cnt;
+            dec.imm = 1;
+            func.emit(var mem_r, b1, dec);
+            func.end(b1, Term::NonZero, Cond::Ne, cnt, b1, b2);
+
+            var total = acc;
+            for 0..10 |k| {
+                let nxt = func.new_vreg();
+                var fa = blank(MOp::FBin);
+                fa.rd = nxt;
+                fa.rn = total;
+                fa.rm = outer_fps.get_or_panic(k);
+                fa.imm = float_add();
+                fa.width = 8;
+                func.emit(var mem_r, b2, fa);
+                total = nxt;
+            }
+            var st = blank(MOp::Store);
+            st.rd = total;
+            st.rn = ptr;
+            st.width = 8;
+            func.emit(var mem_r, b2, st);
+            func.end(b2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            let alloc = allocate_for_frame(var mem_r, var func, arch, empty_sym(), false, false, true, false);
+            testing::expect_equal<i64>(0, count_frame_mem_in_block(func, b1));
+            encode_test_function(var mem_r, var func, alloc, arch);
+        }
+    }
+}
