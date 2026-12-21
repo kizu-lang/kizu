@@ -4,6 +4,7 @@ import compiler::internal::ownership;
 import compiler::internal::project;
 import compiler::internal::stdtarget;
 import compiler::internal::types;
+import std::array;
 import std::io;
 import std::mem;
 import std::testing;
@@ -195,5 +196,143 @@ test "every optimizer pass keeps short-circuit loops, loop-carried aggregates, n
 test "inlining a void call that a function returns keeps every optimizer pass verified" {
     region r(mem::page_backing()) {
         return verify_each_pass_on_every_target(io::blocking(), var r, returned_void_call_source());
+    }
+}
+
+fn hand_function(var r: mem::Region, var module: ir::Module, name: []u8, return_type: []u8) -> ir::Function {
+    let fn_node = ir::FunctionNode {
+        name: module.names.intern(var r, name),
+        params: array::new<ir::Param>(var r),
+        return_type: module.names.intern(var r, return_type),
+        blocks: array::new<ir::Block>(var r),
+        export_abi: ir::empty_name(),
+        export_name: ir::empty_name(),
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
+        var_params: 0,
+        module: ir::empty_name(),
+        instance: false,
+        cpu: stdtarget::Cpu::Baseline
+    };
+    let function = ir::Function { node: module.function_nodes.add(var r, move fn_node) };
+    module.functions.push(var r, function);
+    return function;
+}
+
+fn hand_param(var r: mem::Region, var module: ir::Module, function: ir::Function, name: []u8, type_name: []u8) -> ir::Value {
+    let param = ir::Param {
+        name: module.names.intern(var r, name),
+        type_name: module.names.intern(var r, type_name),
+        passing: ir::Passing::Value
+    };
+    if module.function_nodes.at_mut(function.node) |node| {
+        node.params.push(var r, param);
+    }
+    return param.value();
+}
+
+fn rejected_with(var r: mem::Region, module: ir::Module, want: []u8) -> bool {
+    if ir::verify_in_region(var r, module) |failed| {
+        let message = failed.message.as_bytes();
+        let length = mem::len(message);
+        let needle = mem::len(want);
+        var start = 0;
+        while start + needle <= length {
+            if mem::equal_bytes(message[start..start + needle], want) {
+                return true;
+            }
+            start = start + 1;
+        }
+    }
+    return false;
+}
+
+fn hand_block(var r: mem::Region, var module: ir::Module, function: ir::Function, name: []u8) -> ir::Block {
+    let label = module.names.intern(var r, name);
+    return module.add_block(var r, function, label);
+}
+
+fn empty_return() -> ir::Terminator {
+    return ir::return_terminator(ir::Value { name: ir::empty_name(), type_name: ir::empty_name() });
+}
+
+fn call_with_args(var r: mem::Region, args: i64) -> ir::Module {
+    var module = ir::new_module(var r);
+    let callee = hand_function(var r, var module, "callee", "i64");
+    let a = hand_param(var r, var module, callee, "%a", "i64");
+    let callee_entry = hand_block(var r, var module, callee, "entry");
+    module.set_terminator(callee_entry, ir::return_terminator(a));
+    let caller = hand_function(var r, var module, "caller", "i64");
+    let x = hand_param(var r, var module, caller, "%x", "i64");
+    let entry = hand_block(var r, var module, caller, "entry");
+    let result = ir::Value { name: module.names.intern(var r, "%r"), type_name: module.names.intern(var r, "i64") };
+    let callee_name = module.names.intern(var r, "callee");
+    var call = ir::blank_instr_in(var r, result, ir::Op::Call, callee_name, ir::empty_name());
+    for 0..args |_| {
+        call.args.push(var r, x);
+    }
+    let _ = module.add_instr(var r, entry, move call);
+    module.set_terminator(entry, ir::return_terminator(result));
+    return move module;
+}
+
+test "verify rejects a call whose arg count differs from the callee's params" {
+    region r(mem::page_backing()) {
+        let missing = call_with_args(var r, 0);
+        testing::expect(rejected_with(var r, missing, "caller: call callee in block entry has 0 args, declared 1 params"));
+        let extra = call_with_args(var r, 2);
+        testing::expect(rejected_with(var r, extra, "caller: call callee in block entry has 2 args, declared 1 params"));
+        let matching = call_with_args(var r, 1);
+        if ir::verify_in_region(var r, matching) |_| {
+            testing::fail("a call with the declared arity was rejected");
+        }
+    }
+}
+
+fn returns_nothing(var r: mem::Region, return_type: []u8) -> ir::Module {
+    var module = ir::new_module(var r);
+    let caller = hand_function(var r, var module, "caller", return_type);
+    let entry = hand_block(var r, var module, caller, "entry");
+    module.set_terminator(entry, empty_return());
+    return move module;
+}
+
+test "verify rejects an empty return from a function that declares a value" {
+    region r(mem::page_backing()) {
+        let valued = returns_nothing(var r, "i64");
+        testing::expect(rejected_with(var r, valued, "caller: block entry returns no value, declared i64"));
+        let nothing = returns_nothing(var r, "void");
+        if ir::verify_in_region(var r, nothing) |_| {
+            testing::fail("an empty return from a void function was rejected");
+        }
+    }
+}
+
+fn branch_on(var r: mem::Region, cond_type: []u8) -> ir::Module {
+    var module = ir::new_module(var r);
+    let caller = hand_function(var r, var module, "caller", "void");
+    let entry = hand_block(var r, var module, caller, "entry");
+    let exit = hand_block(var r, var module, caller, "exit");
+    let exit_name = module.names.intern(var r, "exit");
+    module.set_terminator(exit, empty_return());
+    var cond = ir::Value { name: ir::empty_name(), type_name: ir::empty_name() };
+    if mem::len(cond_type) > 0 {
+        cond = hand_param(var r, var module, caller, "%c", cond_type);
+    }
+    module.set_terminator(entry, ir::branch_terminator(cond, exit_name, exit_name));
+    return move module;
+}
+
+test "verify rejects a branch whose condition is missing or not a bool" {
+    region r(mem::page_backing()) {
+        let integer = branch_on(var r, "i64");
+        testing::expect(rejected_with(var r, integer, "caller: block entry branches on %c of type i64, not a bool"));
+        let missing = branch_on(var r, "");
+        testing::expect(rejected_with(var r, missing, "caller: block entry branches on  of type , not a bool"));
+        let boolean = branch_on(var r, "bool");
+        if ir::verify_in_region(var r, boolean) |_| {
+            testing::fail("a branch on a bool parameter was rejected");
+        }
     }
 }
