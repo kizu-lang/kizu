@@ -33,12 +33,146 @@ fn mask_compare_op(module: ir::Module, node: ir::InstrNode, lane: Shape) -> MOp 
     return MOp::VCmHs;
 }
 
+fn float_compare_pred(module: ir::Module, operand: ir::Name) -> i64 {
+    if module.names.is(operand, "==") { return 0; }
+    if module.names.is(operand, "!=") { return 1; }
+    if module.names.is(operand, "<=") { return 2; }
+    if module.names.is(operand, ">") { return 3; }
+    if module.names.is(operand, ">=") { return 4; }
+    if module.names.is(operand, "<") { return 5; }
+    return 0 - 1;
+}
+
+fn unsigned_sign_bit(width: i64) -> i64 {
+    if width == 1 { return 128; }
+    if width == 2 { return 32768; }
+    if width == 4 { return cast<i64>(0x80000000); }
+    return cast<i64>(0x8000000000000000);
+}
+
+fn (var self: Selector) emit_x86_compare_chunk(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, lane: Shape, vbytes: i64, a: i64, b: i64) -> ?i64 {
+    if lane.class == Class::Float {
+        let pred = float_compare_pred(module, node.operand);
+        if pred < 0 {
+            return null;
+        }
+        let dst = self.new_ivec_reg(var mem_r, vbytes);
+        var inst = blank(MOp::PackedFCmp);
+        inst.rd = dst;
+        inst.rn = a;
+        inst.rm = b;
+        inst.imm = pred;
+        inst.width = vbytes;
+        inst.vec = lane.size;
+        self.inst(var mem_r, inst);
+        return dst;
+    }
+    let elem = lane.size;
+    if module.names.is(node.operand, "==") {
+        let dst = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_cmpeq(), elem, vbytes, dst, a, b);
+        return dst;
+    }
+    if module.names.is(node.operand, "!=") {
+        let eq = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_cmpeq(), elem, vbytes, eq, a, b);
+        let ones = self.entry_packed_splat(var mem_r, 0 - 1, 1, vbytes);
+        let dst = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_xor(), 1, vbytes, dst, eq, ones);
+        return dst;
+    }
+    let is_lt = module.names.is(node.operand, "<");
+    let is_le = module.names.is(node.operand, "<=");
+    let is_gt = module.names.is(node.operand, ">");
+    let is_ge = module.names.is(node.operand, ">=");
+    if !is_lt and !is_le and !is_gt and !is_ge {
+        return null;
+    }
+    if !lane.signed and elem == 1 and (is_le or is_ge) {
+        let picked = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, if is_le { packed_umin() } else { packed_umax() }, 1, vbytes, picked, a, b);
+        let dst = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_cmpeq(), 1, vbytes, dst, picked, a);
+        return dst;
+    }
+    var sa = a;
+    var sb = b;
+    if !lane.signed {
+        let sign_mask = self.entry_packed_splat(var mem_r, unsigned_sign_bit(elem), elem, vbytes);
+        sa = self.new_ivec_reg(var mem_r, vbytes);
+        sb = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_xor(), 1, vbytes, sa, a, sign_mask);
+        self.emit_packed_ibin(var mem_r, packed_xor(), 1, vbytes, sb, b, sign_mask);
+    }
+    if is_gt {
+        let dst = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_cmpgt(), elem, vbytes, dst, sa, sb);
+        return dst;
+    }
+    if is_lt {
+        let dst = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_cmpgt(), elem, vbytes, dst, sb, sa);
+        return dst;
+    }
+    let cmp = self.new_ivec_reg(var mem_r, vbytes);
+    if is_le {
+        self.emit_packed_ibin(var mem_r, packed_cmpgt(), elem, vbytes, cmp, sa, sb);
+    } else {
+        self.emit_packed_ibin(var mem_r, packed_cmpgt(), elem, vbytes, cmp, sb, sa);
+    }
+    let ones = self.entry_packed_splat(var mem_r, 0 - 1, 1, vbytes);
+    let dst = self.new_ivec_reg(var mem_r, vbytes);
+    self.emit_packed_ibin(var mem_r, packed_xor(), 1, vbytes, dst, cmp, ones);
+    return dst;
+}
+
 fn (var self: Selector) select_vector_compare(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let left = node.args.get_or_panic(0);
     let right = node.args.get_or_panic(1);
     let lane = vector_lane(module, left.type_name) orelse return self.fail_op(var mem_r, module, node);
+    let vbytes = vector_bytes_of(module, left.type_name);
+    if is_x86(self.arch) {
+        if vbytes == 64 {
+            if self.has_ymm() {
+                let a = self.vector_pair(var mem_r, module, left, 32) orelse return self.fail_op(var mem_r, module, node);
+                let b = self.vector_pair(var mem_r, module, right, 32) orelse return self.fail_op(var mem_r, module, node);
+                let d_lo = self.emit_x86_compare_chunk(var mem_r, module, node, lane.shape, 32, a.lo, b.lo) orelse return self.fail_op(var mem_r, module, node);
+                let d_hi = self.emit_x86_compare_chunk(var mem_r, module, node, lane.shape, 32, a.hi, b.hi) orelse return self.fail_op(var mem_r, module, node);
+                var res = vector_pair_val(d_lo, d_hi);
+                res.canonical_mask = true;
+                self.set_val(var mem_r, node.result.name, res);
+                return null;
+            }
+            let a = self.vector_quad(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
+            let b = self.vector_quad(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+            let d0 = self.emit_x86_compare_chunk(var mem_r, module, node, lane.shape, 16, a.q0, b.q0) orelse return self.fail_op(var mem_r, module, node);
+            let d1 = self.emit_x86_compare_chunk(var mem_r, module, node, lane.shape, 16, a.q1, b.q1) orelse return self.fail_op(var mem_r, module, node);
+            let d2 = self.emit_x86_compare_chunk(var mem_r, module, node, lane.shape, 16, a.q2, b.q2) orelse return self.fail_op(var mem_r, module, node);
+            let d3 = self.emit_x86_compare_chunk(var mem_r, module, node, lane.shape, 16, a.q3, b.q3) orelse return self.fail_op(var mem_r, module, node);
+            var res = vector_quad_val(d0, d1, d2, d3);
+            res.canonical_mask = true;
+            self.set_val(var mem_r, node.result.name, res);
+            return null;
+        }
+        if vbytes == 32 and !self.has_ymm() {
+            let a = self.vector_pair(var mem_r, module, left, 16) orelse return self.fail_op(var mem_r, module, node);
+            let b = self.vector_pair(var mem_r, module, right, 16) orelse return self.fail_op(var mem_r, module, node);
+            let d_lo = self.emit_x86_compare_chunk(var mem_r, module, node, lane.shape, 16, a.lo, b.lo) orelse return self.fail_op(var mem_r, module, node);
+            let d_hi = self.emit_x86_compare_chunk(var mem_r, module, node, lane.shape, 16, a.hi, b.hi) orelse return self.fail_op(var mem_r, module, node);
+            var res = vector_pair_val(d_lo, d_hi);
+            res.canonical_mask = true;
+            self.set_val(var mem_r, node.result.name, res);
+            return null;
+        }
+        let a = self.vector_reg(var mem_r, module, left, vbytes) orelse return self.fail_op(var mem_r, module, node);
+        let b = self.vector_reg(var mem_r, module, right, vbytes) orelse return self.fail_op(var mem_r, module, node);
+        let dst = self.emit_x86_compare_chunk(var mem_r, module, node, lane.shape, vbytes, a, b) orelse return self.fail_op(var mem_r, module, node);
+        var res = vector_val(dst);
+        res.canonical_mask = true;
+        self.set_val(var mem_r, node.result.name, res);
+        return null;
+    }
     if lane.shape.class != Class::Float and module.names.is(node.operand, "==") and lane.shape.size <= 4 {
-        let vbytes = vector_bytes_of(module, left.type_name);
         if vbytes == 32 and !self.has_ymm() {
             let a = self.vector_pair(var mem_r, module, left, 16) orelse return self.fail_op(var mem_r, module, node);
             let b = self.vector_pair(var mem_r, module, right, 16) orelse return self.fail_op(var mem_r, module, node);
@@ -60,41 +194,37 @@ fn (var self: Selector) select_vector_compare(var mem_r: mem::Region, module: ir
     let rhs = self.addr(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
     let result = self.shapes.of(module, node.result.type_name);
     let slot = self.new_slot(var mem_r, result);
-    if is_x86(self.arch) {
-        self.compare_vector_lanes(var mem_r, module, node, lane.shape, lhs, rhs, slot);
-    } else {
-        let op = mask_compare_op(module, node, lane.shape);
-        self.mask_vector_memory(var mem_r, MOp::VLdr, lhs, 0);
-        self.mask_vector_memory(var mem_r, MOp::VLdr, rhs, 1);
-        self.vop(var mem_r, op, lane.shape.size, 0, 1, 0);
-        self.mask_vector_memory(var mem_r, MOp::VStr, slot, 0);
-    }
+    let op = mask_compare_op(module, node, lane.shape);
+    self.mask_vector_memory(var mem_r, MOp::VLdr, lhs, 0);
+    self.mask_vector_memory(var mem_r, MOp::VLdr, rhs, 1);
+    self.vop(var mem_r, op, lane.shape.size, 0, 1, 0);
+    self.mask_vector_memory(var mem_r, MOp::VStr, slot, 0);
     self.set_val(var mem_r, node.result.name, fresh_val(slot));
     return null;
 }
 
-fn (var self: Selector) compare_vector_lanes(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, lane: Shape, lhs: i64, rhs: i64, slot: i64) -> void {
-    let float = lane.class == Class::Float;
-    var cond = comparison(module, node.operand, lane.signed) orelse Cond::Eq;
-    if float {
-        cond = float_comparison(module, node.operand) orelse Cond::Eq;
+fn (var self: Selector) emit_x86_select_chunk(var mem_r: mem::Region, mask_elem: i64, vbytes: i64, canonical: bool, mask_reg: i64, tv: i64, fv: i64) -> i64 {
+    var sel_mask = mask_reg;
+    var pick_t = tv;
+    var pick_f = fv;
+    if !canonical {
+        let zero = self.entry_packed_splat(var mem_r, 0, mask_elem, vbytes);
+        let eq_zero = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_cmpeq(), mask_elem, vbytes, eq_zero, mask_reg, zero);
+        sel_mask = eq_zero;
+        pick_t = fv;
+        pick_f = tv;
     }
-    for 0..(16 / lane.size) |i| {
-        let a = self.func.new_vreg();
-        let b = self.func.new_vreg();
-        self.load(var mem_r, a, lhs, i * lane.size, lane.size, lane.signed and !float);
-        self.load(var mem_r, b, rhs, i * lane.size, lane.size, lane.signed and !float);
-        if float {
-            self.float_op(var mem_r, MOp::FCmp, 0, lane.size, reg_none(), a, b);
-        } else {
-            self.op3(var mem_r, MOp::Cmp, reg_none(), a, b);
-        }
-        let flag = self.mask_condition(var mem_r, cond);
-        let bits = self.func.new_vreg();
-        self.op3(var mem_r, MOp::Neg, bits, flag, reg_none());
-        self.store(var mem_r, bits, slot, i * lane.size, lane.size);
-    }
-    return;
+    let rd = self.new_ivec_reg(var mem_r, vbytes);
+    var inst = blank(MOp::PackedSelect);
+    inst.rd = rd;
+    inst.rn = sel_mask;
+    inst.rm = pick_t;
+    inst.ra = pick_f;
+    inst.width = 1;
+    inst.vec = vbytes;
+    self.inst(var mem_r, inst);
+    return rd;
 }
 
 fn (var self: Selector) select_vector_mask_pick(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
@@ -153,74 +283,235 @@ fn (var self: Selector) select_vector_mask_pick(var mem_r: mem::Region, module: 
         self.set_val(var mem_r, node.result.name, vector_val(vd));
         return null;
     }
-    let mask = self.addr(var mem_r, module, node.args.get_or_panic(0)) orelse return self.fail_op(var mem_r, module, node);
-    let on_true = self.addr(var mem_r, module, node.args.get_or_panic(1)) orelse return self.fail_op(var mem_r, module, node);
-    let on_false = self.addr(var mem_r, module, node.args.get_or_panic(2)) orelse return self.fail_op(var mem_r, module, node);
+    let mask_arg = node.args.get_or_panic(0);
+    let true_arg = node.args.get_or_panic(1);
+    let false_arg = node.args.get_or_panic(2);
+    if is_x86(self.arch) {
+        let mask_lane = vector_lane(module, mask_arg.type_name) orelse return self.fail_op(var mem_r, module, node);
+        let vbytes = vector_bytes_of(module, node.result.type_name);
+        let canonical = module.names.is(node.immediate, "mask") or self.val(mask_arg.name).canonical_mask;
+        if vbytes == 64 {
+            if self.has_ymm() {
+                let pm = self.vector_pair(var mem_r, module, mask_arg, 32) orelse return self.fail_op(var mem_r, module, node);
+                let pt = self.vector_pair(var mem_r, module, true_arg, 32) orelse return self.fail_op(var mem_r, module, node);
+                let pf = self.vector_pair(var mem_r, module, false_arg, 32) orelse return self.fail_op(var mem_r, module, node);
+                let d_lo = self.emit_x86_select_chunk(var mem_r, mask_lane.shape.size, 32, canonical, pm.lo, pt.lo, pf.lo);
+                let d_hi = self.emit_x86_select_chunk(var mem_r, mask_lane.shape.size, 32, canonical, pm.hi, pt.hi, pf.hi);
+                self.set_val(var mem_r, node.result.name, vector_pair_val(d_lo, d_hi));
+                return null;
+            }
+            let qm = self.vector_quad(var mem_r, module, mask_arg) orelse return self.fail_op(var mem_r, module, node);
+            let qt = self.vector_quad(var mem_r, module, true_arg) orelse return self.fail_op(var mem_r, module, node);
+            let qf = self.vector_quad(var mem_r, module, false_arg) orelse return self.fail_op(var mem_r, module, node);
+            let d0 = self.emit_x86_select_chunk(var mem_r, mask_lane.shape.size, 16, canonical, qm.q0, qt.q0, qf.q0);
+            let d1 = self.emit_x86_select_chunk(var mem_r, mask_lane.shape.size, 16, canonical, qm.q1, qt.q1, qf.q1);
+            let d2 = self.emit_x86_select_chunk(var mem_r, mask_lane.shape.size, 16, canonical, qm.q2, qt.q2, qf.q2);
+            let d3 = self.emit_x86_select_chunk(var mem_r, mask_lane.shape.size, 16, canonical, qm.q3, qt.q3, qf.q3);
+            self.set_val(var mem_r, node.result.name, vector_quad_val(d0, d1, d2, d3));
+            return null;
+        }
+        if vbytes == 32 and !self.has_ymm() {
+            let pm = self.vector_pair(var mem_r, module, mask_arg, 16) orelse return self.fail_op(var mem_r, module, node);
+            let pt = self.vector_pair(var mem_r, module, true_arg, 16) orelse return self.fail_op(var mem_r, module, node);
+            let pf = self.vector_pair(var mem_r, module, false_arg, 16) orelse return self.fail_op(var mem_r, module, node);
+            let d_lo = self.emit_x86_select_chunk(var mem_r, mask_lane.shape.size, 16, canonical, pm.lo, pt.lo, pf.lo);
+            let d_hi = self.emit_x86_select_chunk(var mem_r, mask_lane.shape.size, 16, canonical, pm.hi, pt.hi, pf.hi);
+            self.set_val(var mem_r, node.result.name, vector_pair_val(d_lo, d_hi));
+            return null;
+        }
+        let vm = self.vector_reg(var mem_r, module, mask_arg, vbytes) orelse return self.fail_op(var mem_r, module, node);
+        let vt = self.vector_reg(var mem_r, module, true_arg, vbytes) orelse return self.fail_op(var mem_r, module, node);
+        let vf = self.vector_reg(var mem_r, module, false_arg, vbytes) orelse return self.fail_op(var mem_r, module, node);
+        let vd = self.emit_x86_select_chunk(var mem_r, mask_lane.shape.size, vbytes, canonical, vm, vt, vf);
+        self.set_val(var mem_r, node.result.name, vector_val(vd));
+        return null;
+    }
+    let mask = self.addr(var mem_r, module, mask_arg) orelse return self.fail_op(var mem_r, module, node);
+    let on_true = self.addr(var mem_r, module, true_arg) orelse return self.fail_op(var mem_r, module, node);
+    let on_false = self.addr(var mem_r, module, false_arg) orelse return self.fail_op(var mem_r, module, node);
     let result = self.shapes.of(module, node.result.type_name);
     let slot = self.new_slot(var mem_r, result);
-    if is_x86(self.arch) {
-        for 0..4 |i| {
-            let flag = self.func.new_vreg();
-            let a = self.func.new_vreg();
-            let b = self.func.new_vreg();
-            self.load(var mem_r, flag, mask, i * 4, 4, false);
-            self.load(var mem_r, a, on_true, i * 4, 4, false);
-            self.load(var mem_r, b, on_false, i * 4, 4, false);
-            self.cmp_imm_or_reg(var mem_r, flag, 0);
-            let picked = self.func.new_vreg();
-            var inst = blank(MOp::CSel);
-            inst.rd = picked;
-            inst.rn = a;
-            inst.rm = b;
-            inst.cond = Cond::Ne;
-            self.inst(var mem_r, inst);
-            self.store(var mem_r, picked, slot, i * 4, 4);
-        }
-    } else {
-        self.mask_vector_memory(var mem_r, MOp::VLdr, mask, 0);
-        self.mask_vector_memory(var mem_r, MOp::VLdr, on_true, 1);
-        self.mask_vector_memory(var mem_r, MOp::VLdr, on_false, 2);
-        self.vop(var mem_r, MOp::VCmTst, 4, 0, 0, 0);
-        self.vop(var mem_r, MOp::VBsl, 4, 0, 1, 2);
-        self.mask_vector_memory(var mem_r, MOp::VStr, slot, 0);
-    }
+    self.mask_vector_memory(var mem_r, MOp::VLdr, mask, 0);
+    self.mask_vector_memory(var mem_r, MOp::VLdr, on_true, 1);
+    self.mask_vector_memory(var mem_r, MOp::VLdr, on_false, 2);
+    self.vop(var mem_r, MOp::VCmTst, 4, 0, 0, 0);
+    self.vop(var mem_r, MOp::VBsl, 4, 0, 1, 2);
+    self.mask_vector_memory(var mem_r, MOp::VStr, slot, 0);
     self.set_val(var mem_r, node.result.name, fresh_val(slot));
     return null;
 }
 
-fn (var self: Selector) select_vector_mask_reduce(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, all: bool) -> ?diagnostic::Diagnostic {
-    let mask = self.addr(var mem_r, module, node.args.get_or_panic(0)) orelse return self.fail_op(var mem_r, module, node);
-    var reduced = self.func.new_vreg();
-    if is_x86(self.arch) {
-        self.load(var mem_r, reduced, mask, 0, 4, false);
-        var op = MOp::Orr;
+fn (var self: Selector) emit_x86_mask_reduce_chunk(var mem_r: mem::Region, mask_elem: i64, vbytes: i64, canonical: bool, all: bool, m: i64) -> i64 {
+    if canonical {
         if all {
-            self.cmp_imm_or_reg(var mem_r, reduced, 0);
-            reduced = self.mask_condition(var mem_r, Cond::Ne);
-            op = MOp::And;
+            let flag = self.func.new_vreg();
+            var mt = blank(MOp::PackedMaskTest);
+            mt.rd = flag;
+            mt.rn = m;
+            mt.imm = 1;
+            mt.width = vbytes;
+            self.inst(var mem_r, mt);
+            return flag;
         }
-        for 1..4 |i| {
-            var lane = self.func.new_vreg();
-            self.load(var mem_r, lane, mask, i * 4, 4, false);
-            if all {
-                self.cmp_imm_or_reg(var mem_r, lane, 0);
-                lane = self.mask_condition(var mem_r, Cond::Ne);
-            }
-            let next = self.func.new_vreg();
-            self.op3(var mem_r, op, next, reduced, lane);
-            reduced = next;
-        }
-    } else {
-        self.mask_vector_memory(var mem_r, MOp::VLdr, mask, 0);
-        var op = MOp::VUMaxAcross;
-        if all { op = MOp::VUMinAcross; }
-        self.vop(var mem_r, op, 4, 0, 0, 0);
-        var inst = blank(MOp::VToGpr);
-        inst.rd = reduced;
-        inst.width = 4;
-        inst.vec = vec_regs(0, 0, 0);
-        self.inst(var mem_r, inst);
+        let bits = self.func.new_vreg();
+        var mt = blank(MOp::PackedMaskTest);
+        mt.rd = bits;
+        mt.rn = m;
+        mt.imm = 0;
+        mt.width = vbytes;
+        self.inst(var mem_r, mt);
+        self.cmp_imm_or_reg(var mem_r, bits, 0);
+        return self.mask_condition(var mem_r, Cond::Ne);
     }
+    if all {
+        let zero = self.entry_packed_splat(var mem_r, 0, mask_elem, vbytes);
+        let eq_zero = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_cmpeq(), mask_elem, vbytes, eq_zero, m, zero);
+        let bits = self.func.new_vreg();
+        var mt = blank(MOp::PackedMaskTest);
+        mt.rd = bits;
+        mt.rn = eq_zero;
+        mt.imm = 0;
+        mt.width = vbytes;
+        self.inst(var mem_r, mt);
+        self.cmp_imm_or_reg(var mem_r, bits, 0);
+        return self.mask_condition(var mem_r, Cond::Eq);
+    }
+    let zero = self.entry_packed_splat(var mem_r, 0, 1, vbytes);
+    let eq_zero = self.new_ivec_reg(var mem_r, vbytes);
+    self.emit_packed_ibin(var mem_r, packed_cmpeq(), 1, vbytes, eq_zero, m, zero);
+    if vbytes == 16 {
+        let bits = self.func.new_vreg();
+        var mt = blank(MOp::PackedMaskTest);
+        mt.rd = bits;
+        mt.rn = eq_zero;
+        mt.imm = 0;
+        mt.width = 16;
+        self.inst(var mem_r, mt);
+        self.cmp_imm_or_reg(var mem_r, bits, 65535);
+        return self.mask_condition(var mem_r, Cond::Ne);
+    }
+    let all_zero = self.func.new_vreg();
+    var mt = blank(MOp::PackedMaskTest);
+    mt.rd = all_zero;
+    mt.rn = eq_zero;
+    mt.imm = 1;
+    mt.width = vbytes;
+    self.inst(var mem_r, mt);
+    self.cmp_imm_or_reg(var mem_r, all_zero, 0);
+    return self.mask_condition(var mem_r, Cond::Eq);
+}
+
+fn (var self: Selector) emit_x86_mask_reduce_pair(var mem_r: mem::Region, mask_elem: i64, part_bytes: i64, canonical: bool, all: bool, lo: i64, hi: i64) -> i64 {
+    if !all {
+        let combined = self.new_ivec_reg(var mem_r, part_bytes);
+        self.emit_packed_ibin(var mem_r, packed_or(), 1, part_bytes, combined, lo, hi);
+        return self.emit_x86_mask_reduce_chunk(var mem_r, mask_elem, part_bytes, canonical, false, combined);
+    }
+    if canonical {
+        let combined = self.new_ivec_reg(var mem_r, part_bytes);
+        self.emit_packed_ibin(var mem_r, packed_and(), 1, part_bytes, combined, lo, hi);
+        return self.emit_x86_mask_reduce_chunk(var mem_r, mask_elem, part_bytes, true, true, combined);
+    }
+    let zero = self.entry_packed_splat(var mem_r, 0, mask_elem, part_bytes);
+    let eq_lo = self.new_ivec_reg(var mem_r, part_bytes);
+    let eq_hi = self.new_ivec_reg(var mem_r, part_bytes);
+    self.emit_packed_ibin(var mem_r, packed_cmpeq(), mask_elem, part_bytes, eq_lo, lo, zero);
+    self.emit_packed_ibin(var mem_r, packed_cmpeq(), mask_elem, part_bytes, eq_hi, hi, zero);
+    let any_zero = self.new_ivec_reg(var mem_r, part_bytes);
+    self.emit_packed_ibin(var mem_r, packed_or(), 1, part_bytes, any_zero, eq_lo, eq_hi);
+    let bits = self.func.new_vreg();
+    var mt = blank(MOp::PackedMaskTest);
+    mt.rd = bits;
+    mt.rn = any_zero;
+    mt.imm = 0;
+    mt.width = part_bytes;
+    self.inst(var mem_r, mt);
+    self.cmp_imm_or_reg(var mem_r, bits, 0);
+    return self.mask_condition(var mem_r, Cond::Eq);
+}
+
+fn (var self: Selector) select_vector_mask_reduce(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, all: bool) -> ?diagnostic::Diagnostic {
+    let mask_arg = node.args.get_or_panic(0);
+    if is_x86(self.arch) {
+        let mask_lane = vector_lane(module, mask_arg.type_name) orelse return self.fail_op(var mem_r, module, node);
+        let vbytes = vector_bytes_of(module, mask_arg.type_name);
+        let canonical = self.val(mask_arg.name).canonical_mask;
+        if vbytes == 64 {
+            if self.has_ymm() {
+                let pair = self.vector_pair(var mem_r, module, mask_arg, 32) orelse return self.fail_op(var mem_r, module, node);
+                let flag = self.emit_x86_mask_reduce_pair(var mem_r, mask_lane.shape.size, 32, canonical, all, pair.lo, pair.hi);
+                self.set_val(var mem_r, node.result.name, reg_val(flag));
+                return null;
+            }
+            let quad = self.vector_quad(var mem_r, module, mask_arg) orelse return self.fail_op(var mem_r, module, node);
+            if !all {
+                let lo = self.func.new_vector(var mem_r);
+                let hi = self.func.new_vector(var mem_r);
+                self.emit_packed_ibin(var mem_r, packed_or(), 1, 16, lo, quad.q0, quad.q1);
+                self.emit_packed_ibin(var mem_r, packed_or(), 1, 16, hi, quad.q2, quad.q3);
+                let flag = self.emit_x86_mask_reduce_pair(var mem_r, mask_lane.shape.size, 16, canonical, false, lo, hi);
+                self.set_val(var mem_r, node.result.name, reg_val(flag));
+                return null;
+            }
+            if canonical {
+                let lo = self.func.new_vector(var mem_r);
+                let hi = self.func.new_vector(var mem_r);
+                self.emit_packed_ibin(var mem_r, packed_and(), 1, 16, lo, quad.q0, quad.q1);
+                self.emit_packed_ibin(var mem_r, packed_and(), 1, 16, hi, quad.q2, quad.q3);
+                let flag = self.emit_x86_mask_reduce_pair(var mem_r, mask_lane.shape.size, 16, true, true, lo, hi);
+                self.set_val(var mem_r, node.result.name, reg_val(flag));
+                return null;
+            }
+            let zero = self.entry_packed_splat(var mem_r, 0, mask_lane.shape.size, 16);
+            let e0 = self.func.new_vector(var mem_r);
+            let e1 = self.func.new_vector(var mem_r);
+            let e2 = self.func.new_vector(var mem_r);
+            let e3 = self.func.new_vector(var mem_r);
+            self.emit_packed_ibin(var mem_r, packed_cmpeq(), mask_lane.shape.size, 16, e0, quad.q0, zero);
+            self.emit_packed_ibin(var mem_r, packed_cmpeq(), mask_lane.shape.size, 16, e1, quad.q1, zero);
+            self.emit_packed_ibin(var mem_r, packed_cmpeq(), mask_lane.shape.size, 16, e2, quad.q2, zero);
+            self.emit_packed_ibin(var mem_r, packed_cmpeq(), mask_lane.shape.size, 16, e3, quad.q3, zero);
+            let lo = self.func.new_vector(var mem_r);
+            let hi = self.func.new_vector(var mem_r);
+            let any_zero = self.func.new_vector(var mem_r);
+            self.emit_packed_ibin(var mem_r, packed_or(), 1, 16, lo, e0, e1);
+            self.emit_packed_ibin(var mem_r, packed_or(), 1, 16, hi, e2, e3);
+            self.emit_packed_ibin(var mem_r, packed_or(), 1, 16, any_zero, lo, hi);
+            let bits = self.func.new_vreg();
+            var mt = blank(MOp::PackedMaskTest);
+            mt.rd = bits;
+            mt.rn = any_zero;
+            mt.imm = 0;
+            mt.width = 16;
+            self.inst(var mem_r, mt);
+            self.cmp_imm_or_reg(var mem_r, bits, 0);
+            let flag = self.mask_condition(var mem_r, Cond::Eq);
+            self.set_val(var mem_r, node.result.name, reg_val(flag));
+            return null;
+        }
+        if vbytes == 32 and !self.has_ymm() {
+            let pair = self.vector_pair(var mem_r, module, mask_arg, 16) orelse return self.fail_op(var mem_r, module, node);
+            let flag = self.emit_x86_mask_reduce_pair(var mem_r, mask_lane.shape.size, 16, canonical, all, pair.lo, pair.hi);
+            self.set_val(var mem_r, node.result.name, reg_val(flag));
+            return null;
+        }
+        let vm = self.vector_reg(var mem_r, module, mask_arg, vbytes) orelse return self.fail_op(var mem_r, module, node);
+        let flag = self.emit_x86_mask_reduce_chunk(var mem_r, mask_lane.shape.size, vbytes, canonical, all, vm);
+        self.set_val(var mem_r, node.result.name, reg_val(flag));
+        return null;
+    }
+    let mask = self.addr(var mem_r, module, mask_arg) orelse return self.fail_op(var mem_r, module, node);
+    var reduced = self.func.new_vreg();
+    self.mask_vector_memory(var mem_r, MOp::VLdr, mask, 0);
+    var op = MOp::VUMaxAcross;
+    if all { op = MOp::VUMinAcross; }
+    self.vop(var mem_r, op, 4, 0, 0, 0);
+    var inst = blank(MOp::VToGpr);
+    inst.rd = reduced;
+    inst.width = 4;
+    inst.vec = vec_regs(0, 0, 0);
+    self.inst(var mem_r, inst);
     self.cmp_imm_or_reg(var mem_r, reduced, 0);
     let flag = self.mask_condition(var mem_r, Cond::Ne);
     self.set_val(var mem_r, node.result.name, reg_val(flag));

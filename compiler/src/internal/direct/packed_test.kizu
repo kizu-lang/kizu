@@ -1,3 +1,4 @@
+import compiler::internal::ir;
 import compiler::internal::stdtarget;
 import std::array;
 import std::fs;
@@ -1734,5 +1735,323 @@ test "baseline SSE2 folds 16B aligned frame PackedFBinMem and PackedIBinMem and 
             testing::expect(packed_has_hex(bytes, start, end, "66440f107f03"));
             testing::expect(packed_has_hex(bytes, start, end, "f3440f6f7f03"));
         }
+    }
+}
+
+fn check_x86_vector_mask_lowering(
+    var mem_r: mem::Region,
+    vec_ty_name: []u8,
+    mask_ty_name: []u8,
+    op_text: []u8,
+    cpu: stdtarget::Cpu,
+    arch: Arch,
+    canonical_only: bool
+) -> void {
+    var module = ir::new_module(var mem_r);
+    module.optimized = true;
+    let vec_ty = module.names.intern(var mem_r, vec_ty_name);
+    let mask_ty = module.names.intern(var mem_r, mask_ty_name);
+    let slice_ty = module.names.intern(var mem_r, "[]u8");
+    let i64_ty = module.names.intern(var mem_r, "i64");
+    let bool_ty = module.names.intern(var mem_r, "bool");
+    let fn_name = module.names.intern(var mem_r, "vec_mask_test");
+    let fnode = ir::FunctionNode {
+        name: fn_name,
+        params: array::new<ir::Param>(var mem_r),
+        return_type: i64_ty,
+        blocks: array::new<ir::Block>(var mem_r),
+        export_abi: ir::empty_name(),
+        export_name: ir::empty_name(),
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
+        var_params: 0,
+        module: ir::empty_name(),
+        instance: false,
+        cpu: cpu
+    };
+    let function = ir::Function { node: module.function_nodes.add(var mem_r, move fnode) };
+    module.functions.push(var mem_r, function);
+    let p_a = ir::Value { name: module.names.intern(var mem_r, "%pa"), type_name: slice_ty };
+    let p_b = ir::Value { name: module.names.intern(var mem_r, "%pb"), type_name: slice_ty };
+    let p_m = ir::Value { name: module.names.intern(var mem_r, "%pm"), type_name: slice_ty };
+    let p_out = ir::Value { name: module.names.intern(var mem_r, "%pout"), type_name: slice_ty };
+    if module.function_nodes.at_mut(function.node) |fn_mut| {
+        fn_mut.params.push(var mem_r, ir::Param { name: p_a.name, type_name: p_a.type_name, passing: ir::Passing::Value });
+        fn_mut.params.push(var mem_r, ir::Param { name: p_b.name, type_name: p_b.type_name, passing: ir::Passing::Value });
+        fn_mut.params.push(var mem_r, ir::Param { name: p_m.name, type_name: p_m.type_name, passing: ir::Passing::Value });
+        fn_mut.params.push(var mem_r, ir::Param { name: p_out.name, type_name: p_out.type_name, passing: ir::Passing::Value });
+    }
+    let entry_name = module.names.intern(var mem_r, "entry");
+    let lit_zero = module.names.intern(var mem_r, "0");
+    let op_name = module.names.intern(var mem_r, op_text);
+    let void_ty = module.names.intern(var mem_r, "void");
+    let op_or = module.names.intern(var mem_r, "|");
+    let entry = module.add_block(var mem_r, function, entry_name);
+    let zero = ir::Value { name: module.names.intern(var mem_r, "%z"), type_name: i64_ty };
+    let _ = module.emit_instr0(var mem_r, entry, zero, ir::Op::Const, ir::empty_name(), lit_zero);
+    let va = ir::Value { name: module.names.intern(var mem_r, "%va"), type_name: vec_ty };
+    let vb = ir::Value { name: module.names.intern(var mem_r, "%vb"), type_name: vec_ty };
+    let _ = module.emit_instr2(var mem_r, entry, va, ir::Op::VectorLoad, ir::empty_name(), ir::empty_name(), p_a, zero);
+    let _ = module.emit_instr2(var mem_r, entry, vb, ir::Op::VectorLoad, ir::empty_name(), ir::empty_name(), p_b, zero);
+    let mask_val = if canonical_only {
+        let m = ir::Value { name: module.names.intern(var mem_r, "%mcmp"), type_name: mask_ty };
+        let _ = module.emit_instr2(var mem_r, entry, m, ir::Op::VectorCompare, op_name, ir::empty_name(), va, vb);
+        m
+    } else {
+        let m = ir::Value { name: module.names.intern(var mem_r, "%mraw"), type_name: mask_ty };
+        let _ = module.emit_instr2(var mem_r, entry, m, ir::Op::VectorLoad, ir::empty_name(), ir::empty_name(), p_m, zero);
+        m
+    };
+    let picked = ir::Value { name: module.names.intern(var mem_r, "%sel"), type_name: vec_ty };
+    let _ = module.emit_instr3(var mem_r, entry, picked, ir::Op::VectorSelect, ir::empty_name(), ir::empty_name(), mask_val, va, vb);
+    let _ = module.emit_instr3(var mem_r, entry, ir::Value { name: ir::empty_name(), type_name: void_ty }, ir::Op::VectorStore, ir::empty_name(), ir::empty_name(), p_out, zero, picked);
+    let any_b = ir::Value { name: module.names.intern(var mem_r, "%any"), type_name: bool_ty };
+    let all_b = ir::Value { name: module.names.intern(var mem_r, "%all"), type_name: bool_ty };
+    let _ = module.emit_instr1(var mem_r, entry, any_b, ir::Op::VectorAny, ir::empty_name(), ir::empty_name(), mask_val);
+    let _ = module.emit_instr1(var mem_r, entry, all_b, ir::Op::VectorAll, ir::empty_name(), ir::empty_name(), mask_val);
+    let res = ir::Value { name: module.names.intern(var mem_r, "%res"), type_name: i64_ty };
+    let _ = module.emit_instr2(var mem_r, entry, res, ir::Op::Binary, op_or, ir::empty_name(), any_b, all_b);
+    module.set_terminator(entry, ir::return_terminator(res));
+
+    var sel = new_selector(var mem_r, arch);
+    sel.cpu = cpu;
+    if sel.select_function(var mem_r, module, function) |_| {
+        testing::fail("select_function failed in check_x86_vector_mask_lowering");
+    }
+    testing::expect_equal<i64>(0, sel.func.slots.len());
+    var saw_select = false;
+    var saw_mask_test = false;
+    var saw_cmp_op = false;
+    for 0..sel.func.blocks.len() |bid| {
+        if sel.func.blocks.at(bid) |blk| {
+            for 0..blk.insts.len() |ii| {
+                let inst = blk.insts.get_or_panic(ii);
+                testing::expect(inst.op != MOp::Load or inst.rn == reg_inarg());
+                testing::expect(inst.op != MOp::Store);
+                testing::expect(inst.op != MOp::CSel);
+                testing::expect(inst.op != MOp::FCmp);
+                if inst.op == MOp::PackedSelect { saw_select = true; }
+                if inst.op == MOp::PackedMaskTest { saw_mask_test = true; }
+                if inst.op == MOp::PackedFCmp or
+                    (inst.op == MOp::PackedIBin and (inst.imm == packed_cmpeq() or inst.imm == packed_cmpgt())) {
+                    saw_cmp_op = true;
+                }
+            }
+        }
+    }
+    testing::expect(saw_select);
+    testing::expect(saw_mask_test);
+    testing::expect(saw_cmp_op);
+
+    let allocation = allocate(var mem_r, var sel.func, arch);
+    let format = if arch == Arch::Amd64Windows { Format::Coff } else { Format::Elf };
+    var out = new_out(var mem_r, format);
+    out.optimized = true;
+    out.cpu = cpu;
+    out.obj.x86 = true;
+    out.obj.enter(var mem_r, var sel.syms, SectionKind::Text);
+    let sym = sel.syms.intern(var mem_r, "_kz_vec_mask_test");
+    begin_symbol(var mem_r, var out, sel.func, sym, empty_sym(), sel.syms);
+    amd64_print_function(var mem_r, var out, var sel.func, allocation, var sel.syms, arch, format);
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    return;
+}
+
+fn mask_test_op(index: i64) -> []u8 {
+    if index == 0 { return "=="; }
+    if index == 1 { return "!="; }
+    if index == 2 { return "<"; }
+    if index == 3 { return "<="; }
+    if index == 4 { return ">"; }
+    return ">=";
+}
+
+fn mask_test_vec_ty(index: i64) -> []u8 {
+    if index == 0 { return "i8x16"; }
+    if index == 1 { return "u8x16"; }
+    if index == 2 { return "i16x8"; }
+    if index == 3 { return "u16x8"; }
+    if index == 4 { return "i32x4"; }
+    if index == 5 { return "u32x4"; }
+    if index == 6 { return "i64x2"; }
+    if index == 7 { return "u64x2"; }
+    if index == 8 { return "f32x4"; }
+    if index == 9 { return "f64x2"; }
+    if index == 10 { return "i8x32"; }
+    if index == 11 { return "u8x32"; }
+    if index == 12 { return "i32x8"; }
+    if index == 13 { return "f32x8"; }
+    return "f64x4";
+}
+
+fn mask_test_mask_ty(index: i64) -> []u8 {
+    if index == 0 or index == 1 { return "u8x16"; }
+    if index == 2 or index == 3 { return "u16x8"; }
+    if index == 4 or index == 5 or index == 8 { return "u32x4"; }
+    if index == 6 or index == 7 or index == 9 { return "u64x2"; }
+    if index == 10 or index == 11 { return "u8x32"; }
+    return "i32x8";
+}
+
+test "x86-64 vector compare select any and all lower without scalar stack fallback on SSE2 and AVX2" {
+    for 0..15 |ti| {
+        let vty = mask_test_vec_ty(ti);
+        let mty = mask_test_mask_ty(ti);
+        for 0..6 |oi| {
+            let op = mask_test_op(oi);
+            region mem_r(mem::page_backing()) {
+                check_x86_vector_mask_lowering(var mem_r, vty, mty, op, stdtarget::Cpu::Baseline, Arch::Amd64, true);
+                check_x86_vector_mask_lowering(var mem_r, vty, mty, op, stdtarget::Cpu::X86_64V3, Arch::Amd64, true);
+            }
+        }
+        region mem_r(mem::page_backing()) {
+            check_x86_vector_mask_lowering(var mem_r, vty, mty, "==", stdtarget::Cpu::Baseline, Arch::Amd64, false);
+            check_x86_vector_mask_lowering(var mem_r, vty, mty, "==", stdtarget::Cpu::X86_64V3, Arch::Amd64, false);
+            check_x86_vector_mask_lowering(var mem_r, vty, mty, "<", stdtarget::Cpu::Baseline, Arch::Amd64Windows, true);
+            check_x86_vector_mask_lowering(var mem_r, vty, mty, "<", stdtarget::Cpu::X86_64V3, Arch::Amd64Windows, true);
+        }
+    }
+}
+
+test "baseline SSE2 encodes 64-bit packed cmpeq and cmpgt in-register without SSE4.1/4.2 or stack spills" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+
+        var eq64 = blank(MOp::PackedIBin);
+        eq64.rd = first_float_reg() + 2;
+        eq64.rn = first_float_reg();
+        eq64.rm = first_float_reg() + 1;
+        eq64.imm = packed_cmpeq();
+        eq64.width = 8;
+        eq64.vec = 16;
+        func.emit(var mem_r, b0, eq64);
+
+        var gt64 = blank(MOp::PackedIBin);
+        gt64.rd = first_float_reg() + 3;
+        gt64.rn = first_float_reg();
+        gt64.rm = first_float_reg() + 1;
+        gt64.imm = packed_cmpgt();
+        gt64.width = 8;
+        gt64.vec = 16;
+        func.emit(var mem_r, b0, gt64);
+
+        var sel = blank(MOp::PackedSelect);
+        sel.rd = first_float_reg() + 4;
+        sel.rn = first_float_reg() + 2;
+        sel.rm = first_float_reg();
+        sel.ra = first_float_reg() + 1;
+        sel.width = 1;
+        sel.vec = 16;
+        func.emit(var mem_r, b0, sel);
+
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var syms = new_sym_table(var mem_r);
+        let fn_sym = syms.intern(var mem_r, "_kz_sse2_i64_cmp_sel");
+        var order = array::new<i64>(var mem_r);
+        order.push(var mem_r, b0);
+        let allocation = Allocation {
+            order: move order,
+            saved: array::new<i64>(var mem_r),
+            deferred: no_deferred_frame(var mem_r),
+            split_entry: -1
+        };
+        var out = new_out(var mem_r, Format::Elf);
+        out.optimized = true;
+        out.cpu = stdtarget::Cpu::Baseline;
+        out.obj.x86 = true;
+        out.obj.enter(var mem_r, var syms, SectionKind::Text);
+        let start = out.obj.here();
+        begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, Arch::Amd64, Format::Elf);
+        out.obj.end_function(var mem_r);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+        if out.obj.sections.at(0) |section| {
+            let bytes = section.bytes.as_bytes();
+            let end = out.obj.here();
+            testing::expect(packed_has_hex(bytes, start, end, "66450f76d1"));
+            testing::expect(packed_has_hex(bytes, start, end, "66450f70fab1"));
+            testing::expect(packed_has_hex(bytes, start, end, "66450fdbd7"));
+            testing::expect(packed_has_hex(bytes, start, end, "66450ffbf0"));
+            testing::expect(packed_has_hex(bytes, start, end, "66410f72e71f"));
+            testing::expect(packed_has_hex(bytes, start, end, "66450f70dff5"));
+            testing::expect(packed_has_hex(bytes, start, end, "66450fdb"));
+            testing::expect(packed_has_hex(bytes, start, end, "66450fdf"));
+            testing::expect(packed_has_hex(bytes, start, end, "66450feb"));
+            testing::expect(!packed_has_hex(bytes, start, end, "0f37"));
+            testing::expect(!packed_has_hex(bytes, start, end, "0f29"));
+            testing::expect(!packed_has_hex(bytes, start, end, "4883ec"));
+        }
+    }
+}
+
+fn check_sse2_packed_select_spills(var mem_r: mem::Region, arch: Arch) -> void {
+    var func = new_function(var mem_r);
+    let block = func.add_block(var mem_r);
+    let base_ptr = func.new_vreg();
+    var mv = blank(MOp::Mov);
+    mv.rd = base_ptr;
+    mv.rn = 0;
+    func.emit(var mem_r, block, mv);
+    var vecs = array::new<i64>(var mem_r);
+    for 0..20 |i| {
+        let v = func.new_vector(var mem_r);
+        var ld = blank(MOp::PackedLoad);
+        ld.rd = v;
+        ld.rn = base_ptr;
+        ld.imm = i * 16;
+        ld.width = 16;
+        func.emit(var mem_r, block, ld);
+        vecs.push(var mem_r, v);
+    }
+    func.calls = true;
+    func.emit(var mem_r, block, blank(MOp::Call));
+    let sel_rd = func.new_vector(var mem_r);
+    var sel = blank(MOp::PackedSelect);
+    sel.rd = sel_rd;
+    sel.rn = vecs.get_or_panic(0);
+    sel.rm = vecs.get_or_panic(1);
+    sel.ra = vecs.get_or_panic(2);
+    sel.width = 1;
+    sel.vec = 16;
+    func.emit(var mem_r, block, sel);
+    var st = blank(MOp::PackedStore);
+    st.rd = sel_rd;
+    st.rn = base_ptr;
+    st.imm = 320;
+    st.width = 16;
+    func.emit(var mem_r, block, st);
+    for 3..vecs.len() |i| {
+        var keep = blank(MOp::PackedStore);
+        keep.rd = vecs.get_or_panic(i);
+        keep.rn = base_ptr;
+        keep.imm = 336 + i * 16;
+        keep.width = 16;
+        func.emit(var mem_r, block, keep);
+    }
+    func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    let allocation = allocate(var mem_r, var func, arch);
+    var syms = new_sym_table(var mem_r);
+    let format = if arch == Arch::Amd64Windows { Format::Coff } else { Format::Elf };
+    var out = new_out(var mem_r, format);
+    out.optimized = true;
+    out.cpu = stdtarget::Cpu::Baseline;
+    out.obj.x86 = true;
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    let fn_sym = syms.intern(var mem_r, "_kz_sse2_select_spills");
+    begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+    amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    return;
+}
+
+test "baseline SSE2 PackedSelect spills all three operands cleanly across SysV and Win64" {
+    region mem_r(mem::page_backing()) {
+        check_sse2_packed_select_spills(var mem_r, Arch::Amd64);
+        check_sse2_packed_select_spills(var mem_r, Arch::Amd64Windows);
     }
 }
