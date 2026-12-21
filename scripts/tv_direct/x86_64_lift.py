@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 from . import engine as E
 from .engine import Unsupported, bits, and_, or_, not_, ite, op2, extract, zext, sext, concat
+from . import x86_64_simd as V
 
 REGS = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
@@ -25,6 +26,7 @@ class Insn:
     width: int = 8
     cc: int = None
     target: int = None
+    vex: bool = False
 
     @property
     def next(self):
@@ -126,9 +128,13 @@ def decode(data, addr):
         d.rex = c
         c = d.byte()
     if c in (0xC4, 0xC5):
-        return decode_vex(d, c)
-    size = 8 if d.rex & 8 else (2 if d.opsize else 4)
-    insn = decode_main(d, c, size)
+        insn = decode_vex(d, c)
+        insn.vex = True
+    elif c == 0x62:
+        insn = decode_evex(d)
+        insn.vex = True
+    else:
+        insn = decode_main(d, c, 8 if d.rex & 8 else (2 if d.opsize else 4))
     insn.length = d.i
     return insn
 
@@ -354,6 +360,8 @@ def decode_0f(d, size):
 
 def decode_sse(d, c, size):
     prefix = d.rep if d.rep else (0x66 if d.opsize else None)
+    if prefix == 0x66:
+        size = 8 if d.rex & 8 else 4
     if c in (0x10, 0x11, 0x28, 0x29) or (c in (0x6F, 0x7F) and prefix in (0x66, 0xF3)):
         r, m = d.modrm(16)
         width = 16
@@ -363,9 +371,10 @@ def decode_sse(d, c, size):
             width = 4
         load = c in (0x10, 0x28, 0x6F)
         rm = xmm_operand(d, m, width)
+        aligned = 1 if c in (0x28, 0x29) or (c in (0x6F, 0x7F) and prefix == 0x66) else 0
         if load:
-            return make(d, "xmov", (("xmm", r), rm), width)
-        return make(d, "xmov", (rm, ("xmm", r)), width)
+            return make(d, "xmov", (("xmm", r), rm), width, aligned)
+        return make(d, "xmov", (rm, ("xmm", r)), width, aligned)
     if c == 0x6E and prefix == 0x66:
         r, m = d.modrm(size)
         return make(d, "movd_in", (("xmm", r), m), size)
@@ -381,10 +390,14 @@ def decode_sse(d, c, size):
     if c in (0xEF, 0x57) and prefix in (0x66, None):
         r, m = d.modrm(16)
         return make(d, "xxor", (("xmm", r), xmm_operand(d, m, 16)), 16)
-    d.modrm(size)
-    if c in FLOAT_0F:
+    vmap, op = 1, c
+    if c in (0x38, 0x3A):
+        vmap, op = (2 if c == 0x38 else 3), d.byte()
+    elif c in FLOAT_0F:
+        d.modrm(size)
         raise Unsupported("float_arith", f"0f {c:02x}")
-    raise Unsupported("simd", f"0f {c:02x}")
+    pp = {None: 0, 0x66: 1, 0xF3: 2, 0xF2: 3}[prefix]
+    return V.decode(d, V.Fields("sse", vmap, pp, 128, None, bool(d.rex & 8)), op, make)
 
 
 def decode_vex(d, c):
@@ -410,7 +423,7 @@ def decode_vex(d, c):
     op = d.byte()
     size = 8 if w else 4
     if mmmmm == 1 and op == 0x77:
-        return finish(d, make(d, "nop"))
+        return make(d, "vzeroall" if length else "vzeroupper")
     if mmmmm == 2 and op in (0xF2, 0xF3, 0xF5, 0xF6, 0xF7) and length == 0:
         reg_field, m = d.modrm(size)
         if op == 0xF2:
@@ -465,10 +478,32 @@ def decode_vex(d, c):
         if op in (0xEF, 0x57) and prefix in (0x66, None):
             reg_field, m = d.modrm(16)
             return finish(d, make(d, "vxor", (("xmm", reg_field), ("xmm", vvvv), xmm_operand(d, m, 16)), 16))
-    d.modrm(4)
-    if mmmmm == 1 and op in FLOAT_0F:
-        raise Unsupported("float_arith", f"vex {op:02x}")
-    raise Unsupported("simd", f"vex map {mmmmm} {op:02x}")
+    return V.decode(d, V.Fields("vex", mmmmm, pp, 128 << length, vvvv, w), op, make)
+
+
+def decode_evex(d):
+    p0 = d.byte()
+    p1 = d.byte()
+    p2 = d.byte()
+    if p1 & 4 == 0:
+        raise Undecodable(f"evex at {d.addr:#x}")
+    r = not (p0 >> 7) & 1
+    x = not (p0 >> 6) & 1
+    b = not (p0 >> 5) & 1
+    r_high = not (p0 >> 4) & 1
+    w = bool(p1 >> 7)
+    vvvv = ((~p1 >> 3) & 15) | (0 if (p2 >> 3) & 1 else 16)
+    pp = p1 & 3
+    length = (p2 >> 5) & 3
+    if p2 & 0x97:
+        raise Unsupported("simd", "evex masking or embedded broadcast")
+    if length == 3:
+        raise Undecodable(f"evex length at {d.addr:#x}")
+    d.rex = (8 if w else 0) | (4 if r else 0) | (2 if x else 0) | (1 if b else 0)
+    d.vex = (p0 & 7, pp, length, vvvv)
+    op = d.byte()
+    fields = V.Fields("evex", p0 & 7, pp, 128 << length, vvvv, w, 16 if r_high else 0, 16 if x else 0)
+    return V.decode(d, fields, op, make)
 
 
 def finish(d, insn):
@@ -490,14 +525,16 @@ class Block:
 class X86Lifter:
     arch = "x86_64"
 
-    def __init__(self, obj, windows):
+    def __init__(self, obj, windows, vector_bits=128):
         self.obj = obj
         self.windows = windows
+        self.vector_bits = vector_bits
+        self.simd = V.X86Simd(self)
         self.programs = {}
         self.islands = {}
 
     def sort(self, name):
-        return "(_ BitVec 128)" if name.startswith("xmm") else "(_ BitVec 64)"
+        return f"(_ BitVec {self.vector_bits})" if name.startswith("xmm") else "(_ BitVec 64)"
 
     def fetch(self, addr):
         data = self.obj.code_bytes(addr, 15)
@@ -987,7 +1024,18 @@ class X86Lifter:
                 state.flags[name] = ctx.bind(E.bit(word, position), "Bool")
             return None
         if op in ("xmov", "xmov_vex", "movd_in", "movd_out", "movq_low", "movq_store", "xxor", "vxor"):
-            self.vector_move(machine, state, path, insn)
+            self.simd.move(machine, state, path, insn)
+            return None
+        if op == "vec":
+            self.simd.step(machine, state, path, insn)
+            return None
+        if op == "vzeroupper":
+            self.simd.vzeroupper(machine, state)
+            return None
+        if op == "vzeroall":
+            for number in range(16):
+                self.simd.set(machine, state, number, bits(0, 128), 128, "vex")
+            state.flags["YD"] = "false"
             return None
         if op == "jcc":
             taken = ctx.bind(and_(path.alive, self.cond(state, insn.cc)), "Bool")
@@ -1005,6 +1053,7 @@ class X86Lifter:
         if op == "tail":
             function = self.obj.by_address.get(insn.target)
             if function is None:
+                self.clean_upper(machine, state, path)
                 name = self.obj.extern_name(insn.target) or f"{insn.target:#x}"
                 if "panic" in name:
                     machine.trap(path, "true")
@@ -1204,59 +1253,6 @@ class X86Lifter:
         state.extra.pop("sign_of", None)
         return None
 
-    def vector_move(self, machine, state, path, insn):
-        ctx = machine.ctx
-        op = insn.op
-        dst, src = insn.ops[0], insn.ops[-1]
-        if op in ("xxor", "vxor"):
-            left = insn.ops[1] if op == "vxor" else dst
-            if left == src or (op == "xxor" and dst == src):
-                state.regs[f"xmm{dst[1]}"] = bits(0, 128)
-                return
-            a = state.regs[f"xmm{left[1]}"]
-            b = self.xmm_read(machine, state, path, insn, src, 16)
-            state.regs[f"xmm{dst[1]}"] = ctx.bind(op2("bvxor", a, b, 128), "(_ BitVec 128)")
-            return
-        if op == "movd_in":
-            value = self.read(machine, state, path, insn, src)
-            state.regs[f"xmm{dst[1]}"] = zext(value, 8 * insn.width, 128)
-            return
-        if op == "movd_out":
-            value = extract(8 * insn.width - 1, 0, state.regs[f"xmm{src[1]}"])
-            self.write(machine, state, path, insn, dst, value)
-            return
-        if op == "movq_low":
-            value = self.xmm_read(machine, state, path, insn, src, 8)
-            state.regs[f"xmm{dst[1]}"] = zext(value, 64, 128)
-            return
-        if op == "movq_store":
-            value = extract(63, 0, state.regs[f"xmm{src[1]}"])
-            if dst[0] == "xmm":
-                state.regs[f"xmm{dst[1]}"] = zext(value, 64, 128)
-            else:
-                self.store(machine, state, path, self.address(machine, state, insn, dst), value, 8)
-            return
-        width = insn.width
-        if dst[0] == "xmm":
-            if src[0] == "xmm":
-                if width == 16:
-                    state.regs[f"xmm{dst[1]}"] = state.regs[f"xmm{src[1]}"]
-                else:
-                    old = state.regs[f"xmm{dst[1]}"]
-                    low = extract(8 * width - 1, 0, state.regs[f"xmm{src[1]}"])
-                    state.regs[f"xmm{dst[1]}"] = ctx.bind(concat(extract(127, 8 * width, old), low), "(_ BitVec 128)")
-                return
-            value = self.load(machine, state, path, self.address(machine, state, insn, src), width)
-            state.regs[f"xmm{dst[1]}"] = ctx.bind(zext(value, 8 * width, 128), "(_ BitVec 128)")
-            return
-        value = extract(8 * width - 1, 0, state.regs[f"xmm{src[1]}"])
-        self.store(machine, state, path, self.address(machine, state, insn, dst), value, width)
-
-    def xmm_read(self, machine, state, path, insn, operand, width):
-        if operand[0] == "xmm":
-            return extract(8 * width - 1, 0, state.regs[f"xmm{operand[1]}"])
-        return self.load(machine, state, path, self.address(machine, state, insn, operand), width)
-
     def push(self, machine, state, path, value):
         sp = machine.ctx.sub(state.regs["rsp"], bits(8, 64))
         state.regs["rsp"] = sp
@@ -1268,7 +1264,11 @@ class X86Lifter:
         state.regs["rsp"] = machine.ctx.add(sp, bits(8, 64))
         return value
 
+    def clean_upper(self, machine, state, path):
+        machine.violate(path, state.flags.get("YD", "false"))
+
     def ret(self, machine, state, path):
+        self.clean_upper(machine, state, path)
         expected = machine.returns_to[-1]
         popped = self.pop(machine, state, path)
         machine.violate(path, not_(op2("=", popped, bits(expected, 64), 64)))
@@ -1281,6 +1281,7 @@ class X86Lifter:
             machine.violate(path, "true")
         function = self.obj.by_address.get(target)
         if function is None:
+            self.clean_upper(machine, state, path)
             name = self.obj.extern_name(target) or f"{target:#x}"
             if "panic" in name:
                 machine.trap(path, "true")

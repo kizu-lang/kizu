@@ -119,7 +119,40 @@ def op2(op, a, b, width):
 
 
 SHAPES = {}
+BOUNDED = set()
+BOUNDED_STEP = 1 << 20
+BOUNDED_LIMIT = 1 << 41
 COMPARES = {}
+
+
+def linear(term):
+    value = num(term)
+    if value is not None:
+        return value, []
+    shape = SHAPES.get(term)
+    if shape is not None and shape[0] == "add":
+        a_const, a_terms = linear(shape[1])
+        b_const, b_terms = linear(shape[2])
+        return (a_const + b_const) % (1 << 64), a_terms + b_terms
+    return 0, [term]
+
+
+def bounded_tag(address):
+    constant, terms = linear(address)
+    if not terms:
+        return None
+    reach = constant & ((1 << 56) - 1)
+    for term in terms:
+        shape = SHAPES.get(term)
+        if term in BOUNDED:
+            reach += BOUNDED_LIMIT
+        elif shape is not None and shape[0] == "shl" and shape[1] in BOUNDED:
+            reach += BOUNDED_LIMIT << shape[2]
+        else:
+            return None
+    if reach >= 1 << 56:
+        return None
+    return constant >> 56
 
 
 def record_compare(flags, left, right, width):
@@ -483,6 +516,17 @@ class Memory:
 
     def element_index(self, region, address):
         init = region.init
+        constant, terms = linear(address)
+        if len(terms) == 1:
+            shape = SHAPES.get(terms[0])
+            rest = (constant - init.base) % (1 << 64)
+            if init.shift == 0:
+                return op2("bvadd", terms[0], bits(rest, 64), 64), "true"
+            if shape is not None and shape[0] == "shl" and shape[2] == init.shift and rest % init.size == 0:
+                index = op2("bvadd", shape[1], bits(rest >> init.shift, 64), 64)
+                if init.shift and not (shape[1] in BOUNDED and rest >> init.shift < BOUNDED_STEP):
+                    index = op2("bvand", index, bits((1 << (64 - init.shift)) - 1, 64), 64)
+                return index, "true"
         offset = op2("bvsub", address, bits(init.base, 64), 64)
         aligned = op2("=", op2("bvand", offset, bits(init.size - 1, 64), 64), bits(0, 64), 64)
         return op2("bvlshr", offset, bits(init.shift, 64), 64), aligned
@@ -510,10 +554,13 @@ class Memory:
         for region in candidates:
             hit = self.within(address, region.tag)
             inside.append(hit)
-            if region.elements is not None and size == region.init.size:
+            if region.elements is not None and size % region.init.size == 0:
                 index, aligned = self.element_index(region, address)
+                index = ctx.bind(index)
                 faults.append(and_(hit, not_(aligned)))
-                result = ite(hit, f"(select {region.elements} {index})", result)
+                words = [f"(select {region.elements} {index if j == 0 else op2('bvadd', index, bits(j, 64), 64)})"
+                         for j in range(size // region.init.size)]
+                result = ite(hit, concat(*reversed(words)), result)
                 continue
             array = region.as_array(ctx)
             if array is not region.array:
@@ -559,10 +606,16 @@ class Memory:
         for region in candidates:
             hit = self.within(address, region.tag)
             inside.append(hit)
-            if region.elements is not None and size == region.init.size:
+            if region.elements is not None and size % region.init.size == 0:
                 index, aligned = self.element_index(region, address)
                 faults.append(and_(hit, not_(aligned)))
-                updated = ite(hit, f"(store {region.elements} {index} {data})", region.elements)
+                index = ctx.bind(index)
+                width = region.init.width
+                updated = region.elements
+                for j in range(size // region.init.size):
+                    at = index if j == 0 else op2("bvadd", index, bits(j, 64), 64)
+                    updated = f"(store {updated} {at} {extract(width * j + width - 1, width * j, data)})"
+                updated = ite(hit, updated, region.elements)
                 state.mem[region.tag] = region.clone(elements=ctx.bind(updated, self.element_sort(region)))
                 continue
             array = region.as_array(ctx)
@@ -577,10 +630,14 @@ class Memory:
         return f"(Array (_ BitVec 64) (_ BitVec {region.init.width}))"
 
     def within(self, address, tag):
+        if bounded_tag(address) == tag:
+            return "true"
         return f"(= ((_ extract 63 56) {address}) {bits(tag, 8)})"
 
     def candidates(self, state, address, writing):
         tag = self.ctx.prov.get(address)
+        if tag is None:
+            tag = bounded_tag(address)
         if tag is not None:
             region = state.mem.get(tag)
             if region is None or (writing and not region.writable):
@@ -623,6 +680,24 @@ class Lifted:
         self.analysis = (order, back)
         return self.analysis
 
+    def loops(self):
+        _, back = self.analyze()
+        preds = {}
+        for key, targets in self.succs.items():
+            for target in targets:
+                preds.setdefault(target, set()).add(key)
+        found = {}
+        for tail, header in back:
+            body = found.setdefault(header, {header})
+            work = [tail]
+            while work:
+                key = work.pop()
+                if key in body:
+                    continue
+                body.add(key)
+                work.extend(preds.get(key, ()))
+        return found
+
 
 @dataclass
 class Path:
@@ -647,6 +722,8 @@ class Machine:
         self.cyclic = False
         self.depth = 0
         self.returns_to = []
+        self.guard = None
+        self.guarded = {}
 
     def trap(self, path, cond):
         if cond == "false":
@@ -720,13 +797,14 @@ class Machine:
             self.ctx.prov[bound] = tags.pop()
         return bound
 
-    def run(self, program, state, cond="true"):
+    def run(self, program, state, cond="true", start=None, stops=()):
         order, back = program.analyze()
         if back:
             self.cyclic = True
         saved_traps = getattr(self, "traps", None)
         self.traps = []
-        pending = {(program.entry, 0): [(cond, state)]}
+        arrivals = []
+        pending = {(program.entry if start is None else start, 0): [(cond, state)]}
         stuck = []
         returns = []
         for level in range(self.bound + 1):
@@ -750,6 +828,12 @@ class Machine:
                         stuck.append(edge[1])
                     elif kind == "goto":
                         target = edge[2]
+                        if target in stops:
+                            arrivals.append((target, edge[1], edge[3]))
+                            continue
+                        if self.guard is not None and target in self.guarded.get(id(program), ()) and \
+                                not self.guard(edge[1]):
+                            continue
                         next_level = level + (1 if (key, target) in back else 0)
                         if next_level > self.bound:
                             stuck.append(edge[1])
@@ -796,4 +880,6 @@ class Machine:
         merged = self.merge(returns) if returns else None
         trap = self.ctx.bind(or_(*self.traps), "Bool")
         self.traps = saved_traps if saved_traps is not None else []
+        if stops:
+            self.arrivals = arrivals
         return Outcome(returned, merged, trap, self.ctx.bind(or_(*stuck), "Bool"))

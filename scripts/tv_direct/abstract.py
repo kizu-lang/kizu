@@ -118,12 +118,10 @@ class Abstraction:
                 text = show(node)
                 if text not in seen:
                     seen.add(text)
-                    unique.append(node)
-            for index, left in enumerate(unique):
-                for right in unique[index:]:
-                    a, b = show(left[1]), show(left[2])
-                    c, d = show(right[1]), show(right[2])
-                    out.append(f"(assert (=> (and (= {a} {d}) (= {b} {c})) (= {show(left)} {show(right)})))")
+                    unique.append((text, show(node[1]), show(node[2])))
+            for index, (left, a, b) in enumerate(unique):
+                for right, c, d in unique[index:]:
+                    out.append(f"(assert (=> (and (= {a} {d}) (= {b} {c})) (= {left} {right})))")
         return out
 
 

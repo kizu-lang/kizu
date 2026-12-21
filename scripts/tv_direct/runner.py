@@ -15,7 +15,8 @@ from .ssa import tv, ROOT
 from . import engine as E
 from .engine import Unsupported, bits, and_, or_, not_, ite, eq_, op2, extract, zext, sext
 from .obj_reader import parse, IMAGE
-from .abstract import abstract
+from .abstract import DIVIDE, abstract
+from .loop_cutpoint import prove_loop
 from .arrays import flatten
 from .mir_lift import parse_mir, MirLifter, INARG_BASE
 from .x86_64_lift import X86Lifter, REGS, FLAGS
@@ -28,8 +29,18 @@ DESCRIPTION = (
 )
 CORPUS = ROOT / "scripts/tv-direct"
 CI_SOURCES = [CORPUS / "cases.kizu"]
+CUT_PLAN = [
+    (CORPUS / "loops.kizu", [("aarch64-linux", "aarch64-dotprod")], {"sum_i32"}),
+    (CORPUS / "loops.kizu", [("x86_64-linux", "baseline")], {"xor_bytes"}),
+]
+CI_PLAN = [
+    (CORPUS / "simd.kizu", [("x86_64-linux", "baseline"), ("x86_64-linux", "x86-64-v3"), ("aarch64-linux", "baseline")]),
+    (CORPUS / "simd_wide.kizu", [("x86_64-linux", "x86-64-v3"), ("x86_64-linux", "x86-64-v4")]),
+    (CORPUS / "dot.kizu", [("x86_64-linux", "x86-64-v4-vnni"), ("aarch64-linux", "aarch64-dotprod")]),
+    (CORPUS / "peephole.kizu", None),
+]
 LEVELS = ["opt", "opt=size"]
-CI_FLOOR = 1000
+CI_FLOOR = 1150
 STACK_TOP = (E.TAG_STACK << 56) + 0x10000000
 MIR_SP = (E.TAG_STACK << 56) + 0x8000000
 RETURN_MARKER = 0x7F00000000000000
@@ -45,10 +56,21 @@ class Target:
     mir: str
     windows: bool = False
     darwin: bool = False
+    cpu: str = "baseline"
 
     @property
     def arm(self):
         return self.mir == "arm64"
+
+    @property
+    def name(self):
+        return self.short if self.cpu == "baseline" else f"{self.short}/{TIER_NAMES[self.cpu]}"
+
+    @property
+    def vector_bits(self):
+        if self.cpu.startswith("x86-64-v4"):
+            return 512
+        return 256 if self.cpu == "x86-64-v3" else 128
 
 
 TARGETS = [
@@ -57,6 +79,29 @@ TARGETS = [
     Target("aarch64-unknown-linux-gnu", "aarch64-linux", "arm64"),
     Target("aarch64-apple-darwin", "aarch64-darwin", "arm64", darwin=True),
 ]
+TIER_NAMES = {"x86-64-v3": "v3", "x86-64-v4": "v4", "x86-64-v4-vnni": "v4-vnni", "aarch64-dotprod": "dotprod"}
+TIERS = {
+    "x86_64-linux": ["x86-64-v3", "x86-64-v4", "x86-64-v4-vnni"],
+    "x86_64-windows": ["x86-64-v3", "x86-64-v4"],
+    "aarch64-linux": ["aarch64-dotprod"],
+    "aarch64-darwin": [],
+}
+
+
+def planned(targets, tiers):
+    if tiers is None:
+        return targets
+    return [replace(target, cpu=cpu) for short, cpu in tiers for target in targets if target.short == short]
+
+
+def tiered(targets):
+    out = []
+    for target in targets:
+        out.append(target)
+        out.extend(replace(target, cpu=cpu) for cpu in TIERS[target.short])
+    return out
+
+
 SYSV = {0: "rdi", 1: "rsi", 2: "rdx", 3: "rcx", 4: "r8", 5: "r9", 8: "rax", 16: "r10", 17: "r11",
         19: "rbx", 20: "r12", 21: "r13", 22: "r14", 23: "r15", 24: "rbp", 29: "rbp"}
 WIN64 = {0: "rcx", 1: "rdx", 2: "r8", 3: "r9", 8: "rax", 16: "r10", 17: "r11",
@@ -115,6 +160,9 @@ class Layout:
             return 16, 8
         if kind == "ref":
             return 8, 8
+        if kind == "vec":
+            size = ty[1] * ty[2] // 8
+            return size, min(size, 16)
         if kind == "struct":
             offset = 0
             align = 1
@@ -142,11 +190,27 @@ class Layout:
         return out
 
 
+@dataclass
+class VectorArg:
+    elem: tuple
+    value: str
+    cell: bool = True
+    observable: bool = False
+
+
 class Placement:
     def __init__(self, shared, layout):
         self.shared = shared
         self.layout = layout
         self.bases = {}
+
+    def vector_pointer(self, ctx, value, ty):
+        tag = 2 + len(self.bases)
+        if tag >= SRET_TAG:
+            raise Unsupported("too_large", "too many memory regions")
+        base = (tag << 56) + 0x10000
+        self.bases[f"vec{tag}"] = (tag, base, VectorArg(ty, value))
+        return ctx.tag(bits(base, 64), tag)
 
     def region_base(self, rid):
         found = self.bases.get(rid)
@@ -193,6 +257,8 @@ class Placement:
             out.append((offset + 8, 8, value[3], guard))
         elif kind == "ref":
             out.append((offset, 8, self.pointer(ctx, value), guard))
+        elif kind == "vec":
+            out.append((offset, ty[1] * ty[2] // 8, value, guard))
         elif kind == "struct":
             for item, (sub, at, _) in zip(value[1], self.layout.fields(ty)):
                 self.pieces(ctx, item, sub, offset + at, guard, out)
@@ -220,6 +286,10 @@ class Placement:
             return [self.pointer(ctx, value), value[3]]
         if kind == "ref":
             return [self.pointer(ctx, value)]
+        if kind == "vec":
+            if ty[3] == "f":
+                raise Unsupported("float_arith", f"{tv.type_text(ty)} parameter")
+            return [self.vector_pointer(ctx, value, ty)]
         if kind == "void":
             return []
         raise Unsupported("unsupported_abi", f"{tv.type_text(ty)} parameter")
@@ -228,6 +298,11 @@ class Placement:
         regions = {}
         for rid in list(self.bases):
             tag, base, region = self.bases[rid]
+            if isinstance(region, VectorArg):
+                size = region.elem[1] * region.elem[2] // 8
+                cells = {base + i: ctx.bind(extract(8 * i + 7, 8 * i, region.value), "(_ BitVec 8)") for i in range(size)}
+                regions[tag] = E.Region(tag, E.BytesInit(cells, E.FreshInit(f"pad{tag}_")), writable=False)
+                continue
             content = memory[rid]
             if region.cell:
                 out = self.pieces(ctx, content, region.elem, 0, "true", [])
@@ -283,6 +358,7 @@ def post_bytes(ctx, state, address, size):
 class Case:
     def __init__(self, module, name, steps):
         E.SHAPES.clear()
+        E.BOUNDED.clear()
         E.COMPARES.clear()
         self.module = module
         self.function = module.functions[name]
@@ -412,6 +488,44 @@ def problem(case, post, extra_ok, bounded):
     return tv.Problem(query.lines, check, (inputs, shown, ("int", 64, True, None)), bounded or case.cyclic)
 
 
+class Feasible:
+    def __init__(self, solver, case):
+        self.solver = solver
+        self.lines = case.shared.query.lines
+        self.halted = or_(case.pre.trap, case.pre.returned)
+        self.constraints = [c for c in case.shared.inputs.constraints if c != "true"]
+        self.sent = None
+        self.checks = 0
+
+    def __call__(self, cond):
+        if cond == "true" or self.checks >= FEASIBLE_LIMIT:
+            return True
+        self.checks += 1
+        solver = self.solver
+        if self.sent is None:
+            solver.fresh(FEASIBLE_TIMEOUT)
+            self.sent = 0
+        if self.sent < len(self.lines):
+            solver.send("\n".join(self.lines[self.sent:]))
+            self.sent = len(self.lines)
+        solver.send("(push 1)")
+        for clause in self.constraints:
+            solver.send(f"(assert {clause})")
+        solver.send(f"(assert {self.halted})")
+        solver.send(f"(assert {cond})")
+        solver.send(check_command(self.lines))
+        verdict, _ = solver.answer()
+        solver.send("(pop 1)")
+        return verdict != "unsat"
+
+
+def guard_vector_loops(machine, program, lifter, feasible):
+    guarded = set(program.loops())
+    if guarded and feasible is not None:
+        machine.guard = feasible
+        machine.guarded[id(program)] = guarded
+
+
 class PostResult:
     def __init__(self, returned, trap, same_ret, same_memory, shown):
         self.returned = returned
@@ -483,6 +597,10 @@ def return_words(case, header):
         return 1, False
     if kind == "slice":
         return 2, False
+    if kind == "vec":
+        if case.ret_ty[3] == "f":
+            raise Unsupported("float_arith", f"{tv.type_text(case.ret_ty)} result")
+        return 0, True
     if words == 0:
         return 0, True
     return words, False
@@ -490,6 +608,10 @@ def return_words(case, header):
 
 class MirStage:
     layer = "mir"
+    solver = None
+
+    def feasible(self, case):
+        return Feasible(self.solver, case) if self.solver is not None else None
 
     def __init__(self, target, text):
         self.target = target
@@ -501,7 +623,7 @@ class MirStage:
     def header(self, name):
         return self.functions[mangle(name)].header
 
-    def check(self, case, name, steps):
+    def setup(self, case, name):
         target = self.target
         function = self.functions[mangle(name)]
         header = function.header
@@ -526,10 +648,38 @@ class MirStage:
         if sret:
             regs["r8"] = bits(sret_base, 64)
             mem[SRET_TAG] = E.Region(SRET_TAG, E.FreshInit("sret"))
-        flags = {name: ctx.fresh("Bool", f"{name}_") for name in ("N", "Z", "C", "V")}
+        flags = {flag: ctx.fresh("Bool", f"{flag}_") for flag in ("N", "Z", "C", "V")}
         state = E.State(regs, flags, mem)
+        program = lifter.program(mangle(name))
+        return SimpleNamespace(lifter=lifter, program=program, function=function, state=state, nwords=nwords,
+                               sret=sret, sret_base=sret_base)
+
+    def cut_state(self, case, setup):
+        ctx = case.ctx
+        regs = {f"r{n}": ctx.fresh("(_ BitVec 64)", f"r{n}_") for n in range(31)}
+        regs["sp"] = bits(MIR_SP, 64)
+        if setup.sret:
+            regs["r8"] = bits(setup.sret_base, 64)
+        mem = case.place.initial(ctx, case.memory)
+        mem[E.TAG_STACK] = E.Region(E.TAG_STACK, E.FreshInit("stk"))
+        if setup.sret:
+            mem[SRET_TAG] = E.Region(SRET_TAG, E.FreshInit("sret"))
+        flags = {flag: ctx.fresh("Bool", f"{flag}_") for flag in ("N", "Z", "C", "V")}
+        return E.State(regs, flags, mem)
+
+    def returned_words(self, setup, final):
+        if setup.sret:
+            return None
+        return [final.regs.get(f"r{i}", bits(0, 64)) for i in range(setup.nwords)]
+
+    def check(self, case, name, steps):
+        ctx = case.ctx
+        setup = self.setup(case, name)
+        lifter, program, function, state = setup.lifter, setup.program, setup.function, setup.state
+        nwords, sret, sret_base = setup.nwords, setup.sret, setup.sret_base
         machine = E.Machine(ctx, lifter, 4 * steps + 2 * len(function.blocks) + 2)
-        outcome = machine.run(lifter.program(mangle(name)), state)
+        guard_vector_loops(machine, program, lifter, self.feasible(case))
+        outcome = machine.run(program, state)
         final = outcome.state if outcome.state is not None else state
         words = [final.regs.get(f"r{i}", bits(0, 64)) for i in range(nwords)] if not sret else None
         same_ret, shown = compare_return(case, ctx, final, words, sret_base)
@@ -540,6 +690,10 @@ class MirStage:
 
 class ObjStage:
     layer = "obj"
+    solver = None
+
+    def feasible(self, case):
+        return Feasible(self.solver, case) if self.solver is not None else None
 
     def __init__(self, target, obj, mir):
         self.target = target
@@ -552,7 +706,7 @@ class ObjStage:
     def lifter(self):
         if self.target.arm:
             return Arm64Lifter(self.obj, self.target.darwin)
-        return X86Lifter(self.obj, self.target.windows)
+        return X86Lifter(self.obj, self.target.windows, self.target.vector_bits)
 
     def check(self, case, name, steps):
         target = self.target
@@ -574,7 +728,7 @@ class ObjStage:
             sp0 = STACK_TOP - 8
             stack_args = sp0 + 8 + (32 if target.windows else 0)
             names = list(REGS)
-            vectors = [f"xmm{n}" for n in range(16)]
+            vectors = [f"xmm{n}" for n in range(32 if target.vector_bits == 512 else 16)]
             flag_names = FLAGS
             saved = SAVED_WIN64 if target.windows else SAVED_SYSV
         regs = {}
@@ -582,7 +736,7 @@ class ObjStage:
             if reg != "rsp":
                 regs[reg] = ctx.fresh("(_ BitVec 64)", f"{reg}_")
         for reg in vectors:
-            regs[reg] = ctx.fresh("(_ BitVec 128)", f"{reg}_")
+            regs[reg] = ctx.fresh(lifter.sort(reg), f"{reg}_")
         regs["sp" if target.arm else "rsp"] = bits(sp0, 64)
         stack = {}
         stack_words = 0
@@ -613,9 +767,12 @@ class ObjStage:
             mem[SRET_TAG] = E.Region(SRET_TAG, E.FreshInit("sret"))
         initial = dict(regs)
         flags = {name: ctx.fresh("Bool", f"{name}_") for name in flag_names}
+        if not target.arm:
+            flags["YD"] = "false"
         state = E.State(regs, flags, mem)
         machine = E.Machine(ctx, lifter, 4 * steps + 2 * len(program.blocks) + 2)
         machine.returns_to.append(RETURN_MARKER)
+        guard_vector_loops(machine, program, lifter, self.feasible(case))
         outcome = machine.run(program, state)
         final = outcome.state if outcome.state is not None else state
         ok = [not_(b) for b in machine.bad]
@@ -623,6 +780,9 @@ class ObjStage:
             for reg in saved:
                 if reg.startswith("v"):
                     ok.append(eq_(extract(63, 0, final.regs[reg]), extract(63, 0, initial[reg])))
+                elif reg.startswith("xmm"):
+                    width = target.vector_bits
+                    ok.append(eq_(extract(127, 0, final.regs[reg], width), extract(127, 0, initial[reg], width)))
                 else:
                     ok.append(eq_(final.regs[reg], initial[reg]))
             sp_name = "sp" if target.arm else "rsp"
@@ -678,6 +838,7 @@ def check_stage(solver, ssa_text, stage, steps, label, names=None):
         if names is not None and name not in names:
             continue
         title = f"{name} [{label}]"
+        stage.solver = solver
         if not stage.has(name):
             report.skipped.append((title, "dropped", "the backend does not emit it"))
             continue
@@ -704,22 +865,61 @@ def check_stage(solver, ssa_text, stage, steps, label, names=None):
 class Solver(tv.Solver):
     def __init__(self, z3, timeout):
         super().__init__(z3, timeout)
-        self.timeout = timeout
         self.cache = {}
 
     def fresh(self, timeout=None):
+        self.recycle()
         self.send("(reset)")
         self.send(f"(set-option :timeout {int((timeout or self.timeout) * 1000)})")
         self.send("(set-logic ALL)")
 
 
 ABSTRACT_TIMEOUT = 2
+PRODUCT_ABSTRACT_TIMEOUT = 0.3
+FEASIBLE_TIMEOUT = 2
+FEASIBLE_LIMIT = 64
 DECLARED = re.compile(r"^\((?:declare-const|define-fun) (\S+) ", re.M)
-BIT_BLAST = "(check-sat-using (then simplify propagate-values solve-eqs ackermannize_bv bit-blast sat))"
+BLAST_TACTIC = "(then simplify propagate-values solve-eqs ackermannize_bv bit-blast sat)"
+BIT_BLAST = f"(check-sat-using {BLAST_TACTIC})"
+PORTFOLIO = f"(check-sat-using (or-else (try-for qfbv 200) {BLAST_TACTIC}))"
 
 
 def check_command(script):
-    return "(check-sat)" if any("Array" in line for line in script) else BIT_BLAST
+    if any("Array" in line for line in script):
+        return "(check-sat)"
+    if any(nonlinear(line) for line in script):
+        return PORTFOLIO
+    return BIT_BLAST
+
+
+def nonlinear(line):
+    at = line.find("(bvmul ")
+    while at >= 0:
+        args = []
+        i = at + 7
+        while len(args) < 2 and i < len(line):
+            if line[i] == " ":
+                i += 1
+                continue
+            start = i
+            depth = 0
+            while i < len(line):
+                if line[i] == "(":
+                    depth += 1
+                elif line[i] == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif line[i] == " " and depth == 0:
+                    break
+                i += 1
+                if depth == 0 and line[start] == "(":
+                    break
+            args.append(line[start:i])
+        if len(args) == 2 and not any(arg.startswith("(_ bv") or arg.startswith("#") for arg in args):
+            return True
+        at = line.find("(bvmul ", at + 7)
+    return False
 
 
 def prove(solver, problem):
@@ -735,13 +935,15 @@ def prove(solver, problem):
 
 
 def prove_uncached(solver, problem):
-    abstracted = abstract(problem.script, problem.check)
-    if abstracted is not None:
+    products = check_command(problem.script) == PORTFOLIO
+    divides = any(head in line for line in problem.script for head in DIVIDE)
+    abstracted = abstract(problem.script, problem.check) if divides else None
+    if abstracted is not None and check_command(abstracted[0]) != PORTFOLIO:
         script, check = abstracted
-        solver.fresh(min(ABSTRACT_TIMEOUT, solver.timeout))
+        solver.fresh(min(PRODUCT_ABSTRACT_TIMEOUT if products else ABSTRACT_TIMEOUT, solver.timeout))
         solver.send("\n".join(script))
         solver.send(f"(assert {check})")
-        solver.send(check_command(script))
+        solver.send(f"(check-sat-using {BLAST_TACTIC})")
         verdict, errors = solver.answer()
         if verdict == "unsat" and not errors:
             if not problem.bounded:
@@ -790,17 +992,18 @@ class Build:
                          lambda: run_kizu(self.kizu, ["ir", f"--{level}", "--triple", target.triple, str(source)]))
 
     def mir(self, source, level, target):
-        return self.memo(("mir", source, level, target.triple),
+        return self.memo(("mir", source, level, target.triple, target.cpu),
                          lambda: run_kizu(self.kizu, ["ir", "--mir", f"--{level}", "--triple", target.triple,
-                                                      str(source)]))
+                                                      "--cpu", target.cpu, str(source)]))
 
     def obj(self, source, level, target):
         def build():
-            out = self.workdir / f"{Path(source).stem}-{level.replace('=', '_')}-{target.short}.o"
+            out = self.workdir / f"{Path(source).stem}-{level.replace('=', '_')}-{target.name.replace('/', '-')}.o"
             run_kizu(self.kizu, ["build", "--target", "native", f"--{level}", "--triple", target.triple,
+                                 "--cpu", target.cpu,
                                  "--emit", "unit-obj", "-o", str(out), str(source)])
             return out.read_bytes()
-        return self.memo(("obj", source, level, target.triple), build)
+        return self.memo(("obj", source, level, target.triple, target.cpu), build)
 
     def memo(self, key, make):
         found = self.cache.get(key)
@@ -820,16 +1023,52 @@ def stages(build, source, level, target, layers):
     return out
 
 
-def run_source(solver, build, source, levels, targets, layers, steps, totals, verbose, seen=None):
+def run_source(solver, build, source, levels, targets, layers, steps, totals, verbose, cut=None, cuts=None,
+               checks=True):
     for level in levels:
         for target in targets:
             ssa_text = build.ssa(source, level, target)
             for stage in stages(build, source, level, target, layers):
-                key = (target.short, stage.layer)
-                report = check_stage(solver, ssa_text, stage, steps, f"{target.short}/{stage.layer} --{level}")
-                if verbose or report.refuted or report.unknown:
-                    tv.print_report(f"{source} {target.short}/{stage.layer} --{level}", report, steps, verbose)
-                totals.setdefault(key, tv.Report()).extend(report)
+                key = (target.name, stage.layer)
+                if checks:
+                    report = check_stage(solver, ssa_text, stage, steps, f"{target.name}/{stage.layer} --{level}")
+                    if verbose or report.refuted or report.unknown:
+                        tv.print_report(f"{source} {target.name}/{stage.layer} --{level}", report, steps, verbose)
+                    totals.setdefault(key, tv.Report()).extend(report)
+                if cut is not None and stage.layer == "mir":
+                    found = check_cutpoints(solver, ssa_text, stage, steps, f"{target.name}/mir --{level}",
+                                            None if cut == "all" else cut)
+                    for title, detail in found.failed:
+                        print(f"  CUT-FAIL  {title}: {detail}")
+                    record = cuts.setdefault(target.name, SimpleNamespace(proved=[], failed=[], skipped=[], steps=set()))
+                    record.proved += found.proved
+                    record.failed += found.failed
+                    record.skipped += found.skipped
+                    record.steps |= found.steps
+
+
+def check_cutpoints(solver, ssa_text, stage, steps, label, names):
+    found = SimpleNamespace(proved=[], failed=[], skipped=[], steps=set())
+    module = tv.parse_module(ssa_text)
+    for name in module.functions:
+        if names is not None and name not in names:
+            continue
+        if not stage.has(name):
+            continue
+        title = f"{name} [{label}]"
+        stage.solver = solver
+        try:
+            failures, counts = prove_loop(solver, Case(module, name, steps), stage, name)
+        except Unsupported as error:
+            if error.reason != "no_loop":
+                found.skipped.append((title, error.reason, error.detail))
+            continue
+        if failures:
+            found.failed.append((title, "; ".join(failures)))
+        else:
+            found.proved.append(title)
+            found.steps |= set(counts)
+    return found
 
 
 def main(argv=None):
@@ -844,6 +1083,7 @@ def main(argv=None):
     parser.add_argument("--ci", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--min-proved", type=int)
+    parser.add_argument("--all-tiers", action="store_true")
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args(argv)
     levels = args.level or (["opt"] if args.ci else LEVELS)
@@ -864,9 +1104,16 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="tv-direct-") as workdir:
         build = Build(kizu, workdir)
         totals = {}
-        for source in sources:
+        cuts = {}
+        plan = [(source, tiered(targets) if args.all_tiers else targets, layers, None if args.ci else "all", True)
+                for source in sources]
+        if args.ci:
+            plan += [(source, planned(targets, tiers), args.layer or ["obj"], None, True) for source, tiers in CI_PLAN]
+            plan += [(source, planned(targets, tiers), ["mir"], names, False) for source, tiers, names in CUT_PLAN]
+        for source, chosen, picked, cut, checks in plan:
             try:
-                run_source(solver, build, source, levels, targets, layers, args.steps, totals, args.verbose)
+                run_source(solver, build, source, levels, chosen, picked, args.steps, totals, args.verbose, cut, cuts,
+                           checks)
             except Unsupported as error:
                 if Path(source).resolve().parent == CORPUS:
                     raise SystemExit(f"tv-direct: {error.detail}")
@@ -875,13 +1122,28 @@ def main(argv=None):
         for (short, layer), report in totals.items():
             print(f"tv-direct [{short}/{layer}]: {tv.summary(report)}")
             total.extend(report)
+        cut_proved = []
+        cut_steps = set()
+        for short, record in cuts.items():
+            print(f"tv-direct cut-point [{short}/mir]: {len(record.proved)} proved, {len(record.failed)} failed, "
+                  f"{len(record.skipped)} unsupported, VF {','.join(map(str, sorted(record.steps)))}")
+            if args.verbose:
+                for title, reason, detail in record.skipped:
+                    print(f"  SKIP:{reason} {title}: {detail}")
+            cut_proved += record.proved
+            cut_steps |= record.steps
+            if record.failed or (args.ci and record.skipped):
+                ok = False
+        if cuts:
+            print(f"tv-direct cut-point: {len(cut_proved)} loops proved by induction, steps per post iteration "
+                  f"{','.join(map(str, sorted(cut_steps)))}")
         if args.verbose:
             for seconds, label in sorted(total.times, reverse=True)[:15]:
                 print(f"  {seconds:6.2f}s {label}")
         if sources:
             proved = len(total.proved) + len(total.bounded)
             failing = [label for label, reason, _ in total.skipped if reason == "unimplemented_opcode"]
-            ok = not total.refuted and not total.unknown and proved >= floor
+            ok = ok and not total.refuted and not total.unknown and proved >= floor
             if failing and (args.ci or any(Path(s).resolve().parent == CORPUS for s in sources)):
                 print(f"tv-direct: {len(failing)} functions use instructions the lifters do not know")
                 ok = False
