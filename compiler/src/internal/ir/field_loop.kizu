@@ -1,6 +1,7 @@
 import std::array;
 import std::map;
 import std::mem;
+import std::string;
 
 struct FieldLoop {
     header: i64,
@@ -256,4 +257,831 @@ fn (self: LoopField) store(var r: mem::Region, var module: Module, value: Value)
     node.args.push(var r, self.reference);
     node.args.push(var r, value);
     return Instr { node: module.instrs.add(var r, move node) };
+}
+
+struct MultiLoopField {
+    field: LoopField,
+    reads: i64,
+    written: bool,
+}
+
+struct ExitWritebackEdge {
+    src: i64,
+    dst: i64,
+}
+
+fn promote_loop_struct_fields_in_region(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, candidates: array::Array<Function>
+) -> void {
+    var index = 0;
+    while candidates.get(index) |function| {
+        index = index + 1;
+        promote_loop_struct_fields_in(var r, var scratch, var module, function);
+    }
+    return;
+}
+
+fn promote_loop_struct_fields_in(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, function: Function
+) -> void {
+    if function_block_count(module, function) < 3 or !has_mutable_struct_parameter(module, function) or
+        !has_scalar_ref_write(module, function) {
+        return;
+    }
+    if !is_empty(module.function_nodes.at(function.node).export_abi) {
+        return;
+    }
+    region function_r(scratch) {
+        var tried = map::new<i64, bool>(var function_r);
+        var rounds = 0;
+        while rounds < 8 {
+            var changed = false;
+            region round_r(function_r) {
+                changed = promote_one_struct_loop(var r, var round_r, var function_r, var module, function, var tried, rounds);
+            }
+            if !changed {
+                break;
+            }
+            rounds = rounds + 1;
+        }
+    }
+    return;
+}
+
+fn promote_one_struct_loop(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var tried_r: mem::Region,
+    var module: Module in r,
+    function: Function,
+    var tried: map::Map<i64, bool> in tried_r,
+    round: i64
+) -> bool {
+    let blocks = block_index(var scratch, module, function);
+    let preds = block_predecessors(var scratch, module, function, blocks);
+    let order = reverse_postorder(var scratch, module, function, blocks);
+    if order.len() < 3 {
+        return false;
+    }
+    let tree = build_dominator_tree_from_order(var scratch, blocks.len(), order, preds);
+    let defs = instr_definitions(var scratch, module, function);
+    let def_pos = instr_def_positions(var scratch, module, function);
+    var in_order = array::with_capacity<bool>(var scratch, blocks.len());
+    var bi = 0;
+    while bi < blocks.len() {
+        in_order.push(var scratch, false);
+        bi = bi + 1;
+    }
+    var oi = 0;
+    while order.get(oi) |p| {
+        in_order[p] = true;
+        oi = oi + 1;
+    }
+    oi = 0;
+    while order.get(oi) |header| {
+        oi = oi + 1;
+        if header == 0 {
+            continue;
+        }
+        let h_name = blocks.name_at(header);
+        if tried.contains(name_id(h_name)) {
+            continue;
+        }
+        let _ = tried.put(var tried_r, name_id(h_name), true);
+        region loop_r(scratch) {
+            if field_natural_loop(var loop_r, module, blocks, preds, tree, header) |loop| {
+                if !loop_all_reachable_no_return(module, blocks, loop, in_order) {
+                    continue;
+                }
+                var param_index = 0;
+                while module.function_param(function, param_index) |param| {
+                    param_index = param_index + 1;
+                    if !module.names.starts_with(param.type_name, "&var ") {
+                        continue;
+                    }
+                    let reference = Value { name: param.name, type_name: param.type_name };
+                    region cand_r(loop_r) {
+                        var fields = array::new<MultiLoopField>(var cand_r);
+                        collect_loop_struct_fields_for_type(var cand_r, module, blocks, loop, reference, var fields);
+                        if fields.len() == 0 {
+                            continue;
+                        }
+                        var any_written = false;
+                        var fi = 0;
+                        while fields.get(fi) |f| {
+                            if f.written {
+                                any_written = true;
+                            }
+                            fi = fi + 1;
+                        }
+                        if !any_written {
+                            continue;
+                        }
+                        if ref_fields_addressed_in_function(module, function, reference, fields) {
+                            continue;
+                        }
+                        var error_wb = map::new<i64, bool>(var cand_r);
+                        if verify_loop_struct_safety(
+                            var cand_r, module, function, blocks, loop, defs, def_pos, reference, fields, var error_wb
+                        ) {
+                            rewrite_loop_struct_fields(
+                                var r, var cand_r, var module, function, blocks, preds, order, loop, fields, error_wb, round
+                            );
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn loop_all_reachable_no_return(
+    module: Module, blocks: BlockIndex, loop: FieldLoop, in_order: array::Array<bool>
+) -> bool {
+    if !in_order.get_or_panic(loop.preheader) {
+        return false;
+    }
+    var pos = 0;
+    while pos < blocks.len() {
+        if loop.inside.contains(pos) {
+            if !in_order.get_or_panic(pos) {
+                return false;
+            }
+            let term = module.block_terminator(blocks.block_at(pos));
+            if term.op == TermOp::Return or term.op == TermOp::Unreachable {
+                return false;
+            }
+        }
+        pos = pos + 1;
+    }
+    return true;
+}
+
+fn multi_field_index(fields: array::Array<MultiLoopField>, name: Name) -> ?i64 {
+    var i = 0;
+    while fields.get(i) |item| {
+        if same_name(item.field.name, name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn collect_loop_struct_fields_for_type(
+    var scratch: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    loop: FieldLoop,
+    reference: Value,
+    var fields: array::Array<MultiLoopField> in scratch
+) -> void {
+    let type_text = name_text(module.names, reference.type_name);
+    let type_bytes = type_text.as_bytes();
+    let base_name = type_bytes[5..mem::len(type_bytes)];
+    if module.structs.at(base_name) |declared| {
+        collect_loop_struct_fields(var scratch, module, blocks, loop, reference, declared, var fields);
+    }
+    return;
+}
+
+fn collect_loop_struct_fields(
+    var scratch: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    loop: FieldLoop,
+    reference: Value,
+    declared: Struct,
+    var fields: array::Array<MultiLoopField> in scratch
+) -> void {
+    var pos = 0;
+    while pos < blocks.len() {
+        if !loop.inside.contains(pos) {
+            pos = pos + 1;
+            continue;
+        }
+        let block = blocks.block_at(pos);
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let op = module.instr_op(instr);
+            if op != Op::FieldRef and op != Op::FieldRefSet {
+                continue;
+            }
+            let shape = field_shape(module, instr);
+            if !same_name(shape.reference.name, reference.name) {
+                continue;
+            }
+            let ty = if op == Op::FieldRef { shape.result.type_name } else { shape.stored.type_name };
+            if !is_forward_scalar(module, ty) {
+                continue;
+            }
+            let lf = LoopField { reference: reference, name: shape.operand, type_name: ty };
+            if !declared_field_matches(declared, lf) {
+                continue;
+            }
+            if multi_field_index(fields, shape.operand) |idx| {
+                if fields.at_mut(idx) |entry| {
+                    if op == Op::FieldRef {
+                        entry.reads = entry.reads + 1;
+                    } else {
+                        entry.written = true;
+                    }
+                }
+            } else if fields.len() < 6 {
+                fields.push(var scratch, MultiLoopField {
+                    field: lf,
+                    reads: if op == Op::FieldRef { 1 } else { 0 },
+                    written: op == Op::FieldRefSet
+                });
+            }
+        }
+        pos = pos + 1;
+    }
+    return;
+}
+
+fn ref_fields_addressed_in_function(
+    module: Module, function: Function, reference: Value, fields: array::Array<MultiLoopField>
+) -> bool {
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::FieldAddr and node.args.len() >= 1 {
+                if same_name(node.args.get_or_panic(0).name, reference.name) {
+                    if multi_field_index(fields, node.operand) |_| {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn is_disjoint_struct_ref(
+    module: Module, function: Function, defs: map::Map<i64, Instr>, other: Value, reference: Value
+) -> bool {
+    if !same_name(other.type_name, reference.type_name) {
+        return true;
+    }
+    if defs.get(name_id(other.name)) |def_instr| {
+        if module.instr_op(def_instr) == Op::LocalSlot {
+            return true;
+        }
+    }
+    var pi = 0;
+    while module.function_param(function, pi) |param| {
+        pi = pi + 1;
+        if same_name(param.name, other.name) and !same_name(param.name, reference.name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn instr_mentions_name(module: Module, instr: Instr, target: Name) -> bool {
+    let node = module.instrs.at(instr.node);
+    var i = 0;
+    while node.args.get(i) |arg| {
+        i = i + 1;
+        if same_name(arg.name, target) {
+            return true;
+        }
+    }
+    i = 0;
+    while node.fields.get(i) |f| {
+        i = i + 1;
+        if same_name(f.value.name, target) {
+            return true;
+        }
+    }
+    i = 0;
+    while node.incoming.get(i) |inc| {
+        i = i + 1;
+        if same_name(inc.value.name, target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn loop_struct_op_allowed(op: Op) -> bool {
+    return match op {
+        SliceStore => true,
+        ArrayGetOrPanic => true,
+        ArraySet => true,
+        ArraySwap => true,
+        ArrayReplace => true,
+        VectorStore => true,
+        CondFail => true,
+        PanicFail => true,
+        ArrayAsBytes => true,
+        BufferAsBytes => true,
+        _ => is_pure_op(op),
+    };
+}
+
+fn verify_loop_struct_safety(
+    var scratch: mem::Region,
+    module: Module,
+    function: Function,
+    blocks: BlockIndex,
+    loop: FieldLoop,
+    defs: map::Map<i64, Instr>,
+    def_pos: map::Map<i64, i64>,
+    reference: Value,
+    fields: array::Array<MultiLoopField>,
+    var error_wb: map::Map<i64, bool> in scratch
+) -> bool {
+    var pos = 0;
+    while pos < blocks.len() {
+        if !loop.inside.contains(pos) {
+            pos = pos + 1;
+            continue;
+        }
+        let block = blocks.block_at(pos);
+        let term = module.block_terminator(block);
+        if same_name(term.value.name, reference.name) or same_name(term.cond.name, reference.name) {
+            return false;
+        }
+        var saw_effect_before_try = false;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.cleanups.len() != 0 {
+                return false;
+            }
+            if node.op == Op::FieldRef or node.op == Op::FieldRefSet {
+                let shape = field_shape(module, instr);
+                if same_name(shape.reference.name, reference.name) {
+                    if multi_field_index(fields, shape.operand) |idx| {
+                        let entry = fields.get_or_panic(idx);
+                        let access = entry.field.access(module, instr);
+                        if access == FieldAccessKind::Read {
+                            continue;
+                        }
+                        if access == FieldAccessKind::Write and !same_name(shape.stored.name, reference.name) {
+                            saw_effect_before_try = true;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if node.op == Op::FieldRefSet and same_name(shape.stored.name, reference.name) {
+                        return false;
+                    }
+                    if node.op == Op::FieldRefSet {
+                        saw_effect_before_try = true;
+                    }
+                    continue;
+                }
+                if !is_disjoint_struct_ref(module, function, defs, shape.reference, reference) {
+                    return false;
+                }
+                if node.op == Op::FieldRefSet and same_name(shape.stored.name, reference.name) {
+                    return false;
+                }
+                if node.op == Op::FieldRefSet {
+                    saw_effect_before_try = true;
+                }
+                continue;
+            }
+            if node.op == Op::FieldAddr and node.args.len() >= 1 {
+                let base = node.args.get_or_panic(0);
+                if same_name(base.name, reference.name) {
+                    if multi_field_index(fields, node.operand) |_| {
+                        return false;
+                    }
+                    continue;
+                }
+                if !is_disjoint_struct_ref(module, function, defs, base, reference) {
+                    return false;
+                }
+                continue;
+            }
+            if node.op == Op::ErrorTry {
+                if saw_effect_before_try or node.args.len() != 1 {
+                    return false;
+                }
+                let err_val = node.args.get_or_panic(0);
+                let err_instr = defs.get(name_id(err_val.name)) orelse return false;
+                let err_node = module.instrs.at(err_instr.node);
+                if err_node.op == Op::ErrorOk {
+                    continue;
+                }
+                if err_node.op != Op::Phi or (def_pos.get(name_id(err_val.name)) orelse -1) != pos {
+                    return false;
+                }
+                var ei = 0;
+                while err_node.incoming.get(ei) |inc| {
+                    ei = ei + 1;
+                    let inc_pos = blocks.position_of(inc.block) orelse return false;
+                    if !loop.inside.contains(inc_pos) {
+                        return false;
+                    }
+                    let inc_term = module.block_terminator(blocks.block_at(inc_pos));
+                    if inc_term.op != TermOp::Jump or !same_name(inc_term.target, blocks.name_at(pos)) {
+                        return false;
+                    }
+                    let inc_instr = defs.get(name_id(inc.value.name)) orelse return false;
+                    let inc_op = module.instr_op(inc_instr);
+                    if inc_op == Op::ErrorError {
+                        let _ = error_wb.put(var scratch, inc_pos, true);
+                    } else if inc_op != Op::ErrorOk {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            if instr_mentions_name(module, instr, reference.name) {
+                return false;
+            }
+            if !loop_struct_op_allowed(node.op) {
+                return false;
+            }
+            if node.op == Op::SliceStore or node.op == Op::ArraySet or node.op == Op::ArraySwap or
+                node.op == Op::ArrayReplace or node.op == Op::VectorStore or
+                node.op == Op::CondFail or node.op == Op::PanicFail {
+                saw_effect_before_try = true;
+            }
+        }
+        pos = pos + 1;
+    }
+    return true;
+}
+
+fn distinct_pred_count(preds: array::Array<array::Array<i64>>, block_pos: i64) -> i64 {
+    var count = 0;
+    if preds.at(block_pos) |incoming| {
+        var i = 0;
+        while incoming.get(i) |p| {
+            var dup = false;
+            var j = 0;
+            while j < i {
+                if incoming.get_or_panic(j) == p {
+                    dup = true;
+                    break;
+                }
+                j = j + 1;
+            }
+            if !dup {
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return count;
+}
+
+fn loop_field_fresh_name(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, round: i64, role: []u8, seq: i64
+) -> Name {
+    var out = string::from_bytes(var scratch, "%lpfield");
+    append_i64(var scratch, var out, round);
+    out.append_byte(var scratch, '.');
+    out.append_bytes(var scratch, role);
+    append_i64(var scratch, var out, seq);
+    return module.names.intern(var r, out.as_bytes());
+}
+
+fn rewrite_loop_struct_fields(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module in r,
+    function: Function,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    order: array::Array<i64>,
+    loop: FieldLoop,
+    fields: array::Array<MultiLoopField>,
+    error_wb: map::Map<i64, bool>,
+    round: i64
+) -> void {
+    let nf = fields.len();
+    let nb = blocks.len();
+    var next_id = 0;
+    var init_vals = array::with_capacity<Value>(var scratch, nf);
+    let pre_block = blocks.block_at(loop.preheader);
+    var fi = 0;
+    while fields.get(fi) |entry| {
+        next_id = next_id + 1;
+        let init_v = Value {
+            name: loop_field_fresh_name(var r, var scratch, var module, round, "init", next_id),
+            type_name: entry.field.type_name
+        };
+        let load = entry.field.load(var r, var module, init_v);
+        append_instr_to_block(var r, var scratch, var module, pre_block, load);
+        init_vals.push(var scratch, init_v);
+        fi = fi + 1;
+    }
+    var has_phis = array::with_capacity<bool>(var scratch, nb);
+    var pos = 0;
+    while pos < nb {
+        var need = false;
+        if loop.inside.contains(pos) {
+            if pos == loop.header or distinct_pred_count(preds, pos) >= 2 {
+                need = true;
+            }
+        }
+        has_phis.push(var scratch, need);
+        pos = pos + 1;
+    }
+    var phi_instrs = map::new<i64, Instr>(var scratch);
+    var phi_vals = array::with_capacity<Value>(var scratch, nb * nf);
+    var out_vals = array::with_capacity<Value>(var scratch, nb * nf);
+    var slot_idx = 0;
+    while slot_idx < nb * nf {
+        phi_vals.push(var scratch, empty_value());
+        out_vals.push(var scratch, empty_value());
+        slot_idx = slot_idx + 1;
+    }
+    pos = 0;
+    while pos < nb {
+        if has_phis.get_or_panic(pos) {
+            fi = 0;
+            while fields.get(fi) |entry| {
+                if entry.written {
+                    next_id = next_id + 1;
+                    let pv = Value {
+                        name: loop_field_fresh_name(var r, var scratch, var module, round, "phi", next_id),
+                        type_name: entry.field.type_name
+                    };
+                    let pnode = blank_instr_in(var r, pv, Op::Phi, empty_name(), empty_name());
+                    let pinstr = Instr { node: module.instrs.add(var r, move pnode) };
+                    let _ = phi_instrs.put(var scratch, pos * nf + fi, pinstr);
+                    phi_vals[pos * nf + fi] = pv;
+                }
+                fi = fi + 1;
+            }
+        }
+        pos = pos + 1;
+    }
+    var replacements = map::new<i64, Value>(var scratch);
+    var cur = array::with_capacity<Value>(var scratch, nf);
+    fi = 0;
+    while fi < nf {
+        cur.push(var scratch, empty_value());
+        fi = fi + 1;
+    }
+    var oi = 0;
+    while order.get(oi) |bpos| {
+        oi = oi + 1;
+        if !loop.inside.contains(bpos) {
+            continue;
+        }
+        let block = blocks.block_at(bpos);
+        var kept = array::new<Instr>(var scratch);
+        if has_phis.get_or_panic(bpos) {
+            fi = 0;
+            while fields.get(fi) |entry| {
+                if entry.written {
+                    cur[fi] = phi_vals.get_or_panic(bpos * nf + fi);
+                    if phi_instrs.get(bpos * nf + fi) |pinstr| {
+                        kept.push(var scratch, pinstr);
+                    }
+                } else {
+                    cur[fi] = init_vals.get_or_panic(fi);
+                }
+                fi = fi + 1;
+            }
+        } else {
+            var pred_pos = loop.preheader;
+            if preds.at(bpos) |incoming| {
+                if incoming.get(0) |p0| {
+                    pred_pos = p0;
+                }
+            }
+            fi = 0;
+            while fields.get(fi) |entry| {
+                if entry.written {
+                    let prev_v = out_vals.get_or_panic(pred_pos * nf + fi);
+                    cur[fi] = if !is_empty(prev_v.name) { prev_v } else { init_vals.get_or_panic(fi) };
+                } else {
+                    cur[fi] = init_vals.get_or_panic(fi);
+                }
+                fi = fi + 1;
+            }
+        }
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let op = module.instr_op(instr);
+            if op == Op::FieldRef or op == Op::FieldRefSet {
+                let shape = field_shape(module, instr);
+                if same_name(shape.reference.name, fields.get_or_panic(0).field.reference.name) {
+                    if multi_field_index(fields, shape.operand) |fidx| {
+                        if op == Op::FieldRef {
+                            let res = module.instr_result(instr);
+                            let _ = replacements.put(var scratch, name_id(res.name), cur.get_or_panic(fidx));
+                            continue;
+                        }
+                        if op == Op::FieldRefSet {
+                            cur[fidx] = resolve_replacement(replacements, shape.stored);
+                            continue;
+                        }
+                    }
+                }
+            }
+            kept.push(var scratch, instr);
+        }
+        fi = 0;
+        while fi < nf {
+            out_vals[bpos * nf + fi] = cur.get_or_panic(fi);
+            fi = fi + 1;
+        }
+        if error_wb.contains(bpos) {
+            fi = 0;
+            while fields.get(fi) |entry| {
+                if entry.written {
+                    let st = entry.field.store(var r, var module, cur.get_or_panic(fi));
+                    kept.push(var scratch, st);
+                }
+                fi = fi + 1;
+            }
+        }
+        set_block_instrs(var r, var module, block, kept);
+    }
+    pos = 0;
+    while pos < nb {
+        if has_phis.get_or_panic(pos) {
+            if preds.at(pos) |incoming| {
+                var pi = 0;
+                while incoming.get(pi) |pred| {
+                    var dup = false;
+                    var pj = 0;
+                    while pj < pi {
+                        if incoming.get_or_panic(pj) == pred {
+                            dup = true;
+                            break;
+                        }
+                        pj = pj + 1;
+                    }
+                    pi = pi + 1;
+                    if dup {
+                        continue;
+                    }
+                    let pred_name = blocks.name_at(pred);
+                    fi = 0;
+                    while fields.get(fi) |entry| {
+                        if entry.written {
+                            if phi_instrs.get(pos * nf + fi) |phi| {
+                                let val = if pos == loop.header and pred == loop.preheader {
+                                    init_vals.get_or_panic(fi)
+                                } else {
+                                    out_vals.get_or_panic(pred * nf + fi)
+                                };
+                                module.add_incoming(var r, phi, pred_name, val);
+                            }
+                        }
+                        fi = fi + 1;
+                    }
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+    var exit_edges = array::new<ExitWritebackEdge>(var scratch);
+    pos = 0;
+    while pos < nb {
+        if loop.inside.contains(pos) {
+            let term = module.block_terminator(blocks.block_at(pos));
+            var si = 0;
+            while term.successor(si) |target| {
+                si = si + 1;
+                let dst = blocks.position_of(target) orelse continue;
+                if loop.inside.contains(dst) {
+                    continue;
+                }
+                var seen_edge = false;
+                var ei = 0;
+                while exit_edges.get(ei) |e| {
+                    if e.src == pos and e.dst == dst {
+                        seen_edge = true;
+                        break;
+                    }
+                    ei = ei + 1;
+                }
+                if !seen_edge {
+                    exit_edges.push(var scratch, ExitWritebackEdge { src: pos, dst: dst });
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+    var added_blocks = array::new<Block>(var scratch);
+    var ei = 0;
+    while exit_edges.get(ei) |edge| {
+        ei = ei + 1;
+        let src_block = blocks.block_at(edge.src);
+        let dst_block = blocks.block_at(edge.dst);
+        let src_name = blocks.name_at(edge.src);
+        let dst_name = blocks.name_at(edge.dst);
+        if distinct_pred_count(preds, edge.dst) == 1 {
+            var rebuilt = array::new<Instr>(var scratch);
+            var ii = 0;
+            while block_instr_at(module, dst_block, ii) |instr| {
+                if module.instr_op(instr) != Op::Phi {
+                    break;
+                }
+                rebuilt.push(var scratch, instr);
+                ii = ii + 1;
+            }
+            fi = 0;
+            while fields.get(fi) |entry| {
+                if entry.written {
+                    let st = entry.field.store(var r, var module, out_vals.get_or_panic(edge.src * nf + fi));
+                    rebuilt.push(var scratch, st);
+                }
+                fi = fi + 1;
+            }
+            while block_instr_at(module, dst_block, ii) |instr| {
+                rebuilt.push(var scratch, instr);
+                ii = ii + 1;
+            }
+            set_block_instrs(var r, var module, dst_block, rebuilt);
+        } else {
+            var wbn = string::from_bytes(var scratch, "lpfield");
+            append_i64(var scratch, var wbn, round);
+            wbn.append_bytes(var scratch, ".wb.");
+            append_i64(var scratch, var wbn, ei);
+            let wb_name = module.names.intern(var r, wbn.as_bytes());
+            let wb_block = new_detached_block(var r, var module, wb_name);
+            var wb_instrs = array::new<Instr>(var scratch);
+            fi = 0;
+            while fields.get(fi) |entry| {
+                if entry.written {
+                    let st = entry.field.store(var r, var module, out_vals.get_or_panic(edge.src * nf + fi));
+                    wb_instrs.push(var scratch, st);
+                }
+                fi = fi + 1;
+            }
+            set_block_instrs(var r, var module, wb_block, wb_instrs);
+            module.set_terminator(wb_block, jump_terminator(dst_name));
+            added_blocks.push(var scratch, wb_block);
+            var sterm = module.block_terminator(src_block);
+            if same_name(sterm.target, dst_name) {
+                sterm.target = wb_name;
+            }
+            if same_name(sterm.else_target, dst_name) {
+                sterm.else_target = wb_name;
+            }
+            module.set_terminator(src_block, sterm);
+            var ii = 0;
+            while block_instr_at(module, dst_block, ii) |instr| {
+                ii = ii + 1;
+                if module.instr_op(instr) != Op::Phi {
+                    break;
+                }
+                if module.instrs.at_mut(instr.node) |pnode| {
+                    var inc_i = 0;
+                    while pnode.incoming.at_mut(inc_i) |inc| {
+                        inc_i = inc_i + 1;
+                        if same_name(inc.block, src_name) {
+                            inc.block = wb_name;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if added_blocks.len() > 0 {
+        var all_blocks = array::with_capacity<Block>(var scratch, nb + added_blocks.len());
+        pos = 0;
+        while pos < nb {
+            all_blocks.push(var scratch, blocks.block_at(pos));
+            pos = pos + 1;
+        }
+        var ai = 0;
+        while added_blocks.get(ai) |ab| {
+            ai = ai + 1;
+            all_blocks.push(var scratch, ab);
+        }
+        set_function_blocks(var r, var module, function, all_blocks);
+    }
+    if replacements.len() > 0 {
+        replace_function_values(var module, function, replacements);
+    }
+    fold_trivial_phis(var r, var module, function);
+    return;
+}
+
+fn append_instr_to_block(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, block: Block, instr: Instr
+) -> void {
+    var rebuilt = array::new<Instr>(var scratch);
+    var ii = 0;
+    while block_instr_at(module, block, ii) |cur| {
+        rebuilt.push(var scratch, cur);
+        ii = ii + 1;
+    }
+    rebuilt.push(var scratch, instr);
+    set_block_instrs(var r, var module, block, rebuilt);
+    return;
 }

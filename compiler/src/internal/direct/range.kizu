@@ -34,6 +34,10 @@ struct ValueRanges {
     place: array::Array<i64>,
     idom: array::Array<i64>,
     facts_at: array::Array<i64>,
+    exit_facts_at: array::Array<i64>,
+    cf_block: array::Array<i64>,
+    cf_instr: array::Array<i64>,
+    cf_head: array::Array<i64>,
     pred_start: array::Array<i64>,
     pred_list: array::Array<i64>,
     fact_cond: array::Array<ir::Name>,
@@ -53,6 +57,10 @@ fn new_ranges(var mem_r: mem::Region) -> ValueRanges {
         place: array::new<i64>(var mem_r),
         idom: array::new<i64>(var mem_r),
         facts_at: array::new<i64>(var mem_r),
+        exit_facts_at: array::new<i64>(var mem_r),
+        cf_block: array::new<i64>(var mem_r),
+        cf_instr: array::new<i64>(var mem_r),
+        cf_head: array::new<i64>(var mem_r),
         pred_start: array::new<i64>(var mem_r),
         pred_list: array::new<i64>(var mem_r),
         fact_cond: array::new<ir::Name>(var mem_r),
@@ -349,6 +357,41 @@ fn (var self: Selector) find_ranges(var mem_r: mem::Region, module: ir::Module, 
             }
         }
     }
+    order_index = 0;
+    while order.get(order_index) |mir| {
+        let is_entry = order_index == 0;
+        order_index = order_index + 1;
+        var head = 0 - 1;
+        if !is_entry {
+            head = self.ranges.exit_facts_at.get_or_panic(self.ranges.idom.get_or_panic(mir));
+            let start = self.ranges.pred_start.get_or_panic(mir);
+            if self.ranges.pred_start.get_or_panic(mir + 1) - start == 1 {
+                let pred = self.ranges.pred_list.get_or_panic(start);
+                let term = module.blocks.at(node.blocks.get_or_panic(pred).node).terminator;
+                if edge_sense(self, term, mir) |sense| {
+                    head = self.ranges.add_fact(var mem_r, term.cond.name, sense, head);
+                }
+            }
+        }
+        self.ranges.facts_at[mir] = head;
+        let block_node = module.blocks.at(node.blocks.get_or_panic(mir).node);
+        var instr_index = 0;
+        while block_node.instrs.get(instr_index) |instr| {
+            let instr_node = module.instrs.at(instr.node);
+            if instr_node.op == ir::Op::CondFail {
+                if instr_node.args.get(0) |cond_val| {
+                    if self.ranges.compare_of(cond_val.name) |_| {
+                        head = self.ranges.add_fact(var mem_r, cond_val.name, false, head);
+                        self.ranges.cf_block.push(var mem_r, mir);
+                        self.ranges.cf_instr.push(var mem_r, instr_index);
+                        self.ranges.cf_head.push(var mem_r, head);
+                    }
+                }
+            }
+            instr_index = instr_index + 1;
+        }
+        self.ranges.exit_facts_at[mir] = head;
+    }
     var walks = 0;
     var changed = true;
     while changed {
@@ -359,12 +402,21 @@ fn (var self: Selector) find_ranges(var mem_r: mem::Region, module: ir::Module, 
         walks = walks + 1;
         changed = false;
         order_index = 0;
+        var cf_cursor = 0;
+        let cf_len = self.ranges.cf_block.len();
         while order.get(order_index) |mir| {
             order_index = order_index + 1;
             let block_node = module.blocks.at(node.blocks.get_or_panic(mir).node);
+            var local_head = self.ranges.facts_at.get_or_panic(mir);
             var instr_index = 0;
             while block_node.instrs.get(instr_index) |instr| {
+                let cur_ii = instr_index;
                 instr_index = instr_index + 1;
+                if cf_cursor < cf_len and self.ranges.cf_block.get_or_panic(cf_cursor) == mir and
+                    self.ranges.cf_instr.get_or_panic(cf_cursor) == cur_ii {
+                    local_head = self.ranges.cf_head.get_or_panic(cf_cursor);
+                    cf_cursor = cf_cursor + 1;
+                }
                 let instr_node = module.instrs.at(instr.node);
                 let ty = int_type(module, instr_node.result.type_name);
                 if ty.bits == 0 {
@@ -378,7 +430,7 @@ fn (var self: Selector) find_ranges(var mem_r: mem::Region, module: ir::Module, 
                         next = widened(ty, old, next);
                     }
                 } else {
-                    next = self.instr_range(var mem_r, module, instr_node, mir, ty);
+                    next = self.instr_range(var mem_r, module, instr_node, local_head, ty);
                 }
                 if module.has_constrained_types {
                     next = constrain_range(module, instr_node.result.type_name, ty, next);
@@ -437,6 +489,10 @@ fn (var self: Selector) range_blocks(var mem_r: mem::Region, module: ir::Module,
     self.ranges.place.clear(mem::page_allocator());
     self.ranges.idom.clear(mem::page_allocator());
     self.ranges.facts_at.clear(mem::page_allocator());
+    self.ranges.exit_facts_at.clear(mem::page_allocator());
+    self.ranges.cf_block.clear(mem::page_allocator());
+    self.ranges.cf_instr.clear(mem::page_allocator());
+    self.ranges.cf_head.clear(mem::page_allocator());
     self.ranges.pred_start.clear(mem::page_allocator());
     self.ranges.pred_list.clear(mem::page_allocator());
     self.ranges.fact_cond.clear(mem::page_allocator());
@@ -447,6 +503,7 @@ fn (var self: Selector) range_blocks(var mem_r: mem::Region, module: ir::Module,
         self.ranges.place.push(var mem_r, 0 - 1);
         self.ranges.idom.push(var mem_r, 0 - 1);
         self.ranges.facts_at.push(var mem_r, 0 - 1);
+        self.ranges.exit_facts_at.push(var mem_r, 0 - 1);
         self.ranges.pred_start.push(var mem_r, 0);
     }
     self.ranges.pred_start.push(var mem_r, 0);
@@ -519,20 +576,6 @@ fn (var self: Selector) range_blocks(var mem_r: mem::Region, module: ir::Module,
                 changed = true;
             }
         }
-    }
-    position = 1;
-    while order.get(position) |mir| {
-        position = position + 1;
-        var head = self.ranges.facts_at.get_or_panic(self.ranges.idom.get_or_panic(mir));
-        let start = self.ranges.pred_start.get_or_panic(mir);
-        if self.ranges.pred_start.get_or_panic(mir + 1) - start == 1 {
-            let pred = self.ranges.pred_list.get_or_panic(start);
-            let term = module.blocks.at(node.blocks.get_or_panic(pred).node).terminator;
-            if edge_sense(self, term, mir) |sense| {
-                head = self.ranges.add_fact(var mem_r, term.cond.name, sense, head);
-            }
-        }
-        self.ranges.facts_at[mir] = head;
     }
     return;
 }
@@ -798,7 +841,7 @@ fn (self: Selector) phi_range(module: ir::Module, node: ir::InstrNode, mir: i64,
         if pred < 0 or self.ranges.place.get_or_panic(pred) < 0 {
             continue;
         }
-        let head = self.ranges.facts_at.get_or_panic(pred);
+        let head = self.ranges.exit_facts_at.get_or_panic(pred);
         let term = module.blocks.at(self.ir_blocks.get_or_panic(pred).node).terminator;
         if edge_sense(self, term, mir) |sense| {
             range = join(range, self.range_on_edge(module, incoming.value, term.cond.name, sense, head));
@@ -823,8 +866,7 @@ fn (self: Selector) range_on_edge(module: ir::Module, value: ir::Value, cond: ir
     return self.narrowed_by(module, value, int_type(module, value.type_name), range, cond, sense);
 }
 
-fn (var self: Selector) instr_range(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, mir: i64, ty: IntType) -> Range {
-    let head = self.ranges.facts_at.get_or_panic(mir);
+fn (var self: Selector) instr_range(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, head: i64, ty: IntType) -> Range {
     match node.op {
         Const => {
             let text = ir::name_text(module.names, node.immediate);

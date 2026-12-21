@@ -46,10 +46,11 @@ fn version_loops_in(var r: mem::Region, var module: Module, function: Function, 
     }
     let guard_return = compare_bytes and module.names.is(module.function_nodes.at(function.node).return_type, "void");
     var site = next_version_site(module, function);
+    var version_budget = 8;
     var rerun_bce = false;
     region fn_r(r) {
         var seen = map::new<i64, bool>(var fn_r);
-        while function_block_count(module, function) > 0 {
+        while function_block_count(module, function) > 0 and version_budget > 0 {
             var versioned = false;
             region round_r(fn_r) {
                 let blocks = block_index(var round_r, module, function);
@@ -73,9 +74,33 @@ fn version_loops_in(var r: mem::Region, var module: Module, function: Function, 
                         let copy_header = module.names.joined(var r, prefix, "", name);
                         let _ = seen.put(var fn_r, name_id(copy_header), true);
                         loop.version(var r, var module, blocks, prefix, copy_header, compare_bytes);
+                        if loop.has_inner_loop {
+                            var inner_pos = 0;
+                            while inner_pos < blocks.len() {
+                                let iname = blocks.name_at(inner_pos);
+                                if inner_pos != at and loop.is_inside(iname) {
+                                    let _ = seen.put(var fn_r, name_id(iname), true);
+                                }
+                                inner_pos = inner_pos + 1;
+                            }
+                        }
                         if loop.has_vector_panic(module, blocks) {
                             rerun_bce = true;
                         }
+                        version_budget = version_budget - 1;
+                        versioned = true;
+                        break;
+                    }
+                    if masked_versionable_loop(var round_r, module, function, blocks, preds, tree, at) |loop| {
+                        var spelled = string::from_bytes(var round_r, "ver");
+                        append_i64(var round_r, var spelled, site);
+                        spelled.append_byte(var round_r, '.');
+                        let spelled_bytes = spelled.as_bytes();
+                        let prefix = module.names.intern(var r, spelled_bytes);
+                        let copy_header = module.names.joined(var r, prefix, "", name);
+                        let _ = seen.put(var fn_r, name_id(copy_header), true);
+                        loop.version(var r, var module, blocks, prefix, copy_header, false);
+                        version_budget = version_budget - 1;
                         versioned = true;
                         break;
                     }
@@ -167,6 +192,7 @@ struct VersionedLoop {
     exit: Name,
     exit_src: i64,
     side_exits: bool,
+    has_inner_loop: bool,
     inside: map::Map<i64, bool>,
     defined: map::Map<i64, bool>,
     defs: map::Map<i64, Instr>,
@@ -213,6 +239,7 @@ fn versionable_loop(
         exit: term.else_target,
         exit_src: position,
         side_exits: false,
+        has_inner_loop: false,
         inside: map::new<i64, bool>(var r),
         defined: map::new<i64, bool>(var r),
         defs: map::new<i64, Instr>(var r),
@@ -248,8 +275,145 @@ fn overflow_versionable_loop(
     if position == 0 or !has_phi(module, header) {
         return null;
     }
-    let h_text = name_text(module.names, blocks.name_at(position));
-    if mem::starts_with(h_text.as_bytes(), "ver") {
+    var pre = -1;
+    var latch = -1;
+    if preds.at(position) |into| {
+        if into.len() != 2 {
+            return null;
+        }
+        var pi = 0;
+        while into.get(pi) |pred| {
+            pi = pi + 1;
+            let pred_term = module.block_terminator(blocks.block_at(pred));
+            if pred_term.op != TermOp::Jump {
+                return null;
+            }
+            if tree.dominates(position, pred) {
+                latch = pred;
+            } else {
+                pre = pred;
+            }
+        }
+    }
+    if pre < 0 or latch < 0 {
+        return null;
+    }
+    var loop = VersionedLoop {
+        function: function,
+        header: position,
+        pre: pre,
+        latch: latch,
+        exit: empty_name(),
+        exit_src: position,
+        side_exits: false,
+        has_inner_loop: false,
+        inside: map::new<i64, bool>(var r),
+        defined: map::new<i64, bool>(var r),
+        defs: map::new<i64, Instr>(var r),
+        counter: empty_name(),
+        alt_counter: empty_name(),
+        non_affine_counter: false,
+        inclusive_limit: false,
+        start: empty_value(),
+        limit: empty_value(),
+        limit_constant: null,
+        step: 1,
+        equality_stop: false,
+        checks: array::new<BoundedCheck>(var r),
+        answered: map::new<i64, bool>(var r),
+        overflow_guards: array::new<OverflowGuard>(var r)
+    };
+    if !loop.collect_natural_loop(var r, module, blocks, preds, tree) or
+        !loop.check_overflow_edges(module, blocks, preds, tree) or
+        !loop.read_definitions(var r, module, blocks) or
+        !loop.find_overflow_guards(var r, module, blocks) {
+        return null;
+    }
+    if loop.side_exits and !loop.exports_only_on_edges(module, blocks) {
+        return null;
+    }
+    return move loop;
+}
+
+fn masked_value_mask(module: Module, loop: VersionedLoop, value: Value) -> ?Value {
+    let instr = loop.defs.get(name_id(value.name)) orelse return null;
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Id and node.args.len() == 1 {
+        return masked_value_mask(module, loop, node.args.get_or_panic(0));
+    }
+    if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "&") {
+        let a = node.args.get_or_panic(0);
+        let b = node.args.get_or_panic(1);
+        if constant_value(module, b, loop.defs) |c| {
+            if c >= 0 {
+                return b;
+            }
+        }
+        if constant_value(module, a, loop.defs) |c| {
+            if c >= 0 {
+                return a;
+            }
+        }
+        if loop.invariant(module, b) {
+            return b;
+        }
+        if loop.invariant(module, a) {
+            return a;
+        }
+        return null;
+    }
+    if node.op == Op::Cast and node.args.len() == 1 and module.names.is(node.result.type_name, "i64") {
+        let src = node.args.get_or_panic(0);
+        if module.names.is(src.type_name, "u64") {
+            let sinstr = loop.defs.get(name_id(src.name)) orelse return null;
+            let snode = module.instrs.at(sinstr.node);
+            if snode.op == Op::Binary and snode.args.len() == 2 and module.names.is(snode.operand, "&") {
+                let ua = snode.args.get_or_panic(0);
+                let ub = snode.args.get_or_panic(1);
+                if unsigned_of(module, loop.defs, ub) |mb| {
+                    if loop.invariant(module, mb) {
+                        return mb;
+                    }
+                }
+                if unsigned_of(module, loop.defs, ua) |ma| {
+                    if loop.invariant(module, ma) {
+                        return ma;
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn same_mask_value(module: Module, defs: map::Map<i64, Instr>, a: Value, b: Value) -> bool {
+    if same_name(a.name, b.name) {
+        return true;
+    }
+    if constant_value(module, a, defs) |ca| {
+        if constant_value(module, b, defs) |cb| {
+            return ca == cb;
+        }
+    }
+    if negative_constant_offset(module, defs, a) |da| {
+        if negative_constant_offset(module, defs, b) |db| {
+            return da.offset == db.offset and same_name(da.base.name, db.base.name);
+        }
+    }
+    return false;
+}
+
+fn masked_versionable_loop(
+    var r: mem::Region,
+    module: Module,
+    function: Function,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree,
+    position: i64
+) -> ?VersionedLoop {
+    let header = blocks.block_at(position);
+    if position == 0 or !has_phi(module, header) {
         return null;
     }
     var pre = -1;
@@ -283,13 +447,14 @@ fn overflow_versionable_loop(
         exit: empty_name(),
         exit_src: position,
         side_exits: false,
+        has_inner_loop: false,
         inside: map::new<i64, bool>(var r),
         defined: map::new<i64, bool>(var r),
         defs: map::new<i64, Instr>(var r),
         counter: empty_name(),
         alt_counter: empty_name(),
-        non_affine_counter: false,
-        inclusive_limit: false,
+        non_affine_counter: true,
+        inclusive_limit: true,
         start: empty_value(),
         limit: empty_value(),
         limit_constant: null,
@@ -299,10 +464,55 @@ fn overflow_versionable_loop(
         answered: map::new<i64, bool>(var r),
         overflow_guards: array::new<OverflowGuard>(var r)
     };
-    if !loop.collect_natural_loop(var r, module, blocks, preds, tree) or
-        !loop.check_overflow_edges(module, blocks, preds, tree) or
-        !loop.read_definitions(var r, module, blocks) or
-        !loop.find_overflow_guards(var r, module, blocks) {
+    if !loop.collect_natural_loop(var r, module, blocks, preds, tree) {
+        return null;
+    }
+    loop.absorb_return_exits(var r, module, blocks, preds, tree);
+    if !loop.check_overflow_edges(module, blocks, preds, tree) or
+        !loop.read_definitions(var r, module, blocks) {
+        return null;
+    }
+    var total_instrs = 0;
+    var bpos = 0;
+    while bpos < blocks.len() {
+        if loop.is_inside(blocks.name_at(bpos)) {
+            total_instrs = total_instrs + block_instr_count(module, blocks.block_at(bpos));
+        }
+        bpos = bpos + 1;
+    }
+    if total_instrs > 128 {
+        return null;
+    }
+    let pre_name = blocks.name_at(pre);
+    let latch_name = blocks.name_at(latch);
+    var found = false;
+    var ii = 0;
+    while block_instr_at(module, header, ii) |instr| {
+        ii = ii + 1;
+        let node = module.instrs.at(instr.node);
+        if node.op != Op::Phi or !module.names.is(node.result.type_name, "i64") or node.incoming.len() != 2 {
+            continue;
+        }
+        let pair = loop.phi_edge_values(module, instr, pre_name, latch_name) orelse continue;
+        let pre_mask = masked_value_mask(module, loop, pair.pre) orelse continue;
+        let latch_mask = masked_value_mask(module, loop, pair.latch) orelse continue;
+        if !same_mask_value(module, loop.defs, pre_mask, latch_mask) {
+            continue;
+        }
+        if !loop.invariant(module, pre_mask) {
+            continue;
+        }
+        loop.counter = node.result.name;
+        loop.start = pre_mask;
+        loop.limit = pre_mask;
+        found = true;
+        break;
+    }
+    if !found {
+        return null;
+    }
+    loop.find_checks(var r, module, blocks);
+    if loop.answered.len() == 0 {
         return null;
     }
     if loop.side_exits and !loop.exports_only_on_edges(module, blocks) {
@@ -402,6 +612,59 @@ fn (var self: VersionedLoop) collect_natural_loop(
     return count <= version_limit() * 2;
 }
 
+fn (var self: VersionedLoop) absorb_return_exits(
+    var r: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree
+) -> void {
+    var pos = 0;
+    while pos < blocks.len() {
+        let at = pos;
+        pos = pos + 1;
+        let bname = blocks.name_at(at);
+        if self.is_inside(bname) or !tree.dominates(self.header, at) {
+            continue;
+        }
+        let block = blocks.block_at(at);
+        let term = module.block_terminator(block);
+        if term.op != TermOp::Return or block_instr_count(module, block) > 16 {
+            continue;
+        }
+        var all_inside = false;
+        if preds.at(at) |into| {
+            if into.len() > 0 {
+                all_inside = true;
+                var pi = 0;
+                while into.get(pi) |pred| {
+                    pi = pi + 1;
+                    if !self.is_inside(blocks.name_at(pred)) {
+                        all_inside = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !all_inside {
+            continue;
+        }
+        var ok = true;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            if !instr_leaves_headers(module, instr) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let _ = self.inside.put(var r, name_id(bname), true);
+        }
+    }
+    return;
+}
+
 fn (var self: VersionedLoop) check_overflow_edges(
     module: Module,
     blocks: BlockIndex,
@@ -413,6 +676,7 @@ fn (var self: VersionedLoop) check_overflow_edges(
     var exit_dst = empty_name();
     var exit_count = 0;
     var multiple_dsts = false;
+    var has_return = false;
     var pos = 0;
     while pos < blocks.len() {
         let at = pos;
@@ -433,6 +697,9 @@ fn (var self: VersionedLoop) check_overflow_edges(
             }
         }
         let term = module.block_terminator(blocks.block_at(at));
+        if term.op == TermOp::Return {
+            has_return = true;
+        }
         var succ = 0;
         while term.successor(succ) |target| {
             succ = succ + 1;
@@ -460,6 +727,10 @@ fn (var self: VersionedLoop) check_overflow_edges(
         }
     }
     if exit_count == 0 {
+        if has_return {
+            self.side_exits = true;
+            return true;
+        }
         return false;
     }
     if !multiple_dsts {
@@ -682,7 +953,7 @@ fn (var self: VersionedLoop) qualifies(
     }
     self.exit = arms.else_target;
     let body = self.split_entries(module, blocks, preds, tree, arms) orelse return false;
-    if !self.collect_blocks(var r, module, blocks, tree, body) or !self.check_edges(module, blocks, tree) or
+    if !self.collect_blocks(var r, module, blocks, tree, body) or !self.check_edges(module, blocks, preds, tree) or
         !self.read_definitions(var r, module, blocks) or
         (!self.find_counter(module, blocks) and !self.find_narrowing_counter(module, blocks) and !self.find_halving_counter(module, blocks)) {
         return false;
@@ -823,8 +1094,11 @@ fn (self: VersionedLoop) defines(name: Name) -> bool {
     return self.defined.contains(name_id(name));
 }
 
-fn (var self: VersionedLoop) check_edges(module: Module, blocks: BlockIndex, tree: DominatorTree) -> bool {
+fn (var self: VersionedLoop) check_edges(
+    module: Module, blocks: BlockIndex, preds: array::Array<array::Array<i64>>, tree: DominatorTree
+) -> bool {
     let header = blocks.name_at(self.header);
+    var has_other_exit = false;
     var position = 0;
     while position < blocks.len() {
         let at = position;
@@ -847,11 +1121,47 @@ fn (var self: VersionedLoop) check_edges(module: Module, blocks: BlockIndex, tre
             }
             if !self.is_inside(target) {
                 self.side_exits = true;
+                if !same_name(target, self.exit) {
+                    has_other_exit = true;
+                }
                 continue;
             }
             if blocks.position_of(target) |target_pos| {
                 if tree.dominates(target_pos, at) {
-                    return false;
+                    self.has_inner_loop = true;
+                }
+            }
+        }
+    }
+    if self.has_inner_loop {
+        var total_instrs = 0;
+        position = 0;
+        while position < blocks.len() {
+            if self.is_inside(blocks.name_at(position)) {
+                total_instrs = total_instrs + block_instr_count(module, blocks.block_at(position));
+            }
+            position = position + 1;
+        }
+        if total_instrs > 160 or self.inside.len() > 24 {
+            return false;
+        }
+    }
+    if self.side_exits and !has_other_exit {
+        if blocks.position_of(self.exit) |exit_pos| {
+            if preds.at(exit_pos) |into| {
+                if into.len() > 0 {
+                    var all_inside = true;
+                    var pi = 0;
+                    while into.get(pi) |pred| {
+                        pi = pi + 1;
+                        if !self.is_inside(blocks.name_at(pred)) {
+                            all_inside = false;
+                            break;
+                        }
+                    }
+                    if all_inside {
+                        self.side_exits = false;
+                    }
                 }
             }
         }
@@ -1880,7 +2190,7 @@ struct SliceFillPlan {
 }
 
 fn (self: VersionedLoop) constant_slice_fill(module: Module, blocks: BlockIndex) -> ?SliceFillPlan {
-    if self.non_affine_counter or self.side_exits or self.equality_stop or self.step != 1 or self.checks.len() != 1 {
+    if self.has_inner_loop or self.non_affine_counter or self.side_exits or self.equality_stop or self.step != 1 or self.checks.len() != 1 {
         return null;
     }
     let check = self.checks.get_or_panic(0);
@@ -2068,7 +2378,7 @@ fn (var self: VersionWriter) emit_slice_fill(
 }
 
 fn (self: VersionedLoop) fixed_version_extent(module: Module, blocks: BlockIndex) -> ?i64 {
-    if self.non_affine_counter {
+    if self.has_inner_loop or self.non_affine_counter {
         return null;
     }
     let limit = self.limit_constant orelse return null;
