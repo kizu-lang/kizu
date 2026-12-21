@@ -2465,14 +2465,14 @@ test "adjacent spill reloads reuse the register holding the slot value" {
     region mem_r(mem::page_backing()) {
         var insts = array::new<MInst>(var mem_r);
         insts.push(var mem_r, spill_store(scratch0(), 0));
-        append_spill_load(var mem_r, var insts, scratch0(), 0);
+        append_spill_load(var mem_r, var insts, Arch::Arm64, scratch0(), 0);
         testing::expect_equal<i64>(1, insts.len());
-        append_spill_load(var mem_r, var insts, scratch1(), 0);
+        append_spill_load(var mem_r, var insts, Arch::Arm64, scratch1(), 0);
         let copy = insts.get_or_panic(1);
         testing::expect(copy.op == MOp::Mov);
         testing::expect_equal<i64>(scratch0(), copy.rn);
         testing::expect_equal<i64>(scratch1(), copy.rd);
-        append_spill_load(var mem_r, var insts, scratch0(), 1);
+        append_spill_load(var mem_r, var insts, Arch::Arm64, scratch0(), 1);
         let load = insts.get_or_panic(2);
         testing::expect(load.op == MOp::Load);
         testing::expect_equal<i64>(1, load.slot);
@@ -3919,5 +3919,307 @@ test "two-word integer struct stored into StructNew uses register params on x86-
             testing::expect(false);
         }
         testing::expect(sel.val(pp).kind == ValKind::Pair);
+    }
+}
+
+test "x86-64 selector accepts full i32 immediates while arm64 preserves 12-bit range" {
+    region mem_r(mem::page_backing()) {
+        var sel_x86 = new_selector(var mem_r, Arch::Amd64);
+        let b0 = sel_x86.func.add_block(var mem_r);
+        sel_x86.start_block(b0);
+        let v = sel_x86.func.new_vreg();
+        sel_x86.cmp_imm_or_reg(var mem_r, v, 4096);
+        sel_x86.cmp_imm_or_reg(var mem_r, v, 2000000);
+        sel_x86.cmp_imm_or_reg(var mem_r, v, 0 - 2147483648);
+        let _ = sel_x86.add_offset(var mem_r, v, 32768);
+        let _ = sel_x86.add_offset(var mem_r, v, 0 - 2147483648);
+        if sel_x86.func.blocks.at(b0) |blk| {
+            testing::expect_equal<i64>(5, blk.insts.len());
+            testing::expect(blk.insts.get_or_panic(0).op == MOp::CmpImm);
+            testing::expect_equal<i64>(4096, blk.insts.get_or_panic(0).imm);
+            testing::expect(blk.insts.get_or_panic(1).op == MOp::CmpImm);
+            testing::expect_equal<i64>(2000000, blk.insts.get_or_panic(1).imm);
+            testing::expect(blk.insts.get_or_panic(2).op == MOp::CmpImm);
+            testing::expect_equal<i64>(0 - 2147483648, blk.insts.get_or_panic(2).imm);
+            testing::expect(blk.insts.get_or_panic(3).op == MOp::AddImm);
+            testing::expect_equal<i64>(32768, blk.insts.get_or_panic(3).imm);
+            testing::expect(blk.insts.get_or_panic(4).op == MOp::AddImm);
+            testing::expect_equal<i64>(0 - 2147483648, blk.insts.get_or_panic(4).imm);
+        }
+
+        var sel_arm = new_selector(var mem_r, Arch::Arm64);
+        let a0 = sel_arm.func.add_block(var mem_r);
+        sel_arm.start_block(a0);
+        let av = sel_arm.func.new_vreg();
+        sel_arm.cmp_imm_or_reg(var mem_r, av, 4096);
+        let _ = sel_arm.add_offset(var mem_r, av, 4096);
+        if sel_arm.func.blocks.at(a0) |blk| {
+            testing::expect_equal<i64>(3, blk.insts.len());
+            testing::expect(blk.insts.get_or_panic(0).op == MOp::MovImm);
+            testing::expect(blk.insts.get_or_panic(1).op == MOp::Cmp);
+            testing::expect(blk.insts.get_or_panic(2).op == MOp::Add);
+        }
+    }
+}
+
+test "scalar fp spills use float scratch registers on x86-64 and arm64 without GPR bounces" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |mode| {
+            let arch = if mode == 0 { Arch::Amd64 } else { Arch::Arm64 };
+            var func = new_function(var mem_r);
+            let b0 = func.add_block(var mem_r);
+            var vals = array::new<i64>(var mem_r);
+            let n = if mode == 0 { 18 } else { 34 };
+            for 0..n |i| {
+                let r = func.new_vreg();
+                var ld = blank(MOp::Load);
+                ld.rd = r;
+                ld.rn = 0;
+                ld.imm = i * 8;
+                ld.width = 8;
+                func.emit(var mem_r, b0, ld);
+                vals.push(var mem_r, r);
+            }
+            var acc = vals.get_or_panic(0);
+            for 1..n |i| {
+                let next = func.new_vreg();
+                var fop = blank(MOp::FBin);
+                fop.rd = next;
+                fop.rn = acc;
+                fop.rm = vals.get_or_panic(i);
+                fop.imm = float_add();
+                fop.width = 8;
+                func.emit(var mem_r, b0, fop);
+                acc = next;
+            }
+            for 0..n |i| {
+                let next = func.new_vreg();
+                var fop = blank(MOp::FBin);
+                fop.rd = next;
+                fop.rn = acc;
+                fop.rm = vals.get_or_panic(i);
+                fop.imm = float_mul();
+                fop.width = 8;
+                func.emit(var mem_r, b0, fop);
+                acc = next;
+            }
+            var ret = blank(MOp::FArg);
+            ret.rn = acc;
+            ret.imm = 0;
+            ret.width = 8;
+            func.emit(var mem_r, b0, ret);
+            func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            let _ = allocate_for_frame(var mem_r, var func, arch, empty_sym(), false, false, true, false);
+            var fp_spill_accesses = 0;
+            var gpr_scratch_fp_bounces = 0;
+            if func.blocks.at(b0) |blk| {
+                for 0..blk.insts.len() |i| {
+                    let ins = blk.insts.get_or_panic(i);
+                    if (ins.op == MOp::Load or ins.op == MOp::Store) and ins.rn == reg_frame() {
+                        if is_float_reg(ins.rd) {
+                            fp_spill_accesses = fp_spill_accesses + 1;
+                        } else if ins.rd == scratch0() or ins.rd == scratch1() {
+                            gpr_scratch_fp_bounces = gpr_scratch_fp_bounces + 1;
+                        }
+                    }
+                    if ins.op == MOp::FBinMem and ins.rm == reg_frame() {
+                        fp_spill_accesses = fp_spill_accesses + 1;
+                    }
+                }
+            }
+            testing::expect(fp_spill_accesses > 0);
+            testing::expect_equal<i64>(0, gpr_scratch_fp_bounces);
+        }
+    }
+}
+
+test "call-crossing scalar fp constants rematerialize instead of occupying callee-saved GPRs" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let c1 = func.new_vreg();
+        var m1 = blank(MOp::MovImm);
+        m1.rd = c1;
+        m1.imm = 0x3FF0000000000000;
+        func.emit(var mem_r, b0, m1);
+        let x = func.new_vreg();
+        var ld = blank(MOp::Load);
+        ld.rd = x;
+        ld.rn = 0;
+        ld.width = 8;
+        func.emit(var mem_r, b0, ld);
+        let pre = func.new_vreg();
+        var add0 = blank(MOp::FBin);
+        add0.rd = pre;
+        add0.rn = x;
+        add0.rm = c1;
+        add0.imm = float_add();
+        add0.width = 8;
+        func.emit(var mem_r, b0, add0);
+        var farg = blank(MOp::FArg);
+        farg.rn = pre;
+        farg.imm = 0;
+        farg.width = 8;
+        func.emit(var mem_r, b0, farg);
+        func.calls = true;
+        func.emit(var mem_r, b0, blank(MOp::Call));
+        let y = func.new_vreg();
+        var fret = blank(MOp::FRet);
+        fret.rd = y;
+        fret.imm = 0;
+        fret.width = 8;
+        func.emit(var mem_r, b0, fret);
+        let sum = func.new_vreg();
+        var add = blank(MOp::FBin);
+        add.rd = sum;
+        add.rn = y;
+        add.rm = c1;
+        add.imm = float_add();
+        add.width = 8;
+        func.emit(var mem_r, b0, add);
+        var st = blank(MOp::Store);
+        st.rd = sum;
+        st.rn = 19;
+        st.width = 8;
+        func.emit(var mem_r, b0, st);
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        let alloc = allocate_for_frame(var mem_r, var func, Arch::Amd64, empty_sym(), false, false, true, false);
+        var folded_literal = false;
+        var saved_gpr_const = false;
+        if func.blocks.at(b0) |blk| {
+            for 0..blk.insts.len() |i| {
+                let ins = blk.insts.get_or_panic(i);
+                if uses_fp_literal(ins) and ins.vec == 0x3FF0000000000000 {
+                    folded_literal = true;
+                }
+                if ins.op == MOp::MovImm and ins.imm == 0x3FF0000000000000 and !is_float_reg(ins.rd) {
+                    saved_gpr_const = true;
+                }
+            }
+        }
+        testing::expect(folded_literal);
+        testing::expect(!saved_gpr_const);
+        testing::expect(alloc.saved.len() <= 1);
+    }
+}
+
+test "Win64 unlocks 14th allocatable XMM register xmm3 while keeping XMM6..XMM15 callee-saved" {
+    region mem_r(mem::page_backing()) {
+        testing::expect_equal<i64>(54, float_named_end(Arch::Amd64Windows));
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        var vals = array::new<i64>(var mem_r);
+        for 0..13 |i| {
+            let r = func.new_vreg();
+            var ld = blank(MOp::Load);
+            ld.rd = r;
+            ld.rn = 0;
+            ld.imm = i * 8;
+            ld.width = 8;
+            func.emit(var mem_r, b0, ld);
+            vals.push(var mem_r, r);
+        }
+        var acc = vals.get_or_panic(0);
+        for 1..13 |i| {
+            let next = func.new_vreg();
+            var fop = blank(MOp::FBin);
+            fop.rd = next;
+            fop.rn = acc;
+            fop.rm = vals.get_or_panic(i);
+            fop.imm = float_add();
+            fop.width = 8;
+            func.emit(var mem_r, b0, fop);
+            acc = next;
+        }
+        for 0..13 |i| {
+            let next = func.new_vreg();
+            var fop = blank(MOp::FBin);
+            fop.rd = next;
+            fop.rn = acc;
+            fop.rm = vals.get_or_panic(i);
+            fop.imm = float_mul();
+            fop.width = 8;
+            func.emit(var mem_r, b0, fop);
+            acc = next;
+        }
+        var st = blank(MOp::Store);
+        st.rd = acc;
+        st.rn = 0;
+        st.width = 8;
+        func.emit(var mem_r, b0, st);
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        let alloc = allocate_for_frame(var mem_r, var func, Arch::Amd64Windows, empty_sym(), false, false, true, false);
+        testing::expect_equal<i64>(0, func.slots.len());
+        var used_reg53 = false;
+        if func.blocks.at(b0) |blk| {
+            for 0..blk.insts.len() |i| {
+                let ins = blk.insts.get_or_panic(i);
+                if ins.rd == 53 or ins.rn == 53 or ins.rm == 53 {
+                    used_reg53 = true;
+                }
+            }
+        }
+        testing::expect(used_reg53);
+        var saved_xmm = 0;
+        for 0..alloc.saved.len() |i| {
+            let r = alloc.saved.get_or_panic(i);
+            if is_float_reg(r) {
+                testing::expect(r >= first_float_reg() and r < first_float_reg() + 10);
+                saved_xmm = saved_xmm + 1;
+            }
+        }
+        testing::expect_equal<i64>(10, saved_xmm);
+    }
+}
+
+test "SDiv and UDiv live ranges shun rdx on SysV and Win64 when other registers are free" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |mode| {
+            let arch = if mode == 0 { Arch::Amd64 } else { Arch::Amd64Windows };
+            let rdx_reg = if mode == 0 { 2 } else { 1 };
+            var func = new_function(var mem_r);
+            let b0 = func.add_block(var mem_r);
+            let a = func.new_vreg();
+            let b = func.new_vreg();
+            let keep = func.new_vreg();
+            func.emit(var mem_r, b0, mov_reg_inst(a, 0));
+            func.emit(var mem_r, b0, mov_reg_inst(b, 1));
+            var ld = blank(MOp::Load);
+            ld.rd = keep;
+            ld.rn = 0;
+            ld.imm = 8;
+            ld.width = 8;
+            func.emit(var mem_r, b0, ld);
+            let q = func.new_vreg();
+            var dv = blank(MOp::SDiv);
+            dv.rd = q;
+            dv.rn = a;
+            dv.rm = b;
+            func.emit(var mem_r, b0, dv);
+            let out_v = func.new_vreg();
+            var add = blank(MOp::Add);
+            add.rd = out_v;
+            add.rn = q;
+            add.rm = keep;
+            func.emit(var mem_r, b0, add);
+            func.emit(var mem_r, b0, mov_reg_inst(0, out_v));
+            func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            let _ = allocate_for_frame(var mem_r, var func, arch, empty_sym(), false, false, true, false);
+            if func.blocks.at(b0) |blk| {
+                for 0..blk.insts.len() |i| {
+                    let ins = blk.insts.get_or_panic(i);
+                    if ins.op == MOp::SDiv {
+                        testing::expect(ins.rm != rdx_reg);
+                    }
+                    if ins.op == MOp::Load {
+                        testing::expect(ins.rd != rdx_reg);
+                    }
+                }
+            }
+        }
     }
 }

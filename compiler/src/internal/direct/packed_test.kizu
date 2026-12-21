@@ -1564,3 +1564,166 @@ test "PackedUDot and 512-bit integer ops emit vpdpbusd on x86-64-v4-vnni and spi
         check_vnni_and_int512_spills(var mem_r, Arch::Amd64Windows, stdtarget::Cpu::X86_64V3);
     }
 }
+
+fn packed_hex_nibble(b: u8) -> u8 {
+    if b >= '0' and b <= '9' {
+        return b - '0';
+    }
+    if b >= 'a' and b <= 'f' {
+        return 10 + (b - 'a');
+    }
+    return 10 + (b - 'A');
+}
+
+fn packed_has_hex(haystack: []u8, start: i64, end: i64, hex: []u8) -> bool {
+    let nlen = mem::len(hex) / 2;
+    if nlen == 0 or end - start < nlen {
+        return false;
+    }
+    var i = start;
+    while i + nlen <= end {
+        var ok = true;
+        for 0..nlen |k| {
+            let expected = (packed_hex_nibble(hex[2 * k]) << 4) | packed_hex_nibble(hex[2 * k + 1]);
+            if haystack[i + k] != expected {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test "baseline SSE2 ExtractF64 f32x4 stays in XMM via pshufd without GPR movd bounce" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        var ex = blank(MOp::ExtractF64);
+        ex.rd = first_float_reg() + 1;
+        ex.rn = first_float_reg();
+        ex.imm = 2;
+        ex.vec = 4;
+        func.emit(var mem_r, b0, ex);
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var syms = new_sym_table(var mem_r);
+        let fn_sym = syms.intern(var mem_r, "_kz_sse2_extract_f32");
+        var order = array::new<i64>(var mem_r);
+        order.push(var mem_r, b0);
+        let allocation = Allocation {
+            order: move order,
+            saved: array::new<i64>(var mem_r),
+            deferred: no_deferred_frame(var mem_r),
+            split_entry: -1
+        };
+        var out = new_out(var mem_r, Format::Elf);
+        out.optimized = true;
+        out.cpu = stdtarget::Cpu::Baseline;
+        out.obj.x86 = true;
+        out.obj.enter(var mem_r, var syms, SectionKind::Text);
+        let start = out.obj.here();
+        begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, Arch::Amd64, Format::Elf);
+        out.obj.end_function(var mem_r);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+        if out.obj.sections.at(0) |section| {
+            let bytes = section.bytes.as_bytes();
+            let end = out.obj.here();
+            testing::expect(packed_has_hex(bytes, start, end, "66450f70c8"));
+            testing::expect(!packed_has_hex(bytes, start, end, "0f7e"));
+            testing::expect(!packed_has_hex(bytes, start, end, "0f6e"));
+        }
+    }
+}
+
+test "baseline SSE2 folds 16B aligned frame PackedFBinMem and PackedIBinMem and keeps unaligned pointers safe" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let slot16 = func.add_slot(var mem_r, 16, 16);
+        let b0 = func.add_block(var mem_r);
+
+        var pl_aligned = blank(MOp::PackedLoad);
+        pl_aligned.rd = first_float_reg();
+        pl_aligned.rn = reg_frame();
+        pl_aligned.slot = slot16;
+        pl_aligned.width = 16;
+        pl_aligned.vec = 4;
+        func.emit(var mem_r, b0, pl_aligned);
+
+        var fmem_aligned = blank(MOp::PackedFBinMem);
+        fmem_aligned.rd = first_float_reg();
+        fmem_aligned.rn = first_float_reg();
+        fmem_aligned.rm = reg_frame();
+        fmem_aligned.slot = slot16;
+        fmem_aligned.disp = float_mul();
+        fmem_aligned.width = 16;
+        fmem_aligned.vec = 8;
+        func.emit(var mem_r, b0, fmem_aligned);
+
+        var imem_aligned = blank(MOp::PackedIBinMem);
+        imem_aligned.rd = first_float_reg() + 1;
+        imem_aligned.rn = first_float_reg() + 1;
+        imem_aligned.rm = reg_frame();
+        imem_aligned.slot = slot16;
+        imem_aligned.disp = packed_xor();
+        imem_aligned.width = 4;
+        imem_aligned.vec = 16;
+        func.emit(var mem_r, b0, imem_aligned);
+
+        var fmem_unaligned = blank(MOp::PackedFBinMem);
+        fmem_unaligned.rd = first_float_reg();
+        fmem_unaligned.rn = first_float_reg();
+        fmem_unaligned.rm = 0;
+        fmem_unaligned.imm = 3;
+        fmem_unaligned.disp = float_add();
+        fmem_unaligned.width = 16;
+        fmem_unaligned.vec = 8;
+        func.emit(var mem_r, b0, fmem_unaligned);
+
+        var imem_unaligned = blank(MOp::PackedIBinMem);
+        imem_unaligned.rd = first_float_reg() + 1;
+        imem_unaligned.rn = first_float_reg() + 1;
+        imem_unaligned.rm = 0;
+        imem_unaligned.imm = 3;
+        imem_unaligned.disp = packed_add();
+        imem_unaligned.width = 4;
+        imem_unaligned.vec = 16;
+        func.emit(var mem_r, b0, imem_unaligned);
+
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var syms = new_sym_table(var mem_r);
+        let fn_sym = syms.intern(var mem_r, "_kz_sse2_aligned_mem_fold");
+        var order = array::new<i64>(var mem_r);
+        order.push(var mem_r, b0);
+        let allocation = Allocation {
+            order: move order,
+            saved: array::new<i64>(var mem_r),
+            deferred: no_deferred_frame(var mem_r),
+            split_entry: -1
+        };
+        var out = new_out(var mem_r, Format::Elf);
+        out.optimized = true;
+        out.cpu = stdtarget::Cpu::Baseline;
+        out.obj.x86 = true;
+        out.obj.enter(var mem_r, var syms, SectionKind::Text);
+        let start = out.obj.here();
+        begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, Arch::Amd64, Format::Elf);
+        out.obj.end_function(var mem_r);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+        if out.obj.sections.at(0) |section| {
+            let bytes = section.bytes.as_bytes();
+            let end = out.obj.here();
+            testing::expect(packed_has_hex(bytes, start, end, "440f2804"));
+            testing::expect(packed_has_hex(bytes, start, end, "66440f5904"));
+            testing::expect(packed_has_hex(bytes, start, end, "66440fef0c"));
+            testing::expect(packed_has_hex(bytes, start, end, "66440f107f03"));
+            testing::expect(packed_has_hex(bytes, start, end, "f3440f6f7f03"));
+        }
+    }
+}

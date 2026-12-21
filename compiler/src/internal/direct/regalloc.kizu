@@ -56,7 +56,7 @@ fn float_caller_saved_end(arch: Arch) -> i64 {
 
 fn float_named_end(arch: Arch) -> i64 {
     if arch == Arch::Amd64Windows {
-        return float_caller_saved_end(arch) + 3;
+        return float_caller_saved_end(arch) + 4;
     }
     if is_x86(arch) {
         return float_caller_saved_end(arch) + 9;
@@ -7962,6 +7962,11 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
     var cold_calls = array::new<i64>(var mem_r);
     var use_arg_float_regs = !is_x86(arch);
     let has_wide = func.wide_regs.len() > 0;
+    var has_div = false;
+    var div_divisor = array::with_capacity<bool>(var mem_r, nv);
+    for 0..nv |_i| {
+        div_divisor.push(var mem_r, false);
+    }
     var index_marks = array::new<i64>(var mem_r);
     index_marks.reserve(var mem_r, count);
     order_index = 0;
@@ -7974,6 +7979,13 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
                 inst_index = inst_index + 1;
                 let k = index_marks.len();
                 var bits = argument_marks(inst);
+                if is_x86(arch) and (inst.op == MOp::SDiv or inst.op == MOp::UDiv) {
+                    has_div = true;
+                    bits = bits | (3 << 24);
+                    if is_vreg(inst.rm) {
+                        div_divisor[inst.rm - first_vreg()] = true;
+                    }
+                }
                 if (inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Aarch64Call) and !block.ends_with_call_trap(inst_index - 1) {
                     if !is_cold {
                         bits = bits | 2;
@@ -8024,7 +8036,7 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
         }
         index_marks.push(var mem_r, 0);
     }
-    let mark_rows = if has_wide { 12 } else if split_float_calls { 11 } else { 10 };
+    let mark_rows = if has_div { 13 } else if has_wide { 12 } else if split_float_calls { 11 } else { 10 };
     var marks = build_marks(var mem_r, index_marks, mark_rows);
     var def_block = array::new<i64>(var mem_r);
     var global_of = array::new<i64>(var mem_r);
@@ -8338,7 +8350,7 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
                         if inst.op == MOp::MovImm or inst.op == MOp::FrameAddr or
                             (inst.op == MOp::Load and inst.rn == reg_inarg()) or
                             (optimized and ((inst.op == MOp::SymAddr and is_x86(arch)) or
-                            (uses_fp_literal(inst) and inst.rn == reg_none() and inst.width == 16))) {
+                            (uses_fp_literal(inst) and inst.rn == reg_none() and (inst.width == 16 or inst.width == 8 or inst.width == 4)))) {
                             remat[id] = inst;
                         }
                     }
@@ -8572,7 +8584,9 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
         if optimized and crosses {
             let recipe = remat.get_or_panic(v);
             if recipe.op != MOp::Trap and recipe.op != MOp::Load {
-                if !hot_use.get_or_panic(v) or
+                let fp_const_remat = float.get_or_panic(v) and float_callee_saved_end(arch) == first_float_reg() and
+                    ((recipe.op == MOp::MovImm and is_x86(arch)) or uses_fp_literal(recipe));
+                if !hot_use.get_or_panic(v) or fp_const_remat or
                     (recipe.op == MOp::MovImm and is_x86(arch) and
                     recipe.imm >= 0 - 2147483648 and recipe.imm <= 2147483647 and
                     weight.get_or_panic(v) <= 16) {
@@ -8660,6 +8674,8 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
         if shunned.get_or_panic(v) >= 0 {
             shun = phys.get_or_panic(shunned.get_or_panic(v) - first_vreg());
         }
+        let rdx_reg = if arch == Arch::Amd64Windows { 1 } else { 2 };
+        let shun_div = has_div and !wants_float and (div_divisor.get_or_panic(v) or marks.spans(ranges, v, 12));
         var candidate_index = 0;
         while candidates.get(candidate_index) |r| {
             candidate_index = candidate_index + 1;
@@ -8667,7 +8683,7 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
                 continue;
             }
             if register_free(ranges, holders, cursor, copy_of, write_at, write_next, write_first, v, r) {
-                if r == shun or closes_cycle(avoid_first, avoid_next, avoid_dst, phys, v, r) {
+                if r == shun or (shun_div and (r == rdx_reg or r == 8)) or closes_cycle(avoid_first, avoid_next, avoid_dst, phys, v, r) {
                     if deferred < 0 {
                         deferred = r;
                     }
@@ -8789,7 +8805,7 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
             }
         }
     }
-    rewrite(var mem_r, var func, arch, order, move phys, move spill, move remat, cold_saves, dead, split_groups);
+    rewrite(var mem_r, var func, arch, order, move phys, move spill, move remat, float, cold_saves, dead, split_groups);
     if split_groups.len() > 0 {
         var claimed_blocks = array::new<bool>(var mem_r);
         var orig_of = array::new<i64>(var mem_r);
@@ -9714,7 +9730,7 @@ fn remade(place: Loc, target: i64) -> MInst {
     return inst;
 }
 
-fn append_spill_load(var mem_r: mem::Region, var out: array::Array<MInst>, reg: i64, slot: i64) -> void {
+fn append_spill_load(var mem_r: mem::Region, var out: array::Array<MInst>, arch: Arch, reg: i64, slot: i64) -> void {
     if out.get(out.len() - 1) |previous| {
         if (previous.op == MOp::Load or previous.op == MOp::Store) and previous.rn == reg_frame() and
             previous.slot == slot and previous.imm == 0 and previous.width == 8 and previous.rd != reg_imm() {
@@ -9727,16 +9743,17 @@ fn append_spill_load(var mem_r: mem::Region, var out: array::Array<MInst>, reg: 
             return;
         }
     }
-    if !is_float_reg(reg) and has_recent_spill_load(out, reg, slot) {
+    if !is_float_reg(reg) and has_recent_spill_load(out, arch, reg, slot) {
         return;
     }
     return out.push(var mem_r, spill_load(reg, slot));
 }
 
-fn scratch_preserving_inst(inst: MInst, reg: i64) -> bool {
+fn scratch_preserving_inst(arch: Arch, inst: MInst, reg: i64) -> bool {
     if writes_rd(inst.op) and inst.rd == reg {
         return false;
     }
+    let x86 = is_x86(arch);
     return match inst.op {
         Load => inst.imm >= -256 and inst.imm <= 255 and (inst.slot < 0 or inst.imm == 0),
         LoadIdx => inst.imm >= 0 and inst.imm <= 3 and inst.disp == 0,
@@ -9754,21 +9771,21 @@ fn scratch_preserving_inst(inst: MInst, reg: i64) -> bool {
         Eor => true,
         Mul => true,
         Cmp => true,
-        TstImm => inst.imm >= 0 and inst.imm <= 4095,
-        AddImm => inst.imm >= 0 and inst.imm <= 4095,
-        SubImm => inst.imm >= 0 and inst.imm <= 4095,
-        CmpImm => inst.imm >= 0 and inst.imm <= 4095,
-        CmnImm => inst.imm >= 0 and inst.imm <= 4095,
+        TstImm => if x86 { inst.rm == reg_none() and fits_i32(inst.imm) } else { inst.imm >= 0 and inst.imm <= 4095 },
+        AddImm => if x86 { fits_i32(inst.imm) } else { inst.imm >= 0 and inst.imm <= 4095 },
+        SubImm => if x86 { inst.imm > 0 - 2147483648 and inst.imm <= 2147483647 } else { inst.imm >= 0 and inst.imm <= 4095 },
+        CmpImm => if x86 { fits_i32(inst.imm) } else { inst.imm >= 0 and inst.imm <= 4095 },
+        CmnImm => if x86 { inst.imm > 0 - 2147483648 and inst.imm <= 2147483647 } else { inst.imm >= 0 and inst.imm <= 4095 },
         LslImm => true,
         LsrImm => true,
         AsrImm => true,
         RorImm => true,
-        FrameAddr => inst.imm >= 0 and inst.imm <= 4095,
+        FrameAddr => if x86 { fits_i32(inst.imm) } else { inst.imm >= 0 and inst.imm <= 4095 },
         _ => false,
     };
 }
 
-fn has_recent_spill_load(out: array::Array<MInst>, reg: i64, slot: i64) -> bool {
+fn has_recent_spill_load(out: array::Array<MInst>, arch: Arch, reg: i64, slot: i64) -> bool {
     var at = out.len() - 1;
     let limit = at - 12;
     while at >= 0 and at >= limit {
@@ -9783,7 +9800,7 @@ fn has_recent_spill_load(out: array::Array<MInst>, reg: i64, slot: i64) -> bool 
             if inst.imm < -256 or inst.imm > 255 {
                 return false;
             }
-        } else if !scratch_preserving_inst(inst, reg) {
+        } else if !scratch_preserving_inst(arch, inst, reg) {
             return false;
         }
         at = at - 1;
@@ -9791,7 +9808,7 @@ fn has_recent_spill_load(out: array::Array<MInst>, reg: i64, slot: i64) -> bool 
     return false;
 }
 
-fn has_recent_remat(out: array::Array<MInst>, reg: i64, recipe: MInst) -> bool {
+fn has_recent_remat(out: array::Array<MInst>, arch: Arch, reg: i64, recipe: MInst) -> bool {
     if recipe.op != MOp::FrameAddr and recipe.op != MOp::MovImm {
         return false;
     }
@@ -9809,7 +9826,7 @@ fn has_recent_remat(out: array::Array<MInst>, reg: i64, recipe: MInst) -> bool {
             if inst.rn == reg_sp() or inst.imm < -256 or inst.imm > 255 {
                 return false;
             }
-        } else if !scratch_preserving_inst(inst, reg) {
+        } else if !scratch_preserving_inst(arch, inst, reg) {
             return false;
         }
         at = at - 1;
@@ -9817,8 +9834,8 @@ fn has_recent_remat(out: array::Array<MInst>, reg: i64, recipe: MInst) -> bool {
     return false;
 }
 
-fn append_remat(var mem_r: mem::Region, var out: array::Array<MInst>, reg: i64, recipe: MInst) -> void {
-    if !is_float_reg(reg) and has_recent_remat(out, reg, recipe) {
+fn append_remat(var mem_r: mem::Region, var out: array::Array<MInst>, arch: Arch, reg: i64, recipe: MInst) -> void {
+    if !is_float_reg(reg) and has_recent_remat(out, arch, reg, recipe) {
         return;
     }
     var copy = recipe;
@@ -9875,7 +9892,7 @@ fn reg_wide_bytes(wide_regs: array::Array<i64>, locations: AssignedLocations, re
     return wide_bytes(wide_regs, reg);
 }
 
-fn rewrite(var mem_r: mem::Region, var func: MFunction, arch: Arch, order: array::Array<i64>, move phys: array::Array<i64>, move spill: array::Array<i64>, move remat: array::Array<MInst>, cold_saves: array::Array<i64>, dead: array::Array<bool>, split_groups: array::Array<LoopSplitGroup>) -> void {
+fn rewrite(var mem_r: mem::Region, var func: MFunction, arch: Arch, order: array::Array<i64>, move phys: array::Array<i64>, move spill: array::Array<i64>, move remat: array::Array<MInst>, float: array::Array<bool>, cold_saves: array::Array<i64>, dead: array::Array<bool>, split_groups: array::Array<LoopSplitGroup>) -> void {
     let wide_floor = if func.wide_regs.len() == 0 { first_vreg() + func.vregs } else { wide_entry_reg(func.wide_regs.get_or_panic(0)) };
     var has_spills = false;
     for 0..spill.len() |si| {
@@ -9948,15 +9965,15 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, arch: Arch, order: array
                             out.push(var mem_r, spill_store(reg, save_slots.get_or_panic(reg)));
                         }
                     }
-                    rewrite_inst(var mem_r, inst, func.wide_regs, locations, var out);
+                    rewrite_inst(var mem_r, inst, func.wide_regs, locations, float, var out);
                     for 0..physical_register_count() |reg| {
                         if (mask & (1 << reg)) != 0 {
-                            append_spill_load(var mem_r, var out, reg, save_slots.get_or_panic(reg));
+                            append_spill_load(var mem_r, var out, arch, reg, save_slots.get_or_panic(reg));
                         }
                     }
                     continue;
                 }
-                rewrite_inst(var mem_r, inst, func.wide_regs, locations, var out);
+                rewrite_inst(var mem_r, inst, func.wide_regs, locations, float, var out);
             }
         }
         position = position + 1;
@@ -9966,7 +9983,7 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, arch: Arch, order: array
                 out.push(var mem_r, remade(place, scratch0()));
                 treg = scratch0();
             } else if place.slot >= 0 {
-                append_spill_load(var mem_r, var out, scratch0(), place.slot);
+                append_spill_load(var mem_r, var out, arch, scratch0(), place.slot);
                 treg = scratch0();
             } else {
                 treg = place.reg;
@@ -10019,7 +10036,7 @@ fn vector_spill(var mem_r: mem::Region, var out: array::Array<MInst>, reg: i64, 
     return out.push(var mem_r, inst);
 }
 
-fn map_read(var mem_r: mem::Region, reg: i64, wide_regs: array::Array<i64>, locations: AssignedLocations, var loaded: array::Array<i64>, var out: array::Array<MInst>) -> i64 {
+fn map_read(var mem_r: mem::Region, reg: i64, wide_regs: array::Array<i64>, locations: AssignedLocations, float: array::Array<bool>, var loaded: array::Array<i64>, var out: array::Array<MInst>) -> i64 {
     let id = reg - first_vreg();
     let slot = locations.spill.get_or_panic(id);
     if slot == -1 {
@@ -10033,11 +10050,12 @@ fn map_read(var mem_r: mem::Region, reg: i64, wide_regs: array::Array<i64>, loca
         index = index + 2;
     }
     let wbytes = reg_wide_bytes(wide_regs, locations, reg);
+    let is_fp = wbytes > 8 or float.get_or_panic(id);
     var taken = 0;
     var scan = 0;
     while scan + 1 < loaded.len() {
         let used_reg = loaded.get_or_panic(scan + 1);
-        if (wbytes > 8 and is_float_reg(used_reg)) or (wbytes <= 8 and !is_float_reg(used_reg)) {
+        if (is_fp and is_float_reg(used_reg)) or (!is_fp and !is_float_reg(used_reg)) {
             taken = taken + 1;
         }
         scan = scan + 2;
@@ -10049,7 +10067,7 @@ fn map_read(var mem_r: mem::Region, reg: i64, wide_regs: array::Array<i64>, loca
     if taken >= 2 {
         scratch = 8;
     }
-    if wbytes > 8 {
+    if is_fp and (!is_x86(locations.arch) or taken < 2) {
         scratch = vector_scratch(locations.arch, taken);
         if slot == -2 {
             var recipe = locations.remat.get_or_panic(id);
@@ -10059,9 +10077,9 @@ fn map_read(var mem_r: mem::Region, reg: i64, wide_regs: array::Array<i64>, loca
             vector_reload(var mem_r, var out, scratch, slot, wbytes);
         }
     } else if slot == -2 {
-        append_remat(var mem_r, var out, scratch, locations.remat.get_or_panic(id));
+        append_remat(var mem_r, var out, locations.arch, scratch, locations.remat.get_or_panic(id));
     } else {
-        append_spill_load(var mem_r, var out, scratch, slot);
+        append_spill_load(var mem_r, var out, locations.arch, scratch, slot);
     }
     loaded.push(var mem_r, reg);
     loaded.push(var mem_r, scratch);
@@ -10100,14 +10118,18 @@ fn recent_fp_spill(out: array::Array<MInst>, reg: i64, slot: i64, width: i64) ->
 
 fn read_spilled_fp(var mem_r: mem::Region, place: Loc, width: i64, temp: i64, var out: array::Array<MInst>) -> i64 {
     if place.remat {
-        let reg = if uses_fp_literal(place.def) {
+        let reg = if uses_fp_literal(place.def) or place.def.op == MOp::MovImm {
             temp
         } else if temp == vector_scratch(Arch::Amd64, 0) {
             scratch0()
         } else {
             scratch1()
         };
-        out.push(var mem_r, remade(place, reg));
+        var inst = remade(place, reg);
+        if inst.op == MOp::MovImm and width == 4 {
+            inst.width = 4;
+        }
+        out.push(var mem_r, inst);
         return reg;
     }
     if place.slot < 0 {
@@ -10161,13 +10183,23 @@ fn rewrite_fp_inst(
     let left_width = fp_spill_width(wide_regs, locations, inst.rn, low);
     let right_width = fp_spill_width(wide_regs, locations, inst.rm, high);
     let right_lit = binary and inst.vec != 4 and right.remat and uses_fp_literal(right.def) and inst.rn != inst.rm and right.def.width == inst.width;
-    let left_lit_comm = binary and inst.vec != 4 and !right_lit and left.remat and uses_fp_literal(left.def) and inst.rn != inst.rm and
+    let right_imm = binary and !right_lit and (inst.width == 8 or inst.width == 4) and right.remat and right.def.op == MOp::MovImm and right.def.imm != 0 and inst.rn != inst.rm;
+    let left_lit_finite = if inst.width == 4 {
+        finite_f32_bits(left.def.vec)
+    } else {
+        finite_f64_bits(left.def.vec) and finite_f64_bits(left.def.disp)
+    };
+    let left_lit_comm = binary and inst.vec != 4 and !right_lit and !right_imm and left.remat and uses_fp_literal(left.def) and inst.rn != inst.rm and
         left.def.width == inst.width and (inst.imm == float_add() or inst.imm == float_mul()) and
-        ((left.def.vec >> 52) & 2047) != 2047 and ((left.def.disp >> 52) & 2047) != 2047 and
-        !right.remat and right.slot < 0;
-    let rhs_reload = binary and right.slot >= 0 and inst.rn != inst.rm and right_width == inst.width;
+        left_lit_finite and !right.remat and right.slot < 0;
+    let left_imm_finite = if inst.width == 4 { finite_f32_bits(left.def.imm) } else { finite_f64_bits(left.def.imm) };
+    let left_imm_comm = binary and !right_lit and !right_imm and !left_lit_comm and (inst.width == 8 or inst.width == 4) and
+        left.remat and left.def.op == MOp::MovImm and left.def.imm != 0 and inst.rn != inst.rm and
+        (inst.imm == float_add() or inst.imm == float_mul()) and left_imm_finite and !right.remat and right.slot < 0;
+    let rhs_reload = binary and right.slot >= 0 and inst.rn != inst.rm and (right_width == inst.width or (inst.width == 4 and right_width == 8));
+    let sqrt_reload = sqrt and left.slot >= 0 and (left_width == inst.width or (inst.width == 4 and left_width == 8)) and !recent_fp_spill(out, temp, left.slot, left_width);
     var left_temp = temp;
-    if (left.slot >= 0 or (left.remat and uses_fp_literal(left.def))) and is_float_reg(fixed.rd) and
+    if (left.slot >= 0 or (left.remat and (uses_fp_literal(left.def) or left.def.op == MOp::MovImm))) and is_float_reg(fixed.rd) and
         (inst.rn == inst.rm or fixed.rd != right.reg) and
         (binary or uses_fp_literal(inst) or inst.op == MOp::PackF64) and
         (left.remat or !recent_fp_spill(out, temp, left.slot, left_width)) {
@@ -10180,6 +10212,13 @@ fn rewrite_fp_inst(
         fixed.disp = right.def.disp;
         fixed.slot = 0 - 1;
         fixed.rn = read_spilled_fp(var mem_r, left, left_width, left_temp, var out);
+    } else if right_imm {
+        fixed.op = MOp::FBinMem;
+        fixed.rm = reg_none();
+        fixed.vec = right.def.imm;
+        fixed.disp = 0;
+        fixed.slot = 0 - 1;
+        fixed.rn = read_spilled_fp(var mem_r, left, left_width, left_temp, var out);
     } else if left_lit_comm {
         fixed.op = MOp::FBinMem;
         fixed.rm = reg_none();
@@ -10187,18 +10226,25 @@ fn rewrite_fp_inst(
         fixed.disp = left.def.disp;
         fixed.slot = 0 - 1;
         fixed.rn = right.reg;
+    } else if left_imm_comm {
+        fixed.op = MOp::FBinMem;
+        fixed.rm = reg_none();
+        fixed.vec = left.def.imm;
+        fixed.disp = 0;
+        fixed.slot = 0 - 1;
+        fixed.rn = right.reg;
     } else if rhs_reload and recent_fp_spill(out, alternate, right.slot, right_width) {
         fixed.rn = read_spilled_fp(var mem_r, left, left_width, left_temp, var out);
         fixed.rm = alternate;
     } else if rhs_reload and (left.slot < 0 or left_temp != temp) and
-        !(left.remat and uses_fp_literal(left.def) and left_temp == temp) and
+        !(left.remat and (uses_fp_literal(left.def) or left.def.op == MOp::MovImm) and left_temp == temp) and
         recent_fp_spill(out, temp, right.slot, right_width) {
         if dst.slot >= 0 and fixed.rd == temp and left.slot < 0 and !left.remat {
             fixed.rd = alternate;
         }
         fixed.rn = read_spilled_fp(var mem_r, left, left_width, left_temp, var out);
         fixed.rm = temp;
-    } else if rhs_reload or (sqrt and left.slot >= 0 and left_width == inst.width and !recent_fp_spill(out, temp, left.slot, left_width)) {
+    } else if rhs_reload or sqrt_reload {
         fixed.op = MOp::FBinMem;
         fixed.rm = reg_frame();
         fixed.disp = 0;
@@ -10229,7 +10275,7 @@ fn rewrite_fp_inst(
     return true;
 }
 
-fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64>, locations: AssignedLocations, var out: array::Array<MInst>) -> void {
+fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64>, locations: AssignedLocations, float: array::Array<bool>, var out: array::Array<MInst>) -> void {
     var fixed = inst;
     if inst.op == MOp::Mov {
         let dst = locations.at(inst.rd);
@@ -10243,15 +10289,18 @@ fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64
                 return;
             }
         }
+        let fp_move = (is_vreg(inst.rd) and float.get_or_panic(inst.rd - first_vreg())) or
+            (is_vreg(inst.rn) and float.get_or_panic(inst.rn - first_vreg()));
         if src.remat {
             if dst.slot >= 0 {
-                out.push(var mem_r, remade(src, scratch0()));
-                return out.push(var mem_r, spill_store(scratch0(), dst.slot));
+                let sreg = if fp_move or uses_fp_literal(src.def) { vector_scratch(locations.arch, 0) } else { scratch0() };
+                out.push(var mem_r, remade(src, sreg));
+                return out.push(var mem_r, spill_store(sreg, dst.slot));
             }
             return out.push(var mem_r, remade(src, dst.reg));
         }
         if src.slot >= 0 and dst.slot < 0 {
-            return append_spill_load(var mem_r, var out, dst.reg, src.slot);
+            return append_spill_load(var mem_r, var out, locations.arch, dst.reg, src.slot);
         }
         if dst.slot >= 0 and src.slot < 0 {
             return append_spill_store(var mem_r, var out, src.reg, dst.slot);
@@ -10260,7 +10309,12 @@ fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64
             if dst.slot == src.slot {
                 return;
             }
-            append_spill_load(var mem_r, var out, scratch0(), src.slot);
+            if fp_move {
+                let sreg = vector_scratch(locations.arch, 0);
+                vector_reload(var mem_r, var out, sreg, src.slot, 8);
+                return vector_spill(var mem_r, var out, sreg, dst.slot, 8);
+            }
+            append_spill_load(var mem_r, var out, locations.arch, scratch0(), src.slot);
             return out.push(var mem_r, spill_store(scratch0(), dst.slot));
         }
         if dst.reg == src.reg {
@@ -10300,7 +10354,7 @@ fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64
             return out.push(var mem_r, fixed);
         }
     }
-    if wide_regs.len() > 0 and is_x86(locations.arch) and rewrite_fp_inst(var mem_r, inst, wide_regs, locations, var out) {
+    if is_x86(locations.arch) and rewrite_fp_inst(var mem_r, inst, wide_regs, locations, var out) {
         return;
     }
     var rn_loaded = false;
@@ -10325,38 +10379,36 @@ fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64
                 rm_clashes = true;
             }
             if !rm_clashes {
-                append_spill_load(var mem_r, var out, dst_loc.reg, rn_loc.slot);
+                append_spill_load(var mem_r, var out, locations.arch, dst_loc.reg, rn_loc.slot);
                 fixed.rn = dst_loc.reg;
                 rn_loaded = true;
             }
         }
     }
     if stores and is_vreg(inst.rd) {
-        fixed.rd = map_read(var mem_r, inst.rd, wide_regs, locations, var loaded, var out);
+        fixed.rd = map_read(var mem_r, inst.rd, wide_regs, locations, float, var loaded, var out);
     }
     if !rn_loaded and is_vreg(fixed.rn) {
-        fixed.rn = map_read(var mem_r, inst.rn, wide_regs, locations, var loaded, var out);
+        fixed.rn = map_read(var mem_r, inst.rn, wide_regs, locations, float, var loaded, var out);
     }
     if is_vreg(fixed.rm) {
-        fixed.rm = map_read(var mem_r, inst.rm, wide_regs, locations, var loaded, var out);
+        fixed.rm = map_read(var mem_r, inst.rm, wide_regs, locations, float, var loaded, var out);
     }
     if is_vreg(inst.ra) {
-        fixed.ra = map_read(var mem_r, inst.ra, wide_regs, locations, var loaded, var out);
+        fixed.ra = map_read(var mem_r, inst.ra, wide_regs, locations, float, var loaded, var out);
     }
     if is_vreg(inst.rx) {
-        fixed.rx = map_read(var mem_r, inst.rx, wide_regs, locations, var loaded, var out);
+        fixed.rx = map_read(var mem_r, inst.rx, wide_regs, locations, float, var loaded, var out);
     }
     if !stores and writes_rd(inst.op) and is_vreg(inst.rd) {
         let id = inst.rd - first_vreg();
         let slot = locations.spill.get_or_panic(id);
         if slot >= 0 {
-            if inst.rd >= locations.wide_floor {
-                let wbytes = wide_bytes(wide_regs, inst.rd);
-                if wbytes > 8 {
-                    fixed.rd = vector_scratch(locations.arch, 0);
-                    out.push(var mem_r, fixed);
-                    return vector_spill(var mem_r, var out, fixed.rd, slot, wbytes);
-                }
+            let wbytes = reg_wide_bytes(wide_regs, locations, inst.rd);
+            if wbytes > 8 or float.get_or_panic(id) {
+                fixed.rd = vector_scratch(locations.arch, 0);
+                out.push(var mem_r, fixed);
+                return vector_spill(var mem_r, var out, fixed.rd, slot, wbytes);
             }
             fixed.rd = scratch0();
             out.push(var mem_r, fixed);
@@ -10422,8 +10474,9 @@ fn emit_move(var mem_r: mem::Region, item: Move, arch: Arch, var out: array::Arr
     }
     if item.src.remat {
         if item.dst.slot >= 0 {
-            out.push(var mem_r, remade(item.src, scratch0()));
-            return out.push(var mem_r, spill_store(scratch0(), item.dst.slot));
+            let sreg = if uses_fp_literal(item.src.def) { vector_scratch(arch, 0) } else { scratch0() };
+            out.push(var mem_r, remade(item.src, sreg));
+            return out.push(var mem_r, spill_store(sreg, item.dst.slot));
         }
         return out.push(var mem_r, remade(item.src, item.dst.reg));
     }
@@ -10442,11 +10495,11 @@ fn emit_move(var mem_r: mem::Region, item: Move, arch: Arch, var out: array::Arr
         return;
     }
     if item.src.slot >= 0 and item.dst.slot >= 0 {
-        append_spill_load(var mem_r, var out, scratch0(), item.src.slot);
+        append_spill_load(var mem_r, var out, arch, scratch0(), item.src.slot);
         return out.push(var mem_r, spill_store(scratch0(), item.dst.slot));
     }
     if item.src.slot >= 0 {
-        return append_spill_load(var mem_r, var out, item.dst.reg, item.src.slot);
+        return append_spill_load(var mem_r, var out, arch, item.dst.reg, item.src.slot);
     }
     if item.dst.slot >= 0 {
         return append_spill_store(var mem_r, var out, item.src.reg, item.dst.slot);
