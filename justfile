@@ -105,6 +105,10 @@ difftest-wasm: stage1
 tv-ssa *args: stage1
     scripts/tv-ssa.sh {{kizu}} {{args}}
 
+# Prove with Z3 that the Direct backend's register-allocated MIR and unit objects keep the optimized SSA for four triples; CI runs `just tv-direct --ci --self-test`.
+tv-direct *args: stage1
+    scripts/tv-direct.sh {{kizu}} {{args}}
+
 # The gate CI and pre-push run: the pinned seed and the stage1 it builds check
 # and test compiler/, then the harness and the direct --opt and debug self-rebuilds.
 selfhost:
