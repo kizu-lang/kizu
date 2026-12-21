@@ -88,6 +88,7 @@ commit 前は原則 `pre-commit run --all-files` を通してください(数秒
 - 見つかったバグ: `gh issue list --label difftest-nightly`
 - 再現: `scripts/difftest-generated-wasm.sh target/seed/stage1/bin/kizu --seed <seed>`
 - 同じ workflow の `tv-ssa` job が `--opt` / `--opt=size` の SSA を Z3 で等価性検証する。手元では `just tv-ssa --self-test`
+- 同じ workflow の `tv-generated` job が生成プログラムを tv-ssa と全 CPU ティアの tv-direct で検証する。反例を壊したパスは `scripts/tv-direct.sh bisect <kizu> <source>` が二分探索で示す
 
 ## 形式仕様
 
