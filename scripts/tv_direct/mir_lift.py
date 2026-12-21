@@ -1,8 +1,10 @@
+import hashlib
 import re
 from dataclasses import dataclass, field
 
 from . import engine as E
-from .engine import Unsupported, bits, and_, not_, ite, op2, extract, zext, sext
+from .engine import Unsupported, bits, and_, not_, ite, op2, extract, zext, sext, concat
+from .mir_simd import ARM_VECTOR, MirSimd, PACKED, VECTOR_BITS, is_vector
 
 FRAME_BASE = (E.TAG_STACK << 56) + 0x40000000
 FRAME_STRIDE = 0x100000
@@ -54,7 +56,7 @@ def parse_reg(text):
     if text[0] == "f":
         return f"f{int(text[1:])}"
     if text[0] == "v":
-        raise Unsupported("malformed_mir", f"virtual register {text} after allocation")
+        return f"v{int(text[1:])}"
     raise Unsupported("malformed_mir", text)
 
 
@@ -113,6 +115,11 @@ CALLEE_SAVED = {
     "amd64_windows": [f"r{n}" for n in range(19, 26)] + ["r29"],
     "arm64": [f"r{n}" for n in range(19, 29)] + ["r29"],
 }
+FLOAT_CALLEE_SAVED = {
+    "amd64": (set(), 0),
+    "amd64_windows": ({f"f{n}" for n in range(8, 18)}, 128),
+    "arm64": ({f"f{n}" for n in range(8, 16)}, 64),
+}
 GPRS = [f"r{n}" for n in range(31)] + ["sp"]
 FLOATS = [f"f{n}" for n in range(32)]
 
@@ -126,9 +133,10 @@ class MirLifter:
         self.x86 = target != "arm64"
         self.programs = {}
         self.depth_of = {}
+        self.simd = MirSimd(self)
 
     def sort(self, name):
-        return "(_ BitVec 64)"
+        return f"(_ BitVec {VECTOR_BITS})" if is_vector(name) else "(_ BitVec 64)"
 
     def program(self, name):
         found = self.programs.get(name)
@@ -158,6 +166,9 @@ class MirLifter:
             found.function = function
             self.programs[name] = found
         return found
+
+    def vector_block(self, block):
+        return any(inst.op in PACKED for inst in block.insts)
 
     def successors(self, block):
         term = block.term
@@ -316,11 +327,16 @@ class MirLifter:
         keep = set(CALLEE_SAVED[self.target]) | {"sp"}
         words = int(callee.header.get("ret_words", "1"))
         returned = {f"r{i}" for i in range(max(words, 1))}
+        floats, low = FLOAT_CALLEE_SAVED[self.target]
         for name in list(result.regs):
-            if name in keep:
+            if name in keep or name[0] == "v":
                 result.regs[name] = before[name]
+            elif name in floats and name in before:
+                high = machine.ctx.fresh(f"(_ BitVec {VECTOR_BITS - low})", "c")
+                result.regs[name] = machine.ctx.bind(concat(high, extract(low - 1, 0, before[name])),
+                                                     self.sort(name))
             elif name not in returned:
-                result.regs[name] = machine.ctx.fresh("(_ BitVec 64)", "c")
+                result.regs[name] = machine.ctx.fresh(self.sort(name), "c")
         self.havoc_flags(machine, result)
         return result
 
@@ -332,6 +348,12 @@ class MirLifter:
             raise Unsupported("sys_intrinsic" if op != "Atomic" else "concurrency_atomic", op)
         if op in ("CallReg",):
             raise Unsupported("indirect_unknown", op)
+        if op in PACKED:
+            self.simd.step(machine, program, state, path, inst)
+            return
+        if op in ARM_VECTOR and not self.x86:
+            self.simd.arm_vector(machine, state, path, inst)
+            return
         if op == "FSelect" or (op.startswith(FLOAT_OPS) and op not in ("FrameAddr",)):
             raise Unsupported("float_arith", op)
         if op.startswith(SIMD_OPS) and op != "VZero":
@@ -543,7 +565,11 @@ class MirLifter:
             self.put(machine, state, rd, bits(FRAME_BASE + depth * DEPTH_STRIDE + slot * FRAME_STRIDE + imm, 64))
             return
         if op in ("SymAddr", "GotAddr"):
-            raise Unsupported("symbol_data", f"{op} {f.get('sym', '')}")
+            symbol = f.get("sym", "")
+            if not symbol.startswith("Lkz_str"):
+                raise Unsupported("symbol_data", f"{op} {symbol}")
+            self.put(machine, state, rd, bits(SYMBOL_BASE + (int(hashlib.sha256(symbol.encode()).hexdigest()[:8], 16) << 8), 64))
+            return
         if op == "Trap":
             machine.trap(path, "true")
             return

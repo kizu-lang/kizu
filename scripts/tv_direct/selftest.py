@@ -1,8 +1,10 @@
 import re
+from dataclasses import replace
 
 from .engine import Unsupported
 from .obj_reader import parse
-from .runner import CI_SOURCES, TARGETS, MirStage, ObjStage, check_stage, mangle
+from .ssa import tv
+from .runner import CORPUS, TARGETS, MirStage, ObjStage, check_stage, mangle
 from .x86_64_lift import X86Lifter
 from .arm64_lift import Arm64Lifter
 
@@ -14,14 +16,14 @@ MOV = re.compile(r"^\s+Mov rd=(\w+) rn=(\w+)$")
 CSEL = re.compile(r"^(\s+)CSel rd=(\w+) rn=(\w+) ")
 
 
-def target(short):
-    return next(t for t in TARGETS if t.short == short)
+def target(short, cpu="baseline"):
+    return replace(next(t for t in TARGETS if t.short == short), cpu=cpu)
 
 
 def instructions(obj, target, name):
     function = obj.functions[mangle(name).lstrip("_")]
     section = obj.sections[function.section]
-    lifter = Arm64Lifter(obj, target.darwin) if target.arm else X86Lifter(obj, target.windows)
+    lifter = Arm64Lifter(obj, target.darwin) if target.arm else X86Lifter(obj, target.windows, target.vector_bits)
     out = []
     at = function.start
     while at < function.end:
@@ -196,12 +198,68 @@ def sequential_swap(lines):
     return None
 
 
-def obj_bug(short, name, mutate):
-    return ("obj", short, name, mutate)
+def bytes_are(pattern):
+    code = bytes.fromhex(pattern)
+    return lambda data, at, size, insn: bytes(data[at:at + size]) == code
+
+
+def write_bytes(pattern):
+    code = bytes.fromhex(pattern)
+
+    def edit(data, at, size, insn):
+        data[at:at + len(code)] = code
+        return True
+    return edit
+
+
+def arm_word(mask, value):
+    return lambda data, at, size, insn: word_at(data, at) & mask == value
+
+
+def arm_edit(change):
+    def edit(data, at, size, insn):
+        put_word(data, at, change(word_at(data, at)))
+        return True
+    return edit
+
+
+def ushr_by_three(word):
+    return word + (1 << 16)
+
+
+def store_high_half_further(word):
+    return word + (1 << 10)
+
+
+def load_pair_into_base(word):
+    return word & ~0x1F
+
+
+def zero_move(data, at, size, insn):
+    code = bytes(data[at:at + size])
+    body = code[1:] if code[:1] == b"\x41" else code
+    return len(body) == 5 and 0xB8 <= body[0] <= 0xBF and body[1:] == bytes(4)
+
+
+def zero_by_xor(data, at, size, insn):
+    number = data[at + size - 5] - 0xB8
+    rex = b"\x45" if size == 6 else b""
+    code = rex + bytes([0x31, 0xC0 | (number << 3) | number])
+    data[at:at + size] = code + bytes([0x90] * (size - len(code)))
+    return True
+
+
+def compare_as_test(word):
+    rm = (word >> 16) & 0x1F
+    return 0xEA000000 | (rm << 16) | (rm << 5) | 0x1F
+
+
+def obj_bug(short, name, mutate, source="cases", cpu="baseline"):
+    return ("obj", short, name, mutate, source, cpu)
 
 
 def mir_bug(short, name, edit):
-    return ("mir", short, name, edit)
+    return ("mir", short, name, edit, "cases", "baseline")
 
 
 SELF_TESTS = [
@@ -247,6 +305,32 @@ SELF_TESTS = [
         obj_bug("x86_64-windows", "pressure", last(frame_release, release_more_x86)),
         obj_bug("aarch64-linux", "pressure", last(arm_frame_release, release_more_arm)),
     ]),
+    ("vzeroupper dropped before ret", [
+        obj_bug("x86_64-linux", "nibble32", last(bytes_are("c5f877"), nop_insn), "simd_wide", "x86-64-v3"),
+        obj_bug("x86_64-linux", "spaces32", last(bytes_are("c5f877"), nop_insn), "simd_wide", "x86-64-v3"),
+    ]),
+    ("pshufb/tbl index mask corrupted", [
+        obj_bug("x86_64-linux", "nibble32", first(bytes_are("c44135dbc0"), nop_insn), "simd_wide", "x86-64-v3"),
+        obj_bug("aarch64-linux", "lanes_nibble", first(arm_word(0xFFFFFC00, 0x6F0C0400), arm_edit(ushr_by_three)),
+                "simd"),
+    ]),
+    ("word-pair copy high half shifted by +8", [
+        obj_bug("x86_64-linux", "nibble32", first(bytes_are("48897908"), write_bytes("48897910")), "simd_wide",
+                "x86-64-v3"),
+        obj_bug("aarch64-linux", "lanes_nibble", first(arm_word(0xFFFFFC00, 0xF9000400), arm_edit(store_high_half_further)),
+                "simd"),
+    ]),
+    ("ldp overwrites its base register", [
+        obj_bug("aarch64-linux", "swap_halves", first(arm_word(0xFFC00000, 0xA9400000), arm_edit(load_pair_into_base)),
+                "peephole"),
+        obj_bug("aarch64-darwin", "swap_halves", first(arm_word(0xFFC00000, 0xA9400000), arm_edit(load_pair_into_base)),
+                "peephole"),
+    ]),
+    ("carry chain flags clobbered", [
+        obj_bug("x86_64-linux", "add3", first(zero_move, zero_by_xor), "peephole"),
+        obj_bug("x86_64-windows", "sub3", first(zero_move, zero_by_xor), "peephole"),
+        obj_bug("aarch64-linux", "sub3", first(arm_word(0xFFE0FFFF, 0xEB0003FF), arm_edit(compare_as_test)), "peephole"),
+    ]),
 ]
 
 
@@ -263,9 +347,14 @@ def edit_mir(text, name, edit):
     return "\n".join(lines[:start] + body + lines[end:]) + "\n"
 
 
-def broken_stage(build, source, bug):
-    layer, short, name, mutate = bug
-    t = target(short)
+def corpus(source):
+    return CORPUS / f"{source}.kizu"
+
+
+def broken_stage(build, bug):
+    layer, short, name, mutate, source, cpu = bug
+    source = corpus(source)
+    t = target(short, cpu)
     text = build.mir(source, LEVEL, t)
     if layer == "mir":
         edited = edit_mir(text, name, mutate)
@@ -277,13 +366,13 @@ def broken_stage(build, source, bug):
     return ObjStage(t, obj, MirStage(t, text))
 
 
-def run_bug(solver, build, source, steps, bug):
-    layer, short, name, _ = bug
-    stage = broken_stage(build, source, bug)
-    where = f"{name} [{short}/{layer}]"
+def run_bug(solver, build, steps, bug):
+    layer, short, name, _, source, cpu = bug
+    stage = broken_stage(build, bug)
+    where = f"{name} [{target(short, cpu).name}/{layer}]"
     if stage is None:
         return False, f"{where}: nothing to mutate"
-    report = check_stage(solver, build.ssa(source, LEVEL, target(short)), stage, steps, f"{short}/{layer}",
+    report = check_stage(solver, build.ssa(corpus(source), LEVEL, target(short, cpu)), stage, steps, f"{short}/{layer}",
                          names={name})
     if report.refuted:
         return True, f"{where}: {report.refuted[0][1]}"
@@ -293,10 +382,12 @@ def run_bug(solver, build, source, steps, bug):
 
 
 def self_test(solver, build, steps):
-    source = CI_SOURCES[0]
+    if not tv.budget_holds():
+        print(f"tv-direct self-test: a doubling term is not stopped at the {tv.QUERY_BYTES} byte query budget")
+        return False
     caught = 0
     for title, bugs in SELF_TESTS:
-        results = [run_bug(solver, build, source, steps, bug) for bug in bugs]
+        results = [run_bug(solver, build, steps, bug) for bug in bugs]
         hit = all(found for found, _ in results)
         caught += hit
         print(f"  {'caught' if hit else 'MISSED':<7} {title}")
@@ -304,4 +395,7 @@ def self_test(solver, build, steps):
             if not hit or not found:
                 print(f"            {'ok' if found else 'missed'} {detail}")
     print(f"tv-direct self-test: {caught}/{len(SELF_TESTS)} injected bugs caught")
+    if not solver.capped():
+        print(f"tv-direct self-test: z3 runs without the {tv.z3_memory_mb()} MB memory cap")
+        return False
     return caught == len(SELF_TESTS)

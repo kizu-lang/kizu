@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 
 import argparse
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import resource
 import shutil
 import struct
 import subprocess
@@ -32,6 +34,10 @@ BITWISE = {"&": "bvand", "|": "bvor", "^": "bvxor"}
 SIGNED_COMPARE = {"<": "bvslt", "<=": "bvsle", ">": "bvsgt", ">=": "bvsge"}
 UNSIGNED_COMPARE = {"<": "bvult", "<=": "bvule", ">": "bvugt", ">=": "bvuge"}
 LIMIT_LEN = 1 << 40
+Z3_MEMORY_MB = 1024
+Z3_MEMORY_CEILING_MB = 1536
+Z3_RECYCLE = 256
+QUERY_BYTES = 2 << 20
 INLINE_BUDGET = 60000
 FLOAT_OPS = ("float.",)
 ATOMIC_OPS = ("atomic.",)
@@ -45,6 +51,11 @@ class Unsupported(Exception):
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
         self.detail = detail
+
+
+class QueryBudgetExceeded(Unsupported):
+    def __init__(self, size):
+        super().__init__("query_budget", f"the SMT query grows past {QUERY_BYTES} bytes ({size})")
 
 
 def split_top(text):
@@ -474,17 +485,24 @@ class Query:
         self.lines = []
         self.counter = 0
         self.inputs = []
+        self.size = 0
+
+    def charge(self, line):
+        self.size += len(line)
+        if self.size > QUERY_BYTES:
+            raise QueryBudgetExceeded(self.size)
+        self.lines.append(line)
 
     def bind(self, expr, sort):
         if not expr.startswith("(") or expr.startswith("(_ bv") or len(expr) < 12:
             return expr
         self.counter += 1
         name = f"v{self.counter}"
-        self.lines.append(f"(define-fun {name} () {sort} {expr})")
+        self.charge(f"(define-fun {name} () {sort} {expr})")
         return name
 
     def declare(self, name, sort):
-        self.lines.append(f"(declare-const {name} {sort})")
+        self.charge(f"(declare-const {name} {sort})")
         return name
 
 
@@ -1916,36 +1934,73 @@ def build(name, pre, post, steps):
     return Problem(query.lines, check, (inputs, shown, ret_ty), pre_side.cyclic or post_side.cyclic)
 
 
+def z3_memory_mb():
+    value = int(os.environ.get("TV_Z3_MEMORY_MB", Z3_MEMORY_MB))
+    if not 64 <= value <= Z3_MEMORY_CEILING_MB:
+        raise SystemExit(f"tv-ssa: TV_Z3_MEMORY_MB must be between 64 and {Z3_MEMORY_CEILING_MB}")
+    return value
+
+
+def z3_command(z3):
+    return [z3, "-in", "-smt2", f"-memory:{z3_memory_mb()}"]
+
+
 class Solver:
     def __init__(self, z3, timeout):
-        self.process = subprocess.Popen([z3, "-in", "-smt2"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.z3 = z3
+        self.timeout = timeout
+        self.uses = 0
+        self.start()
+
+    def start(self):
+        self.dead = False
+        self.process = subprocess.Popen(z3_command(self.z3), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, bufsize=1)
-        self.send(f"(set-option :timeout {timeout * 1000})")
+        self.send(f"(set-option :timeout {int(self.timeout * 1000)})")
         self.send("(set-logic ALL)")
 
+    def recycle(self):
+        self.uses += 1
+        if not self.dead and self.uses % Z3_RECYCLE:
+            return False
+        self.close()
+        self.start()
+        return True
+
+    def capped(self):
+        return f"-memory:{z3_memory_mb()}" in self.process.args
+
     def send(self, text):
-        self.process.stdin.write(text + "\n")
-        self.process.stdin.flush()
+        if self.dead:
+            return
+        try:
+            self.process.stdin.write(text + "\n")
+            self.process.stdin.flush()
+        except BrokenPipeError:
+            self.dead = True
 
     def answer(self):
         errors = []
-        while True:
+        while not self.dead:
             line = self.process.stdout.readline()
             if not line:
-                return "error", "z3 exited"
+                self.dead = True
+                break
             line = line.strip()
             if line in ("sat", "unsat", "unknown"):
                 return line, "; ".join(errors)
             if line:
                 errors.append(line)
+        return "unknown", ""
 
     def values(self, names):
         self.send(f"(get-value ({' '.join(names)}))")
         text = ""
         depth = 0
-        while True:
+        while not self.dead:
             line = self.process.stdout.readline()
             if not line:
+                self.dead = True
                 break
             text += line
             depth += line.count("(") - line.count(")")
@@ -1954,6 +2009,7 @@ class Solver:
         return dict(re.findall(r"\(([A-Za-z_][\w.]*) (#[xb][0-9a-fA-F]+|true|false)\)", text))
 
     def prove(self, problem):
+        self.recycle()
         self.send("(push 1)")
         self.send("\n".join(problem.script))
         self.send("(check-sat)")
@@ -1981,7 +2037,7 @@ class Solver:
         try:
             self.send("(exit)")
             self.process.wait(timeout=5)
-        except (BrokenPipeError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
             self.process.kill()
 
 
@@ -2211,7 +2267,24 @@ SELF_TESTS = [
 ]
 
 
+def budget_holds():
+    query = Query()
+    term = query.declare("budget_seed", "(_ BitVec 64)")
+    try:
+        for _ in range(64):
+            term = f"(bvadd {term} {term})"
+            query.bind(term, "(_ BitVec 64)")
+    except QueryBudgetExceeded:
+        resident = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        megabytes = resident // (1 << 20) if sys.platform == "darwin" else resident // 1024
+        return megabytes < 512
+    return False
+
+
 def self_test(solver, kizu, steps):
+    if not budget_holds():
+        print(f"tv-ssa self-test: a doubling term is not stopped at the {QUERY_BYTES} byte query budget")
+        return False
     source = CORPUS / "cases.kizu"
     pre_text = kizu_ir(kizu, source, None)
     post_text = kizu_ir(kizu, source, "opt")
@@ -2227,6 +2300,9 @@ def self_test(solver, kizu, steps):
             "; ".join(f"{label}: {text}" for label, text in report.unknown) or "proved equivalent"
         print(f"  {status:<7} {title} in {name}: {detail}")
     print(f"tv-ssa self-test: {caught}/{len(SELF_TESTS)} injected bugs caught")
+    if not solver.capped():
+        print(f"tv-ssa self-test: z3 runs without the {z3_memory_mb()} MB memory cap")
+        return False
     return caught == len(SELF_TESTS)
 
 

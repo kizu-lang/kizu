@@ -102,10 +102,101 @@ jobs:
       - name: Build stage1 from the seed
         run: scripts/bootstrap.sh --stage1-only
       - name: Install Z3
-        run: sudo apt-get update && sudo apt-get install -y z3
+        run: scripts/ci-install-z3.sh
       - name: Prove optimized SSA equivalent with Z3
         run: scripts/tv-ssa.sh target/seed/stage1/bin/kizu --ci --self-test
       - name: Check the examples with Z3
         run: scripts/tv-ssa.sh target/seed/stage1/bin/kizu examples/*.kizu --timeout 5
       - name: Prove Direct MIR and machine code equivalent with Z3 at --opt and --opt=size
         run: scripts/tv-direct.sh target/seed/stage1/bin/kizu scripts/tv-direct/cases.kizu scripts/tv-direct/heavy.kizu --self-test --timeout 60
+
+  tv-generated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build stage1 from the seed
+        run: scripts/bootstrap.sh --stage1-only
+      - name: Install Z3
+        run: scripts/ci-install-z3.sh
+      - name: Name an injected optimizer pass fault by bisection
+        run: scripts/tv-direct.sh bisect target/seed/stage1/bin/kizu --self-test
+      - name: Prove the corpus and generated programs with Z3 on every CPU tier
+        id: search
+        shell: bash
+        env:
+          SEARCH_SECONDS: "240"
+          KIZU_LIB_DIR: ${{ github.workspace }}/lib/kizu
+        run: |
+          set -u
+          kizu=target/seed/stage1/bin/kizu
+          out="$RUNNER_TEMP/tv-generated.txt"
+          scripts/tv-direct.sh "$kizu" scripts/tv-direct/loops.kizu scripts/tv-direct/simd.kizu \
+            scripts/tv-direct/simd_wide.kizu scripts/tv-direct/dot.kizu scripts/tv-direct/peephole.kizu \
+            --all-tiers --timeout 5 >"$out" 2>&1
+          if grep -Eq 'COUNTEREXAMPLE|Traceback' "$out"; then
+            echo "seed=corpus" >>"$GITHUB_OUTPUT"
+            echo "The tv-direct corpus has a counterexample." >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          grep -E '^tv-direct' "$out" >>"$GITHUB_STEP_SUMMARY"
+          first="$(date -u +%Y%m%d)000"
+          seed="$first"
+          deadline=$(($(date +%s) + SEARCH_SECONDS))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            program="$RUNNER_TEMP/tv-generated"
+            rm -rf "$program"
+            mkdir -p "$program/src/data"
+            "$kizu" run scripts/difftest-gen/main.kizu -- "$seed" 20 "$program" >/dev/null
+            scripts/tv-ssa.sh "$kizu" "$program" --timeout 5 >"$out" 2>&1
+            scripts/tv-direct.sh "$kizu" "$program" --level opt --layer obj --all-tiers --timeout 5 >>"$out" 2>&1
+            if grep -Eq 'COUNTEREXAMPLE|Traceback' "$out"; then
+              echo "seed=$seed" >>"$GITHUB_OUTPUT"
+              echo "Seed $seed: Z3 found a counterexample." >>"$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            seed=$((seed + 1))
+          done
+          echo "Seeds $first to $((seed - 1)) have no counterexample." >>"$GITHUB_STEP_SUMMARY"
+      - name: Report the counterexample
+        if: failure() && steps.search.outputs.seed != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED: ${{ steps.search.outputs.seed }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          body="$RUNNER_TEMP/issue.md"
+          {
+            echo "difftest-nightly の tv-ssa / tv-direct が生成プログラムに反例を見つけました。"
+            echo
+            echo "- seed: \`$SEED\`"
+            echo "- commit: \`$GITHUB_SHA\`"
+            echo "- run: $RUN_URL"
+            echo
+            echo '再現 (seed が corpus のときは `scripts/tv-direct.sh target/seed/stage1/bin/kizu scripts/tv-direct/*.kizu --all-tiers --timeout 5`):'
+            echo
+            echo '```sh'
+            echo "mkdir -p /tmp/tv-generated/src/data"
+            echo "target/seed/stage1/bin/kizu run scripts/difftest-gen/main.kizu -- $SEED 20 /tmp/tv-generated"
+            echo "scripts/tv-ssa.sh target/seed/stage1/bin/kizu /tmp/tv-generated --timeout 5"
+            echo "scripts/tv-direct.sh target/seed/stage1/bin/kizu /tmp/tv-generated --level opt --layer obj --all-tiers --timeout 5"
+            echo "scripts/tv-direct.sh bisect target/seed/stage1/bin/kizu /tmp/tv-generated/src/main.kizu"
+            echo '```'
+            echo
+            echo '```text'
+            grep -E 'COUNTEREXAMPLE|Traceback' -A3 "$RUNNER_TEMP/tv-generated.txt" | head -n 300
+            echo '```'
+          } >"$body"
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --label difftest-nightly --state open \
+            --json number,title | jq -r '[.[] | select(.title | contains("tv-generated"))][0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label difftest-nightly \
+              --title "difftest-nightly: tv-generated で Z3 が反例を見つけた" --body-file "$body"
+          fi

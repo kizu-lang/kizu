@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from . import engine as E
 from .engine import Unsupported, bits, and_, or_, not_, ite, op2, extract, zext, sext, concat
 from .x86_64_lift import Undecodable
+from . import arm64_simd as A
 
 ZR = "zr"
 SP = "sp"
@@ -312,7 +313,10 @@ def decode_simd(word, addr):
         return Insn(addr, word, "vzero", (f"v{rd}",))
     if field(word, 28, 24) == 0b11110:
         raise Unsupported("float_arith", f"{word:#010x}")
-    raise Unsupported("simd", f"{word:#010x}")
+    found = A.decode(word, addr, lambda kind, args: Insn(addr, word, "neon_" + kind, args))
+    if found is None:
+        raise Unsupported("simd", f"{word:#010x}")
+    return found
 
 
 @dataclass
@@ -329,6 +333,7 @@ class Arm64Lifter:
     def __init__(self, obj, darwin):
         self.obj = obj
         self.darwin = darwin
+        self.neon = A.Arm64Simd(self)
         self.counted = {}
         self.programs = {}
         self.islands = {}
@@ -486,8 +491,13 @@ class Arm64Lifter:
 
     def add_with_carry(self, machine, state, a, b, carry, width, setflags, subtrahend=None):
         ctx = machine.ctx
-        wide = op2("bvadd", op2("bvadd", zext(a, width, width + 1), zext(b, width, width + 1), width + 1),
-                   zext(E.bool_bv(carry, 1), 1, width + 1), width + 1)
+        if subtrahend is not None:
+            owed = zext(E.bool_bv(not_(carry), 1), 1, width + 1)
+            low = op2("bvadd", zext(subtrahend, width, width + 1), owed, width + 1)
+            wide = op2("bvsub", zext(a, width, width + 1), low, width + 1)
+        else:
+            wide = op2("bvadd", op2("bvadd", zext(a, width, width + 1), zext(b, width, width + 1), width + 1),
+                       zext(E.bool_bv(carry, 1), 1, width + 1), width + 1)
         if E.num(wide) is None and setflags:
             wide = ctx.bind(wide, f"(_ BitVec {width + 1})")
         result = extract(width - 1, 0, wide)
@@ -495,10 +505,13 @@ class Arm64Lifter:
             result = ctx.bind(result, f"(_ BitVec {width})")
             state.flags["N"] = ctx.bind(E.msb(result, width), "Bool")
             state.flags["Z"] = ctx.bind(E.is_zero(result, width), "Bool")
-            state.flags["C"] = ctx.bind(E.msb(wide, width + 1), "Bool")
+            if subtrahend is not None:
+                state.flags["C"] = ctx.bind(not_(f"(bvult {zext(a, width, width + 1)} {low})"), "Bool")
+            else:
+                state.flags["C"] = ctx.bind(E.msb(wide, width + 1), "Bool")
             sa, sb, sr = E.msb(a, width), E.msb(b, width), E.msb(result, width)
             state.flags["V"] = ctx.bind(and_(E.eq_(sa, sb), not_(E.eq_(sr, sa))), "Bool")
-            if subtrahend is not None:
+            if subtrahend is not None and carry == "true":
                 f = state.flags
                 E.record_compare((f["N"], f["Z"], f["C"], f["V"]), a, subtrahend, width)
         return result
@@ -642,10 +655,12 @@ class Arm64Lifter:
         if op in ("adc", "sbc"):
             rd, rn, rm, setflags, width = a
             right = self.get(state, rm, width)
+            subtrahend = None
             if op == "sbc":
+                subtrahend = right
                 right = E.bnot(right, width)
             result = self.add_with_carry(machine, state, self.get(state, rn, width), right, state.flags["C"], width,
-                                         setflags)
+                                         setflags, subtrahend)
             self.put(machine, state, rd, result, width)
             return None
         if op == "ccmp":
@@ -734,6 +749,9 @@ class Arm64Lifter:
             return None
         if op in ("fmov_in", "fmov_out", "fmov_v", "vmov", "cnt8b", "addv8b", "vzero"):
             self.vector(machine, state, insn)
+            return None
+        if op.startswith("neon_"):
+            self.neon.step(machine, state, insn)
             return None
         if op == "b":
             return [("goto", path.alive, insn.target, state)]
@@ -885,6 +903,8 @@ class Arm64Lifter:
         ctx = machine.ctx
         kind, regs, rn, offset, writeback = insn.a
         bank, size, load, signed_to = kind
+        if bank != "v" and ((load and regs[0] == regs[1] != ZR) or (writeback and rn in regs and rn != SP)):
+            machine.violate(path, "true")
         base = self.base_address(machine, state, path, rn)
         at = base if writeback == "post" else ctx.add(base, bits(offset, 64))
         if writeback == "pre":
