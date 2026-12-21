@@ -1,0 +1,232 @@
+import compiler::internal::ast;
+import compiler::internal::direct;
+import compiler::internal::fsutil;
+import compiler::internal::ir;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::stdfmt;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import std::array;
+import std::fs;
+import std::io;
+import std::mem;
+import std::process;
+import std::string;
+import std::testing;
+
+fn tv_bisect_sample() -> []u8 {
+    return
+        \\import std::mem;
+        \\
+        \\pub fn clamp_sum(values: []i64, limit: i64) -> i64 {
+        \\    var total = 0;
+        \\    var i = 0;
+        \\    while i < mem::count<i64>(values) {
+        \\        let v = values[i];
+        \\        if v > limit {
+        \\            total = total + limit;
+        \\        } else {
+        \\            total = total + v * 2 - v;
+        \\        }
+        \\        i = i + 1;
+        \\    }
+        \\    return total;
+        \\}
+        \\
+        \\pub fn pick(a: i64, b: i64, c: bool) -> i64 {
+        \\    let x = if c { a + 1 } else { b - 1 };
+        \\    return x * 3 + (a ^ b);
+        \\}
+        \\
+    ;
+}
+
+struct PassSnapshot {
+    pass: string::String,
+    text: string::String,
+}
+
+fn tv_bisect_lowered(io: Io, var r: mem::Region, source: []u8, var module: ir::Module) -> CliError!bool {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => {
+            testing::fail("could not load the std cache");
+            return false;
+        },
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "", source, std_cache);
+            match loaded {
+                Error(failed) => {
+                    let text = failed.error_in(var r, loader.sources);
+                    testing::fail(text.as_bytes());
+                    return false;
+                },
+                Program(program) => {
+                    if types::check_in_region(var r, var tree, program) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return false;
+                    }
+                    var checker = ownership::new_checker(var r, tree, program);
+                    if checker.check_program(var r, var tree, program) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return false;
+                    }
+                    var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return false;
+                    }
+                    module = lowerer.module.clone_into(var r);
+                    return true;
+                },
+            }
+        },
+    }
+}
+
+fn tv_bisect_snapshots(var r: mem::Region, lowered: ir::Module, var snapshots: array::Array<PassSnapshot>) -> void {
+    let first = ir::render_in_region(var r, lowered);
+    let lowered_name = string::from_bytes(var r, "lowered");
+    snapshots.push(var r, PassSnapshot { pass: move lowered_name, text: move first });
+    var passes = 0;
+    while true {
+        var module = lowered.clone_into(var r);
+        let failed = ir::optimize_stopping_after(var r, var module, stdtarget::Target::NativeLinux, ir::OptLevel::Speed, false, passes);
+        let stop = move failed orelse break;
+        if ir::stopped_pass(stop) |pass| {
+            let text = ir::render_in_region(var r, module);
+            let named = string::from_bytes(var r, pass);
+            snapshots.push(var r, PassSnapshot { pass: move named, text: move text });
+        } else {
+            testing::fail(stop.message.as_bytes());
+            return;
+        }
+        passes = passes + 1;
+    }
+    var stopped = lowered.clone_into(var r);
+    let _ = ir::optimize_stopping_after(var r, var stopped, stdtarget::Target::NativeLinux, ir::OptLevel::Speed, false, passes);
+    var full = lowered.clone_into(var r);
+    if ir::optimize_at_level(var r, var full, stdtarget::Target::NativeLinux, ir::OptLevel::Speed, false) |broken| {
+        testing::fail(broken.message.as_bytes());
+        return;
+    }
+    let text = ir::render_in_region(var r, stopped);
+    let optimized = ir::render_in_region(var r, full);
+    if !mem::equal_bytes(text.as_bytes(), optimized.as_bytes()) {
+        testing::fail("running every pass through the stop hook does not reproduce the optimized module");
+    }
+    let optimized_name = string::from_bytes(var r, "optimized");
+    snapshots.push(var r, PassSnapshot { pass: move optimized_name, text: move text });
+    return;
+}
+
+fn tv_bisect_selected(
+    var r: mem::Region,
+    lowered: ir::Module,
+    target: stdtarget::Target,
+    arch: direct::Arch,
+    format: direct::Format,
+    var text: string::String
+) -> void {
+    var module = lowered.clone_into(var r);
+    let arm64 = arch == direct::Arch::Arm64;
+    if ir::optimize_at_level(var r, var module, target, ir::OptLevel::Speed, arm64) |broken| {
+        testing::fail(broken.message.as_bytes());
+        return;
+    }
+    var roots = array::new<string::String>(var r);
+    let root = string::from_bytes(var r, "main");
+    roots.push(var r, move root);
+    ir::keep_target_reachable_functions_in_region(var r, var module, roots, "c");
+    if direct::dump_selected_mir(var r, module, arch, format, stdtarget::Cpu::Baseline, var text) |failed| {
+        testing::fail(failed.message.as_bytes());
+        return;
+    }
+    if mem::index_of(text.as_bytes(), "rd=v") == null {
+        testing::fail("the selected MIR writes no virtual register");
+    }
+    return;
+}
+
+fn tv_bisect_write_selected(io: Io, var r: mem::Region, out: []u8, lowered: ir::Module) -> CliError!void {
+    try tv_bisect_write_target(io, var r, out, lowered, "x86_64-linux", stdtarget::Target::NativeLinux, direct::Arch::Amd64, direct::Format::Elf);
+    try tv_bisect_write_target(io, var r, out, lowered, "x86_64-windows", stdtarget::Target::NativeWindows, direct::Arch::Amd64Windows, direct::Format::Coff);
+    try tv_bisect_write_target(io, var r, out, lowered, "aarch64-linux", stdtarget::Target::NativeLinuxArm64, direct::Arch::Arm64, direct::Format::Elf);
+    try tv_bisect_write_target(io, var r, out, lowered, "aarch64-darwin", stdtarget::Target::NativeDarwinArm64, direct::Arch::Arm64, direct::Format::MachO);
+    return;
+}
+
+fn tv_bisect_write_target(
+    io: Io,
+    var r: mem::Region,
+    out: []u8,
+    lowered: ir::Module,
+    short: []u8,
+    target: stdtarget::Target,
+    arch: direct::Arch,
+    format: direct::Format
+) -> CliError!void {
+    var text = string::new(var r);
+    tv_bisect_selected(var r, lowered, target, arch, format, var text);
+    var path = string::from_bytes(var r, out);
+    path.append_bytes(var r, "/selected-");
+    path.append_bytes(var r, short);
+    path.append_bytes(var r, ".mir");
+    try fs::write_file(io, path.as_bytes(), text.as_bytes());
+    return;
+}
+
+fn tv_bisect_write(io: Io, var r: mem::Region, out: []u8, snapshots: array::Array<PassSnapshot>) -> CliError!void {
+    try fsutil::create_dir_all(io, out);
+    var index = string::new(var r);
+    var at = 0;
+    while snapshots.at(at) |snapshot| {
+        index.append_string(var r, snapshot.pass);
+        index.append_byte(var r, '\n');
+        var path = string::from_bytes(var r, out);
+        path.append_bytes(var r, "/pass-");
+        stdfmt::append_i64(var r, var path, at);
+        path.append_bytes(var r, ".ir");
+        try fs::write_file(io, path.as_bytes(), snapshot.text.as_bytes());
+        at = at + 1;
+    }
+    var listing = string::from_bytes(var r, out);
+    listing.append_bytes(var r, "/passes.txt");
+    try fs::write_file(io, listing.as_bytes(), index.as_bytes());
+    return;
+}
+
+fn tv_bisect(io: Io, var r: mem::Region) -> CliError!void {
+    var source = string::from_bytes(var r, tv_bisect_sample());
+    if process::env("KIZU_TV_BISECT_SOURCE") |path| {
+        source = try fsutil::read_file(io, var r, path, mem::Limit::Unlimited);
+    }
+    var lowered = ir::new_module(var r);
+    if !try tv_bisect_lowered(io, var r, source.as_bytes(), var lowered) {
+        return;
+    }
+    var snapshots = array::new<PassSnapshot>(var r);
+    tv_bisect_snapshots(var r, lowered, var snapshots);
+    testing::expect(snapshots.len() > 10);
+    let out = process::env("KIZU_TV_BISECT_OUT") orelse "";
+    if mem::len(out) == 0 {
+        var text = string::new(var r);
+        tv_bisect_selected(var r, lowered, stdtarget::Target::NativeLinux, direct::Arch::Amd64, direct::Format::Elf, var text);
+        return;
+    }
+    try tv_bisect_write(io, var r, out, snapshots);
+    try tv_bisect_write_selected(io, var r, out, lowered);
+    return;
+}
+
+test "tv_bisect snapshots the IR after every optimizer pass and ends at the optimized module" {
+    region r(mem::page_backing()) {
+        return tv_bisect(io::blocking(), var r);
+    }
+}
