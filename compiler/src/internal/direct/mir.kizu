@@ -781,6 +781,17 @@ pub fn (self: MFunction) has_live_slots() -> bool {
     return false;
 }
 
+fn inst_frame_slot(inst: MInst, slot_count: i64) -> i64 {
+    if inst.slot < 0 or inst.slot >= slot_count or inst.op == MOp::ParCopy {
+        return 0 - 1;
+    }
+    if inst.op == MOp::FrameAddr or inst.op == MOp::CopyToFrame or
+        inst.rn == reg_frame() or inst.rm == reg_frame() or inst.ra == reg_frame() {
+        return inst.slot;
+    }
+    return 0 - 1;
+}
+
 pub fn (var self: MFunction) place_slots(start: i64) -> i64 {
     var offset = start;
     var slot_index = 0;
@@ -795,6 +806,217 @@ pub fn (var self: MFunction) place_slots(start: i64) -> i64 {
         offset = offset + slot.size;
     }
     return offset;
+}
+
+pub fn (var self: MFunction) place_slots_in(var mem_r: mem::Region, start: i64) -> i64 {
+    let slot_count = self.slots.len();
+    let block_count = self.blocks.len();
+    var shareable = 0;
+    var raw_total = 0;
+    for 0..slot_count |s| {
+        let slot = self.slots.get_or_panic(s);
+        if slot.size > 0 and !slot.debug {
+            shareable = shareable + 1;
+            raw_total = raw_total + slot.size;
+        }
+    }
+    if shareable < 2 or raw_total < 256 or block_count < 3 {
+        return self.place_slots(start);
+    }
+    region scratch(mem_r) {
+        var touch_counts = array::with_capacity<i64>(var scratch, slot_count);
+        var last_block = array::with_capacity<i64>(var scratch, slot_count);
+        for 0..slot_count |_s| {
+            touch_counts.push(var scratch, 0);
+            last_block.push(var scratch, 0 - 1);
+        }
+        var total_touches = 0;
+        for 0..block_count |b| {
+            if self.blocks.at(b) |block| {
+                var ii = 0;
+                while block.insts.at(ii) |inst| {
+                    ii = ii + 1;
+                    let s = inst_frame_slot(inst, slot_count);
+                    if s >= 0 and last_block.get_or_panic(s) != b {
+                        last_block[s] = b;
+                        touch_counts[s] = touch_counts.get_or_panic(s) + 1;
+                        total_touches = total_touches + 1;
+                    }
+                }
+            }
+        }
+        var touch_starts = array::with_capacity<i64>(var scratch, slot_count + 1);
+        var touch_write = array::with_capacity<i64>(var scratch, slot_count);
+        var cursor = 0;
+        for 0..slot_count |s| {
+            touch_starts.push(var scratch, cursor);
+            touch_write.push(var scratch, cursor);
+            cursor = cursor + touch_counts.get_or_panic(s);
+            last_block[s] = 0 - 1;
+        }
+        touch_starts.push(var scratch, cursor);
+        var touch_blocks = array::with_capacity<i64>(var scratch, total_touches);
+        for 0..total_touches |_t| {
+            touch_blocks.push(var scratch, 0);
+        }
+        for 0..block_count |b| {
+            if self.blocks.at(b) |block| {
+                var ii = 0;
+                while block.insts.at(ii) |inst| {
+                    ii = ii + 1;
+                    let s = inst_frame_slot(inst, slot_count);
+                    if s >= 0 and last_block.get_or_panic(s) != b {
+                        last_block[s] = b;
+                        let pos = touch_write.get_or_panic(s);
+                        touch_blocks[pos] = b;
+                        touch_write[s] = pos + 1;
+                    }
+                }
+            }
+        }
+        var candidates = array::new<i64>(var scratch);
+        for 0..slot_count |s| {
+            let slot = self.slots.get_or_panic(s);
+            if slot.size > 0 and !slot.debug and touch_counts.get_or_panic(s) > 0 {
+                candidates.push(var scratch, s);
+            }
+        }
+        var ci = 1;
+        while ci < candidates.len() {
+            let key_slot = candidates.get_or_panic(ci);
+            let key_size = self.slots.get_or_panic(key_slot).size;
+            var pos = ci;
+            while pos > 0 {
+                let prev_slot = candidates.get_or_panic(pos - 1);
+                let prev_size = self.slots.get_or_panic(prev_slot).size;
+                if prev_size > key_size or (prev_size == key_size and prev_slot < key_slot) {
+                    break;
+                }
+                candidates[pos] = prev_slot;
+                pos = pos - 1;
+            }
+            candidates[pos] = key_slot;
+            ci = ci + 1;
+        }
+        var max_k = 128;
+        if block_count > 0 and max_k * block_count > 1048576 {
+            max_k = 1048576 / block_count;
+        }
+        if candidates.len() > max_k {
+            if candidates.truncate(mem::page_allocator(), max_k) {} else |_| {}
+        }
+        let k = candidates.len();
+        if k < 2 {
+            return self.place_slots(start);
+        }
+        var is_candidate = array::with_capacity<bool>(var scratch, slot_count);
+        for 0..slot_count |_s| {
+            is_candidate.push(var scratch, false);
+        }
+        for 0..k |i| {
+            is_candidate[candidates.get_or_panic(i)] = true;
+        }
+        var packed_start = start;
+        for 0..slot_count |s| {
+            if is_candidate.get_or_panic(s) {
+                continue;
+            }
+            if self.slots.at_mut(s) |slot| {
+                if slot.size == 0 {
+                    slot.offset = start;
+                    continue;
+                }
+                packed_start = round_up(packed_start, slot.align);
+                slot.offset = packed_start;
+                packed_start = packed_start + slot.size;
+            }
+        }
+        var interferes = array::with_capacity<bool>(var scratch, k * k);
+        for 0..(k * k) |_cell| {
+            interferes.push(var scratch, false);
+        }
+        var seen = array::with_capacity<i64>(var scratch, block_count);
+        for 0..block_count |_b| {
+            seen.push(var scratch, 0);
+        }
+        var work = array::new<i64>(var scratch);
+        for 0..k |i| {
+            let gen = i + 1;
+            let si = candidates.get_or_panic(i);
+            let start_i = touch_starts.get_or_panic(si);
+            let end_i = touch_starts.get_or_panic(si + 1);
+            for start_i..end_i |ti| {
+                let b = touch_blocks.get_or_panic(ti);
+                if seen.get_or_panic(b) != gen {
+                    seen[b] = gen;
+                    work.push(var scratch, b);
+                }
+            }
+            while work.pop() |b| {
+                for 0..2 |edge| {
+                    let next = self.successor(b, edge);
+                    if next >= 0 and next < block_count and seen.get_or_panic(next) != gen {
+                        seen[next] = gen;
+                        work.push(var scratch, next);
+                    }
+                }
+            }
+            for 0..k |j| {
+                if j == i or interferes.get_or_panic(i * k + j) {
+                    continue;
+                }
+                let sj = candidates.get_or_panic(j);
+                let start_j = touch_starts.get_or_panic(sj);
+                let end_j = touch_starts.get_or_panic(sj + 1);
+                for start_j..end_j |tj| {
+                    if seen.get_or_panic(touch_blocks.get_or_panic(tj)) == gen {
+                        interferes[i * k + j] = true;
+                        interferes[j * k + i] = true;
+                        break;
+                    }
+                }
+            }
+        }
+        var placed_ci = array::with_capacity<i64>(var scratch, k);
+        var placed_off = array::with_capacity<i64>(var scratch, k);
+        var placed_end = array::with_capacity<i64>(var scratch, k);
+        var end_offset = packed_start;
+        for 0..k |i| {
+            let s = candidates.get_or_panic(i);
+            let slot = self.slots.get_or_panic(s);
+            var off = round_up(packed_start, slot.align);
+            while true {
+                var next_off = off;
+                for 0..placed_ci.len() |p| {
+                    let pj = placed_ci.get_or_panic(p);
+                    if interferes.get_or_panic(i * k + pj) {
+                        let po = placed_off.get_or_panic(p);
+                        let pe = placed_end.get_or_panic(p);
+                        if po < off + slot.size and off < pe {
+                            let bumped = round_up(pe, slot.align);
+                            if bumped > next_off {
+                                next_off = bumped;
+                            }
+                        }
+                    }
+                }
+                if next_off == off {
+                    break;
+                }
+                off = next_off;
+            }
+            if self.slots.at_mut(s) |placed| {
+                placed.offset = off;
+            }
+            placed_ci.push(var scratch, i);
+            placed_off.push(var scratch, off);
+            placed_end.push(var scratch, off + slot.size);
+            if off + slot.size > end_offset {
+                end_offset = off + slot.size;
+            }
+        }
+        return end_offset;
+    }
 }
 
 pub fn (var self: MFunction) add_block(var mem_r: mem::Region) -> i64 {

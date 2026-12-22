@@ -1,4 +1,5 @@
 import compiler::internal::stdtarget;
+import compiler::internal::typ;
 import std::array;
 import std::map;
 import std::mem;
@@ -40,8 +41,22 @@ fn size_single_site_blocks() -> i64 {
     return 20;
 }
 
+fn inline_callee_stack_limit() -> i64 {
+    return 4096;
+}
+
+fn inline_caller_stack_budget() -> i64 {
+    return 16384;
+}
+
+struct InlineTypeLayout {
+    size: i64,
+    align: i64,
+}
+
 struct CalleeShape {
     size: i64,
+    stack_bytes: i64,
     calls: bool,
     external_calls: i64,
     builtin_calls: i64,
@@ -69,12 +84,13 @@ fn inline_calls_in_region(
         var call_sites = map::new<i64, i64>(var inline_r);
         let order = callee_first_order(var inline_r, var r, module, functions, !unlimited, var callers, var call_sites, var recursive);
         var shapes = map::new<i64, CalleeShape>(var inline_r);
+        var type_sizes = map::new<i64, InlineTypeLayout>(var inline_r);
         index = 0;
         var field_helpers = false;
         while order.get(index) |function| {
             index = index + 1;
-            inline_into(var r, var module, function, functions, shapes, callers, call_sites, unlimited, level, field_helpers);
-            var shape = callee_shape(module, function);
+            inline_into(var r, var inline_r, var module, function, functions, shapes, var type_sizes, callers, call_sites, unlimited, level, field_helpers);
+            var shape = callee_shape(var inline_r, module, function, var type_sizes);
             if promote_fields and scalar_helper_budget(shape) and has_mutable_struct_parameter(module, function) {
                 shape.scalar_ref_write = has_scalar_ref_write(module, function);
                 field_helpers = field_helpers or shape.scalar_ref_write;
@@ -229,10 +245,12 @@ fn tried_return(module: Module, block: Block, return_type: Name) -> ?Value {
 
 fn inline_into(
     var r: mem::Region,
-    var module: Module,
+    var inline_r: mem::Region,
+    var module: Module in r,
     function: Function,
     functions: map::Map<i64, Function>,
     shapes: map::Map<i64, CalleeShape>,
+    var type_sizes: map::Map<i64, InlineTypeLayout> in inline_r,
     callers: map::Map<i64, Name>,
     call_sites: map::Map<i64, i64>,
     unlimited: bool,
@@ -242,6 +260,7 @@ fn inline_into(
     region fn_r(r) {
         var site = 0;
         var caller_size = 0 - 1;
+        var inlined_stack = 0;
         var results = map::new<i64, Value>(var fn_r);
         var constants = InlineConstants { ready: false, values: map::new<i64, bool>(var fn_r) };
         var constant_sites = constant_leaf_sites();
@@ -269,8 +288,10 @@ fn inline_into(
                     instr_index = instr_index + 1;
                     continue;
                 }
-                if inline_callee(var fn_r, module, function, block, instr_index, call, functions, shapes, callers, call_sites, var constants, results, constant_sites, unlimited, level, in_loop, var caller_size) |callee| {
-                    let inlined_size = known_shape(module, shapes, callee).size;
+                if inline_callee(var fn_r, var inline_r, module, function, block, instr_index, call, functions, shapes, var type_sizes, callers, call_sites, var constants, results, constant_sites, unlimited, level, in_loop, var caller_size, inlined_stack) |callee| {
+                    let callee_info = known_shape(var inline_r, module, shapes, callee, var type_sizes);
+                    let inlined_size = callee_info.size;
+                    inlined_stack = clamp_stack_add(inlined_stack, callee_info.stack_bytes);
                     if caller_size >= 0 {
                         caller_size = caller_size + inlined_size;
                     }
@@ -296,7 +317,7 @@ fn inline_into(
                             continuation_in_loop = in_loop;
                             if in_wrapper {
                                 wrapper_end = wrapper_end + advance;
-                            } else if in_loop and known_shape(module, shapes, callee).wraps_scalar_ref_write {
+                            } else if in_loop and callee_info.wraps_scalar_ref_write {
                                 wrapper_end = block_index + advance;
                                 advance = 1;
                             }
@@ -738,22 +759,26 @@ fn has_ref_param(module: Module, params: array::Array<Param>) -> bool {
 }
 
 fn inline_callee(
-    var r: mem::Region, module: Module,
+    var r: mem::Region,
+    var inline_r: mem::Region,
+    module: Module,
     function: Function,
     block: Block,
     instr_index: i64,
     call: Instr,
     functions: map::Map<i64, Function>,
     shapes: map::Map<i64, CalleeShape>,
+    var type_sizes: map::Map<i64, InlineTypeLayout> in inline_r,
     callers: map::Map<i64, Name>,
     call_sites: map::Map<i64, i64>,
-    var constants: InlineConstants,
+    var constants: InlineConstants in r,
     results: map::Map<i64, Value>,
     constant_sites: i64,
     unlimited: bool,
     level: OptLevel,
     in_loop: bool,
-    var caller_size: i64
+    var caller_size: i64,
+    inlined_stack: i64
 ) -> ?Function {
     let node = module.instrs.at(call.node);
     if !is_empty(node.extern_abi) {
@@ -782,9 +807,17 @@ fn inline_callee(
             return null;
         }
     }
-    let shape = known_shape(module, shapes, callee);
+    let shape = known_shape(var inline_r, module, shapes, callee, var type_sizes);
     if shape.error_try and !call_immediately_tried(module, function, block, instr_index, call) {
         return null;
+    }
+    if !unlimited {
+        if shape.stack_bytes > inline_callee_stack_limit() {
+            return null;
+        }
+        if shape.stack_bytes > 0 and clamp_stack_add(inlined_stack, shape.stack_bytes) > inline_caller_stack_budget() {
+            return null;
+        }
     }
     let sites = call_sites.get(name_id(node.operand)) orelse 0;
     if level == OptLevel::Size and !unlimited {
@@ -1043,8 +1076,310 @@ fn scalar_type(module: Module, type_name: Name) -> bool {
         module.names.is(base, "bool");
 }
 
-fn known_shape(module: Module, shapes: map::Map<i64, CalleeShape>, callee: Function) -> CalleeShape {
-    return shapes.get(name_id(module.function_name(callee))) orelse callee_shape(module, callee);
+fn known_shape(
+    var inline_r: mem::Region,
+    module: Module,
+    shapes: map::Map<i64, CalleeShape>,
+    callee: Function,
+    var type_sizes: map::Map<i64, InlineTypeLayout> in inline_r
+) -> CalleeShape {
+    return shapes.get(name_id(module.function_name(callee))) orelse callee_shape(var inline_r, module, callee, var type_sizes);
+}
+
+fn clamp_stack_add(a: i64, b: i64) -> i64 {
+    let cap = 1073741824;
+    if a >= cap or b >= cap or a > cap - b {
+        return cap;
+    }
+    return a + b;
+}
+
+fn clamp_stack_mul(a: i64, b: i64) -> i64 {
+    let cap = 1073741824;
+    if a <= 0 or b <= 0 {
+        return 0;
+    }
+    if a > cap / b {
+        return cap;
+    }
+    return a * b;
+}
+
+fn inline_round_up(n: i64, align: i64) -> i64 {
+    if align <= 1 {
+        return n;
+    }
+    let rem = n % align;
+    if rem == 0 {
+        return n;
+    }
+    return clamp_stack_add(n, align - rem);
+}
+
+fn inline_buffer_count(bytes: []u8) -> ?i64 {
+    let length = mem::len(bytes);
+    if length < 3 or bytes[0] != '[' {
+        return null;
+    }
+    var at = 1;
+    var count = 0;
+    while at < length and bytes[at] >= '0' and bytes[at] <= '9' {
+        count = clamp_stack_add(clamp_stack_mul(count, 10), cast<i64>(bytes[at] - '0'));
+        at = at + 1;
+    }
+    if at == 1 or at >= length or bytes[at] != ']' {
+        return null;
+    }
+    return count;
+}
+
+fn inline_buffer_elem(bytes: []u8) -> []u8 {
+    var at = 1;
+    while at < mem::len(bytes) and bytes[at] != ']' {
+        at = at + 1;
+    }
+    return bytes[at + 1..mem::len(bytes)];
+}
+
+fn inline_type_layout_bytes(module: Module, bytes: []u8, depth: i64) -> InlineTypeLayout {
+    if depth > 32 or mem::len(bytes) == 0 or mem::equal_bytes(bytes, "void") {
+        return InlineTypeLayout { size: 0, align: 1 };
+    }
+    if mem::equal_bytes(bytes, "bool") or mem::equal_bytes(bytes, "u8") or mem::equal_bytes(bytes, "i8") {
+        return InlineTypeLayout { size: 1, align: 1 };
+    }
+    if mem::equal_bytes(bytes, "u16") or mem::equal_bytes(bytes, "i16") {
+        return InlineTypeLayout { size: 2, align: 2 };
+    }
+    if mem::equal_bytes(bytes, "u32") or mem::equal_bytes(bytes, "i32") or mem::equal_bytes(bytes, "f32") {
+        return InlineTypeLayout { size: 4, align: 4 };
+    }
+    if mem::equal_bytes(bytes, "i64") or mem::equal_bytes(bytes, "u64") or mem::equal_bytes(bytes, "isize") or
+        mem::equal_bytes(bytes, "usize") or mem::equal_bytes(bytes, "f64") or
+        mem::equal_bytes(bytes, "Allocator") or mem::equal_bytes(bytes, "Io") or
+        typ::is_func_spelling(bytes) or mem::starts_with(bytes, "&") or
+        mem::starts_with(bytes, "ptr<") or mem::starts_with(bytes, "?ptr<") or
+        (mem::starts_with(bytes, "std::mem::Box<") and ends_with_bytes(bytes, ">")) or
+        (mem::starts_with(bytes, "std::arena::Handle<") and ends_with_bytes(bytes, ">")) {
+        return InlineTypeLayout { size: 8, align: 8 };
+    }
+    if mem::equal_bytes(bytes, "$v2f64") {
+        return InlineTypeLayout { size: 16, align: 16 };
+    }
+    if typ::is_vector(bytes) {
+        return InlineTypeLayout { size: typ::vector_bytes(bytes), align: 16 };
+    }
+    if mem::starts_with(bytes, "[]") {
+        return InlineTypeLayout { size: 16, align: 8 };
+    }
+    if mem::starts_with(bytes, "std::array::Array<") and ends_with_bytes(bytes, ">") {
+        return InlineTypeLayout { size: 24, align: 8 };
+    }
+    if mem::starts_with(bytes, "std::arena::Arena<") and ends_with_bytes(bytes, ">") {
+        return InlineTypeLayout { size: 32, align: 8 };
+    }
+    if mem::starts_with(bytes, "std::map::Map<") and ends_with_bytes(bytes, ">") {
+        return InlineTypeLayout { size: 48, align: 8 };
+    }
+    if module.has_constrained_types {
+        if module.names.lookup(bytes) |nominal| {
+            let scalar = module.scalar_type(nominal);
+            if !same_name(nominal, scalar) {
+                let text = name_text(module.names, scalar);
+                return inline_type_layout_bytes(module, text.as_bytes(), depth + 1);
+            }
+        }
+    }
+    if module.enums.at(bytes) |declared| {
+        let count = declared.tags.len();
+        if count <= 256 {
+            return InlineTypeLayout { size: 1, align: 1 };
+        }
+        if count <= 65536 {
+            return InlineTypeLayout { size: 2, align: 2 };
+        }
+        return InlineTypeLayout { size: 4, align: 4 };
+    }
+    if module.error_sets.contains(bytes) {
+        return InlineTypeLayout { size: 8, align: 8 };
+    }
+    if typ::error_union_success(bytes) |success| {
+        let inner = inline_type_layout_bytes(module, success, depth + 1);
+        if inner.size == 0 {
+            return InlineTypeLayout { size: 8, align: 8 };
+        }
+        let align = if inner.align > 8 { inner.align } else { 8 };
+        let total = inline_round_up(clamp_stack_add(inline_round_up(8, inner.align), inner.size), align);
+        return InlineTypeLayout { size: total, align: align };
+    }
+    if typ::optional_elem(bytes) |elem| {
+        if module.has_zero_niche(elem) {
+            return inline_type_layout_bytes(module, elem, depth + 1);
+        }
+        let inner = inline_type_layout_bytes(module, elem, depth + 1);
+        if inner.size == 0 {
+            return InlineTypeLayout { size: 1, align: 1 };
+        }
+        let total = inline_round_up(clamp_stack_add(inline_round_up(1, inner.align), inner.size), inner.align);
+        return InlineTypeLayout { size: total, align: inner.align };
+    }
+    if inline_buffer_count(bytes) |count| {
+        let elem = inline_buffer_elem(bytes);
+        let inner = inline_type_layout_bytes(module, elem, depth + 1);
+        return InlineTypeLayout { size: clamp_stack_mul(count, inner.size), align: inner.align };
+    }
+    if module.structs.at(bytes) |declared| {
+        var size = 0;
+        var align = 1;
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let field_text = name_text(module.names, field.type_name);
+            let inner = inline_type_layout_bytes(module, field_text.as_bytes(), depth + 1);
+            if inner.size == 0 {
+                continue;
+            }
+            size = clamp_stack_add(inline_round_up(size, inner.align), inner.size);
+            if inner.align > align {
+                align = inner.align;
+            }
+        }
+        return InlineTypeLayout { size: inline_round_up(size, align), align: align };
+    }
+    if module.unions.at(bytes) |declared| {
+        var capacity = 0;
+        var index = 0;
+        while declared.variants.key_at(index) |variant_name| {
+            index = index + 1;
+            let variant = declared.variants.get(variant_name) orelse continue;
+            if is_empty(variant.payload) {
+                continue;
+            }
+            let payload_text = name_text(module.names, variant.payload);
+            let inner = inline_type_layout_bytes(module, payload_text.as_bytes(), depth + 1);
+            if inner.size > capacity {
+                capacity = inner.size;
+            }
+        }
+        return InlineTypeLayout { size: inline_round_up(clamp_stack_add(8, capacity), 8), align: 8 };
+    }
+    return InlineTypeLayout { size: 0, align: 1 };
+}
+
+fn inline_type_size(
+    var inline_r: mem::Region,
+    module: Module,
+    var type_sizes: map::Map<i64, InlineTypeLayout> in inline_r,
+    type_name: Name
+) -> i64 {
+    if is_empty(type_name) or module.names.is(type_name, "void") {
+        return 0;
+    }
+    if scalar_type(module, type_name) or module.names.starts_with(type_name, "&") or
+        module.names.starts_with(type_name, "ptr<") or module.names.starts_with(type_name, "[]") {
+        return 0;
+    }
+    let id = name_id(type_name);
+    if type_sizes.get(id) |cached| {
+        return cached.size;
+    }
+    let text = name_text(module.names, type_name);
+    let layout = inline_type_layout_bytes(module, text.as_bytes(), 0);
+    let _ = type_sizes.put(var inline_r, id, layout);
+    return layout.size;
+}
+
+fn ir_allocates_aggregate(op: Op) -> bool {
+    return match op {
+        BufferNew => true,
+        StructNew => true,
+        UnionNew => true,
+        ErrorOk => true,
+        ErrorError => true,
+        OptSome => true,
+        OptNull => true,
+        FieldSet => true,
+        Field => true,
+        FieldRef => true,
+        RefLoad => true,
+        Call => true,
+        CallIndirect => true,
+        Phi => true,
+        BoxTake => true,
+        SliceIndex => true,
+        ArrayGetOrPanic => true,
+        _ => false,
+    };
+}
+
+fn consume_produced_stack(var produced: map::Map<i64, i64>, value: Value, var total: i64) -> void {
+    if is_empty(value.name) {
+        return;
+    }
+    let id = name_id(value.name);
+    if produced.at_mut(id) |var size| {
+        if size > 0 {
+            total = if total > size { total - size } else { 0 };
+            size = 0;
+        }
+    }
+    return;
+}
+
+fn callee_stack_bytes_dedup(
+    var inline_r: mem::Region,
+    module: Module,
+    callee: Function,
+    var type_sizes: map::Map<i64, InlineTypeLayout> in inline_r
+) -> i64 {
+    region scratch(inline_r) {
+        var produced = map::new<i64, i64>(var scratch);
+        var total = 0;
+        let callee_node = module.function_nodes.at(callee.node);
+        var block_index = 0;
+        while callee_node.blocks.get(block_index) |block| {
+            block_index = block_index + 1;
+            let block_node = module.blocks.at(block.node);
+            var instr_index = 0;
+            while block_node.instrs.get(instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let instr_node = module.instrs.at(instr.node);
+                if instr_node.op == Op::LocalSlot {
+                    if instr_node.args.get(0) |arg| {
+                        let sz = inline_type_size(var inline_r, module, var type_sizes, arg.type_name);
+                        if sz > 16 {
+                            consume_produced_stack(var produced, arg, var total);
+                            total = clamp_stack_add(total, sz);
+                        }
+                    }
+                    continue;
+                }
+                if !ir_allocates_aggregate(instr_node.op) {
+                    continue;
+                }
+                let sz = inline_type_size(var inline_r, module, var type_sizes, instr_node.result.type_name);
+                if sz <= 16 {
+                    continue;
+                }
+                if instr_node.op == Op::StructNew {
+                    var fi = 0;
+                    while instr_node.fields.get(fi) |field| {
+                        fi = fi + 1;
+                        consume_produced_stack(var produced, field.value, var total);
+                    }
+                } else if instr_node.op == Op::ErrorOk or instr_node.op == Op::OptSome or instr_node.op == Op::UnionNew {
+                    if instr_node.args.get(0) |arg| {
+                        consume_produced_stack(var produced, arg, var total);
+                    }
+                }
+                total = clamp_stack_add(total, sz);
+                if !is_empty(instr_node.result.name) {
+                    let _ = produced.put(var scratch, name_id(instr_node.result.name), sz);
+                }
+            }
+        }
+        return total;
+    }
 }
 
 fn block_in_cycle(var r: mem::Region, module: Module, function: Function, start: Block) -> bool {
@@ -1169,9 +1504,14 @@ fn constant_folds_entry_branch(
     return uses_param;
 }
 
-fn callee_shape(module: Module, callee: Function) -> CalleeShape {
+fn callee_shape(
+    var inline_r: mem::Region,
+    module: Module,
+    callee: Function,
+    var type_sizes: map::Map<i64, InlineTypeLayout> in inline_r
+) -> CalleeShape {
     var shape = CalleeShape {
-        size: 0, calls: false, external_calls: 0, builtin_calls: 0, other_calls: false, error_try: false, has_buffer_or_io: false, has_loop: false, scalar_ref_write: false, wraps_scalar_ref_write: false, eligible: false
+        size: 0, stack_bytes: 0, calls: false, external_calls: 0, builtin_calls: 0, other_calls: false, error_try: false, has_buffer_or_io: false, has_loop: false, scalar_ref_write: false, wraps_scalar_ref_write: false, eligible: false
     };
     let callee_node = module.function_nodes.at(callee.node);
     let entry = callee_node.blocks.get(0) orelse return shape;
@@ -1179,6 +1519,7 @@ fn callee_shape(module: Module, callee: Function) -> CalleeShape {
     if callee_node.blocks.len() == 1 and module.block_terminator(entry).op != TermOp::Return {
         return shape;
     }
+    var raw_stack = 0;
     var returns = 0;
     var block_index = 0;
     while callee_node.blocks.get(block_index) |block| {
@@ -1190,6 +1531,19 @@ fn callee_shape(module: Module, callee: Function) -> CalleeShape {
             instr_index = instr_index + 1;
             shape.size = shape.size + 1;
             let instr_node = module.instrs.at(instr.node);
+            if instr_node.op == Op::LocalSlot {
+                if instr_node.args.get(0) |arg| {
+                    let sz = inline_type_size(var inline_r, module, var type_sizes, arg.type_name);
+                    if sz > 16 {
+                        raw_stack = clamp_stack_add(raw_stack, sz);
+                    }
+                }
+            } else if ir_allocates_aggregate(instr_node.op) {
+                let sz = inline_type_size(var inline_r, module, var type_sizes, instr_node.result.type_name);
+                if sz > 16 {
+                    raw_stack = clamp_stack_add(raw_stack, sz);
+                }
+            }
             if instr_node.op == Op::BufferNew or instr_node.op == Op::PrintLine {
                 shape.has_buffer_or_io = true;
             }
@@ -1238,6 +1592,11 @@ fn callee_shape(module: Module, callee: Function) -> CalleeShape {
     shape.eligible = returns > 0;
     if shape.eligible {
         shape.has_loop = callee_has_loop(module, callee);
+        shape.stack_bytes = if raw_stack > 64 {
+            callee_stack_bytes_dedup(var inline_r, module, callee, var type_sizes)
+        } else {
+            raw_stack
+        };
     }
     return shape;
 }

@@ -238,3 +238,118 @@ test "loop-aware constant-leaf guard blocks high-pressure callers and allows con
         testing::expect_equal<i64>(0, inline_test_count_calls(module, small_caller, "folded_loop"));
     }
 }
+
+fn inline_test_build_stack_callee(
+    var r: mem::Region, var module: Module, fn_name: []u8, buf_type: []u8
+) -> Function {
+    let f = inline_test_fn(var r, var module, fn_name, "i64");
+    let p_x = inline_test_add_param(var r, var module, f, "%x", "i64");
+    let entry_name = module.names.intern(var r, "entry");
+    let entry = module.add_block(var r, f, entry_name);
+    let buf_ty = module.names.intern(var r, buf_type);
+    let ref_prefix = module.names.intern(var r, "&var ");
+    let ref_ty = module.names.joined(var r, ref_prefix, "", buf_ty);
+    let buf_val = Value { name: module.names.intern(var r, "%buf"), type_name: buf_ty };
+    let slot_val = Value { name: module.names.intern(var r, "%slot"), type_name: ref_ty };
+    let _ = module.emit_instr0(var r, entry, buf_val, Op::BufferNew, empty_name(), empty_name());
+    let _ = module.emit_instr1(var r, entry, slot_val, Op::LocalSlot, empty_name(), empty_name(), buf_val);
+    let i64_ty = module.names.intern(var r, "i64");
+    let one = Value { name: module.names.intern(var r, "%one"), type_name: i64_ty };
+    let out = Value { name: module.names.intern(var r, "%out"), type_name: i64_ty };
+    let lit_one = module.names.intern(var r, "1");
+    let plus = module.names.intern(var r, "+");
+    let _ = module.emit_instr0(var r, entry, one, Op::Const, empty_name(), lit_one);
+    let _ = module.emit_instr2(var r, entry, out, Op::Binary, plus, empty_name(), p_x, one);
+    module.set_terminator(entry, return_terminator(out));
+    return f;
+}
+
+test "IR inliner rejects large-frame callees and caps cumulative caller stack growth" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let huge = inline_test_build_stack_callee(var r, var module, "huge_frame", "[262144]u64");
+        let medium = inline_test_build_stack_callee(var r, var module, "medium_frame", "[512]u64");
+        let small = inline_test_build_stack_callee(var r, var module, "small_frame", "[8]u64");
+        let zero = inline_test_fn(var r, var module, "zero_frame", "i64");
+        let zp = inline_test_add_param(var r, var module, zero, "%x", "i64");
+        let zentry_name = module.names.intern(var r, "entry");
+        let zentry = module.add_block(var r, zero, zentry_name);
+        module.set_terminator(zentry, return_terminator(zp));
+
+        let caller = inline_test_fn(var r, var module, "dispatch", "i64");
+        let p_tag = inline_test_add_param(var r, var module, caller, "%tag", "i64");
+        let centry_name = module.names.intern(var r, "entry");
+        let entry = module.add_block(var r, caller, centry_name);
+        let i64_ty = module.names.intern(var r, "i64");
+        let plus = module.names.intern(var r, "+");
+        var acc = p_tag;
+
+        let huge_name = module.function_name(huge);
+        let medium_name = module.function_name(medium);
+        let small_name = module.function_name(small);
+        let zero_name = module.function_name(zero);
+
+        let rh = Value { name: module.names.intern(var r, "%rh"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, entry, rh, Op::Call, huge_name, empty_name(), p_tag);
+        let a0 = Value { name: module.names.intern(var r, "%a0"), type_name: i64_ty };
+        let _ = module.emit_instr2(var r, entry, a0, Op::Binary, plus, empty_name(), acc, rh);
+        acc = a0;
+
+        for 0..6 |i| {
+            let rm = Value { name: inline_test_name_num(var r, var module, "%rm_", i), type_name: i64_ty };
+            let _ = module.emit_instr1(var r, entry, rm, Op::Call, medium_name, empty_name(), p_tag);
+            let next = Value { name: inline_test_name_num(var r, var module, "%am_", i), type_name: i64_ty };
+            let _ = module.emit_instr2(var r, entry, next, Op::Binary, plus, empty_name(), acc, rm);
+            acc = next;
+        }
+
+        let rs = Value { name: module.names.intern(var r, "%rs"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, entry, rs, Op::Call, small_name, empty_name(), p_tag);
+        let a1 = Value { name: module.names.intern(var r, "%a1"), type_name: i64_ty };
+        let _ = module.emit_instr2(var r, entry, a1, Op::Binary, plus, empty_name(), acc, rs);
+        acc = a1;
+
+        let rz = Value { name: module.names.intern(var r, "%rz"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, entry, rz, Op::Call, zero_name, empty_name(), p_tag);
+        let a2 = Value { name: module.names.intern(var r, "%a2"), type_name: i64_ty };
+        let _ = module.emit_instr2(var r, entry, a2, Op::Binary, plus, empty_name(), acc, rz);
+        module.set_terminator(entry, return_terminator(a2));
+
+        var recursive = array::new<Function>(var r);
+        inline_calls_in_region(var r, var module, false, false, OptLevel::Speed, var recursive);
+
+        testing::expect_equal<i64>(1, inline_test_count_calls(module, caller, "huge_frame"));
+        testing::expect_equal<i64>(2, inline_test_count_calls(module, caller, "medium_frame"));
+        testing::expect_equal<i64>(1, inline_test_count_calls(module, caller, "small_frame"));
+        testing::expect_equal<i64>(0, inline_test_count_calls(module, caller, "zero_frame"));
+    }
+}
+
+test "IR size inliner rejects single-site large-frame callees" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let huge = inline_test_build_stack_callee(var r, var module, "size_huge", "[262144]u64");
+        let small = inline_test_build_stack_callee(var r, var module, "size_small", "[8]u64");
+        let caller = inline_test_fn(var r, var module, "size_caller", "i64");
+        let p_tag = inline_test_add_param(var r, var module, caller, "%tag", "i64");
+        let sentry_name = module.names.intern(var r, "entry");
+        let entry = module.add_block(var r, caller, sentry_name);
+        let i64_ty = module.names.intern(var r, "i64");
+        let plus = module.names.intern(var r, "+");
+        let huge_name = module.function_name(huge);
+        let small_name = module.function_name(small);
+        let r1 = Value { name: module.names.intern(var r, "%r1"), type_name: i64_ty };
+        let r2 = Value { name: module.names.intern(var r, "%r2"), type_name: i64_ty };
+        let out = Value { name: module.names.intern(var r, "%out"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, entry, r1, Op::Call, huge_name, empty_name(), p_tag);
+        let _ = module.emit_instr1(var r, entry, r2, Op::Call, small_name, empty_name(), p_tag);
+        let _ = module.emit_instr2(var r, entry, out, Op::Binary, plus, empty_name(), r1, r2);
+        module.set_terminator(entry, return_terminator(out));
+
+        var recursive = array::new<Function>(var r);
+        inline_calls_in_region(var r, var module, false, false, OptLevel::Size, var recursive);
+
+        testing::expect_equal<i64>(1, inline_test_count_calls(module, caller, "size_huge"));
+        testing::expect_equal<i64>(0, inline_test_count_calls(module, caller, "size_small"));
+    }
+}

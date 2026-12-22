@@ -158,6 +158,212 @@ fn call_result_end(uses: PlaceUses, call: ir::InstrNode, b: i64, start: i64) -> 
     return end;
 }
 
+struct ExclusiveSlotGroup {
+    offset: i64,
+    capacity: i64,
+}
+
+struct ExclusiveSlotEntry {
+    block: i64,
+    group: i64,
+}
+
+struct ExclusiveSlotPool {
+    ready: bool,
+    enabled: bool,
+    block_count: i64,
+    succ0: array::Array<i64>,
+    succ1: array::Array<i64>,
+    pred_starts: array::Array<i64>,
+    preds: array::Array<i64>,
+    seen: array::Array<i64>,
+    gen: i64,
+    work: array::Array<i64>,
+    groups: array::Array<ExclusiveSlotGroup>,
+    entries: array::Array<ExclusiveSlotEntry>,
+}
+
+fn new_exclusive_slot_pool(var r: mem::Region, block_count: i64) -> ExclusiveSlotPool {
+    return ExclusiveSlotPool {
+        ready: false,
+        enabled: block_count >= 3 and block_count <= 4096,
+        block_count: block_count,
+        succ0: array::new<i64>(var r),
+        succ1: array::new<i64>(var r),
+        pred_starts: array::new<i64>(var r),
+        preds: array::new<i64>(var r),
+        seen: array::new<i64>(var r),
+        gen: 0,
+        work: array::new<i64>(var r),
+        groups: array::new<ExclusiveSlotGroup>(var r),
+        entries: array::new<ExclusiveSlotEntry>(var r)
+    };
+}
+
+fn (var self: ExclusiveSlotPool) prepare(var r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> void {
+    if self.ready or !self.enabled {
+        return;
+    }
+    self.ready = true;
+    let n = node.blocks.len();
+    self.block_count = n;
+    region scratch(r) {
+        var block_ids = map::new<i64, i64>(var scratch);
+        var pred_counts = array::with_capacity<i64>(var scratch, n);
+        for 0..n |b| {
+            let blk = node.blocks.get_or_panic(b);
+            let _ = block_ids.put(var scratch, ir::name_id(module.block_name(blk)), b);
+            self.succ0.push(var r, 0 - 1);
+            self.succ1.push(var r, 0 - 1);
+            self.seen.push(var r, 0);
+            pred_counts.push(var scratch, 0);
+        }
+        var total_edges = 0;
+        for 0..n |b| {
+            let term = module.blocks.at(node.blocks.get_or_panic(b).node).terminator;
+            if term.successor(0) |t0| {
+                if block_ids.get(ir::name_id(t0)) |dst| {
+                    self.succ0[b] = dst;
+                    pred_counts[dst] = pred_counts.get_or_panic(dst) + 1;
+                    total_edges = total_edges + 1;
+                }
+            }
+            if term.successor(1) |t1| {
+                if block_ids.get(ir::name_id(t1)) |dst| {
+                    self.succ1[b] = dst;
+                    pred_counts[dst] = pred_counts.get_or_panic(dst) + 1;
+                    total_edges = total_edges + 1;
+                }
+            }
+        }
+        var pred_write = array::with_capacity<i64>(var scratch, n);
+        var cursor = 0;
+        for 0..n |b| {
+            self.pred_starts.push(var r, cursor);
+            pred_write.push(var scratch, cursor);
+            cursor = cursor + pred_counts.get_or_panic(b);
+        }
+        self.pred_starts.push(var r, cursor);
+        for 0..total_edges |_e| {
+            self.preds.push(var r, 0);
+        }
+        for 0..n |b| {
+            let s0 = self.succ0.get_or_panic(b);
+            if s0 >= 0 {
+                let p = pred_write.get_or_panic(s0);
+                self.preds[p] = b;
+                pred_write[s0] = p + 1;
+            }
+            let s1 = self.succ1.get_or_panic(b);
+            if s1 >= 0 {
+                let p = pred_write.get_or_panic(s1);
+                self.preds[p] = b;
+                pred_write[s1] = p + 1;
+            }
+        }
+    }
+    return;
+}
+
+fn (var self: ExclusiveSlotPool) mark_related(var r: mem::Region, start: i64) -> i64 {
+    self.gen = self.gen + 1;
+    let gen = self.gen;
+    if start < 0 or start >= self.block_count {
+        return gen;
+    }
+    self.seen[start] = gen;
+    self.work.push(var r, start);
+    while self.work.pop() |b| {
+        let s0 = self.succ0.get_or_panic(b);
+        if s0 >= 0 and self.seen.get_or_panic(s0) != gen {
+            self.seen[s0] = gen;
+            self.work.push(var r, s0);
+        }
+        let s1 = self.succ1.get_or_panic(b);
+        if s1 >= 0 and self.seen.get_or_panic(s1) != gen {
+            self.seen[s1] = gen;
+            self.work.push(var r, s1);
+        }
+    }
+    self.gen = self.gen + 1;
+    let rev_gen = self.gen;
+    self.seen[start] = rev_gen;
+    self.work.push(var r, start);
+    while self.work.pop() |b| {
+        let ps = self.pred_starts.get_or_panic(b);
+        let pe = self.pred_starts.get_or_panic(b + 1);
+        for ps..pe |pi| {
+            let prev = self.preds.get_or_panic(pi);
+            if self.seen.get_or_panic(prev) != rev_gen {
+                self.seen[prev] = rev_gen;
+                self.work.push(var r, prev);
+            }
+        }
+    }
+    return gen;
+}
+
+fn (self: ExclusiveSlotPool) group_conflicts(group: i64, fwd_gen: i64) -> bool {
+    let rev_gen = fwd_gen + 1;
+    var index = 0;
+    while self.entries.get(index) |entry| {
+        index = index + 1;
+        if entry.group == group {
+            let mark = self.seen.get_or_panic(entry.block);
+            if mark == fwd_gen or mark == rev_gen {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn allocate_frame_or_exclusive_slot(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode,
+    generation: i64,
+    var frame_size: i64,
+    var slots: map::Map<[]u8, FrameSlot>,
+    var pool: array::Array<ReusableSlot>,
+    var exclusive: ExclusiveSlotPool,
+    block_index: i64,
+    name: []u8,
+    layout: WasmLayout,
+    lifetime: ?SlotLifetime
+) -> void {
+    if lifetime |_| {
+        return allocate_reusable_slot(var r, generation, var frame_size, var slots, var pool, name, layout, lifetime);
+    }
+    if !exclusive.enabled or layout.size < 64 or exclusive.groups.len() >= 128 {
+        return allocate_frame_slot(var r, generation, var frame_size, var slots, name, layout);
+    }
+    if slots.get(name) |known| {
+        if known.generation == generation {
+            return;
+        }
+    }
+    exclusive.prepare(var r, module, node);
+    let wanted = wasm_max(layout.size, 1);
+    if exclusive.groups.len() > 0 {
+        let fwd_gen = exclusive.mark_related(var r, block_index);
+        var gi = 0;
+        while exclusive.groups.get(gi) |group| {
+            if group.capacity >= wanted and group.offset % layout.align == 0 and !exclusive.group_conflicts(gi, fwd_gen) {
+                let _ = slots.put(var r, name, FrameSlot { offset: group.offset, size: layout.size, generation: generation });
+                exclusive.entries.push(var r, ExclusiveSlotEntry { block: block_index, group: gi });
+                return;
+            }
+            gi = gi + 1;
+        }
+    }
+    let offset = wasm_align_up(frame_size, layout.align);
+    let gi = exclusive.groups.len();
+    exclusive.groups.push(var r, ExclusiveSlotGroup { offset: offset, capacity: wanted });
+    exclusive.entries.push(var r, ExclusiveSlotEntry { block: block_index, group: gi });
+    return allocate_frame_slot(var r, generation, var frame_size, var slots, name, layout);
+}
+
 fn allocate_reusable_slot(
     var r: mem::Region, generation: i64, var frame_size: i64, var slots: map::Map<[]u8, FrameSlot>,
     var pool: array::Array<ReusableSlot>, name: []u8, layout: WasmLayout, lifetime: ?SlotLifetime
