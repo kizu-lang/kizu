@@ -127,39 +127,42 @@ fn sign_encoded(key: RsaPrivateKey, n_bytes: []u8, encoded: []u8, var signature:
     if e_length == 0 or e_length > 4 or e_bytes[e_length - 1] & 1 == 0 {
         return Error::InvalidKey;
     }
-    let p_bytes = without_leading_zeros(key.prime1);
-    let q_bytes = without_leading_zeros(key.prime2);
-    let dp_bytes = without_leading_zeros(key.exponent1);
-    let dq_bytes = without_leading_zeros(key.exponent2);
-    let qinv_bytes = without_leading_zeros(key.coefficient);
-    if !fits_half(p_bytes, half) or !fits_half(q_bytes, half) or !fits_half(qinv_bytes, half) {
-        return Error::InvalidKey;
-    }
-    if std::mem::len(dp_bytes) > half * 4 or std::mem::len(dq_bytes) > half * 4 {
-        return Error::InvalidKey;
-    }
-    if p_bytes[std::mem::len(p_bytes) - 1] & 1 == 0 or q_bytes[std::mem::len(q_bytes) - 1] & 1 == 0 {
-        return Error::InvalidKey;
-    }
-
     var m_buffer = [130]u64{};
     var p_buffer = [130]u64{};
     var q_buffer = [130]u64{};
+    var qinv_buffer = [130]u64{};
     let m = m_buffer.as_mut_slice();
     let p = p_buffer.as_mut_slice();
     let q = q_buffer.as_mut_slice();
+    let qinv = qinv_buffer.as_mut_slice();
     limbs_of_padded_bytes(var m, encoded, half * 2);
-    limbs_of_padded_bytes(var p, p_bytes, half);
-    limbs_of_padded_bytes(var q, q_bytes, half);
+    let p_fits = limbs_of_secret_bytes(var p, key.prime1, half);
+    let q_fits = limbs_of_secret_bytes(var q, key.prime2, half);
+    let qinv_fits = limbs_of_secret_bytes(var qinv, key.coefficient, half);
+    var dp_buffer = [256]u8{};
+    var dq_buffer = [256]u8{};
+    let dp = dp_buffer.as_mut_bytes();
+    let dq = dq_buffer.as_mut_bytes();
+    let dp_fits = bytes_of_fixed_width(var dp, key.exponent1, half * 4);
+    let dq_fits = bytes_of_fixed_width(var dq, key.exponent2, half * 4);
+    if !p_fits or !q_fits or !qinv_fits or !dp_fits or !dq_fits {
+        return Error::InvalidKey;
+    }
     let m_wide = m[0..half * 2];
     let p_view = p[0..half];
     let q_view = q[0..half];
+    let qinv_view = qinv[0..half];
+    let dp_view = dp[0..half * 4];
+    let dq_view = dq[0..half * 4];
+    if p_view[0] & 1 == 0 or q_view[0] & 1 == 0 or is_zero(qinv_view) {
+        return Error::InvalidKey;
+    }
     var mp_buffer = [131]u64{};
     var mq_buffer = [131]u64{};
     let mp = mp_buffer.as_mut_slice();
     let mq = mq_buffer.as_mut_slice();
-    fill_modulus(var mp, p_view);
-    fill_modulus(var mq, q_view);
+    fill_modulus_secret(var mp, p_view);
+    fill_modulus_secret(var mq, q_view);
     let mp_view = mp[0..half * 2 + 1];
     let mq_view = mq[0..half * 2 + 1];
 
@@ -167,8 +170,8 @@ fn sign_encoded(key: RsaPrivateKey, n_bytes: []u8, encoded: []u8, var signature:
     var xq_buffer = [130]u64{};
     let xp = xp_buffer.as_mut_slice();
     let xq = xq_buffer.as_mut_slice();
-    power_of_wide(var xp, m_wide, dp_bytes, mp_view);
-    power_of_wide(var xq, m_wide, dq_bytes, mq_view);
+    power_of_wide(var xp, m_wide, dp_view, mp_view);
+    power_of_wide(var xq, m_wide, dq_view, mq_view);
 
     var t_buffer = [130]u64{};
     var u_buffer = [130]u64{};
@@ -185,10 +188,6 @@ fn sign_encoded(key: RsaPrivateKey, n_bytes: []u8, encoded: []u8, var signature:
     let xp_view = xp[0..half];
     to_mont(var t, xp_view, mp_view);
     mod_sub(var h, t, u, mp_view);
-    var qinv_buffer = [130]u64{};
-    let qinv = qinv_buffer.as_mut_slice();
-    limbs_of_padded_bytes(var qinv, qinv_bytes, half);
-    let qinv_view = qinv[0..half];
     to_mont(var t, qinv_view, mp_view);
     mont_mul(var u, h, t, mp_view);
     from_mont(var h, u, mp_view);
@@ -208,7 +207,7 @@ fn sign_encoded(key: RsaPrivateKey, n_bytes: []u8, encoded: []u8, var signature:
     fill_modulus(var mn, n_view);
     let mn_view = mn[0..count * 2 + 1];
     let s_view = s[0..count];
-    if !less_than(s_view, n_view) {
+    if !less_than_constant_time(s_view, n_view) {
         return Error::InvalidKey;
     }
     to_mont(var t, s_view, mn_view);
@@ -228,9 +227,30 @@ fn sign_encoded(key: RsaPrivateKey, n_bytes: []u8, encoded: []u8, var signature:
     return;
 }
 
-fn fits_half(bytes: []u8, half: i64) -> bool {
+fn bytes_of_fixed_width(var o: []u8, bytes: []u8, width: i64) -> bool {
     let length = std::mem::len(bytes);
-    return length > 0 and length <= half * 4;
+    var extra = 0;
+    if length > width {
+        extra = length - width;
+    }
+    var spill: u8 = 0;
+    for 0..extra |index| {
+        spill = spill | bytes[index];
+    }
+    let skip = width - length + extra;
+    for extra..length |index| {
+        o[skip + index - extra] = bytes[index];
+    }
+    return spill == 0;
+}
+
+fn limbs_of_secret_bytes(var o: []u64, bytes: []u8, count: i64) -> bool {
+    var padded = [512]u8{};
+    let padded_bytes = padded.as_mut_bytes();
+    let fits = bytes_of_fixed_width(var padded_bytes, bytes, count * 4);
+    let padded_view = padded_bytes[0..count * 4];
+    limbs_of_bytes(var o, padded_view);
+    return fits;
 }
 
 fn power_of_wide(var o: []u64, a: []u64, e: []u8, m: []u64) -> void {
@@ -337,7 +357,7 @@ fn recover_encoded(modulus: []u8, exponent: []u8, signature: []u8, var out: []u8
     limbs_of_padded_bytes(var s, signature, count);
     let n_view = n[0..count];
     let s_view = s[0..count];
-    if !less_than(s_view, n_view) {
+    if !less_than_constant_time(s_view, n_view) {
         return 0;
     }
     var m_buffer = [257]u64{};
