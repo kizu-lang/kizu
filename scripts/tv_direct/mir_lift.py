@@ -369,7 +369,7 @@ class MirLifter:
         for name in (rd, rn, rm, ra):
             if name is not None and name[0] == "f" and name[1:].isdigit():
                 raise Unsupported("float_arith", f"{op} on {name}")
-        if op == "Mov":
+        if op in ("Mov", "CtBarrier"):
             if width == 16:
                 raise Unsupported("simd", "vector move")
             self.put(machine, state, rd, self.reg(state, rn))

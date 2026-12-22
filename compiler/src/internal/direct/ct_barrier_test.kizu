@@ -1,0 +1,122 @@
+import compiler::internal::ast;
+import compiler::internal::ir;
+import compiler::internal::ownership;
+import compiler::internal::parallel;
+import compiler::internal::project;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import std::array;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn fused_source() -> []u8 {
+    return
+        \\fn tag_matches(a: u64, b: u64, c: u64, d: u64) -> void {
+        \\    let first: u64 = if a == b { 1 } else { 0 };
+        \\    let second: u64 = if c == d { 1 } else { 0 };
+        \\    if (first & second) != 0 {
+        \\        print("match");
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    return;
+        \\}
+    ;
+}
+
+fn barrier_source() -> []u8 {
+    return
+        \\import std::crypto;
+        \\
+        \\fn tag_matches(a: u64, b: u64, c: u64, d: u64) -> void {
+        \\    let first: u64 = if a == b { 1 } else { 0 };
+        \\    let second: u64 = if c == d { 1 } else { 0 };
+        \\    if crypto::declassify<u64>(first & second) != 0 {
+        \\        print("match");
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    return;
+        \\}
+    ;
+}
+
+fn conditional_jumps(io: Io, var r: mem::Region, std_cache: project::StdCache, text: []u8) -> i64 {
+    let target = stdtarget::Target::NativeLinux;
+    let cpu = stdtarget::Cpu::Baseline;
+    var tree = ast::new(var r);
+    var loader = project::new_loader(io, var r, "lib/kizu");
+    let loaded = loader.load_source_cached(var r, var tree, "", text, std_cache) catch return -1;
+    match loaded {
+        Error(_) => return -2,
+        Program(program) => {
+            if types::check_for_target_in_region(var r, var tree, program, target, cpu) |_| {
+                return -3;
+            }
+            var checker = ownership::new_checker_for_target(var r, tree, program, target, cpu);
+            if checker.check_program(var r, var tree, program) |_| {
+                return -4;
+            }
+            var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, cpu);
+            if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                return -5;
+            }
+            if ir::optimize_at_level(var r, var lowerer.module, target, ir::OptLevel::Speed, false) |_| {
+                return -6;
+            }
+            var roots = array::new<string::String>(var r);
+            let root = string::from_bytes(var r, "tag_matches");
+            roots.push(var r, move root);
+            ir::keep_target_reachable_functions_in_region(var r, var lowerer.module, roots, "none");
+            var pool = parallel::new_serial_pool();
+            defer pool.deinit();
+            var count = 0;
+            region reuse_r(r) {
+                var reuse = new_reuse(var reuse_r);
+                reuse.enabled = false;
+                region mem_r(reuse_r) {
+                    var out = new_out(var mem_r, Format::Elf);
+                    out.obj.x86 = true;
+                    if emit_into(
+                        io, var reuse_r, var mem_r, var pool, lowerer.module, loader.sources, "", Arch::Amd64, Format::Elf, cpu,
+                        var reuse, "", false, var out
+                    ) |_| {
+                        return -7;
+                    }
+                    var index = 0;
+                    while out.obj.jumps.get(index) |jump| {
+                        index = index + 1;
+                        if jump.cc >= 0 and !jump.pad {
+                            count = count + 1;
+                        }
+                    }
+                }
+            }
+            return count;
+        },
+    }
+}
+
+test "declassify keeps the amd64 emitter from splitting a masked tag check into a short-circuit jump" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        if project::load_std_cache(io, var r, "lib/kizu") |cached| {
+            match cached {
+                Error(_) => testing::fail("std cache did not load"),
+                Cache(std_cache) => {
+                    testing::expect_equal<i64>(2, conditional_jumps(io, var r, std_cache, fused_source()));
+                    testing::expect_equal<i64>(1, conditional_jumps(io, var r, std_cache, barrier_source()));
+                },
+            }
+        } else |_| {
+            testing::fail("std cache did not load");
+        }
+    }
+    return;
+}

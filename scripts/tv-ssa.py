@@ -1183,7 +1183,7 @@ class Side:
         if op == "const":
             self.define(state, instr, self.constant(instr.detail, result_ty), result_ty)
             return
-        if op == "id":
+        if op in ("id", "ct.secret", "ct.declassify"):
             self.define(state, instr, self.arg(args[0], state), result_ty)
             return
         if op == "cast":
