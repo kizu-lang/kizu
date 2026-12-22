@@ -1,3 +1,5 @@
+import std::array;
+import std::mem;
 import std::testing;
 
 test "encode unscaled loads and stores" {
@@ -168,4 +170,101 @@ test "encode baseline ARM atomic memory operands" {
     testing::expect_equal<i64>(0xC85FFC02, enc_arm_atomic_access(8, true, true, true, 2, 0, 0));
     testing::expect_equal<i64>(0xC803FC02, enc_arm_atomic_access(8, false, true, true, 2, 0, 3));
     testing::expect_equal<i64>(0x35FFFFA3, arm_atomic_cbnz(3, -3));
+}
+
+fn printed_float_words(var mem_r: mem::Region, inst: MInst) -> array::Array<i64> {
+    var syms = new_sym_table(var mem_r);
+    var out = new_out(var mem_r, Format::Elf);
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    var cache = empty_cache();
+    print_float(var mem_r, var out, inst, var cache);
+    var words = array::new<i64>(var mem_r);
+    if out.obj.sections.at(0) |section| {
+        let bytes = section.bytes.as_bytes();
+        var at = 0;
+        while at + 4 <= mem::len(bytes) {
+            var value = 0;
+            for 0..4 |byte| {
+                value = value | (cast<i64>(bytes[at + byte]) << (8 * byte));
+            }
+            words.push(var mem_r, value);
+            at = at + 4;
+        }
+    }
+    return move words;
+}
+
+test "arm64 fmadd loads a general operand into a scratch no reloaded operand holds" {
+    region mem_r(mem::page_backing()) {
+        var inst = blank(MOp::FMAdd);
+        inst.rd = first_arg_float_reg() + 22;
+        inst.rn = first_arg_float_reg() + 16;
+        inst.rm = first_arg_float_reg() + 19;
+        inst.ra = reg_zr();
+        inst.width = 8;
+        let words = printed_float_words(var mem_r, inst);
+        testing::expect_equal<i64>(2, words.len());
+        testing::expect_equal<i64>(0x9E6703F1, words.get_or_panic(0));
+        testing::expect_equal<i64>(0x1F534616, words.get_or_panic(1));
+        inst.rn = 3;
+        inst.rm = first_arg_float_reg() + 18;
+        inst.ra = 4;
+        let both = printed_float_words(var mem_r, inst);
+        testing::expect_equal<i64>(3, both.len());
+        testing::expect_equal<i64>(0x9E670071, both.get_or_panic(0));
+        testing::expect_equal<i64>(0x9E670093, both.get_or_panic(1));
+        testing::expect_equal<i64>(0x1F524E36, both.get_or_panic(2));
+    }
+}
+
+test "arm64 fbin keeps a general operand off a reloaded operand's scratch" {
+    region mem_r(mem::page_backing()) {
+        var bin = blank(MOp::FBin);
+        bin.rd = first_arg_float_reg() + 22;
+        bin.rn = first_arg_float_reg() + 18;
+        bin.rm = 5;
+        bin.imm = float_add();
+        bin.width = 8;
+        let words = printed_float_words(var mem_r, bin);
+        testing::expect_equal<i64>(2, words.len());
+        testing::expect_equal<i64>(0x9E6700B3, words.get_or_panic(0));
+        testing::expect_equal<i64>(0x1E732A56, words.get_or_panic(1));
+    }
+}
+
+test "arm64 across-lane reductions encode the lane size they are given" {
+    testing::expect_equal<i64>(0x6E30A800, 0x6E30A800 | across_size(1));
+    testing::expect_equal<i64>(0x6E70A800, 0x6E30A800 | across_size(2));
+    testing::expect_equal<i64>(0x6EB0A800, 0x6E30A800 | across_size(4));
+    testing::expect_equal<i64>(0x6E71A800, 0x6E31A800 | across_size(2));
+}
+
+test "arm64 return spill reuse stops at a float constant that may use the scratch" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let entry = func.add_block(var mem_r);
+        var early = blank(MOp::Load);
+        early.rd = scratch0();
+        early.rn = reg_frame();
+        early.slot = 4;
+        func.emit(var mem_r, entry, early);
+        var constant = blank(MOp::MovImm);
+        constant.rd = first_arg_float_reg() + 3;
+        constant.imm = 0x400921FB54442D18;
+        func.emit(var mem_r, entry, constant);
+        var result = blank(MOp::Load);
+        result.rd = 0;
+        result.rn = reg_frame();
+        result.slot = 4;
+        func.emit(var mem_r, entry, result);
+        func.end(entry, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        var order = array::new<i64>(var mem_r);
+        order.push(var mem_r, entry);
+        reuse_return_spills(var func, order, 0, Arch::Arm64);
+        if func.blocks.at(entry) |block| {
+            testing::expect_equal<i64>(3, block.insts.len());
+            testing::expect_equal<i64>(scratch0(), block.insts.get_or_panic(0).rd);
+            testing::expect_equal<i64>(0, block.insts.get_or_panic(2).rd);
+        }
+    }
 }
