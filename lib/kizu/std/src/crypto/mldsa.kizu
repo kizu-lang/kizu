@@ -209,7 +209,7 @@ fn dsa_sample_secret(var poly: []u32, params: DsaParameters, seed: []u8, nonce: 
     defer wipe(var bytes);
     xof.squeeze(var bytes);
     var at = dsa_accept_bounded(var poly, params, bytes, 0);
-    while at < cast<u32>(dsa_n) {
+    while declassify<bool>(at < cast<u32>(dsa_n)) {
         xof.squeeze(var bytes);
         at = dsa_accept_bounded(var poly, params, bytes, at);
     }
@@ -269,7 +269,8 @@ fn dsa_sample_challenge(var poly: []u32, challenge: []u8, tau: i64) -> void {
     }
     let weight = cast<u32>(tau);
     var filled: u32 = 0;
-    while filled < weight {
+    var remaining = signs;
+    while declassify<bool>(filled < weight) {
         xof.squeeze(var bytes);
         for 0..272 |index| {
             let position = cast<u32>(bytes[index]);
@@ -280,7 +281,7 @@ fn dsa_sample_challenge(var poly: []u32, challenge: []u8, tau: i64) -> void {
                 let at_position = 1 ^ dsa_nonzero(cast<u32>(coefficient) ^ position);
                 displaced = displaced | (at_position * poly[coefficient]);
             }
-            let sign = cast<u32>((signs >> cast<u64>(filled)) & 1);
+            let sign = cast<u32>(remaining & 1);
             let value = 1 + sign * (cast<u32>(dsa_q) - 2);
             for 0..dsa_n |coefficient| {
                 let at_position = 1 ^ dsa_nonzero(cast<u32>(coefficient) ^ position);
@@ -291,6 +292,8 @@ fn dsa_sample_challenge(var poly: []u32, challenge: []u8, tau: i64) -> void {
                     (value * write_sign) | (displaced * write_displaced);
             }
             filled = filled + take;
+            let advance = 0 - cast<u64>(take);
+            remaining = (remaining & ~advance) | ((remaining >> 1) & advance);
         }
     }
     dsa_ntt(var poly);
@@ -326,15 +329,22 @@ fn dsa_keygen(params: DsaParameters, xi: []u8, var pk: []u8, var sk: []u8) -> vo
     var expansion = [128]u8{};
     let seeds = expansion.as_mut_bytes();
     defer wipe(var seeds);
-    xof.absorb(xi);
+    xof.absorb(secret<[]u8>(xi));
     let domain_view = domain.as_bytes();
     xof.absorb(domain_view);
     xof.squeeze(var seeds);
     xof.wipe();
+    let seed_rho = seeds[0..32];
+    let rho = declassify<[]u8>(seed_rho);
+    var public_buffer = [2592]u8{};
+    let public_work = public_buffer.as_mut_bytes();
+    var secret_buffer = [4896]u8{};
+    let secret_work = secret_buffer.as_mut_bytes();
+    defer wipe(var secret_work);
 
     var matrix_storage = [14336]u32{};
     let matrix = matrix_storage.as_mut_slice();
-    dsa_expand_matrix(var matrix, params, seeds[0..32]);
+    dsa_expand_matrix(var matrix, params, rho);
     var secrets_buffer = [2048]u32{};
     let secrets = secrets_buffer.as_mut_slice();
     defer dsa_wipe_vector(var secrets);
@@ -354,7 +364,7 @@ fn dsa_keygen(params: DsaParameters, xi: []u8, var pk: []u8, var sk: []u8) -> vo
             small[index] = 0;
         }
         dsa_sample_secret(var small, params, seeds[32..96], nonce);
-        dsa_pack(small, params.eta_bits, var sk, 128 + nonce * eta_bytes);
+        dsa_pack(small, params.eta_bits, var secret_work, 128 + nonce * eta_bytes);
         dsa_recenter(var small, params.eta);
         if nonce < params.columns {
             dsa_ntt(var small);
@@ -370,12 +380,18 @@ fn dsa_keygen(params: DsaParameters, xi: []u8, var pk: []u8, var sk: []u8) -> vo
             upper[index] = high;
             sum[index] = dsa_sub(4096, dsa_sub(value, high << 13));
         }
-        dsa_pack(upper, 10, var pk, 32 + row * 320);
-        dsa_pack(sum, 13, var sk, t0_offset + row * 416);
+        dsa_pack(upper, 10, var public_work, 32 + row * 320);
+        dsa_pack(sum, 13, var secret_work, t0_offset + row * 416);
     }
-    dsa_copy(seeds[0..32], var pk, 0);
-    dsa_copy(seeds[0..32], var sk, 0);
-    dsa_copy(seeds[96..128], var sk, 32);
+    for 0..std::mem::len(pk) |index| {
+        pk[index] = declassify<u8>(public_work[index]);
+    }
+    dsa_copy(rho, var pk, 0);
+    dsa_copy(seeds[96..128], var secret_work, 32);
+    for 0..std::mem::len(sk) |index| {
+        sk[index] = declassify<u8>(secret_work[index]);
+    }
+    dsa_copy(rho, var sk, 0);
     var tr_buffer = [64]u8{};
     let tr = tr_buffer.as_mut_bytes();
     shake256(pk, var tr);
@@ -418,24 +434,39 @@ fn dsa_decode_secret(var poly: []u32, params: DsaParameters, sk: []u8, offset: i
 }
 
 fn dsa_sign(params: DsaParameters, sk: []u8, msg: []u8, ctx: []u8, rnd: []u8, var sig: []u8) -> Error!void {
+    return dsa_sign_parts(params, sk[0..32], sk[32..64], sk[64..128], sk[128..std::mem::len(sk)], msg, ctx, rnd, var sig);
+}
+
+fn dsa_sign_parts(
+    params: DsaParameters,
+    rho: []u8,
+    key_seed: []u8,
+    tr: []u8,
+    vectors: []u8,
+    msg: []u8,
+    ctx: []u8,
+    rnd: []u8,
+    var sig: []u8
+) -> Error!void {
     var mu_buffer = [64]u8{};
     let mu = mu_buffer.as_mut_bytes();
     defer wipe(var mu);
-    dsa_message_digest(sk[64..128], msg, ctx, var mu);
+    dsa_message_digest(tr, msg, ctx, var mu);
+    let sk = secret<[]u8>(vectors);
 
     var seed_buffer = [64]u8{};
     let seed = seed_buffer.as_mut_bytes();
     defer wipe(var seed);
     var xof = new_shake256();
-    xof.absorb(sk[32..64]);
-    xof.absorb(rnd);
+    xof.absorb(secret<[]u8>(key_seed));
+    xof.absorb(secret<[]u8>(rnd));
     xof.absorb(mu);
     xof.squeeze(var seed);
     xof.wipe();
 
     var matrix_storage = [14336]u32{};
     let matrix = matrix_storage.as_mut_slice();
-    dsa_expand_matrix(var matrix, params, sk[0..32]);
+    dsa_expand_matrix(var matrix, params, rho);
     var s1_buffer = [2048]u32{};
     let s1 = s1_buffer.as_mut_slice();
     defer dsa_wipe_vector(var s1);
@@ -446,24 +477,24 @@ fn dsa_sign(params: DsaParameters, sk: []u8, msg: []u8, ctx: []u8, rnd: []u8, va
     let t0 = t0_buffer.as_mut_slice();
     defer dsa_wipe_vector(var t0);
     let eta_bytes = 32 * cast<i64>(params.eta_bits);
-    let t0_offset = 128 + eta_bytes * (params.columns + params.rows);
+    let t0_offset = eta_bytes * (params.columns + params.rows);
     var work_buffer = [dsa_n]u32{};
     let work = work_buffer.as_mut_slice();
     defer dsa_wipe_poly(var work);
     var invalid_key: u32 = 0;
     for 0..params.columns |column| {
-        invalid_key = invalid_key | dsa_decode_secret(var work, params, sk, 128 + column * eta_bytes);
+        invalid_key = invalid_key | dsa_decode_secret(var work, params, sk, column * eta_bytes);
         dsa_store_poly(work, var s1, column);
     }
     for 0..params.rows |row| {
-        invalid_key = invalid_key | dsa_decode_secret(var work, params, sk, 128 + (params.columns + row) * eta_bytes);
+        invalid_key = invalid_key | dsa_decode_secret(var work, params, sk, (params.columns + row) * eta_bytes);
         dsa_store_poly(work, var s2, row);
         dsa_unpack(var work, 13, sk, t0_offset + row * 416);
         dsa_recenter(var work, 4096);
         dsa_ntt(var work);
         dsa_store_poly(work, var t0, row);
     }
-    if invalid_key != 0 {
+    if declassify<bool>(invalid_key != 0) {
         return Error::InvalidKey;
     }
 
@@ -546,14 +577,17 @@ fn dsa_sign(params: DsaParameters, sk: []u8, msg: []u8, ctx: []u8, rnd: []u8, va
             }
         }
         reject = reject | dsa_at_least(weight, cast<u32>(params.omega + 1));
-        if reject == 0 {
-            dsa_copy(commit[0..params.challenge_bytes], var sig, 0);
+        if declassify<bool>(reject == 0) {
+            let public_commit = declassify<[]u8>(commit);
+            let public_z = declassify<[]u32>(z);
+            let public_hints = declassify<[]u32>(hints);
+            dsa_copy(public_commit[0..params.challenge_bytes], var sig, 0);
             for 0..params.columns |column| {
-                let z_view = z[column * dsa_n..column * dsa_n + dsa_n];
+                let z_view = public_z[column * dsa_n..column * dsa_n + dsa_n];
                 dsa_pack(z_view, 20, var sig, params.challenge_bytes + column * 640);
             }
             let hint_offset = params.challenge_bytes + params.columns * 640;
-            dsa_pack_hints(hints, params, var sig, hint_offset);
+            dsa_pack_hints(public_hints, params, var sig, hint_offset);
             return;
         }
     }
