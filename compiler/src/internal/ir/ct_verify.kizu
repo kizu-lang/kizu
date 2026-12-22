@@ -1,0 +1,814 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+struct CtContext {
+    function: Function,
+    mask: u64,
+    returns_secret: bool,
+    writes: u64,
+    next: i64,
+    queued: bool,
+    caller: i64,
+    deps: i64,
+}
+
+struct CtDep {
+    context: i64,
+    next: i64,
+}
+
+struct CtEdge {
+    caller: Function,
+    next: i64,
+}
+
+enum CtReason {
+    Branch,
+    Division,
+    Shift,
+    Float,
+    Address,
+    Zeros,
+    Compare,
+    Indirect,
+    Foreign,
+}
+
+fn reason_text(reason: CtReason) -> []u8 {
+    return match reason {
+        Branch => "a branch depends on a secret value",
+        Division => "division or remainder of a secret value takes a variable time",
+        Shift => "a shift amount depends on a secret value",
+        Float => "floating-point arithmetic on a secret value takes a variable time",
+        Address => "a memory address depends on a secret value",
+        Zeros => "counting the leading or trailing zeros of a secret value takes a variable time",
+        Compare => "comparing secret bytes stops at the first difference",
+        Indirect => "the function an indirect call reaches depends on a secret value",
+        Foreign => "a secret value reaches a C function the check cannot follow",
+    };
+}
+
+struct CtViolation {
+    context: i64,
+    span: ast::Span,
+    reason: CtReason,
+}
+
+struct CtState {
+    functions: map::Map<i64, Function>,
+    contexts: array::Array<CtContext>,
+    heads: map::Map<i64, i64>,
+    deps: array::Array<CtDep>,
+    queue: array::Array<i64>,
+    head: i64,
+}
+
+struct CtRun {
+    tainted: map::Map<i64, bool>,
+    defs: map::Map<i64, Instr>,
+    changed: bool,
+    returns_secret: bool,
+}
+
+pub fn verify_constant_time_in_region(var r: mem::Region, var module: Module) -> ?diagnostic::Diagnostic {
+    if !module.has_ct_secrets {
+        return null;
+    }
+    var failed = array::new<diagnostic::Diagnostic>(var r);
+    region scratch(r) {
+        var state = CtState {
+            functions: map::new<i64, Function>(var scratch),
+            contexts: array::new<CtContext>(var scratch),
+            heads: map::new<i64, i64>(var scratch),
+            deps: array::new<CtDep>(var scratch),
+            queue: array::new<i64>(var scratch),
+            head: 0
+        };
+        var index = 0;
+        while module.functions.get(index) |function| {
+            index = index + 1;
+            let _ = state.functions.put(var scratch, name_id(module.function_name(function)), function);
+        }
+        seed_secret_roots(var scratch, module, var state);
+        while state.queue.get(state.head) |context| {
+            state.head = state.head + 1;
+            if state.contexts.at_mut(context) |entry| {
+                entry.queued = false;
+            }
+            if !module.ensure_function_hydrated(var r, state.contexts.get_or_panic(context).function) {
+                break;
+            }
+            if analyze_context(var scratch, module, var state, context) |violation| {
+                let problem = violation_diagnostic(var r, module, state, violation);
+                failed.push(var r, move problem);
+                break;
+            }
+        }
+    }
+    return failed.pop();
+}
+
+fn seed_secret_roots(var scratch: mem::Region, module: Module, var state: CtState in scratch) -> void {
+    var edges = array::new<CtEdge>(var scratch);
+    var edge_heads = map::new<i64, i64>(var scratch);
+    var reached = map::new<i64, bool>(var scratch);
+    var pending = array::new<Function>(var scratch);
+    var index = 0;
+    while module.functions.get(index) |function| {
+        index = index + 1;
+        let node = module.function_nodes.at(function.node);
+        if module.lazy_info_of(node.name) |info| {
+            if info.ct_secret and !reached.contains(name_id(node.name)) {
+                let _ = reached.put(var scratch, name_id(node.name), true);
+                pending.push(var scratch, function);
+            }
+            for 0..info.call_len |call_index| {
+                let callee = name_id(module.lazy_store.names.get_or_panic(info.call_start + call_index));
+                let previous = edge_heads.get(callee) orelse -1;
+                let _ = edge_heads.put(var scratch, callee, edges.len());
+                edges.push(var scratch, CtEdge { caller: function, next: previous });
+            }
+            continue;
+        }
+        var block_index = 0;
+        while node.blocks.get(block_index) |block| {
+            block_index = block_index + 1;
+            let block_node = module.blocks.at(block.node);
+            var instr_index = 0;
+            while block_node.instrs.get(instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let instr_node = module.instrs.at(instr.node);
+                if instr_node.op == Op::CtSecret and !reached.contains(name_id(node.name)) {
+                    let _ = reached.put(var scratch, name_id(node.name), true);
+                    pending.push(var scratch, function);
+                }
+                if instr_node.op == Op::Call and is_empty(instr_node.extern_abi) {
+                    let callee = name_id(instr_node.operand);
+                    let previous = edge_heads.get(callee) orelse -1;
+                    let _ = edge_heads.put(var scratch, callee, edges.len());
+                    edges.push(var scratch, CtEdge { caller: function, next: previous });
+                }
+            }
+        }
+    }
+    var head = 0;
+    while pending.get(head) |function| {
+        head = head + 1;
+        var edge = edge_heads.get(name_id(module.function_name(function))) orelse -1;
+        while edges.get(edge) |item| {
+            edge = item.next;
+            let caller = name_id(module.function_name(item.caller));
+            if !reached.contains(caller) {
+                let _ = reached.put(var scratch, caller, true);
+                pending.push(var scratch, item.caller);
+            }
+        }
+    }
+    index = 0;
+    while module.functions.get(index) |function| {
+        index = index + 1;
+        if reached.contains(name_id(module.function_name(function))) {
+            let _ = context_for(var scratch, var state, function, name_id(module.function_name(function)), 0, -1);
+        }
+    }
+    return;
+}
+
+fn context_for(var scratch: mem::Region, var state: CtState in scratch, function: Function, key: i64, mask: u64, caller: i64) -> i64 {
+    var at = state.heads.get(key) orelse -1;
+    let first = at;
+    while state.contexts.get(at) |entry| {
+        if entry.mask == mask {
+            return at;
+        }
+        at = entry.next;
+    }
+    let created = state.contexts.len();
+    state.contexts.push(var scratch, CtContext {
+        function: function,
+        mask: mask,
+        returns_secret: false,
+        writes: 0,
+        next: first,
+        queued: true,
+        caller: caller,
+        deps: -1
+    });
+    let _ = state.heads.put(var scratch, key, created);
+    state.queue.push(var scratch, created);
+    return created;
+}
+
+fn enqueue_dependents(var scratch: mem::Region, var state: CtState in scratch, context: i64) -> void {
+    var dep = state.contexts.get_or_panic(context).deps;
+    while state.deps.get(dep) |item| {
+        dep = item.next;
+        var wake = false;
+        if state.contexts.at_mut(item.context) |entry| {
+            if !entry.queued {
+                entry.queued = true;
+                wake = true;
+            }
+        }
+        if wake {
+            state.queue.push(var scratch, item.context);
+        }
+    }
+    return;
+}
+
+fn add_dependent(var scratch: mem::Region, var state: CtState in scratch, callee: i64, caller: i64) -> void {
+    var dep = state.contexts.get_or_panic(callee).deps;
+    while state.deps.get(dep) |item| {
+        if item.context == caller {
+            return;
+        }
+        dep = item.next;
+    }
+    let previous = state.contexts.get_or_panic(callee).deps;
+    let created = state.deps.len();
+    state.deps.push(var scratch, CtDep { context: caller, next: previous });
+    if state.contexts.at_mut(callee) |entry| {
+        entry.deps = created;
+    }
+    return;
+}
+
+fn analyze_context(var scratch: mem::Region, module: Module, var state: CtState in scratch, context: i64) -> ?CtViolation {
+    let entry = state.contexts.get_or_panic(context);
+    let node = module.function_nodes.at(entry.function.node);
+    var failed = false;
+    var failed_span = ast::zero_span();
+    var failed_reason = CtReason::Branch;
+    var returns_secret = false;
+    var writes: u64 = 0;
+    region run_r(scratch) {
+        var run = CtRun {
+            tainted: map::new<i64, bool>(var run_r),
+            defs: map::new<i64, Instr>(var run_r),
+            changed: false,
+            returns_secret: false
+        };
+        var param_index = 0;
+        while node.params.get(param_index) |param| {
+            if param_index < 64 and ((entry.mask >> cast<u64>(param_index)) & 1) == 1 {
+                let _ = run.tainted.put(var run_r, name_id(param.name), true);
+            }
+            param_index = param_index + 1;
+        }
+        var block_index = 0;
+        while node.blocks.get(block_index) |block| {
+            block_index = block_index + 1;
+            let block_node = module.blocks.at(block.node);
+            var instr_index = 0;
+            while block_node.instrs.get(instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let result = module.instrs.at(instr.node).result;
+                if !is_empty(result.name) {
+                    let _ = run.defs.put(var run_r, name_id(result.name), instr);
+                }
+            }
+        }
+        while !failed {
+            run.changed = false;
+            block_index = 0;
+            while node.blocks.get(block_index) |block| {
+                block_index = block_index + 1;
+                let block_node = module.blocks.at(block.node);
+                var instr_index = 0;
+                while block_node.instrs.get(instr_index) |instr| {
+                    instr_index = instr_index + 1;
+                    if visit_instr(var scratch, var run_r, module, var state, var run, context, instr) |reason| {
+                        failed = true;
+                        failed_span = module.instrs.at(instr.node).span;
+                        failed_reason = reason;
+                        break;
+                    }
+                }
+                if failed {
+                    break;
+                }
+                let term = block_node.terminator;
+                if term.op == TermOp::Branch and is_tainted(run, term.cond) {
+                    failed = true;
+                    failed_span = term.span;
+                    failed_reason = CtReason::Branch;
+                    break;
+                }
+                if term.op == TermOp::Return and !is_empty(term.value.name) and memory_tainted(module, run, term.value, 8) {
+                    run.returns_secret = true;
+                }
+            }
+            if !run.changed {
+                break;
+            }
+        }
+        returns_secret = run.returns_secret;
+        param_index = 0;
+        while node.params.get(param_index) |param| {
+            if param_index < 64 and carries_memory(module, param.type_name) and run.tainted.contains(name_id(param.name)) {
+                writes = writes | (cast<u64>(1) << cast<u64>(param_index));
+            }
+            param_index = param_index + 1;
+        }
+    }
+    if failed {
+        return CtViolation { context: context, span: failed_span, reason: failed_reason };
+    }
+    var grew = false;
+    if state.contexts.at_mut(context) |stored| {
+        if (returns_secret and !stored.returns_secret) or (writes | stored.writes) != stored.writes {
+            stored.returns_secret = stored.returns_secret or returns_secret;
+            stored.writes = stored.writes | writes;
+            grew = true;
+        }
+    }
+    if grew {
+        enqueue_dependents(var scratch, var state, context);
+    }
+    return null;
+}
+
+fn visit_instr(
+    var scratch: mem::Region,
+    var run_r: mem::Region,
+    module: Module,
+    var state: CtState in scratch,
+    var run: CtRun in run_r,
+    context: i64,
+    instr: Instr
+) -> ?CtReason {
+    let node = module.instrs.at(instr.node);
+    if sink_reason(module, run, node) |reason| {
+        return reason;
+    }
+    match node.op {
+        CtDeclassify => return null,
+        CtSecret => {
+            mark(var run_r, var run, node.result);
+            if node.args.get(0) |source| {
+                if carries_memory(module, source.type_name) {
+                    taint_memory(var run_r, module, var run, source, 8);
+                }
+            }
+            return null;
+        },
+        SliceLen => return null,
+        ArrayLen => return null,
+        ArrayCapacity => return null,
+        MapLen => return null,
+        ArenaLen => return null,
+        Call => {
+            if is_empty(node.extern_abi) {
+                if state.functions.get(name_id(node.operand)) |callee| {
+                    if has_body(module, callee) {
+                        return visit_call(var scratch, var run_r, module, var state, var run, context, node, callee);
+                    }
+                }
+            }
+            if any_memory_tainted(module, run, node) {
+                mark(var run_r, var run, node.result);
+                var arg_index = 0;
+                while node.args.get(arg_index) |arg| {
+                    arg_index = arg_index + 1;
+                    if carries_memory(module, arg.type_name) {
+                        taint_memory(var run_r, module, var run, arg, 8);
+                    }
+                }
+            }
+            return null;
+        },
+        _ => {},
+    }
+    if is_store(node.op) {
+        var arg_index = 1;
+        var stored = false;
+        while node.args.get(arg_index) |arg| {
+            arg_index = arg_index + 1;
+            if memory_tainted(module, run, arg, 8) {
+                stored = true;
+            }
+        }
+        if stored {
+            if node.args.get(0) |target| {
+                taint_memory(var run_r, module, var run, target, 8);
+            }
+            mark(var run_r, var run, node.result);
+        }
+        return null;
+    }
+    if is_load(node.op) {
+        if node.args.get(0) |source| {
+            if memory_tainted(module, run, source, 8) {
+                mark(var run_r, var run, node.result);
+                return null;
+            }
+        }
+    }
+    if any_input_tainted(run, node) {
+        mark(var run_r, var run, node.result);
+    }
+    return null;
+}
+
+fn has_body(module: Module, function: Function) -> bool {
+    let node = module.function_nodes.at(function.node);
+    if node.blocks.len() > 0 {
+        return true;
+    }
+    if module.lazy_info_of(node.name) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn visit_call(
+    var scratch: mem::Region,
+    var run_r: mem::Region,
+    module: Module,
+    var state: CtState in scratch,
+    var run: CtRun in run_r,
+    context: i64,
+    node: InstrNode,
+    callee: Function
+) -> ?CtReason {
+    var mask: u64 = 0;
+    var arg_index = 0;
+    while node.args.get(arg_index) |arg| {
+        if arg_index < 64 and memory_tainted(module, run, arg, 8) {
+            mask = mask | (cast<u64>(1) << cast<u64>(arg_index));
+        }
+        arg_index = arg_index + 1;
+    }
+    let target = context_for(var scratch, var state, callee, name_id(node.operand), mask, context);
+    add_dependent(var scratch, var state, target, context);
+    let summary = state.contexts.get_or_panic(target);
+    if summary.returns_secret {
+        mark(var run_r, var run, node.result);
+    }
+    arg_index = 0;
+    while node.args.get(arg_index) |arg| {
+        if arg_index < 64 and ((summary.writes >> cast<u64>(arg_index)) & 1) == 1 {
+            taint_memory(var run_r, module, var run, arg, 8);
+        }
+        arg_index = arg_index + 1;
+    }
+    return null;
+}
+
+fn sink_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason {
+    match node.op {
+        Binary => {
+            let left = node.args.get(0) orelse return null;
+            let right = node.args.get(1) orelse return null;
+            if module.names.is_float_type(left.type_name) and (is_tainted(run, left) or is_tainted(run, right)) {
+                return CtReason::Float;
+            }
+            if module.names.is(node.operand, "/") or module.names.is(node.operand, "%") {
+                if is_tainted(run, left) or is_tainted(run, right) {
+                    return CtReason::Division;
+                }
+            }
+            if module.names.is(node.operand, "<<") or module.names.is(node.operand, ">>") {
+                if is_tainted(run, right) {
+                    return CtReason::Shift;
+                }
+            }
+            return null;
+        },
+        Unary => {
+            let operand = node.args.get(0) orelse return null;
+            if module.names.is_float_type(operand.type_name) and is_tainted(run, operand) {
+                return CtReason::Float;
+            }
+            return null;
+        },
+        Cast => {
+            let source = node.args.get(0) orelse return null;
+            if !is_tainted(run, source) {
+                return null;
+            }
+            if module.names.is_float_type(source.type_name) or module.names.is_float_type(node.result.type_name) {
+                return CtReason::Float;
+            }
+            if module.names.is_integer_type(source.type_name) and
+                (module.names.is_pointer_value(node.result.type_name) or module.names.is_reference_type(node.result.type_name)) {
+                return CtReason::Address;
+            }
+            return null;
+        },
+        FloatBits => return float_reason(run, node),
+        FloatFromBits => return float_reason(run, node),
+        FloatSqrt => return float_reason(run, node),
+        FloatAbs => return float_reason(run, node),
+        FloatFloor => return float_reason(run, node),
+        FloatCeil => return float_reason(run, node),
+        FloatTrunc => return float_reason(run, node),
+        FloatFma => return float_reason(run, node),
+        IntClz => {
+            if any_input_tainted(run, node) {
+                return CtReason::Zeros;
+            }
+            return null;
+        },
+        IntCtz => {
+            if any_input_tainted(run, node) {
+                return CtReason::Zeros;
+            }
+            return null;
+        },
+        SliceCompare => {
+            if any_memory_tainted(module, run, node) {
+                return CtReason::Compare;
+            }
+            return null;
+        },
+        CallIndirect => {
+            let callee = node.args.get(0) orelse return null;
+            if is_tainted(run, callee) {
+                return CtReason::Indirect;
+            }
+            return null;
+        },
+        Call => {
+            if module.names.is(node.extern_abi, "c") and any_memory_tainted(module, run, node) {
+                return CtReason::Foreign;
+            }
+            return null;
+        },
+        TableGet => return index_reason(run, node, 0, 64),
+        SliceIndex => return index_reason(run, node, 1, 2),
+        SliceSlice => return index_reason(run, node, 1, 64),
+        SliceStore => return index_reason(run, node, 1, 2),
+        SliceFromPtr => return index_reason(run, node, 1, 2),
+        BufferAddr => return index_reason(run, node, 1, 64),
+        PtrOffset => return index_reason(run, node, 1, 2),
+        ArrayGet => return index_reason(run, node, 1, 2),
+        ArrayGetOrPanic => return index_reason(run, node, 1, 2),
+        ArrayAt => return index_reason(run, node, 1, 2),
+        ArrayAtMut => return index_reason(run, node, 1, 2),
+        ArraySet => return index_reason(run, node, 1, 2),
+        ArrayReplace => return index_reason(run, node, 1, 2),
+        ArraySwap => return index_reason(run, node, 1, 3),
+        ArrayTruncate => return index_reason(run, node, 1, 2),
+        ArrayReserve => return index_reason(run, node, 1, 2),
+        MapAt => return index_reason(run, node, 1, 2),
+        MapAtMut => return index_reason(run, node, 1, 2),
+        MapContains => return index_reason(run, node, 1, 2),
+        MapGet => return index_reason(run, node, 1, 2),
+        MapInsert => return index_reason(run, node, 1, 2),
+        MapRemove => return index_reason(run, node, 1, 2),
+        MapReplace => return index_reason(run, node, 1, 2),
+        MapKeyAt => return index_reason(run, node, 1, 2),
+        MapTakeValueAt => return index_reason(run, node, 1, 2),
+        VectorLoad => return scalar_index_reason(module, run, node),
+        VectorStore => return scalar_index_reason(module, run, node),
+        _ => return null,
+    }
+}
+
+fn float_reason(run: CtRun, node: InstrNode) -> ?CtReason {
+    if any_input_tainted(run, node) {
+        return CtReason::Float;
+    }
+    return null;
+}
+
+fn index_reason(run: CtRun, node: InstrNode, first: i64, end: i64) -> ?CtReason {
+    var index = first;
+    while index < end {
+        let arg = node.args.get(index) orelse return null;
+        if is_tainted(run, arg) {
+            return CtReason::Address;
+        }
+        index = index + 1;
+    }
+    return null;
+}
+
+fn scalar_index_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason {
+    var index = 1;
+    while node.args.get(index) |arg| {
+        index = index + 1;
+        if module.names.is_integer_type(arg.type_name) and is_tainted(run, arg) {
+            return CtReason::Address;
+        }
+    }
+    return null;
+}
+
+fn is_store(op: Op) -> bool {
+    return match op {
+        RefStore => true,
+        VolatileStore => true,
+        AtomicStore => true,
+        SliceStore => true,
+        SliceFill => true,
+        FieldRefSet => true,
+        ArraySet => true,
+        ArrayAppend => true,
+        ArrayAppendBytes => true,
+        ArrayReplace => true,
+        MapInsert => true,
+        MapReplace => true,
+        ArenaAdd => true,
+        VectorStore => true,
+        _ => false,
+    };
+}
+
+fn is_load(op: Op) -> bool {
+    return match op {
+        RefLoad => true,
+        VolatileLoad => true,
+        AtomicLoad => true,
+        SliceIndex => true,
+        ArrayGet => true,
+        ArrayGetOrPanic => true,
+        ArrayPop => true,
+        ArrayPopOrPanic => true,
+        MapGet => true,
+        MapTakeValueAt => true,
+        ArenaPopOrPanic => true,
+        VectorLoad => true,
+        BoxTake => true,
+        _ => false,
+    };
+}
+
+fn derives_memory(op: Op) -> bool {
+    return match op {
+        Id => true,
+        Cast => true,
+        Field => true,
+        FieldRef => true,
+        FieldAddr => true,
+        SliceSlice => true,
+        SlicePtr => true,
+        SliceFromPtr => true,
+        PtrOffset => true,
+        PtrValue => true,
+        BufferAsBytes => true,
+        BufferAddr => true,
+        ArrayAt => true,
+        ArrayAtMut => true,
+        ArrayAsBytes => true,
+        ArenaAt => true,
+        ArenaAtMut => true,
+        MapAt => true,
+        MapAtMut => true,
+        BoxBorrow => true,
+        BoxBorrowMut => true,
+        OptValue => true,
+        ErrorValue => true,
+        UnionPayload => true,
+        UnionPayloadRef => true,
+        CtSecret => true,
+        CtDeclassify => true,
+        _ => false,
+    };
+}
+
+fn carries_memory(module: Module, type_name: Name) -> bool {
+    return module.names.is_slice_type(type_name) or module.names.is_reference_type(type_name) or
+        module.names.is_pointer_value(type_name);
+}
+
+fn is_tainted(run: CtRun, value: Value) -> bool {
+    return !is_empty(value.name) and run.tainted.contains(name_id(value.name));
+}
+
+fn any_input_tainted(run: CtRun, node: InstrNode) -> bool {
+    var index = 0;
+    while node.args.get(index) |arg| {
+        index = index + 1;
+        if is_tainted(run, arg) {
+            return true;
+        }
+    }
+    index = 0;
+    while node.fields.get(index) |field| {
+        index = index + 1;
+        if is_tainted(run, field.value) {
+            return true;
+        }
+    }
+    index = 0;
+    while node.incoming.get(index) |incoming| {
+        index = index + 1;
+        if is_tainted(run, incoming.value) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn any_memory_tainted(module: Module, run: CtRun, node: InstrNode) -> bool {
+    var index = 0;
+    while node.args.get(index) |arg| {
+        index = index + 1;
+        if memory_tainted(module, run, arg, 8) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn memory_tainted(module: Module, run: CtRun, value: Value, depth: i64) -> bool {
+    if is_tainted(run, value) {
+        return true;
+    }
+    if depth == 0 or is_empty(value.name) {
+        return false;
+    }
+    let def = run.defs.get(name_id(value.name)) orelse return false;
+    let node = module.instrs.at(def.node);
+    if node.op == Op::CtDeclassify {
+        return false;
+    }
+    if node.op == Op::Phi {
+        var index = 0;
+        while node.incoming.get(index) |incoming| {
+            index = index + 1;
+            if memory_tainted(module, run, incoming.value, depth - 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if derives_memory(node.op) {
+        if node.args.get(0) |base| {
+            return memory_tainted(module, run, base, depth - 1);
+        }
+    }
+    return false;
+}
+
+fn mark(var run_r: mem::Region, var run: CtRun in run_r, value: Value) -> void {
+    if is_empty(value.name) or run.tainted.contains(name_id(value.name)) {
+        return;
+    }
+    let _ = run.tainted.put(var run_r, name_id(value.name), true);
+    run.changed = true;
+    return;
+}
+
+fn taint_memory(var run_r: mem::Region, module: Module, var run: CtRun in run_r, value: Value, depth: i64) -> void {
+    mark(var run_r, var run, value);
+    if depth == 0 or is_empty(value.name) {
+        return;
+    }
+    let def = run.defs.get(name_id(value.name)) orelse return;
+    let node = module.instrs.at(def.node);
+    if node.op == Op::Phi {
+        var index = 0;
+        while node.incoming.get(index) |incoming| {
+            index = index + 1;
+            if !is_tainted(run, incoming.value) {
+                taint_memory(var run_r, module, var run, incoming.value, depth - 1);
+            }
+        }
+        return;
+    }
+    if derives_memory(node.op) {
+        if node.args.get(0) |base| {
+            if !is_tainted(run, base) {
+                taint_memory(var run_r, module, var run, base, depth - 1);
+            }
+        }
+    }
+    return;
+}
+
+fn violation_diagnostic(var r: mem::Region, module: Module, state: CtState, violation: CtViolation) -> diagnostic::Diagnostic {
+    var message = string::from_bytes(var r, reason_text(violation.reason));
+    let entry = state.contexts.get_or_panic(violation.context);
+    message.append_bytes(var r, " in `");
+    module.names.append_to_in(var r, var message, module.function_name(entry.function));
+    message.append_bytes(var r, "`");
+    let text = message.as_bytes();
+    var problem = diagnostic::new_in(var r, diagnostic::Severity::Error, "constant-time error", violation.span, text);
+    var at = violation.context;
+    var hops = 0;
+    while state.contexts.get(at) |step| {
+        if step.caller < 0 or hops >= 8 {
+            break;
+        }
+        let caller = state.contexts.get_or_panic(step.caller);
+        var note = string::from_bytes(var r, "`");
+        module.names.append_to_in(var r, var note, module.function_name(step.function));
+        note.append_bytes(var r, "` receives a secret argument from `");
+        module.names.append_to_in(var r, var note, module.function_name(caller.function));
+        note.append_bytes(var r, "`");
+        let note_text = note.as_bytes();
+        problem.with_note_in(var r, note_text);
+        at = step.caller;
+        hops = hops + 1;
+    }
+    problem.with_help_in(var r, "compute with masks and fixed loop bounds instead, or pass the value through `std::crypto::declassify` if it is meant to be public");
+    return move problem;
+}
