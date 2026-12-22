@@ -1077,3 +1077,160 @@ test "lint keeps what a body it could not finish checking refers to" {
         testing::expect(has_diag_containing(diagnostics, "unused private function `dead_fn`"));
     }
 }
+
+fn count_diags_containing(
+    diagnostics: array::Array<diagnostic::Diagnostic>,
+    needle: []u8
+) -> i64 {
+    var count = 0;
+    var idx = 0;
+    while diagnostics.at(idx) |diag| {
+        idx = idx + 1;
+        let msg = diag.message.as_bytes();
+        if contains_bytes(msg, needle) {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+test "lint reports lock order cycles across distinct fields and ignores same-type and sequential locking" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let root = try fsutil::create_temp_dir(io, var r, "kizu-lint-test-lock-order");
+        let root_bytes = root.as_bytes();
+        defer cleanup_tree(io, var r, root_bytes);
+        let manifest =
+            \\[package]
+            \\name = "lock_demo"
+            \\version = "0.1.0"
+            \\
+            \\[modules]
+            \\paths = ["src"]
+            \\
+        ;
+        let main_src =
+            \\import std::sync;
+            \\
+            \\resource struct State {
+            \\    a: sync::Mutex<i64>,
+            \\    b: sync::Mutex<i64>,
+            \\    c: sync::Mutex<i64>,
+            \\    d: sync::Mutex<i64>,
+            \\    e: sync::Mutex<i64>,
+            \\    f: sync::Mutex<i64>,
+            \\}
+            \\
+            \\resource struct Node {
+            \\    mu: sync::Mutex<i64>,
+            \\}
+            \\
+            \\fn direct_ab(s: State) -> void {
+            \\    let first = s.a.lock();
+            \\    defer first.unlock();
+            \\    let second = s.b.lock();
+            \\    defer second.unlock();
+            \\}
+            \\
+            \\fn direct_ba(s: State) -> void {
+            \\    let first = s.b.lock();
+            \\    defer first.unlock();
+            \\    let second = s.a.lock();
+            \\    defer second.unlock();
+            \\}
+            \\
+            \\fn lock_d(s: State) -> void {
+            \\    let held = s.d.lock();
+            \\    held.unlock();
+            \\}
+            \\
+            \\fn helper_cd(s: State) -> void {
+            \\    let held = s.c.lock();
+            \\    defer held.unlock();
+            \\    lock_d(s);
+            \\}
+            \\
+            \\fn capture_dc(s: State) -> void {
+            \\    let held = s.d.lock();
+            \\    defer held.unlock();
+            \\    if s.c.try_lock() |inner| {
+            \\        inner.unlock();
+            \\    }
+            \\}
+            \\
+            \\fn sequential_ef(s: State) -> void {
+            \\    let first = s.e.lock();
+            \\    first.unlock();
+            \\    let second = s.f.lock();
+            \\    second.unlock();
+            \\}
+            \\
+            \\fn sequential_fe(s: State) -> void {
+            \\    let first = s.f.lock();
+            \\    first.unlock();
+            \\    let second = s.e.lock();
+            \\    second.unlock();
+            \\}
+            \\
+            \\fn paired_ef(s: State) -> void {
+            \\    let both = sync::lock_pair<i64>(s.e, s.f);
+            \\    both.unlock();
+            \\}
+            \\
+            \\fn paired_fe(s: State) -> void {
+            \\    let both = sync::lock_pair<i64>(s.f, s.e);
+            \\    both.unlock();
+            \\}
+            \\
+            \\fn parent_child(parent: Node, child: Node) -> void {
+            \\    let outer = parent.mu.lock();
+            \\    defer outer.unlock();
+            \\    let inner = child.mu.lock();
+            \\    defer inner.unlock();
+            \\}
+            \\
+            \\fn main() -> void {
+            \\    let s = State {
+            \\        a: sync::mutex<i64>(0), b: sync::mutex<i64>(0), c: sync::mutex<i64>(0),
+            \\        d: sync::mutex<i64>(0), e: sync::mutex<i64>(0), f: sync::mutex<i64>(0)
+            \\    };
+            \\    direct_ab(s);
+            \\    direct_ba(s);
+            \\    helper_cd(s);
+            \\    capture_dc(s);
+            \\    sequential_ef(s);
+            \\    sequential_fe(s);
+            \\    paired_ef(s);
+            \\    paired_fe(s);
+            \\    let parent = Node { mu: sync::mutex<i64>(0) };
+            \\    let child = Node { mu: sync::mutex<i64>(0) };
+            \\    parent_child(parent, child);
+            \\    parent_child(child, parent);
+            \\    parent.mu.deinit();
+            \\    child.mu.deinit();
+            \\    s.a.deinit();
+            \\    s.b.deinit();
+            \\    s.c.deinit();
+            \\    s.d.deinit();
+            \\    s.e.deinit();
+            \\    s.f.deinit();
+            \\}
+            \\
+        ;
+        try write_tree_file(io, var r, root_bytes, "kizu.toml", manifest);
+        try write_tree_file(io, var r, root_bytes, "src/main.kizu", main_src);
+
+        var diagnostics = array::new<diagnostic::Diagnostic>(var r);
+        try lint_package(io, var r, root_bytes, var diagnostics);
+        testing::expect(has_diag_containing(diagnostics, "lock order cycle `lock_demo::State.a` -> `lock_demo::State.b` -> `lock_demo::State.a` can deadlock"));
+        testing::expect(has_diag_containing(diagnostics, "lock order cycle `lock_demo::State.d` -> `lock_demo::State.c` -> `lock_demo::State.d` can deadlock"));
+        testing::expect(!has_diag_containing(diagnostics, "State.e"));
+        testing::expect(!has_diag_containing(diagnostics, "Node.mu"));
+        testing::expect_equal<i64>(2, count_diags_containing(diagnostics, "lock order cycle"));
+        testing::expect_equal<i64>(2, diagnostics.len());
+        if diagnostics.at(0) |diag| {
+            testing::expect_equal<i64>(2, diag.related.len());
+            testing::expect_equal<i64>(19, diag.span.start.line);
+        }
+    }
+}

@@ -1,0 +1,900 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import compiler::internal::source;
+import compiler::internal::typ;
+import compiler::internal::types;
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+struct HeldLock {
+    guard: ast::Text,
+    lock: i64,
+}
+
+struct LocalType {
+    name: ast::Text,
+    declared: ?typ::Type,
+    spelled: ast::Text,
+}
+
+struct RawCall {
+    caller: i64,
+    callee: ast::Span,
+}
+
+struct PendingCall {
+    from: i64,
+    callee: ast::Span,
+    call_span: ast::Span,
+}
+
+struct LockEdge {
+    from: i64,
+    to: i64,
+    to_span: ast::Span,
+}
+
+struct LockOrder {
+    lock_names: array::Array<string::String>,
+    lock_ids: map::Map<[]u8, i64>,
+    type_names: array::Array<string::String>,
+    type_ids: map::Map<[]u8, i64>,
+    call_targets: map::Map<i64, map::Map<i64, i64>>,
+    acquires: array::Array<array::Array<i64>>,
+    callees: array::Array<array::Array<i64>>,
+    pending: array::Array<PendingCall>,
+    raw_calls: array::Array<RawCall>,
+    edges: array::Array<LockEdge>,
+    held: array::Array<HeldLock>,
+    locals: array::Array<LocalType>,
+    current: i64,
+}
+
+struct Tarjan {
+    index: array::Array<i64>,
+    low: array::Array<i64>,
+    on_stack: array::Array<bool>,
+    stack: array::Array<i64>,
+    component: array::Array<i64>,
+    next_index: i64,
+    next_component: i64,
+}
+
+fn new_lock_order(var r: mem::Region, decl_count: i64) -> LockOrder {
+    var order = LockOrder {
+        lock_names: array::new<string::String>(var r),
+        lock_ids: map::new<[]u8, i64>(var r),
+        type_names: array::new<string::String>(var r),
+        type_ids: map::new<[]u8, i64>(var r),
+        call_targets: map::new<i64, map::Map<i64, i64>>(var r),
+        acquires: array::new<array::Array<i64>>(var r),
+        callees: array::new<array::Array<i64>>(var r),
+        pending: array::new<PendingCall>(var r),
+        raw_calls: array::new<RawCall>(var r),
+        edges: array::new<LockEdge>(var r),
+        held: array::new<HeldLock>(var r),
+        locals: array::new<LocalType>(var r),
+        current: 0
+    };
+    for 0..decl_count |_| {
+        let locks = array::new<i64>(var r);
+        order.acquires.push(var r, move locks);
+        let called = array::new<i64>(var r);
+        order.callees.push(var r, move called);
+    }
+    return move order;
+}
+
+fn check_lock_order(
+    var r: mem::Region,
+    var work: mem::Region,
+    tree: ast::Ast,
+    program: ast::Program,
+    analyzer: DeadCodeAnalyzer,
+    index: types::SemanticIndex,
+    source_to_caller: map::Map<i64, source::SourceId>,
+    var diagnostics: array::Array<diagnostic::Diagnostic> in r
+) -> void {
+    var order = new_lock_order(var work, analyzer.decls.len());
+    var id = 0;
+    while analyzer.decls.at(id) |decl| {
+        if decl.kind == DeclKind::Function or decl.kind == DeclKind::Method or decl.kind == DeclKind::Test {
+            if program.declarations.get(decl.decl_index) |declaration| {
+                order.walk_declaration(var work, tree, id, declaration);
+            }
+        }
+        id = id + 1;
+    }
+    if order.lock_names.len() < 2 {
+        return;
+    }
+    var at = 0;
+    while index.calls.at(at) |call| {
+        at = at + 1;
+        if analyzer.decl_at_selection(call.declaration) |target| {
+            order.record_call_target(var work, call.callee, target);
+        }
+    }
+    order.resolve_calls(var work);
+    order.close_acquires(var work);
+    order.resolve_pending(var work);
+    order.report_cycles(var r, var work, source_to_caller, var diagnostics);
+    return;
+}
+
+fn (var self: LockOrder) record_call_target(var r: mem::Region, span: ast::Span, target: i64) -> void {
+    let sid = span.source orelse return;
+    let key = position_key(span.start);
+    if self.call_targets.at_mut(sid.index) |table| {
+        if table.put(var r, key, target) |_| {}
+        return;
+    }
+    var table = map::new<i64, i64>(var r);
+    if table.put(var r, key, target) |_| {}
+    if self.call_targets.put(var r, sid.index, move table) |_| {}
+    return;
+}
+
+fn (var self: LockOrder) resolve_calls(var r: mem::Region) -> void {
+    var at = 0;
+    while self.raw_calls.get(at) |call| {
+        at = at + 1;
+        let target = self.call_target(call.callee) orelse continue;
+        if self.callees.at_mut(call.caller) |called| {
+            called.push(var r, target);
+        }
+    }
+    return;
+}
+
+fn (self: LockOrder) call_target(span: ast::Span) -> ?i64 {
+    let sid = span.source orelse return null;
+    if self.call_targets.at(sid.index) |table| {
+        return table.get(position_key(span.start));
+    }
+    return null;
+}
+
+fn (var self: LockOrder) walk_declaration(var r: mem::Region, tree: ast::Ast, id: i64, declaration: ast::Declaration) -> void {
+    self.current = id;
+    while self.held.len() > 0 {
+        let _ = self.held.pop();
+    }
+    while self.locals.len() > 0 {
+        let _ = self.locals.pop();
+    }
+    match tree.declarations.at(declaration.node) {
+        Function(value) => {
+            var at = 0;
+            while value.signature.params.at(at) |param| {
+                at = at + 1;
+                self.locals.push(var r, LocalType { name: param.name, declared: param.type_name, spelled: param.name });
+            }
+            if value.body |body| {
+                self.walk_block(var r, tree, body);
+            }
+        },
+        Test(value) => {
+            if value.body |body| {
+                self.walk_block(var r, tree, body);
+            }
+        },
+        _ => {},
+    }
+    return;
+}
+
+fn base_type_name(spelling: []u8) -> []u8 {
+    var start = 0;
+    let length = mem::len(spelling);
+    while start < length and (spelling[start] == '&' or spelling[start] == '?' or spelling[start] == ' ') {
+        start = start + 1;
+    }
+    if start + 4 <= length and mem::equal_bytes(spelling[start..start + 4], "var ") {
+        start = start + 4;
+    }
+    var end = start;
+    while end < length and spelling[end] != '<' {
+        end = end + 1;
+    }
+    return spelling[start..end];
+}
+
+fn (var self: LockOrder) intern_type(var r: mem::Region, spelling: []u8) -> i64 {
+    let base = base_type_name(spelling);
+    if self.type_ids.get(base) |known| {
+        return known;
+    }
+    let id = self.type_names.len();
+    let copy = string::from_bytes(var r, base);
+    self.type_names.push(var r, move copy);
+    if self.type_names.at(id) |stored| {
+        let stored_bytes = stored.as_bytes();
+        if self.type_ids.put(var r, stored_bytes, id) |_| {}
+    }
+    return id;
+}
+
+fn (var self: LockOrder) intern_lock(var r: mem::Region, type_id: i64, path: []u8) -> i64 {
+    var key = string::new(var r);
+    if self.type_names.at(type_id) |type_name| {
+        let type_bytes = type_name.as_bytes();
+        key.append_bytes(var r, type_bytes);
+    }
+    key.append_byte(var r, '.');
+    key.append_bytes(var r, path);
+    var existing: ?i64 = null;
+    {
+        let key_bytes = key.as_bytes();
+        existing = self.lock_ids.get(key_bytes);
+    }
+    if existing |known| {
+        return known;
+    }
+    let id = self.lock_names.len();
+    self.lock_names.push(var r, move key);
+    if self.lock_names.at(id) |stored| {
+        let stored_bytes = stored.as_bytes();
+        if self.lock_ids.put(var r, stored_bytes, id) |_| {}
+    }
+    return id;
+}
+
+fn (var self: LockOrder) local_type(var r: mem::Region, tree: ast::Ast, name: ast::Text) -> ?i64 {
+    let wanted = tree.texts.at(name.node);
+    let wanted_bytes = wanted.as_bytes();
+    var at = self.locals.len();
+    while at > 0 {
+        at = at - 1;
+        let local = self.locals.get_or_panic(at);
+        let text = tree.texts.at(local.name.node);
+        let text_bytes = text.as_bytes();
+        if !mem::equal_bytes(text_bytes, wanted_bytes) {
+            continue;
+        }
+        if local.declared |declared| {
+            let rendered = typ::render(var r, tree.types, declared);
+            let rendered_bytes = rendered.as_bytes();
+            return self.intern_type(var r, rendered_bytes);
+        }
+        let spelled = tree.texts.at(local.spelled.node);
+        let spelled_bytes = spelled.as_bytes();
+        return self.intern_type(var r, spelled_bytes);
+    }
+    return null;
+}
+
+fn (var self: LockOrder) lock_place(var r: mem::Region, tree: ast::Ast, place: ast::Expression) -> ?i64 {
+    match tree.expressions.at(place.node) {
+        Field(field) => {
+            if field.namespace {
+                return null;
+            }
+            let path = ast::field_path_root(var r, tree, place) orelse return null;
+            let type_id = self.local_type(var r, tree, path.root.name) orelse return null;
+            let path_bytes = path.path.as_bytes();
+            return self.intern_lock(var r, type_id, path_bytes);
+        },
+        _ => return null,
+    }
+}
+
+fn unwrap_call(tree: ast::Ast, expression: ast::Expression) -> ?ast::CallExpr {
+    match tree.expressions.at(expression.node) {
+        Call(call) => return call,
+        Try(value) => return unwrap_call(tree, value.value),
+        Unsafe(value) => return unwrap_call(tree, value.value),
+        OrelseGuard(value) => return unwrap_call(tree, value.condition),
+        CatchGuard(value) => return unwrap_call(tree, value.condition),
+        _ => return null,
+    }
+}
+
+fn unwrap_callee(tree: ast::Ast, callee: ast::Expression) -> ast::Expression {
+    match tree.expressions.at(callee.node) {
+        TypeApply(apply) => return apply.callee,
+        _ => return callee,
+    }
+}
+
+fn is_lock_method(name: []u8) -> bool {
+    return mem::equal_bytes(name, "lock") or mem::equal_bytes(name, "try_lock") or
+        mem::equal_bytes(name, "read_lock") or mem::equal_bytes(name, "write_lock") or
+        mem::equal_bytes(name, "try_read_lock") or mem::equal_bytes(name, "try_write_lock");
+}
+
+fn ends_with_lock_pair(name: []u8) -> bool {
+    let length = mem::len(name);
+    if length < 9 or !mem::equal_bytes(name[length - 9..length], "lock_pair") {
+        return false;
+    }
+    return length == 9 or name[length - 10] == ':';
+}
+
+fn (var self: LockOrder) acquire_locks(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, guard: ast::Text) -> bool {
+    let call = unwrap_call(tree, expression) orelse return false;
+    let callee = unwrap_callee(tree, call.callee);
+    let span = tree.expression_extent(expression);
+    match tree.expressions.at(callee.node) {
+        Field(field) => {
+            let name = tree.texts.at(field.name.node);
+            let name_bytes = name.as_bytes();
+            if !field.namespace and is_lock_method(name_bytes) {
+                if self.lock_place(var r, tree, field.receiver) |lock| {
+                    self.acquire(var r, guard, lock, span);
+                }
+                return true;
+            }
+            if field.namespace and ends_with_lock_pair(name_bytes) {
+                self.acquire_pair(var r, tree, call, guard, span);
+                return true;
+            }
+        },
+        Ident(ident) => {
+            let name = tree.texts.at(ident.name.node);
+            let name_bytes = name.as_bytes();
+            if ends_with_lock_pair(name_bytes) {
+                self.acquire_pair(var r, tree, call, guard, span);
+                return true;
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn (var self: LockOrder) acquire_pair(var r: mem::Region, tree: ast::Ast, call: ast::CallExpr, guard: ast::Text, span: ast::Span) -> void {
+    var acquired = array::new<i64>(var r);
+    for 0..call.args.len(tree) |at| {
+        if self.lock_place(var r, tree, call.args.get_or_panic(tree, at)) |lock| {
+            self.add_held_edges(var r, lock, span);
+            self.note_acquire(var r, lock);
+            acquired.push(var r, lock);
+        }
+    }
+    var at = 0;
+    while acquired.get(at) |lock| {
+        at = at + 1;
+        self.held.push(var r, HeldLock { guard: guard, lock: lock });
+    }
+    return;
+}
+
+fn (var self: LockOrder) acquire(var r: mem::Region, guard: ast::Text, lock: i64, span: ast::Span) -> void {
+    self.add_held_edges(var r, lock, span);
+    self.note_acquire(var r, lock);
+    self.held.push(var r, HeldLock { guard: guard, lock: lock });
+    return;
+}
+
+fn (var self: LockOrder) add_held_edges(var r: mem::Region, lock: i64, span: ast::Span) -> void {
+    var at = 0;
+    while self.held.get(at) |held| {
+        at = at + 1;
+        self.add_edge(var r, held.lock, lock, span);
+    }
+    return;
+}
+
+fn (var self: LockOrder) note_acquire(var r: mem::Region, lock: i64) -> void {
+    let current = self.current;
+    let _ = self.add_acquire(var r, current, lock);
+    return;
+}
+
+fn (var self: LockOrder) add_edge(var r: mem::Region, from: i64, to: i64, to_span: ast::Span) -> void {
+    if from == to {
+        return;
+    }
+    var at = 0;
+    while self.edges.get(at) |edge| {
+        at = at + 1;
+        if edge.from == from and edge.to == to {
+            return;
+        }
+    }
+    self.edges.push(var r, LockEdge { from: from, to: to, to_span: to_span });
+    return;
+}
+
+fn (var self: LockOrder) release(tree: ast::Ast, expression: ast::Expression) -> bool {
+    let call = unwrap_call(tree, expression) orelse return false;
+    let field = field_of(tree, call.callee) orelse return false;
+    let method = tree.texts.at(field.name.node);
+    let method_bytes = method.as_bytes();
+    if field.namespace or !mem::equal_bytes(method_bytes, "unlock") {
+        return false;
+    }
+    let receiver = ident_of(tree, field.receiver) orelse return false;
+    let guard = tree.texts.at(receiver.name.node);
+    var found = false;
+    var at = self.held.len();
+    while at > 0 {
+        at = at - 1;
+        let held = self.held.get_or_panic(at);
+        let name = tree.texts.at(held.guard.node);
+        let name_bytes = name.as_bytes();
+        let guard_bytes = guard.as_bytes();
+        if mem::equal_bytes(name_bytes, guard_bytes) {
+            if self.held.remove(at) |_| {} else |_| {}
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn field_of(tree: ast::Ast, expression: ast::Expression) -> ?ast::FieldExpr {
+    match tree.expressions.at(expression.node) {
+        Field(value) => return value,
+        _ => return null,
+    }
+}
+
+fn ident_of(tree: ast::Ast, expression: ast::Expression) -> ?ast::IdentExpr {
+    match tree.expressions.at(expression.node) {
+        Ident(value) => return value,
+        _ => return null,
+    }
+}
+
+fn (var self: LockOrder) truncate_held(mark: i64) -> void {
+    while self.held.len() > mark {
+        let _ = self.held.pop();
+    }
+    return;
+}
+
+fn (var self: LockOrder) walk_block(var r: mem::Region, tree: ast::Ast, block: ast::Block) -> void {
+    let mark = self.held.len();
+    let locals_mark = self.locals.len();
+    match tree.statements.at(block.node) {
+        Block(value) => {
+            var at = 0;
+            while value.statements.get(at) |stmt| {
+                at = at + 1;
+                self.walk_stmt(var r, tree, stmt);
+            }
+        },
+        _ => {},
+    }
+    self.truncate_held(mark);
+    while self.locals.len() > locals_mark {
+        let _ = self.locals.pop();
+    }
+    return;
+}
+
+fn (var self: LockOrder) walk_stmt(var r: mem::Region, tree: ast::Ast, stmt: ast::Statement) -> void {
+    match tree.statements.at(stmt.node) {
+        Block(value) => {
+            let mark = self.held.len();
+            var at = 0;
+            while value.statements.get(at) |inner| {
+                at = at + 1;
+                self.walk_stmt(var r, tree, inner);
+            }
+            self.truncate_held(mark);
+        },
+        Let(value) => {
+            self.walk_expr(var r, tree, value.value);
+            if !self.acquire_locks(var r, tree, value.value, value.name) {
+                self.note_local(var r, tree, value.name, value.type_name, value.value);
+            }
+        },
+        Assign(value) => {
+            self.walk_expr(var r, tree, value.target);
+            self.walk_expr(var r, tree, value.value);
+        },
+        Return(value) => {
+            if value.value |expr| {
+                self.walk_expr(var r, tree, expr);
+            }
+        },
+        If(value) => {
+            self.walk_expr(var r, tree, value.condition);
+            let mark = self.held.len();
+            let capture = tree.texts.at(value.capture.node);
+            if capture.len() > 0 {
+                let _ = self.acquire_locks(var r, tree, value.condition, value.capture);
+            }
+            self.walk_block(var r, tree, value.consequence);
+            self.truncate_held(mark);
+            if value.alternative |alt| {
+                self.walk_block(var r, tree, alt);
+            }
+        },
+        While(value) => {
+            self.walk_expr(var r, tree, value.condition);
+            self.walk_block(var r, tree, value.body);
+        },
+        With(value) => {
+            self.walk_expr(var r, tree, value.target);
+            self.walk_block(var r, tree, value.body);
+        },
+        Region(value) => {
+            self.walk_expr(var r, tree, value.source);
+            self.walk_block(var r, tree, value.body);
+        },
+        For(value) => {
+            self.walk_expr(var r, tree, value.start);
+            self.walk_expr(var r, tree, value.end);
+            self.walk_block(var r, tree, value.body);
+        },
+        Match(value) => {
+            self.walk_expr(var r, tree, value.value);
+            var at = 0;
+            while value.arms.at(at) |arm| {
+                at = at + 1;
+                let mark = self.held.len();
+                self.walk_stmt(var r, tree, arm.body);
+                self.truncate_held(mark);
+            }
+        },
+        Expr(value) => {
+            if !self.release(tree, value.expr) {
+                self.walk_expr(var r, tree, value.expr);
+            }
+        },
+        _ => {},
+    }
+    return;
+}
+
+fn (var self: LockOrder) note_local(var r: mem::Region, tree: ast::Ast, name: ast::Text, declared: ?typ::Type, value: ast::Expression) -> void {
+    if declared |annotation| {
+        self.locals.push(var r, LocalType { name: name, declared: annotation, spelled: name });
+        return;
+    }
+    match tree.expressions.at(value.node) {
+        StructLiteral(literal) => {
+            self.locals.push(var r, LocalType { name: name, declared: null, spelled: literal.type_name });
+        },
+        _ => {},
+    }
+    return;
+}
+
+fn callee_span(tree: ast::Ast, callee: ast::Expression) -> ast::Span {
+    match tree.expressions.at(callee.node) {
+        Ident(value) => return tree.text_span(value.name),
+        Field(value) => return tree.text_span(value.name),
+        TypeApply(value) => return callee_span(tree, value.callee),
+        _ => return ast::zero_span(),
+    }
+}
+
+fn (var self: LockOrder) note_call(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, call: ast::CallExpr) -> void {
+    let callee = callee_span(tree, call.callee);
+    if callee.is_zero() {
+        return;
+    }
+    self.raw_calls.push(var r, RawCall { caller: self.current, callee: callee });
+    if self.held.len() == 0 {
+        return;
+    }
+    let span = tree.expression_extent(expression);
+    var at = 0;
+    while self.held.get(at) |held| {
+        at = at + 1;
+        self.pending.push(var r, PendingCall { from: held.lock, callee: callee, call_span: span });
+    }
+    return;
+}
+
+fn (var self: LockOrder) walk_expr(var r: mem::Region, tree: ast::Ast, expression: ast::Expression) -> void {
+    match tree.expressions.at(expression.node) {
+        Call(value) => {
+            self.note_call(var r, tree, expression, value);
+            self.walk_expr(var r, tree, value.callee);
+            for 0..value.args.len(tree) |at| {
+                self.walk_expr(var r, tree, value.args.get_or_panic(tree, at));
+            }
+        },
+        TypeApply(value) => self.walk_expr(var r, tree, value.callee),
+        Prefix(value) => self.walk_expr(var r, tree, value.right),
+        Binary(value) => {
+            self.walk_expr(var r, tree, value.left);
+            self.walk_expr(var r, tree, value.right);
+        },
+        Cast(value) => self.walk_expr(var r, tree, value.value),
+        Try(value) => self.walk_expr(var r, tree, value.value),
+        Move(value) => self.walk_expr(var r, tree, value.value),
+        Unsafe(value) => self.walk_expr(var r, tree, value.value),
+        OrelseGuard(value) => {
+            self.walk_expr(var r, tree, value.condition);
+            self.walk_stmt(var r, tree, value.exit);
+        },
+        CatchGuard(value) => {
+            self.walk_expr(var r, tree, value.condition);
+            self.walk_stmt(var r, tree, value.exit);
+        },
+        Index(value) => {
+            self.walk_expr(var r, tree, value.target);
+            if value.index |inner| {
+                self.walk_expr(var r, tree, inner);
+            }
+        },
+        StructLiteral(value) => {
+            var at = 0;
+            while value.fields.at(at) |field| {
+                at = at + 1;
+                self.walk_expr(var r, tree, field.value);
+            }
+        },
+        Field(value) => self.walk_expr(var r, tree, value.receiver),
+        Deref(value) => self.walk_expr(var r, tree, value.receiver),
+        If(value) => {
+            self.walk_expr(var r, tree, value.condition);
+            self.walk_block(var r, tree, value.consequence);
+            if value.alternative |alt| {
+                self.walk_block(var r, tree, alt);
+            }
+        },
+        Match(value) => {
+            self.walk_expr(var r, tree, value.value);
+            var at = 0;
+            while value.arms.at(at) |arm| {
+                at = at + 1;
+                let mark = self.held.len();
+                self.walk_stmt(var r, tree, arm.body);
+                self.truncate_held(mark);
+            }
+        },
+        _ => {},
+    }
+    return;
+}
+
+fn (var self: LockOrder) close_acquires(var r: mem::Region) -> void {
+    var changed = true;
+    while changed {
+        changed = false;
+        var id = 0;
+        while id < self.callees.len() {
+            var inherited = array::new<i64>(var r);
+            if self.callees.at(id) |called| {
+                var at = 0;
+                while called.get(at) |target| {
+                    at = at + 1;
+                    self.copy_acquires(var r, target, var inherited);
+                }
+            }
+            var at = 0;
+            while inherited.get(at) |lock| {
+                at = at + 1;
+                if self.add_acquire(var r, id, lock) {
+                    changed = true;
+                }
+            }
+            id = id + 1;
+        }
+    }
+    return;
+}
+
+fn (self: LockOrder) copy_acquires(var r: mem::Region, id: i64, var out: array::Array<i64>) -> void {
+    if self.acquires.at(id) |locks| {
+        var at = 0;
+        while locks.get(at) |lock| {
+            at = at + 1;
+            out.push(var r, lock);
+        }
+    }
+    return;
+}
+
+fn (var self: LockOrder) add_acquire(var r: mem::Region, id: i64, lock: i64) -> bool {
+    if self.acquires.at_mut(id) |locks| {
+        var at = 0;
+        while locks.get(at) |known| {
+            at = at + 1;
+            if known == lock {
+                return false;
+            }
+        }
+        locks.push(var r, lock);
+        return true;
+    }
+    return false;
+}
+
+fn (var self: LockOrder) resolve_pending(var r: mem::Region) -> void {
+    var at = 0;
+    while self.pending.get(at) |call| {
+        at = at + 1;
+        let target = self.call_target(call.callee) orelse continue;
+        var reached = array::new<i64>(var r);
+        self.copy_acquires(var r, target, var reached);
+        var lock_at = 0;
+        while reached.get(lock_at) |lock| {
+            lock_at = lock_at + 1;
+            self.add_edge(var r, call.from, lock, call.call_span);
+        }
+    }
+    return;
+}
+
+fn (self: LockOrder) components(var r: mem::Region) -> Tarjan {
+    let count = self.lock_names.len();
+    var state = Tarjan {
+        index: array::new<i64>(var r),
+        low: array::new<i64>(var r),
+        on_stack: array::new<bool>(var r),
+        stack: array::new<i64>(var r),
+        component: array::new<i64>(var r),
+        next_index: 0,
+        next_component: 0
+    };
+    for 0..count |_| {
+        state.index.push(var r, -1);
+        state.low.push(var r, 0);
+        state.on_stack.push(var r, false);
+        state.component.push(var r, -1);
+    }
+    for 0..count |node| {
+        if state.index.get_or_panic(node) < 0 {
+            self.strong_connect(var r, var state, node);
+        }
+    }
+    return move state;
+}
+
+fn (self: LockOrder) strong_connect(var r: mem::Region, var state: Tarjan, node: i64) -> void {
+    if state.index.set(node, state.next_index) {} else |_| {}
+    if state.low.set(node, state.next_index) {} else |_| {}
+    state.next_index = state.next_index + 1;
+    state.stack.push(var r, node);
+    if state.on_stack.set(node, true) {} else |_| {}
+    var at = 0;
+    while self.edges.get(at) |edge| {
+        at = at + 1;
+        if edge.from != node {
+            continue;
+        }
+        if state.index.get_or_panic(edge.to) < 0 {
+            self.strong_connect(var r, var state, edge.to);
+            let low = min_index(state.low.get_or_panic(node), state.low.get_or_panic(edge.to));
+            if state.low.set(node, low) {} else |_| {}
+        } else if state.on_stack.get_or_panic(edge.to) {
+            let low = min_index(state.low.get_or_panic(node), state.index.get_or_panic(edge.to));
+            if state.low.set(node, low) {} else |_| {}
+        }
+    }
+    if state.low.get_or_panic(node) != state.index.get_or_panic(node) {
+        return;
+    }
+    let component = state.next_component;
+    state.next_component = state.next_component + 1;
+    while state.stack.pop() |member| {
+        if state.on_stack.set(member, false) {} else |_| {}
+        if state.component.set(member, component) {} else |_| {}
+        if member == node {
+            break;
+        }
+    }
+    return;
+}
+
+fn min_index(left: i64, right: i64) -> i64 {
+    if left < right {
+        return left;
+    }
+    return right;
+}
+
+fn (self: LockOrder) cycle_from(var r: mem::Region, state: Tarjan, first: i64) -> array::Array<i64> {
+    let start = self.edges.get_or_panic(first);
+    let component = state.component.get_or_panic(start.from);
+    var parent = array::new<i64>(var r);
+    for 0..self.lock_names.len() |_| {
+        parent.push(var r, -1);
+    }
+    var queue = array::new<i64>(var r);
+    queue.push(var r, start.to);
+    var head = 0;
+    while queue.get(head) |node| {
+        head = head + 1;
+        if node == start.from {
+            break;
+        }
+        var at = 0;
+        while self.edges.get(at) |edge| {
+            at = at + 1;
+            if edge.from != node or state.component.get_or_panic(edge.to) != component {
+                continue;
+            }
+            if edge.to == start.to or parent.get_or_panic(edge.to) >= 0 {
+                continue;
+            }
+            if parent.set(edge.to, at - 1) {} else |_| {}
+            queue.push(var r, edge.to);
+        }
+    }
+    var reversed = array::new<i64>(var r);
+    var node = start.from;
+    while node != start.to {
+        let edge_at = parent.get_or_panic(node);
+        if edge_at < 0 {
+            break;
+        }
+        reversed.push(var r, edge_at);
+        node = self.edges.get_or_panic(edge_at).from;
+    }
+    var cycle = array::new<i64>(var r);
+    cycle.push(var r, first);
+    while reversed.pop() |edge_at| {
+        cycle.push(var r, edge_at);
+    }
+    return move cycle;
+}
+
+fn (self: LockOrder) report_cycles(
+    var r: mem::Region,
+    var work: mem::Region,
+    source_to_caller: map::Map<i64, source::SourceId>,
+    var diagnostics: array::Array<diagnostic::Diagnostic> in r
+) -> void {
+    let state = self.components(var work);
+    var reported = array::new<bool>(var work);
+    for 0..state.next_component |_| {
+        reported.push(var work, false);
+    }
+    var first = 0;
+    while self.edges.get(first) |edge| {
+        first = first + 1;
+        let component = state.component.get_or_panic(edge.from);
+        if component != state.component.get_or_panic(edge.to) or reported.get_or_panic(component) {
+            continue;
+        }
+        let primary = remap_requested(edge.to_span, source_to_caller) orelse continue;
+        if reported.set(component, true) {} else |_| {}
+        let cycle = self.cycle_from(var work, state, first - 1);
+        var message = string::from_bytes(var r, "lock order cycle ");
+        var at = 0;
+        while cycle.get(at) |edge_at| {
+            at = at + 1;
+            let step = self.edges.get_or_panic(edge_at);
+            message.append_byte(var r, '`');
+            self.append_lock_name(var r, var message, step.from);
+            message.append_bytes(var r, "` -> ");
+        }
+        message.append_byte(var r, '`');
+        self.append_lock_name(var r, var message, edge.from);
+        message.append_bytes(var r, "` can deadlock");
+        let message_bytes = message.as_bytes();
+        var diag = diagnostic::new_in(var r, diagnostic::Severity::Error, "lint error", primary, message_bytes);
+        at = 0;
+        while cycle.get(at) |edge_at| {
+            at = at + 1;
+            let step = self.edges.get_or_panic(edge_at);
+            if remap_requested(step.to_span, source_to_caller) |related| {
+                var label = string::from_bytes(var work, "`");
+                self.append_lock_name(var work, var label, step.to);
+                label.append_bytes(var work, "` is acquired here while `");
+                self.append_lock_name(var work, var label, step.from);
+                label.append_bytes(var work, "` is held");
+                let label_bytes = label.as_bytes();
+                diag.with_related_in(var r, related, label_bytes);
+            }
+        }
+        diag.with_help_in(var r, "acquire these locks in one global order everywhere, or take both with `sync::lock_pair`");
+        diagnostics.push(var r, move diag);
+    }
+    return;
+}
+
+fn (self: LockOrder) append_lock_name(var r: mem::Region, var out: string::String, lock: i64) -> void {
+    if self.lock_names.at(lock) |name| {
+        let name_bytes = name.as_bytes();
+        out.append_bytes(var r, name_bytes);
+    }
+    return;
+}
+
+fn remap_requested(span: ast::Span, source_to_caller: map::Map<i64, source::SourceId>) -> ?ast::Span {
+    let sid = span.source orelse return null;
+    let caller = source_to_caller.get(sid.index) orelse return null;
+    return remap_span(span, caller);
+}
