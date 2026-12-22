@@ -4,10 +4,16 @@ from . import engine as E
 from .engine import Unsupported, bits, and_, or_, not_, ite, op2, extract, zext, sext, concat
 from .x86_64_lift import Undecodable
 from . import arm64_simd as A
+from .floats import theory, fcmp_flags
+from .opaque import WORLD, libm, pure
 
 ZR = "zr"
 SP = "sp"
 TERMINATORS = ("b", "bcond", "cbz", "tbz", "ret", "brk", "bl", "br", "blr", "tail")
+FP2 = {0: "mul", 1: "div", 2: "add", 3: "sub"}
+FP1 = {1: "abs", 2: "neg", 3: "sqrt", 4: "cvt", 5: "cvt", 9: "ceil", 10: "floor", 11: "trunc"}
+FLOAT_OPS = ("fp2", "fp1", "fcmp", "fcsel", "fmadd", "fmovi", "cvtf")
+VOLATILE = [f"x{n}" for n in range(19)] + ["x30"]
 
 
 @dataclass
@@ -311,12 +317,69 @@ def decode_simd(word, addr):
         return Insn(addr, word, "addv8b", (f"v{rd}", f"v{rn}"))
     if word & 0xFFFFFFE0 == 0x6F00E400:
         return Insn(addr, word, "vzero", (f"v{rd}",))
+    found = decode_float(word, addr)
+    if found is not None:
+        return found
     if field(word, 28, 24) == 0b11110:
         raise Unsupported("float_arith", f"{word:#010x}")
     found = A.decode(word, addr, lambda kind, args: Insn(addr, word, "neon_" + kind, args))
     if found is None:
         raise Unsupported("simd", f"{word:#010x}")
     return found
+
+
+def float_width(word):
+    ftype = field(word, 23, 22)
+    if ftype > 1 or field(word, 31, 29) not in (0, 4, 1, 5):
+        return None
+    return 64 if ftype else 32
+
+
+def expand_immediate(imm8, width):
+    exponent, fraction = (11, 52) if width == 64 else (8, 23)
+    high = (imm8 >> 6) & 1
+    sign_bit = imm8 >> 7
+    exp = ((high ^ 1) << (exponent - 1)) | ((((1 << (exponent - 3)) - 1) if high else 0) << 2) | ((imm8 >> 4) & 3)
+    return (sign_bit << (width - 1)) | (exp << fraction) | ((imm8 & 15) << (fraction - 4))
+
+
+def decode_float(word, addr):
+    width = float_width(word)
+    if width is None:
+        return None
+    rd = f"v{field(word, 4, 0)}"
+    rn = f"v{field(word, 9, 5)}"
+    rm = f"v{field(word, 20, 16)}"
+    if field(word, 31, 24) == 0x1F:
+        if field(word, 21, 21) or field(word, 15, 15):
+            raise Unsupported("float_arith", f"fused multiply variant {word:#010x}")
+        return Insn(addr, word, "fmadd", (rd, rn, rm, f"v{field(word, 14, 10)}", width))
+    if field(word, 31, 24) != 0x1E or not field(word, 21, 21):
+        if word & 0x7F3FFC00 in (0x1E220000, 0x1E230000):
+            source = 64 if field(word, 31, 31) else 32
+            return Insn(addr, word, "cvtf", (rd, gpr(field(word, 9, 5), False), word & 0x10000 == 0, source,
+                                             width))
+        return None
+    if word & 0xFF200C00 == 0x1E200800:
+        kind = FP2.get(field(word, 15, 12))
+        if kind is None:
+            raise Unsupported("float_arith", f"fp 2-source {word:#010x}")
+        return Insn(addr, word, "fp2", (rd, rn, rm, kind, width))
+    if word & 0xFF207C00 == 0x1E204000 and field(word, 20, 15):
+        kind = FP1.get(field(word, 20, 15))
+        if kind is None:
+            raise Unsupported("float_arith", f"fp 1-source {word:#010x}")
+        if kind == "cvt":
+            target = 32 if field(word, 15, 15) == 0 else 64
+            return Insn(addr, word, "fp1", (rd, rn, kind, width, target))
+        return Insn(addr, word, "fp1", (rd, rn, kind, width, width))
+    if word & 0xFF20FC07 == 0x1E202000:
+        return Insn(addr, word, "fcmp", (rn, None if field(word, 3, 3) else rm, width))
+    if word & 0xFF200C00 == 0x1E200C00:
+        return Insn(addr, word, "fcsel", (rd, rn, rm, field(word, 15, 12), width))
+    if word & 0xFF201FE0 == 0x1E201000:
+        return Insn(addr, word, "fmovi", (rd, expand_immediate(field(word, 20, 13), width), width))
+    return None
 
 
 @dataclass
@@ -329,6 +392,7 @@ class Block:
 
 class Arm64Lifter:
     arch = "arm64"
+    opaque = None
 
     def __init__(self, obj, darwin):
         self.obj = obj
@@ -753,6 +817,9 @@ class Arm64Lifter:
         if op.startswith("neon_"):
             self.neon.step(machine, state, insn)
             return None
+        if op in FLOAT_OPS:
+            self.float_step(machine, state, insn)
+            return None
         if op == "b":
             return [("goto", path.alive, insn.target, state)]
         if op == "bcond":
@@ -973,10 +1040,110 @@ class Arm64Lifter:
             if "panic" in name:
                 machine.trap(path, "true")
                 return []
-            raise Unsupported("external_call", name)
+            return self.external(machine, state, path, insn, name)
         marker = 0x7E00000000000000 + insn.addr % (1 << 48)
         state.regs["x30"] = bits(marker, 64)
         return [("call", path.alive, self.program(function), insn.next, state, marker)]
 
     def after_call(self, machine, state, edge):
         return state
+
+    def fget(self, state, name, width):
+        return extract(width - 1, 0, state.regs[name], 128)
+
+    def fset(self, machine, state, name, value, width):
+        state.regs[name] = machine.ctx.bind(zext(machine.ctx.bind(value, f"(_ BitVec {width})"), width, 128),
+                                            "(_ BitVec 128)")
+
+    def float_step(self, machine, state, insn):
+        ctx = machine.ctx
+        floats = theory(ctx.query)
+        op = insn.op
+        a = insn.a
+        if op == "fp2":
+            rd, rn, rm, kind, width = a
+            value = floats.arithmetic(kind, self.fget(state, rn, width), self.fget(state, rm, width), width)
+            self.fset(machine, state, rd, value, width)
+        elif op == "fp1":
+            rd, rn, kind, width, target = a
+            source = self.fget(state, rn, width)
+            value = floats.resize(source, width, target) if kind == "cvt" else floats.unary(kind, source, width)
+            self.fset(machine, state, rd, value, target)
+        elif op == "fmadd":
+            rd, rn, rm, ra, width = a
+            value = floats.fma(self.fget(state, rn, width), self.fget(state, rm, width), self.fget(state, ra, width),
+                               width)
+            self.fset(machine, state, rd, value, width)
+        elif op == "fcmp":
+            rn, rm, width = a
+            right = bits(0, width) if rm is None else self.fget(state, rm, width)
+            for name, value in fcmp_flags(floats, self.fget(state, rn, width), right, width).items():
+                state.flags[name] = ctx.bind(value, "Bool")
+        elif op == "fcsel":
+            rd, rn, rm, cc, width = a
+            value = ite(self.cond(state, cc), self.fget(state, rn, width), self.fget(state, rm, width))
+            self.fset(machine, state, rd, value, width)
+        elif op == "fmovi":
+            rd, value, width = a
+            self.fset(machine, state, rd, bits(value, width), width)
+        else:
+            rd, rn, signed_, source, width = a
+            integer = self.get(state, rn, source)
+            wide = (sext if signed_ else zext)(integer, source, 64)
+            value = floats.from_signed(wide, width) if signed_ else floats.from_unsigned(wide, width)
+            self.fset(machine, state, rd, value, width)
+
+    def c_args(self, signature):
+        places = []
+        ints = floats = 0
+        for ty in signature.params:
+            if ty[0] == "float":
+                places.append(f"v{floats}")
+                floats += 1
+            else:
+                places.append(f"x{ints}")
+                ints += 1
+        if ints > 8 or floats > 8:
+            raise Unsupported("unsupported_abi", f"{signature.name} takes stack arguments")
+        return places
+
+    def external(self, machine, state, path, insn, name):
+        ctx = machine.ctx
+        signature = self.opaque.lookup(name) if self.opaque is not None else None
+        found = libm(name)
+        if signature is None and found is None:
+            raise Unsupported("external_call", name)
+        if signature is not None and WORLD not in state.regs:
+            raise Unsupported("external_call", f"{name} without a call trace")
+        sp = E.num(state.regs[SP])
+        if sp is not None and sp % 16:
+            machine.violate(path, "true")
+        outputs = {}
+        if signature is None:
+            kind, width = found
+            values = [self.fget(state, f"v{i}", width) for i in range(3 if kind == "fma" else 1)]
+            outputs["v0"] = (pure(ctx.query, kind, width, values), width)
+        else:
+            values = [extract(ty[1] - 1, 0, state.regs[place], 128 if place[0] == "v" else 64)
+                      for place, ty in zip(self.c_args(signature), signature.params)]
+            result, world = self.opaque.call(signature, state.regs[WORLD], values)
+            state.regs[WORLD] = world
+            if result is not None:
+                outputs["v0" if signature.ret[0] == "float" else "x0"] = (result, signature.ret[1])
+        for name in VOLATILE:
+            state.regs[name] = ctx.fresh("(_ BitVec 64)", "c")
+        for number in range(32):
+            name = f"v{number}"
+            if 8 <= number <= 15:
+                high = ctx.fresh("(_ BitVec 64)", "c")
+                state.regs[name] = ctx.bind(concat(high, extract(63, 0, state.regs[name])), "(_ BitVec 128)")
+            else:
+                state.regs[name] = ctx.fresh("(_ BitVec 128)", "c")
+        for name, (value, width) in outputs.items():
+            total = 128 if name[0] == "v" else 64
+            if width < total:
+                value = concat(ctx.fresh(f"(_ BitVec {total - width})", "c"), value)
+            state.regs[name] = ctx.bind(value, self.sort(name))
+        for flag in ("N", "Z", "C", "V"):
+            state.flags[flag] = ctx.fresh("Bool", "u")
+        return [("goto", path.alive, insn.next, state)]
