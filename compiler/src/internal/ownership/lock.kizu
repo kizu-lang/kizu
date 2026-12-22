@@ -1,0 +1,124 @@
+import compiler::internal::ast;
+import std::mem;
+
+fn (self: Engine) held_lock_guard(env: ScopeHandle, source: BorrowSource) -> ?BindingHandle {
+    var current: ?ScopeHandle = env;
+    while current |scope| {
+        var index = 0;
+        while self.store.scope_borrower_at(scope, index) |value| {
+            index = index + 1;
+            if self.live_lock_guard(value) and self.guard_holds(value, source) {
+                return value;
+            }
+        }
+        current = self.store.scope_parent(scope);
+    }
+    return null;
+}
+
+fn (self: Engine) other_held_lock_guard(env: ScopeHandle, waited: ?BindingHandle) -> ?BindingHandle {
+    var current: ?ScopeHandle = env;
+    while current |scope| {
+        var index = 0;
+        while self.store.scope_borrower_at(scope, index) |value| {
+            index = index + 1;
+            if !self.live_lock_guard(value) {
+                continue;
+            }
+            if waited |own| {
+                if same_binding(own, value) {
+                    continue;
+                }
+            }
+            return value;
+        }
+        current = self.store.scope_parent(scope);
+    }
+    return null;
+}
+
+fn (self: Engine) live_lock_guard(value: BindingHandle) -> bool {
+    return !self.store.binding_moved(value) and self.names.is_sync_guard(self.store.binding_type(value));
+}
+
+fn (self: Engine) guard_holds(guard: BindingHandle, source: BorrowSource) -> bool {
+    var index = 0;
+    while self.store.borrow_target_at(guard, index) |held| {
+        index = index + 1;
+        if self.same_lock_place(held, source) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (self: Engine) same_lock_place(left: BorrowSource, right: BorrowSource) -> bool {
+    if !same_binding(left.target, right.target) {
+        return false;
+    }
+    let left_text = name_text(self.names, left.field);
+    let right_text = name_text(self.names, right.field);
+    return field_paths_overlap(left_text.as_bytes(), right_text.as_bytes()) or
+        is_empty(left.field) or is_empty(right.field);
+}
+
+fn (var self: Engine) check_lock_reentry(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, start: i64, end: i64, span: ast::Span) -> bool {
+    var index = start;
+    while index < end {
+        let source = self.borrow_sources_buf.get_or_panic(index);
+        var reentered = false;
+        if self.held_lock_guard(env, source) |_| {
+            reentered = true;
+        }
+        var other = start;
+        while other < index {
+            if self.same_lock_place(self.borrow_sources_buf.get_or_panic(other), source) {
+                reentered = true;
+            }
+            other = other + 1;
+        }
+        if reentered {
+            return self.fail_lock_reentry(var r, tree, span, source);
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn (var self: Engine) fail_lock_reentry(var r: mem::Region, tree: ast::Ast, span: ast::Span, source: BorrowSource) -> bool {
+    let target = self.store.binding_name(source.target);
+    if is_empty(source.field) {
+        return self.fail1(var r, tree, span, "borrow error: lock `%s` is already held in this scope (locks are non-reentrant)", Arg::Str(target));
+    }
+    return self.fail2(var r, tree, span, "borrow error: lock `%s.%s` is already held in this scope (locks are non-reentrant)", Arg::Str(target), Arg::Str(source.field));
+}
+
+fn (var self: Engine) check_condvar_wait(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr) -> bool {
+    var callee = call.callee;
+    if type_apply_expr(tree, callee) |apply| {
+        callee = apply.callee;
+    }
+    let field = field_expr(tree, callee) orelse return false;
+    if field.namespace {
+        return false;
+    }
+    if !text_equals(tree, field.name, "wait") and !text_equals(tree, field.name, "wait_until") {
+        return false;
+    }
+    let place = self.capture_receiver_place(var r, tree, env, field.receiver) orelse return false;
+    if !self.names.is(self.names.generic_base_or_self(var r, place.type_name), "std::sync::Condvar") {
+        return false;
+    }
+    var waited: ?BindingHandle = null;
+    if arg_at(tree, call.args, 0) |arg| {
+        var guard = arg;
+        if prefix_expr(tree, arg) |prefix| {
+            guard = prefix.right;
+        }
+        if self.direct_field_root(var r, tree, env, guard) |root| {
+            waited = root.root;
+        }
+    }
+    let held = self.other_held_lock_guard(env, waited) orelse return false;
+    return self.fail1(var r, tree, field.span, "borrow error: cannot wait on condition variable while another lock guard `%s` is held", Arg::Str(self.store.binding_name(held)));
+}
