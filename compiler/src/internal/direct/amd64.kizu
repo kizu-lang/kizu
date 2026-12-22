@@ -4498,91 +4498,97 @@ fn (self: Amd) vex_pack_f64(var mem_r: mem::Region, var out: Out, func: MFunctio
     return out.obj.x86_vex_rr(var mem_r, 1, 1, false, false, 0x14, self.xmm_number(dst), self.xmm_number(lo), self.xmm_number(hi), "vunpcklpd");
 }
 
+fn (self: Amd) fma_location(reg: i64) -> i64 {
+    if is_float_reg(reg) {
+        return self.xmm_of(reg);
+    }
+    if is_zr(reg) and self.float_zero >= 0 {
+        return self.float_zero;
+    }
+    return 0 - 1;
+}
+
+fn (self: Amd) is_fma_scratch(location: i64) -> bool {
+    return (location == 14 or location == 15) and location != self.float_zero;
+}
+
+fn fma_free_scratch(first: i64, second: i64) -> i64 {
+    if first != 14 and second != 14 {
+        return 14;
+    }
+    if first != 15 and second != 15 {
+        return 15;
+    }
+    return 0 - 1;
+}
+
+fn (self: Amd) fma_operands(var mem_r: mem::Region, var out: Out, width: i64, opcode: i64, what: []u8, dest: i64, first: i64, second: i64) -> bool {
+    let w = width == 8;
+    var vector = self.fma_location(first);
+    var source = self.fma_location(second);
+    if vector < 0 {
+        vector = fma_free_scratch(dest, source);
+        if vector < 0 {
+            return false;
+        }
+        self.float_in(var mem_r, var out, first, vector, width);
+    }
+    if source < 0 {
+        source = fma_free_scratch(dest, vector);
+        if source >= 0 {
+            self.float_in(var mem_r, var out, second, source, width);
+        }
+    }
+    if source >= 0 {
+        out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, opcode, self.xmm_number(dest), self.xmm_number(vector), self.xmm_number(source), what);
+        return true;
+    }
+    var pushed = second;
+    if is_zr(pushed) {
+        self.mov_imm(var mem_r, var out, 0, 16);
+        pushed = 16;
+    }
+    self.r1(var mem_r, var out, "pushq", pushed, 8);
+    out.obj.x86_vex_mx(
+        var mem_r, 2, 1, false, w, opcode, self.xmm_number(dest), self.xmm_number(vector),
+        self.number(reg_sp()), 0 - 1, 0, 0, what
+    );
+    self.mr(var mem_r, var out, "leaq", based(reg_sp(), 8), reg_sp());
+    return true;
+}
+
 fn (self: Amd) vex_fmadd(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
     let width = inst.width;
-    let w = width == 8;
-    let dest = self.xmm_dest(inst.rd);
-    let x_is_fp = is_float_reg(inst.rn);
-    let y_is_fp = is_float_reg(inst.rm);
-    let z_is_fp = is_float_reg(inst.ra);
-    if !is_float_reg(inst.rd) {
-        if x_is_fp {
-            let x = self.xmm_of(inst.rn);
-            let y = self.xmm_source(var mem_r, var out, inst.rm, width, 14);
-            self.xmm_into(var mem_r, var out, inst.ra, 15, width);
-            out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, 0xB9, self.xmm_number(15), self.xmm_number(x), self.xmm_number(y), "vfmadd231");
-            return self.xmm_result(var mem_r, var out, 15, inst.rd, width);
-        }
-        if y_is_fp {
-            let y = self.xmm_of(inst.rm);
-            let x = self.xmm_source(var mem_r, var out, inst.rn, width, 14);
-            self.xmm_into(var mem_r, var out, inst.ra, 15, width);
-            out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, 0xB9, self.xmm_number(15), self.xmm_number(x), self.xmm_number(y), "vfmadd231");
-            return self.xmm_result(var mem_r, var out, 15, inst.rd, width);
-        }
-        if z_is_fp {
-            let z = self.xmm_of(inst.ra);
-            self.xmm_into(var mem_r, var out, inst.rn, 15, width);
-            let y = self.xmm_source(var mem_r, var out, inst.rm, width, 14);
-            out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, 0xA9, self.xmm_number(15), self.xmm_number(y), self.xmm_number(z), "vfmadd213");
-            return self.xmm_result(var mem_r, var out, 15, inst.rd, width);
-        }
-        var z_reg = inst.ra;
-        if is_zr(z_reg) {
-            self.mov_imm(var mem_r, var out, 0, 16);
-            z_reg = 16;
-        }
-        self.r1(var mem_r, var out, "pushq", z_reg, 8);
-        self.xmm_into(var mem_r, var out, inst.rn, 15, width);
-        self.xmm_into(var mem_r, var out, inst.rm, 14, width);
-        out.obj.x86_vex_mx(
-            var mem_r, 2, 1, false, w, 0xA9, self.xmm_number(15), self.xmm_number(14),
-            self.number(reg_sp()), 0 - 1, 0, 0, "vfmadd213"
-        );
-        self.mr(var mem_r, var out, "leaq", based(reg_sp(), 8), reg_sp());
-        return self.xmm_result(var mem_r, var out, 15, inst.rd, width);
+    let x = self.fma_location(inst.rn);
+    let y = self.fma_location(inst.rm);
+    let z = self.fma_location(inst.ra);
+    var dest = 15;
+    if is_float_reg(inst.rd) {
+        dest = self.xmm_of(inst.rd);
+    } else if self.is_fma_scratch(z) {
+        dest = z;
+    } else if self.is_fma_scratch(y) {
+        dest = y;
+    } else if self.is_fma_scratch(x) {
+        dest = x;
     }
-    if z_is_fp and self.xmm_of(inst.ra) == dest and (!x_is_fp or self.xmm_of(inst.rn) != dest) and (!y_is_fp or self.xmm_of(inst.rm) != dest) {
-        let x = self.xmm_source(var mem_r, var out, inst.rn, width, 14);
-        let y = self.xmm_source(var mem_r, var out, inst.rm, width, if x == 14 { 15 } else { 14 });
-        out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, 0xB9, self.xmm_number(dest), self.xmm_number(x), self.xmm_number(y), "vfmadd231");
-        return self.xmm_result(var mem_r, var out, dest, inst.rd, width);
-    }
-    if y_is_fp and self.xmm_of(inst.rm) == dest and (!z_is_fp or self.xmm_of(inst.ra) != dest) {
-        let x = self.xmm_source(var mem_r, var out, inst.rn, width, 14);
-        let z = self.xmm_source(var mem_r, var out, inst.ra, width, if x == 14 { 15 } else { 14 });
-        out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, 0xA9, self.xmm_number(dest), self.xmm_number(x), self.xmm_number(z), "vfmadd213");
-        return self.xmm_result(var mem_r, var out, dest, inst.rd, width);
-    }
-    if (!y_is_fp or self.xmm_of(inst.rm) != dest) and (!z_is_fp or self.xmm_of(inst.ra) != dest) {
-        self.xmm_into(var mem_r, var out, inst.rn, dest, width);
-        let y_s = if dest == 14 { 15 } else { 14 };
-        let y = self.xmm_source(var mem_r, var out, inst.rm, width, y_s);
-        if !z_is_fp and ((dest == 14 and y == 15) or (dest == 15 and y == 14)) {
-            var z_reg = inst.ra;
-            if is_zr(z_reg) {
-                self.mov_imm(var mem_r, var out, 0, 16);
-                z_reg = 16;
-            }
-            self.r1(var mem_r, var out, "pushq", z_reg, 8);
-            out.obj.x86_vex_mx(
-                var mem_r, 2, 1, false, w, 0xA9, self.xmm_number(dest), self.xmm_number(y),
-                self.number(reg_sp()), 0 - 1, 0, 0, "vfmadd213"
-            );
-            self.mr(var mem_r, var out, "leaq", based(reg_sp(), 8), reg_sp());
-            return self.xmm_result(var mem_r, var out, dest, inst.rd, width);
+    if z == dest {
+        if !self.fma_operands(var mem_r, var out, width, 0xB9, "vfmadd231", dest, inst.rn, inst.rm) {
+            self.fma_operands(var mem_r, var out, width, 0xB9, "vfmadd231", dest, inst.rm, inst.rn);
         }
-        let z_s = if y == 14 or dest == 14 { 15 } else { 14 };
-        let z = self.xmm_source(var mem_r, var out, inst.ra, width, z_s);
-        out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, 0xA9, self.xmm_number(dest), self.xmm_number(y), self.xmm_number(z), "vfmadd213");
-        return self.xmm_result(var mem_r, var out, dest, inst.rd, width);
+    } else if y == dest {
+        if !self.fma_operands(var mem_r, var out, width, 0xA9, "vfmadd213", dest, inst.rn, inst.ra) {
+            self.fma_operands(var mem_r, var out, width, 0x99, "vfmadd132", dest, inst.ra, inst.rn);
+        }
+    } else {
+        if x != dest {
+            self.xmm_into(var mem_r, var out, inst.rn, dest, width);
+        }
+        if !self.fma_operands(var mem_r, var out, width, 0xA9, "vfmadd213", dest, inst.rm, inst.ra) {
+            self.fma_operands(var mem_r, var out, width, 0x99, "vfmadd132", dest, inst.ra, inst.rm);
+        }
     }
-    let y = self.xmm_source(var mem_r, var out, inst.rm, width, 14);
-    let z = self.xmm_source(var mem_r, var out, inst.ra, width, if y == 14 { 15 } else { 14 });
-    let work = if y != 15 and z != 15 { 15 } else { 14 };
-    self.xmm_into(var mem_r, var out, inst.rn, work, width);
-    out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, 0xA9, self.xmm_number(work), self.xmm_number(y), self.xmm_number(z), "vfmadd213");
-    return self.xmm_result(var mem_r, var out, work, inst.rd, width);
+    return self.xmm_result(var mem_r, var out, dest, inst.rd, width);
 }
 
 fn (var self: Amd) packed_fmadd(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst) -> void {

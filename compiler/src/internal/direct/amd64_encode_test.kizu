@@ -1,3 +1,4 @@
+import compiler::internal::stdtarget;
 import std::array;
 import std::mem;
 import std::string;
@@ -1615,6 +1616,10 @@ test "x86-64 jump table after fcmp emits ja rather than jb or jbe" {
 }
 
 fn printed_amd64(var mem_r: mem::Region, var func: MFunction, blocks: i64) -> array::Array<u8> {
+    return printed_amd64_for(var mem_r, var func, blocks, stdtarget::Cpu::Baseline);
+}
+
+fn printed_amd64_for(var mem_r: mem::Region, var func: MFunction, blocks: i64, cpu: stdtarget::Cpu) -> array::Array<u8> {
     var syms = new_sym_table(var mem_r);
     let fn_sym = syms.intern(var mem_r, "_kz_flags_state");
     var order = array::new<i64>(var mem_r);
@@ -1629,6 +1634,7 @@ fn printed_amd64(var mem_r: mem::Region, var func: MFunction, blocks: i64) -> ar
     };
     var out = new_out(var mem_r, Format::Elf);
     out.optimized = true;
+    out.cpu = cpu;
     out.obj.x86 = true;
     out.obj.enter(var mem_r, var syms, SectionKind::Text);
     let start = out.obj.here();
@@ -1722,5 +1728,76 @@ test "x86-64 float abs in general registers keeps live compare flags" {
             testing::expect(!has_hex(dead_bytes, 0, mem::len(dead_bytes), "450f54fe"));
             testing::expect(has_hex(dead_bytes, 0, mem::len(dead_bytes), "4821c8"));
         }
+    }
+}
+
+fn fma_with(var mem_r: mem::Region, rn: i64, rm: i64, ra: i64) -> array::Array<u8> {
+    var func = new_function(var mem_r);
+    let entry = func.add_block(var mem_r);
+    var fma = blank(MOp::FMAdd);
+    fma.rd = first_float_reg() + 14;
+    fma.rn = rn;
+    fma.rm = rm;
+    fma.ra = ra;
+    fma.width = 8;
+    func.emit(var mem_r, entry, fma);
+    func.end(entry, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    return printed_amd64_for(var mem_r, var func, 1, stdtarget::Cpu::X86_64V3);
+}
+
+test "x86-64-v3 fma loads general operands around a reloaded destination" {
+    region mem_r(mem::page_backing()) {
+        let xmm14 = first_float_reg() + 14;
+        let xmm15 = first_float_reg() + 15;
+        let addend_in_place = fma_with(var mem_r, 3, 4, xmm14);
+        let a = addend_in_place.as_slice();
+        testing::expect(has_hex(a, 0, mem::len(a), "c461f96ef94150c46281b93424488d642408"));
+        testing::expect(!has_hex(a, 0, mem::len(a), "c461f96ef1"));
+        let factor_in_alternate = fma_with(var mem_r, 3, xmm15, xmm14);
+        let b = factor_in_alternate.as_slice();
+        testing::expect(has_hex(b, 0, mem::len(b), "51c46281b93424488d642408"));
+        testing::expect(!has_hex(b, 0, mem::len(b), "c461f96ef1"));
+        testing::expect(!has_hex(b, 0, mem::len(b), "c461f96ef9"));
+        let factor_in_place = fma_with(var mem_r, 3, xmm14, xmm15);
+        let c = factor_in_place.as_slice();
+        testing::expect(has_hex(c, 0, mem::len(c), "51c46281993424488d642408"));
+        testing::expect(!has_hex(c, 0, mem::len(c), "c461f96ef1"));
+        testing::expect(!has_hex(c, 0, mem::len(c), "c461f96ef9"));
+    }
+}
+
+fn fp_spill_then(var mem_r: mem::Region, reg: i64, between: MInst) -> bool {
+    var out = array::new<MInst>(var mem_r);
+    var store = spill_store(reg, 3);
+    store.width = 8;
+    out.push(var mem_r, store);
+    out.push(var mem_r, between);
+    return recent_fp_spill(out, reg, 3, 8);
+}
+
+test "x86-64 fp spill reuse stops at instructions that overwrite the reload scratch" {
+    region mem_r(mem::page_backing()) {
+        let temp = vector_scratch(Arch::Amd64, 0);
+        let alternate = vector_scratch(Arch::Amd64, 1);
+        var literal_from_general = blank(MOp::FBinMem);
+        literal_from_general.rd = first_float_reg() + 9;
+        literal_from_general.rn = 12;
+        literal_from_general.imm = float_add();
+        testing::expect(!fp_spill_then(var mem_r, temp, literal_from_general));
+        var literal_from_float = literal_from_general;
+        literal_from_float.rn = first_float_reg() + 3;
+        testing::expect(fp_spill_then(var mem_r, temp, literal_from_float));
+        var word = spill_load(5, 7);
+        word.width = 8;
+        testing::expect(fp_spill_then(var mem_r, temp, word));
+        testing::expect(!fp_spill_then(var mem_r, alternate, word));
+        var other_slot = spill_store(5, 7);
+        other_slot.width = 8;
+        testing::expect(!fp_spill_then(var mem_r, alternate, other_slot));
+        var lane = blank(MOp::ExtractF64);
+        lane.rd = first_float_reg() + 2;
+        lane.rn = first_float_reg() + 3;
+        testing::expect(fp_spill_then(var mem_r, temp, lane));
+        testing::expect(!fp_spill_then(var mem_r, alternate, lane));
     }
 }
