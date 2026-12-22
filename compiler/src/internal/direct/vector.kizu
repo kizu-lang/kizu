@@ -40,6 +40,10 @@ struct Acc {
 
 struct Plan {
     header: i64,
+    exit: i64,
+    const_k0: i64,
+    const_n: i64,
+    has_const_bounds: bool,
     latch: ir::Name,
     k: ir::Name,
     n: ir::Value,
@@ -205,6 +209,10 @@ fn (var self: Selector) vectorize_entry(var mem_r: mem::Region, module: ir::Modu
     };
     var plan = Plan {
         header: header,
+        exit: 0 - 1,
+        const_k0: 0,
+        const_n: 0,
+        has_const_bounds: false,
         latch: ir::empty_name(),
         k: ir::empty_name(),
         n: ir::empty_value(),
@@ -254,6 +262,7 @@ fn (var self: Selector) plan_loop(var mem_r: mem::Region, module: ir::Module, fr
     if entry < 0 or exit < 0 or entry == plan.header or exit == plan.header {
         return false;
     }
+    plan.exit = exit;
     var tested = false;
     var index = 0;
     while header_node.instrs.get(index) |instr| {
@@ -336,6 +345,14 @@ fn (var self: Selector) plan_loop(var mem_r: mem::Region, module: ir::Module, fr
         let latch_value = find_incoming(node, plan.latch) orelse return false;
         if ir::same_name(node.result.name, plan.k) {
             plan.inc = latch_value.name;
+            if find_incoming(node, from) |entry_val| {
+                let k0_held = self.val(entry_val.name);
+                if k0_held.kind == ValKind::Const and k0_held.imm >= 0 and n_held.kind == ValKind::Const and n_held.imm > k0_held.imm {
+                    plan.const_k0 = k0_held.imm;
+                    plan.const_n = n_held.imm;
+                    plan.has_const_bounds = true;
+                }
+            }
             continue;
         }
         if ir::is_empty(plan.acc_type) {
@@ -1351,7 +1368,29 @@ fn (var self: Selector) emit_vector_loop(var mem_r: mem::Region, module: ir::Mod
         index = index + 1;
     }
     var sources = array::new<Val>(var mem_r);
-    let rest = self.emit_guard(var mem_r, module, plan, tables, step, var sources);
+    let const_trips = if plan.has_const_bounds { plan.const_n - plan.const_k0 } else { 0 };
+    let exact_step = const_trips >= step and const_trips % step == 0;
+    let can_bypass_exit = exact_step and plan.exit >= 0 and !self.has_phis_mir(module, plan.exit);
+    var static_safe = can_bypass_exit and plan.bool_count and tables.loads.len() == 1;
+    if static_safe {
+        let load0 = tables.loads.get_or_panic(0);
+        let ty = ir::name_text(module.names, load0.source.type_name);
+        let ty_bytes = ty.as_bytes();
+        let blen = buffer_count(deref_bytes(ty_bytes)) orelse 0;
+        if plan.const_k0 < 0 or plan.const_n > blen {
+            static_safe = false;
+        }
+    }
+    var rest = reg_none();
+    if static_safe {
+        let load0 = tables.loads.get_or_panic(0);
+        let base = self.val(load0.source.name).reg;
+        let bound = self.imm_reg_nz(var mem_r, plan.const_n);
+        sources.push(var mem_r, pair_val(base, bound));
+        rest = self.imm_reg_nz(var mem_r, const_trips);
+    } else {
+        rest = self.emit_guard(var mem_r, module, plan, tables, step, var sources);
+    }
     let data = sources.get_or_panic(0).reg;
     let ptr = self.func.new_vreg();
     var at = blank(MOp::AddShift);
@@ -1360,8 +1399,11 @@ fn (var self: Selector) emit_vector_loop(var mem_r: mem::Region, module: ir::Mod
     at.rm = k;
     at.imm = shift;
     self.inst(var mem_r, at);
-    let count = self.func.new_vreg();
-    self.op_imm(var mem_r, MOp::AndImm, count, rest, 0 - step);
+    var count = rest;
+    if !exact_step {
+        count = self.func.new_vreg();
+        self.op_imm(var mem_r, MOp::AndImm, count, rest, 0 - step);
+    }
     let end = self.func.new_vreg();
     var past = blank(MOp::AddShift);
     past.rd = end;
@@ -1520,7 +1562,10 @@ fn (var self: Selector) emit_vector_loop(var mem_r: mem::Region, module: ir::Mod
         index = index + 1;
     }
     self.op3(var mem_r, MOp::Add, k, k, count);
-    self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), plan.header, 0 - 1);
+    self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), if can_bypass_exit { plan.exit } else { plan.header }, 0 - 1);
+    if static_safe {
+        self.absorb_ivec_scalar_loop(plan.header, tables.body);
+    }
     return;
 }
 
@@ -1744,8 +1789,11 @@ fn (var self: Selector) emit_scalar_loop(var mem_r: mem::Region, module: ir::Mod
         self.mov(var mem_r, self.val(acc.phi).reg, first);
         index = index + 1;
     }
+    let const_trips = if plan.has_const_bounds { plan.const_n - plan.const_k0 } else { 0 };
+    let exact_step = const_trips >= unroll and const_trips % unroll == 0;
+    let can_bypass_exit = exact_step and plan.exit >= 0 and !self.has_phis_mir(module, plan.exit);
     self.op3(var mem_r, MOp::Add, k, k, count);
-    self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), plan.header, 0 - 1);
+    self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), if can_bypass_exit { plan.exit } else { plan.header }, 0 - 1);
     return;
 }
 

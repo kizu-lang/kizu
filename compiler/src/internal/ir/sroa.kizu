@@ -20,6 +20,8 @@ struct ArraySroaCandidate {
     root: i64,
     count: i64,
     elem_type: Name,
+    init_src_root: i64,
+    init_load: ?Instr,
 }
 
 fn promote_struct_slots(
@@ -36,7 +38,8 @@ fn promote_struct_slots(
         var scalar_candidates = array::new<i64>(var scratch);
         var array_candidates = array::new<ArraySroaCandidate>(var scratch);
         var budget = 24;
-        let array_limit = if is_gpu { 64 } else { 0 };
+        let array_limit = if is_gpu { 64 } else { 8 };
+        var array_budget = if is_gpu { 0 - 1 } else { 16 };
         var root = 0;
         while scan.slots.get(root) |slot| {
             root = root + 1;
@@ -44,7 +47,7 @@ fn promote_struct_slots(
                 struct_candidates.push(var scratch, cand);
             } else if promotable_scalar_slot(module, scan, root - 1, slot) {
                 scalar_candidates.push(var scratch, root - 1);
-            } else if check_promotable_array_slot(var r, var module, scan, root - 1, slot, array_limit) |acand| {
+            } else if check_promotable_array_slot(var r, var module, scan, root - 1, slot, array_limit, is_gpu, var array_budget) |acand| {
                 array_candidates.push(var scratch, acand);
             }
         }
@@ -110,8 +113,12 @@ fn promote_struct_slots(
             index = index + 1;
             let slot = scan.slots.get_or_panic(candidate.root);
             region arr_r(scratch) {
-                if promote_array_slot(var r, var arr_r, var module, blocks, order, preds, scan, candidate, slot) {
+                var kill_init_src = false;
+                if promote_array_slot(var r, var arr_r, var module, blocks, order, preds, scan, candidate, slot, var kill_init_src) {
                     let _ = dead.put(var dead_r, -candidate.root - 1, true);
+                    if kill_init_src and candidate.init_src_root >= 0 {
+                        let _ = dead.put(var dead_r, -candidate.init_src_root - 1, true);
+                    }
                 }
             }
         }
@@ -791,11 +798,77 @@ fn rewrite_scalar_reads(
     return;
 }
 
+fn is_native_array_sroa_elem(module: Module, ty: Name) -> bool {
+    return module.names.is(ty, "f32") or module.names.is(ty, "f64") or
+        module.names.is(ty, "i64") or module.names.is(ty, "u64") or
+        module.names.is(ty, "i32") or module.names.is(ty, "u32") or
+        module.names.is(ty, "i16") or module.names.is(ty, "u16") or
+        module.names.is(ty, "i8") or module.names.is(ty, "u8") or
+        module.names.is(ty, "bool");
+}
+
 fn is_gpu_array_sroa_elem(module: Module, ty: Name) -> bool {
     return module.names.is(ty, "f32") or module.names.is(ty, "i32") or module.names.is(ty, "u32") or
         module.names.is(ty, "i64") or module.names.is(ty, "u64") or module.names.is(ty, "i16") or
         module.names.is(ty, "u16") or module.names.is(ty, "i8") or module.names.is(ty, "u8") or
         module.names.is(ty, "bool") or module.names.is(ty, "f32x4") or module.names.is(ty, "i32x4") or module.names.is(ty, "u32x4");
+}
+
+fn find_array_init_load(
+    module: Module,
+    scan: SlotScan,
+    init_name: Name,
+    init_type: Name,
+    count: i64,
+    elem_type: Name,
+    var src_root_out: i64
+) -> ?Instr {
+    var index = 0;
+    while scan.reads.get(index) |access| {
+        index = index + 1;
+        if access.len != 0 {
+            continue;
+        }
+        let instr = access.instr orelse continue;
+        let node = module.instrs.at(instr.node);
+        if node.op != Op::RefLoad or node.args.len() != 1 or !same_name(node.result.name, init_name) {
+            continue;
+        }
+        let src_slot = scan.slots.get(access.root) orelse return null;
+        if src_slot.escaped or !same_name(src_slot.init.type_name, init_type) {
+            return null;
+        }
+        let build = scan.builds.get(name_id(src_slot.init.name)) orelse return null;
+        if module.instrs.at(build.node).op != Op::BufferNew {
+            return null;
+        }
+        var wi = 0;
+        while scan.writes.get(wi) |w| {
+            wi = wi + 1;
+            if w.root != access.root {
+                continue;
+            }
+            if w.len != 1 {
+                return null;
+            }
+            let step = scan.paths.get_or_panic(w.start);
+            if step % 2 != 1 {
+                return null;
+            }
+            let elem_idx = step / 2;
+            if elem_idx < 0 or elem_idx >= count {
+                return null;
+            }
+            let winstr = w.instr orelse return null;
+            let wnode = module.instrs.at(winstr.node);
+            if wnode.op != Op::RefStore or wnode.args.len() != 2 or !same_name(wnode.args.get_or_panic(1).type_name, elem_type) {
+                return null;
+            }
+        }
+        src_root_out = access.root;
+        return instr;
+    }
+    return null;
 }
 
 fn check_promotable_array_slot(
@@ -804,13 +877,11 @@ fn check_promotable_array_slot(
     scan: SlotScan,
     root: i64,
     slot: SlotRoot,
-    max_len: i64
+    max_len: i64,
+    is_gpu: bool,
+    var array_budget: i64
 ) -> ?ArraySroaCandidate {
     if max_len <= 0 or slot.escaped {
-        return null;
-    }
-    let build = scan.builds.get(name_id(slot.init.name)) orelse return null;
-    if module.instrs.at(build.node).op != Op::BufferNew {
         return null;
     }
     var count: i64 = 0;
@@ -833,10 +904,30 @@ fn check_promotable_array_slot(
         if count <= 0 or count > max_len {
             return null;
         }
+        if !is_gpu and array_budget >= 0 and count > array_budget {
+            return null;
+        }
         elem_type = module.names.lookup(bytes[close + 1..length]) orelse return null;
     }
-    if !is_gpu_array_sroa_elem(module, elem_type) {
+    if is_gpu {
+        if !is_gpu_array_sroa_elem(module, elem_type) {
+            return null;
+        }
+    } else if !is_native_array_sroa_elem(module, elem_type) {
         return null;
+    }
+    var init_src_root: i64 = -1;
+    var init_load: ?Instr = null;
+    if scan.builds.get(name_id(slot.init.name)) |build| {
+        if module.instrs.at(build.node).op != Op::BufferNew {
+            return null;
+        }
+    } else {
+        if find_array_init_load(module, scan, slot.init.name, slot.init.type_name, count, elem_type, var init_src_root) |found_load| {
+            init_load = found_load;
+        } else {
+            return null;
+        }
     }
     var reads = 0;
     var index = 0;
@@ -891,7 +982,16 @@ fn check_promotable_array_slot(
     if reads == 0 and writes == 0 {
         return null;
     }
-    return ArraySroaCandidate { root: root, count: count, elem_type: elem_type };
+    if !is_gpu and array_budget >= 0 {
+        array_budget = array_budget - count;
+    }
+    return ArraySroaCandidate {
+        root: root,
+        count: count,
+        elem_type: elem_type,
+        init_src_root: init_src_root,
+        init_load: init_load,
+    };
 }
 
 fn build_array_addr_map(
@@ -1042,6 +1142,113 @@ fn array_elem_phi_value(
     }
 }
 
+fn collect_array_init_values(
+    var scratch: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    scan: SlotScan,
+    candidate: ArraySroaCandidate,
+    slot: SlotRoot,
+    zero_val: Value,
+    var init_vals: array::Array<Value>
+) -> bool {
+    var i: i64 = 0;
+    while i < candidate.count {
+        init_vals.push(var scratch, zero_val);
+        i = i + 1;
+    }
+    if candidate.init_src_root < 0 {
+        return true;
+    }
+    let init_load = candidate.init_load orelse return false;
+    let src_slot = scan.slots.get_or_panic(candidate.init_src_root);
+    var src_addr = map::new<i64, i64>(var scratch);
+    if !build_array_addr_map(var scratch, scan, candidate.init_src_root, candidate.count, var src_addr) {
+        return false;
+    }
+    var dst_block_pos: i64 = -1;
+    var pos = 0;
+    while pos < blocks.len() {
+        let block = blocks.block_at(pos);
+        var ii = 0;
+        var has_src_write = false;
+        var has_dst = false;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::LocalSlot and same_name(node.result.name, slot.name) {
+                has_dst = true;
+            } else if node.op == Op::RefStore and node.args.len() == 2 {
+                let target_id = name_id(node.args.get_or_panic(0).name);
+                if src_addr.contains(target_id) {
+                    has_src_write = true;
+                }
+            }
+        }
+        if has_dst {
+            dst_block_pos = pos;
+        } else if has_src_write {
+            return false;
+        }
+        pos = pos + 1;
+    }
+    if dst_block_pos < 0 {
+        return false;
+    }
+    let block = blocks.block_at(dst_block_pos);
+    var seen_src = false;
+    var seen_load = false;
+    var seen_dst = false;
+    var ii = 0;
+    while block_instr_at(module, block, ii) |instr| {
+        ii = ii + 1;
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::LocalSlot and same_name(node.result.name, src_slot.name) {
+            seen_src = true;
+        } else if instr.node == init_load.node {
+            if !seen_src {
+                return false;
+            }
+            seen_load = true;
+        } else if node.op == Op::LocalSlot and same_name(node.result.name, slot.name) {
+            if !seen_load {
+                return false;
+            }
+            seen_dst = true;
+        } else if node.op == Op::RefStore and node.args.len() == 2 {
+            let target_id = name_id(node.args.get_or_panic(0).name);
+            if src_addr.get(target_id) |elem_idx| {
+                if !seen_src {
+                    return false;
+                }
+                if !seen_load {
+                    init_vals[elem_idx] = node.args.get_or_panic(1);
+                }
+            }
+        }
+    }
+    return seen_src and seen_load and seen_dst;
+}
+
+fn can_kill_array_init_src(scan: SlotScan, candidate: ArraySroaCandidate, slot: SlotRoot) -> bool {
+    if candidate.init_src_root < 0 {
+        return false;
+    }
+    let load_uses = scan.uses.get(name_id(slot.init.name)) orelse 0;
+    if load_uses != 1 {
+        return false;
+    }
+    var src_reads = 0;
+    var index = 0;
+    while scan.reads.get(index) |access| {
+        index = index + 1;
+        if access.root == candidate.init_src_root {
+            src_reads = src_reads + 1;
+        }
+    }
+    return src_reads == 1;
+}
+
 fn promote_array_slot(
     var r: mem::Region,
     var scratch: mem::Region,
@@ -1051,7 +1258,8 @@ fn promote_array_slot(
     preds: array::Array<array::Array<i64>>,
     scan: SlotScan,
     candidate: ArraySroaCandidate,
-    slot: SlotRoot
+    slot: SlotRoot,
+    var kill_init_src: bool
 ) -> bool {
     var addr_elem = map::new<i64, i64>(var scratch);
     if !build_array_addr_map(var scratch, scan, candidate.root, candidate.count, var addr_elem) {
@@ -1068,20 +1276,39 @@ fn promote_array_slot(
         let _ = read_elems.put(var scratch, elem_idx, true);
     }
     if read_elems.len() == 0 {
+        if can_kill_array_init_src(scan, candidate, slot) {
+            if candidate.init_load |init_load| {
+                let src_slot = scan.slots.get_or_panic(candidate.init_src_root);
+                replace_with_scalar_id(var r, var module, init_load, src_slot.init);
+                kill_init_src = true;
+            }
+        }
         return true;
     }
     let zero_val = emit_array_zero_init(var r, var scratch, var module, blocks, slot, candidate.elem_type);
-    var elem_idx: i64 = 0;
-    while elem_idx < candidate.count {
+    var init_vals = array::with_capacity<Value>(var scratch, candidate.count);
+    if !collect_array_init_values(var scratch, module, blocks, scan, candidate, slot, zero_val, var init_vals) {
+        return false;
+    }
+    var elem_idx: i64 = candidate.count - 1;
+    while elem_idx >= 0 {
         if read_elems.contains(elem_idx) {
+            let elem_init = init_vals.get_or_panic(elem_idx);
             region elem_r(scratch) {
                 promote_array_element(
                     var r, var elem_r, var module, blocks, order, preds,
-                    slot.name, elem_idx, candidate.elem_type, zero_val, addr_elem
+                    slot.name, elem_idx, candidate.elem_type, elem_init, addr_elem
                 );
             }
         }
-        elem_idx = elem_idx + 1;
+        elem_idx = elem_idx - 1;
+    }
+    if can_kill_array_init_src(scan, candidate, slot) {
+        if candidate.init_load |init_load| {
+            let src_slot = scan.slots.get_or_panic(candidate.init_src_root);
+            replace_with_scalar_id(var r, var module, init_load, src_slot.init);
+            kill_init_src = true;
+        }
     }
     return true;
 }
