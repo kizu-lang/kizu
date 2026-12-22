@@ -1,0 +1,651 @@
+import std::mem;
+import std::testing;
+
+struct Vec2f {
+    x: f32,
+    y: f32,
+}
+
+struct Vec3f {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+struct Vec4f {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+struct Vec2d {
+    x: f64,
+    y: f64,
+}
+
+struct Vec3d {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+struct Vec4d {
+    x: f64,
+    y: f64,
+    z: f64,
+    w: f64,
+}
+
+fn sroa_small_f64(seed: f64, n: i64) -> f64 {
+    var acc = [4]f64{ seed, seed + 1.0, seed + 2.0, seed + 3.0 };
+    var i: i64 = 0;
+    while i < n {
+        let a0 = acc[0];
+        let a1 = acc[1];
+        let a2 = acc[2];
+        let a3 = acc[3];
+        if (i & 1) == 0 {
+            acc[0] = a0 + a1 * 0.5;
+            acc[2] = a2 - a3 * 0.25;
+        } else {
+            acc[1] = a1 + a2 * 0.5;
+            acc[3] = a3 - a0 * 0.25;
+        }
+        i = i + 1;
+    }
+    return acc[0] + acc[1] + acc[2] + acc[3];
+}
+
+fn sroa_eight_i64(base: i64, steps: i64) -> i64 {
+    var lanes = [8]i64{ base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7 };
+    var i: i64 = 0;
+    while i < steps {
+        lanes[0] = lanes[0] + lanes[7];
+        lanes[1] = lanes[1] ^ lanes[6];
+        lanes[2] = lanes[2] + lanes[5];
+        lanes[3] = lanes[3] - lanes[4];
+        lanes[4] = lanes[4] + 3;
+        lanes[5] = lanes[5] ^ 5;
+        lanes[6] = lanes[6] + 7;
+        lanes[7] = lanes[7] - 1;
+        i = i + 1;
+    }
+    return lanes[0] + lanes[1] + lanes[2] + lanes[3] + lanes[4] + lanes[5] + lanes[6] + lanes[7];
+}
+
+fn sroa_small_bytes_bool(flag: bool, delta: u8) -> i64 {
+    var b = [6]u8{ 1, 2, 3, 4, 5, 6 };
+    var flags = [4]bool{ flag, !flag, true, false };
+    if flags[0] {
+        b[0] = b[0] + delta;
+        b[5] = b[5] + delta;
+    } else {
+        b[1] = b[1] + delta;
+        b[4] = b[4] + delta;
+    }
+    flags[3] = flags[1];
+    var total: i64 = cast<i64>(b[0]) + cast<i64>(b[1]) + cast<i64>(b[2]) + cast<i64>(b[3]) + cast<i64>(b[4]) + cast<i64>(b[5]);
+    if flags[3] {
+        total = total + 100;
+    }
+    return total;
+}
+
+fn mutate_escaped(var arr: [4]i64, add: i64) -> void {
+    arr[1] = arr[1] + add;
+    arr[3] = arr[3] - add;
+}
+
+fn sroa_escape_bailout(v: i64) -> i64 {
+    var arr = [4]i64{ v, v + 10, v + 20, v + 30 };
+    mutate_escaped(var arr, 7);
+    return arr[0] + arr[1] * 2 + arr[2] * 3 + arr[3] * 4;
+}
+
+fn sroa_dynamic_index_bailout(idx: i64, v: i64) -> i64 {
+    var arr = [4]i64{ 10, 20, 30, 40 };
+    arr[idx & 3] = v;
+    return arr[0] + arr[1] + arr[2] + arr[3];
+}
+
+fn sroa_scalar_cap_bailout(seed: i64) -> i64 {
+    var a = [8]i64{ seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7 };
+    var b = [8]i64{ seed + 8, seed + 9, seed + 10, seed + 11, seed + 12, seed + 13, seed + 14, seed + 15 };
+    var c = [8]i64{ seed + 16, seed + 17, seed + 18, seed + 19, seed + 20, seed + 21, seed + 22, seed + 23 };
+    a[0] = a[0] + c[7];
+    b[3] = b[3] + a[4];
+    c[2] = c[2] + b[6];
+    return a[0] + a[7] + b[3] + b[0] + c[2] + c[7];
+}
+
+fn vec2f_mix(a: Vec2f, b: Vec2f, t: f32) -> Vec2f {
+    return Vec2f {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+    };
+}
+
+fn vec3f_cross(a: Vec3f, b: Vec3f) -> Vec3f {
+    return Vec3f {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    };
+}
+
+fn vec4f_combine(a: Vec4f, b: Vec4f, c: Vec4f, k: i64) -> Vec4f {
+    let scale = cast<f32>(k);
+    return Vec4f {
+        x: (a.x + b.x) * scale + c.x,
+        y: (a.y + b.y) * scale + c.y,
+        z: (a.z + b.z) * scale + c.z,
+        w: (a.w + b.w) * scale + c.w,
+    };
+}
+
+fn vec2d_rot(v: Vec2d) -> Vec2d {
+    return Vec2d { x: -v.y, y: v.x };
+}
+
+fn vec3d_add(a: Vec3d, b: Vec3d) -> Vec3d {
+    return Vec3d { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
+}
+
+fn vec3d_scale(v: Vec3d, s: f64) -> Vec3d {
+    return Vec3d { x: v.x * s, y: v.y * s, z: v.z * s };
+}
+
+fn vec3d_only_z(v: Vec3d, tag: i64) -> f64 {
+    return v.z + cast<f64>(tag);
+}
+
+fn vec4d_weighted(a: Vec4d, tag: i64, b: Vec4d, extra: Vec4d, bias: f64) -> Vec4d {
+    let f = cast<f64>(tag) + bias;
+    return Vec4d {
+        x: a.x * f + b.x - extra.x,
+        y: a.y * f + b.y - extra.y,
+        z: a.z * f + b.z - extra.z,
+        w: a.w * f + b.w - extra.w,
+    };
+}
+
+fn vec3d_recursive(n: i64, cur: Vec3d, step: Vec3d) -> Vec3d {
+    if n <= 0 {
+        return cur;
+    }
+    return vec3d_recursive(n - 1, vec3d_add(cur, step), step);
+}
+
+fn vec3d_indirect_target(a: Vec3d, b: Vec3d) -> Vec3d {
+    return Vec3d {
+        x: a.x * 2.0 + b.x,
+        y: a.y * 2.0 + b.y,
+        z: a.z * 2.0 + b.z,
+    };
+}
+
+fn call_via_fn_ptr(f: fn(Vec3d, Vec3d) -> Vec3d, a: Vec3d, b: Vec3d) -> Vec3d {
+    return f(a, b);
+}
+
+fn vec3d_high_fp_pressure(seed: f64) -> f64 {
+    let f0 = seed + 1.0;
+    let f1 = seed + 2.0;
+    let f2 = seed + 3.0;
+    let f3 = seed + 4.0;
+    let f4 = seed + 5.0;
+    let f5 = seed + 6.0;
+    let f6 = seed + 7.0;
+    let f7 = seed + 8.0;
+    let f8 = seed + 9.0;
+    let f9 = seed + 10.0;
+    let f10 = seed + 11.0;
+    let f11 = seed + 12.0;
+    let p = vec3d_add(Vec3d { x: f0, y: f1, z: f2 }, Vec3d { x: f3, y: f4, z: f5 });
+    let q = vec3d_scale(p, 0.5);
+    let r = vec4d_weighted(
+        Vec4d { x: f6, y: f7, z: f8, w: f9 },
+        2,
+        Vec4d { x: f10, y: f11, z: q.x, w: q.y },
+        Vec4d { x: f0, y: f1, z: f2, w: f3 },
+        0.5
+    );
+    return f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11 + q.z + r.x + r.y + r.z + r.w;
+}
+
+fn vec3d_phi_merge(cond: bool, a: Vec3d, b: Vec3d) -> Vec3d {
+    var out = a;
+    if cond {
+        out = vec3d_add(a, b);
+    } else {
+        out = vec3d_scale(b, 3.0);
+    }
+    return vec3d_add(out, Vec3d { x: 1.0, y: 2.0, z: 3.0 });
+}
+
+export "c" fn c_abi_vec3d_eval(x: f64, y: f64, z: f64) -> f64 {
+    let s = vec3d_add(Vec3d { x: x, y: y, z: z }, Vec3d { x: 1.0, y: 2.0, z: 3.0 });
+    return s.x + s.y + s.z;
+}
+
+fn u64_bitwise_xor(var dst: []u64, src: []u64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        dst[i] = dst[i] ^ src[i];
+        i = i + 1;
+    }
+}
+
+fn u64_bitwise_xor_full(var dst: []u64, src: []u64) -> void {
+    let n = mem::count<u64>(dst);
+    var i: i64 = 0;
+    while i < n {
+        dst[i] = dst[i] ^ src[i];
+        i = i + 1;
+    }
+}
+
+fn u64_bitwise_xor_overlap(var buf: []u64) -> void {
+    let n = mem::count<u64>(buf);
+    var i: i64 = 0;
+    while i + 1 < n {
+        buf[i + 1] = buf[i + 1] ^ buf[i];
+        i = i + 1;
+    }
+}
+
+fn u64_bitwise_and_or(var dst: []u64, a: []u64, b: []u64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        dst[i] = (dst[i] & a[i]) | b[i];
+        i = i + 1;
+    }
+}
+
+fn load_u64_le(buf: []u8, off: i64) -> u64 {
+    return cast<u64>(buf[off])
+        | (cast<u64>(buf[off + 1]) << 8)
+        | (cast<u64>(buf[off + 2]) << 16)
+        | (cast<u64>(buf[off + 3]) << 24)
+        | (cast<u64>(buf[off + 4]) << 32)
+        | (cast<u64>(buf[off + 5]) << 40)
+        | (cast<u64>(buf[off + 6]) << 48)
+        | (cast<u64>(buf[off + 7]) << 56);
+}
+
+fn u64_xor_le_slice(var st: []u64, msg: []u8, base: i64, words: i64) -> void {
+    var w: i64 = 0;
+    while w < words {
+        st[w] = st[w] ^ load_u64_le(msg, base + w * 8);
+        w = w + 1;
+    }
+}
+
+fn u64_xor_le_fixed(var st: [25]u64, msg: []u8, base: i64) -> void {
+    var w: i64 = 0;
+    while w < 17 {
+        st[w] = st[w] ^ load_u64_le(msg, base + w * 8);
+        w = w + 1;
+    }
+}
+
+fn u8_widen_to_i16(var dst: []i16, a: []u8, b: []u8) -> void {
+    let n = mem::count<i16>(dst);
+    var i: i64 = 0;
+    while i < n {
+        let va = cast<i16>(a[i]);
+        let vb = cast<i16>(b[i]);
+        dst[i] = (va * 3 - vb) + ((va ^ vb) & 15);
+        i = i + 1;
+    }
+}
+
+fn u8_widen_i16_narrow(var dst: []u8, a: []u8, b: []u8) -> void {
+    let n = mem::count<u8>(dst);
+    var i: i64 = 0;
+    while i < n {
+        let va = cast<i16>(a[i]);
+        let vb = cast<i16>(b[i]);
+        var d = (va - vb) * 2 + 128;
+        if d < 0 {
+            d = 0;
+        }
+        if d > 255 {
+            d = 255;
+        }
+        dst[i] = cast<u8>(d);
+        i = i + 1;
+    }
+}
+
+fn u8_widen_to_i32(var dst: []i32, a: []u8, b: []u8) -> void {
+    let n = mem::count<i32>(dst);
+    var i: i64 = 0;
+    while i < n {
+        let va = cast<i32>(a[i]);
+        let vb = cast<i32>(b[i]);
+        dst[i] = va * 5 + vb * 7 - (va & vb);
+        i = i + 1;
+    }
+}
+
+fn const_mult_bool_count_128(seed: i64) -> i64 {
+    var flags = [128]bool{};
+    var i: i64 = 0;
+    while i < 128 {
+        if ((i + seed) % 3) == 0 {
+            flags[i] = true;
+        }
+        i = i + 1;
+    }
+    var count: i64 = 0;
+    var j: i64 = 0;
+    while j < 128 {
+        if flags[j] {
+            count = count + 1;
+        }
+        j = j + 1;
+    }
+    return count;
+}
+
+fn non_mult_bool_count_130(seed: i64) -> i64 {
+    var flags = [130]bool{};
+    var i: i64 = 0;
+    while i < 130 {
+        if ((i + seed) % 3) == 0 {
+            flags[i] = true;
+        }
+        i = i + 1;
+    }
+    var count: i64 = 0;
+    var j: i64 = 0;
+    while j < 130 {
+        if flags[j] {
+            count = count + 1;
+        }
+        j = j + 1;
+    }
+    return count;
+}
+
+fn const_mult_u64_xor_and_reduce(seed: u64) -> u64 {
+    var a = [64]u64{};
+    var b = [64]u64{};
+    var i: i64 = 0;
+    while i < 64 {
+        a[i] = seed + cast<u64>(i * 11 + 3);
+        b[i] = cast<u64>(i * 7 + 19);
+        i = i + 1;
+    }
+    var k: i64 = 0;
+    while k < 64 {
+        a[k] = a[k] ^ b[k];
+        k = k + 1;
+    }
+    var sum: u64 = 0;
+    var m: i64 = 0;
+    while m < 64 {
+        sum = sum + a[m];
+        m = m + 1;
+    }
+    return sum;
+}
+
+fn non_mult_u64_xor_and_reduce(seed: u64) -> u64 {
+    var a = [19]u64{};
+    var b = [19]u64{};
+    var i: i64 = 0;
+    while i < 19 {
+        a[i] = seed + cast<u64>(i * 11 + 3);
+        b[i] = cast<u64>(i * 7 + 19);
+        i = i + 1;
+    }
+    var k: i64 = 0;
+    while k < 19 {
+        a[k] = a[k] ^ b[k];
+        k = k + 1;
+    }
+    var sum: u64 = 0;
+    var m: i64 = 0;
+    while m < 19 {
+        sum = sum + a[m];
+        m = m + 1;
+    }
+    return sum;
+}
+
+test "small fixed array SROA and bailouts preserve exact semantics" {
+    testing::expect_equal<i64>(125, cast<i64>(sroa_small_f64(2.0, 6) * 8.0));
+    testing::expect_equal<i64>(174, sroa_eight_i64(5, 4));
+    testing::expect_equal<i64>(41, sroa_small_bytes_bool(true, 10));
+    testing::expect_equal<i64>(141, sroa_small_bytes_bool(false, 10));
+    testing::expect_equal<i64>(226, sroa_escape_bailout(4));
+    testing::expect_equal<i64>(179, sroa_dynamic_index_bailout(2, 109));
+    testing::expect_equal<i64>(117, sroa_scalar_cap_bailout(1));
+}
+
+test "internal FP struct register ABI handles direct, overflow, recursive, indirect, high pressure, and C ABI" {
+    let m2 = vec2f_mix(Vec2f { x: 2.0, y: 6.0 }, Vec2f { x: 10.0, y: 14.0 }, 0.25);
+    testing::expect_equal<i64>(4, cast<i64>(m2.x));
+    testing::expect_equal<i64>(8, cast<i64>(m2.y));
+
+    let cr = vec3f_cross(Vec3f { x: 1.0, y: 2.0, z: 3.0 }, Vec3f { x: 4.0, y: 5.0, z: 6.0 });
+    testing::expect_equal<i64>(-3, cast<i64>(cr.x));
+    testing::expect_equal<i64>(6, cast<i64>(cr.y));
+    testing::expect_equal<i64>(-3, cast<i64>(cr.z));
+
+    let c4 = vec4f_combine(
+        Vec4f { x: 1.0, y: 2.0, z: 3.0, w: 4.0 },
+        Vec4f { x: 5.0, y: 6.0, z: 7.0, w: 8.0 },
+        Vec4f { x: 0.5, y: 1.5, z: 2.5, w: 3.5 },
+        2
+    );
+    testing::expect_equal<i64>(25, cast<i64>(c4.x * 2.0));
+    testing::expect_equal<i64>(35, cast<i64>(c4.y * 2.0));
+    testing::expect_equal<i64>(45, cast<i64>(c4.z * 2.0));
+    testing::expect_equal<i64>(55, cast<i64>(c4.w * 2.0));
+
+    let r2 = vec2d_rot(Vec2d { x: 3.0, y: 7.0 });
+    testing::expect_equal<i64>(-7, cast<i64>(r2.x));
+    testing::expect_equal<i64>(3, cast<i64>(r2.y));
+
+    testing::expect_equal<i64>(14, cast<i64>(vec3d_only_z(Vec3d { x: 1.0, y: 2.0, z: 9.0 }, 5)));
+
+    let rec = vec3d_recursive(5, Vec3d { x: 1.0, y: 2.0, z: 3.0 }, Vec3d { x: 2.0, y: -1.0, z: 0.5 });
+    testing::expect_equal<i64>(11, cast<i64>(rec.x));
+    testing::expect_equal<i64>(-3, cast<i64>(rec.y));
+    testing::expect_equal<i64>(11, cast<i64>(rec.z * 2.0));
+
+    let direct_ind = vec3d_indirect_target(Vec3d { x: 1.5, y: 2.5, z: 3.5 }, Vec3d { x: 10.0, y: 20.0, z: 30.0 });
+    let ptr_ind = call_via_fn_ptr(vec3d_indirect_target, Vec3d { x: 1.5, y: 2.5, z: 3.5 }, Vec3d { x: 10.0, y: 20.0, z: 30.0 });
+    testing::expect_equal<i64>(13, cast<i64>(direct_ind.x));
+    testing::expect_equal<i64>(25, cast<i64>(direct_ind.y));
+    testing::expect_equal<i64>(37, cast<i64>(direct_ind.z));
+    testing::expect_equal<i64>(cast<i64>(direct_ind.x), cast<i64>(ptr_ind.x));
+    testing::expect_equal<i64>(cast<i64>(direct_ind.y), cast<i64>(ptr_ind.y));
+    testing::expect_equal<i64>(cast<i64>(direct_ind.z), cast<i64>(ptr_ind.z));
+
+    let hp = vec3d_high_fp_pressure(1.0);
+    testing::expect_equal<i64>(419, cast<i64>(hp * 2.0));
+
+    let pm_t = vec3d_phi_merge(true, Vec3d { x: 1.0, y: 2.0, z: 3.0 }, Vec3d { x: 4.0, y: 5.0, z: 6.0 });
+    let pm_f = vec3d_phi_merge(false, Vec3d { x: 1.0, y: 2.0, z: 3.0 }, Vec3d { x: 4.0, y: 5.0, z: 6.0 });
+    testing::expect_equal<i64>(6, cast<i64>(pm_t.x));
+    testing::expect_equal<i64>(9, cast<i64>(pm_t.y));
+    testing::expect_equal<i64>(12, cast<i64>(pm_t.z));
+    testing::expect_equal<i64>(13, cast<i64>(pm_f.x));
+    testing::expect_equal<i64>(17, cast<i64>(pm_f.y));
+    testing::expect_equal<i64>(21, cast<i64>(pm_f.z));
+
+    let csum = c_abi_vec3d_eval(7.0, 8.0, 9.0);
+    testing::expect_equal<i64>(30, cast<i64>(csum));
+}
+
+test "128-bit u64x2 bitwise, byte-slice LE xor, aliasing, u8 widening, and const-multiple tails" {
+    let lens = [9]i64{ 0, 1, 2, 3, 4, 7, 8, 17, 32 };
+    var li: i64 = 0;
+    while li < 9 {
+        let n = lens[li];
+        var dst = [32]u64{};
+        var src = [32]u64{};
+        var aux = [32]u64{};
+        var i: i64 = 0;
+        while i < n {
+            dst[i] = 0x1122334455667788 ^ cast<u64>(i * 97 + 13);
+            src[i] = 0x99aabbccddeeff01 + cast<u64>(i * 31);
+            aux[i] = 0x0f0f0f0f0f0f0f0f ^ cast<u64>(i * 17);
+            i = i + 1;
+        }
+        {
+            let d_all = dst.as_mut_slice();
+            let s_all = src.as_slice();
+            if n == 32 {
+                u64_bitwise_xor_full(var d_all, s_all);
+            } else {
+                u64_bitwise_xor(var d_all, s_all, n);
+            }
+        }
+        var j: i64 = 0;
+        while j < n {
+            let orig: u64 = 0x1122334455667788 ^ cast<u64>(j * 97 + 13);
+            testing::expect_equal<u64>(orig ^ src[j], dst[j]);
+            j = j + 1;
+        }
+        {
+            let d_all2 = dst.as_mut_slice();
+            let s_all2 = src.as_slice();
+            let a_all2 = aux.as_slice();
+            u64_bitwise_and_or(var d_all2, s_all2, a_all2, n);
+        }
+        var k: i64 = 0;
+        while k < n {
+            let after_xor: u64 = (0x1122334455667788 ^ cast<u64>(k * 97 + 13)) ^ src[k];
+            testing::expect_equal<u64>((after_xor & src[k]) | aux[k], dst[k]);
+            k = k + 1;
+        }
+        li = li + 1;
+    }
+
+    var alias_buf = [20]u64{};
+    var ai: i64 = 0;
+    while ai < 20 {
+        alias_buf[ai] = cast<u64>(ai + 1) * 0x0101010101010101;
+        ai = ai + 1;
+    }
+    var ref_buf = [20]u64{};
+    var ri: i64 = 0;
+    while ri < 20 {
+        ref_buf[ri] = alias_buf[ri];
+        ri = ri + 1;
+    }
+    var rj: i64 = 0;
+    while rj + 1 < 20 {
+        ref_buf[rj + 1] = ref_buf[rj + 1] ^ ref_buf[rj];
+        rj = rj + 1;
+    }
+    {
+        let alias_view = alias_buf.as_mut_slice();
+        u64_bitwise_xor_overlap(var alias_view);
+    }
+    var rk: i64 = 0;
+    while rk < 20 {
+        testing::expect_equal<u64>(ref_buf[rk], alias_buf[rk]);
+        rk = rk + 1;
+    }
+
+    var msg = [200]u8{};
+    var mi: i64 = 0;
+    while mi < 200 {
+        msg[mi] = cast<u8>((mi * 37 + 11) & 255);
+        mi = mi + 1;
+    }
+    var st_dyn = [25]u64{};
+    var st_fix = [25]u64{};
+    var si: i64 = 0;
+    while si < 25 {
+        let init: u64 = 0xfeedfacecafebeef ^ cast<u64>(si * 13);
+        st_dyn[si] = init;
+        st_fix[si] = init;
+        si = si + 1;
+    }
+    let msg_slice = msg.as_bytes();
+    {
+        let st_all = st_dyn.as_mut_slice();
+        u64_xor_le_slice(var st_all, msg_slice, 16, 17);
+    }
+    u64_xor_le_fixed(var st_fix, msg_slice, 16);
+    var wi: i64 = 0;
+    while wi < 17 {
+        let want = (0xfeedfacecafebeef ^ cast<u64>(wi * 13)) ^ load_u64_le(msg_slice, 16 + wi * 8);
+        testing::expect_equal<u64>(want, st_dyn[wi]);
+        testing::expect_equal<u64>(want, st_fix[wi]);
+        wi = wi + 1;
+    }
+
+    var ba = [35]u8{};
+    var bb = [35]u8{};
+    var bi: i64 = 0;
+    while bi < 35 {
+        ba[bi] = cast<u8>((bi * 29 + 7) & 255);
+        bb[bi] = cast<u8>((bi * 19 + 101) & 255);
+        bi = bi + 1;
+    }
+    var out16 = [35]i16{};
+    var out8 = [35]u8{};
+    var out32 = [35]i32{};
+    let ba_s = ba.as_bytes();
+    let bb_s = bb.as_bytes();
+    {
+        let out16_s = out16.as_mut_slice();
+        u8_widen_to_i16(var out16_s, ba_s, bb_s);
+    }
+    {
+        let out8_s = out8.as_mut_bytes();
+        u8_widen_i16_narrow(var out8_s, ba_s, bb_s);
+    }
+    {
+        let out32_s = out32.as_mut_slice();
+        u8_widen_to_i32(var out32_s, ba_s, bb_s);
+    }
+    var ci: i64 = 0;
+    while ci < 35 {
+        let va16 = cast<i16>(ba[ci]);
+        let vb16 = cast<i16>(bb[ci]);
+        testing::expect_equal<i16>((va16 * 3 - vb16) + ((va16 ^ vb16) & 15), out16[ci]);
+        var d16 = (va16 - vb16) * 2 + 128;
+        if d16 < 0 {
+            d16 = 0;
+        }
+        if d16 > 255 {
+            d16 = 255;
+        }
+        testing::expect_equal<u8>(cast<u8>(d16), out8[ci]);
+        let va32 = cast<i32>(ba[ci]);
+        let vb32 = cast<i32>(bb[ci]);
+        testing::expect_equal<i32>(va32 * 5 + vb32 * 7 - (va32 & vb32), out32[ci]);
+        ci = ci + 1;
+    }
+
+    testing::expect_equal<i64>(43, const_mult_bool_count_128(0));
+    testing::expect_equal<i64>(43, const_mult_bool_count_128(2));
+    testing::expect_equal<i64>(44, non_mult_bool_count_130(0));
+    testing::expect_equal<i64>(43, non_mult_bool_count_130(2));
+
+    var want64: u64 = 0;
+    var xi: i64 = 0;
+    while xi < 64 {
+        want64 = want64 + ((100 + cast<u64>(xi * 11 + 3)) ^ cast<u64>(xi * 7 + 19));
+        xi = xi + 1;
+    }
+    testing::expect_equal<u64>(want64, const_mult_u64_xor_and_reduce(100));
+
+    var want19: u64 = 0;
+    var yi: i64 = 0;
+    while yi < 19 {
+        want19 = want19 + ((100 + cast<u64>(yi * 11 + 3)) ^ cast<u64>(yi * 7 + 19));
+        yi = yi + 1;
+    }
+    testing::expect_equal<u64>(want19, non_mult_u64_xor_and_reduce(100));
+}

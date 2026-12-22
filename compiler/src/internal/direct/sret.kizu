@@ -1,6 +1,85 @@
 import compiler::internal::hostabi;
 import compiler::internal::ir;
 
+struct FpStructInfo {
+    count: i64,
+    width: i64,
+}
+
+fn no_fp_struct() -> FpStructInfo {
+    return FpStructInfo { count: 0, width: 0 };
+}
+
+fn fp_arg_regs(arch: Arch) -> i64 {
+    if arch == Arch::Amd64Windows {
+        return 4;
+    }
+    return 8;
+}
+
+fn fp_struct_info(module: ir::Module, type_name: ir::Name, shape: Shape) -> FpStructInfo {
+    if shape.class != Class::Aggregate or shape.size <= 0 {
+        return no_fp_struct();
+    }
+    let text = ir::name_text(module.names, type_name);
+    let bytes = text.as_bytes();
+    if module.structs.at(bytes) |declared| {
+        let count = declared.fields.len();
+        if count < 2 or count > 4 {
+            return no_fp_struct();
+        }
+        var width = 0;
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let layout = shape_of(module, field.type_name);
+            if layout.class != Class::Float or (layout.size != 4 and layout.size != 8) {
+                return no_fp_struct();
+            }
+            if width == 0 {
+                width = layout.size;
+            } else if layout.size != width {
+                return no_fp_struct();
+            }
+        }
+        if count * width != shape.size {
+            return no_fp_struct();
+        }
+        return FpStructInfo { count: count, width: width };
+    }
+    return no_fp_struct();
+}
+
+fn (self: Selector) allows_internal_fp_abi(module: ir::Module, node: ir::FunctionNode) -> bool {
+    return module.optimized and ir::is_empty(node.export_abi) and
+        !self.is_address_taken(node.name) and !module.names.is(node.name, "main");
+}
+
+fn (var self: Selector) fp_struct_return_info(module: ir::Module, node: ir::FunctionNode) -> FpStructInfo {
+    if !self.allows_internal_fp_abi(module, node) {
+        return no_fp_struct();
+    }
+    let shape = self.shapes.of(module, node.return_type);
+    return fp_struct_info(module, node.return_type, shape);
+}
+
+fn (self: Selector) fp_struct_param_info(
+    module: ir::Module,
+    param: ir::Param,
+    shape: Shape,
+    fp_used: i64,
+    max_fp: i64
+) -> FpStructInfo {
+    if param.passing != ir::Passing::Value {
+        return no_fp_struct();
+    }
+    let info = fp_struct_info(module, param.type_name, shape);
+    if info.count == 0 or fp_used + info.count > max_fp {
+        return no_fp_struct();
+    }
+    return info;
+}
+
 fn terminal_struct_result(module: ir::Module, callee: ir::Function) -> bool {
     let function = module.function_nodes.at(callee.node);
     var index = 0;
@@ -58,6 +137,9 @@ fn (var self: Selector) forwarding_callee(module: ir::Module, call: ir::InstrNod
         return null;
     }
     let callee = self.callee(module, call.operand) orelse return null;
+    if self.fp_struct_return_info(module, module.function_nodes.at(callee.node)).count > 0 {
+        return null;
+    }
     if !self.is_terminal_struct_callee(module, call.operand, callee) {
         return null;
     }

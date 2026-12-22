@@ -14,6 +14,7 @@ pub enum ValKind {
     Const,
     Pair,
     Triple,
+    FloatTuple,
     Agg,
     Flags,
     PackedConst,
@@ -127,6 +128,31 @@ fn triple_val(w0: i64, w1: i64, w2: i64) -> Val {
     return val;
 }
 
+fn float_tuple_val(count: i64, width: i64, r0: i64, r1: i64, r2: i64, r3: i64) -> Val {
+    var val = no_val();
+    val.kind = ValKind::FloatTuple;
+    val.reg = r0;
+    val.reg2 = r1;
+    val.reg3 = r2;
+    val.reg4 = r3;
+    val.imm = count;
+    val.float = width;
+    return val;
+}
+
+fn float_tuple_reg(held: Val, index: i64) -> i64 {
+    if index == 0 {
+        return held.reg;
+    }
+    if index == 1 {
+        return held.reg2;
+    }
+    if index == 2 {
+        return held.reg3;
+    }
+    return held.reg4;
+}
+
 fn const_val(imm: i64) -> Val {
     var val = no_val();
     val.kind = ValKind::Const;
@@ -223,6 +249,7 @@ pub struct Selector {
     pub main_wraps: bool,
     pub freestanding: bool,
     ret: Shape,
+    fp_ret: FpStructInfo,
     sret: i64,
     is_main: bool,
     pub invokes: bool,
@@ -297,6 +324,7 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         main_wraps: false,
         freestanding: false,
         ret: Shape { class: Class::Void, size: 0, align: 1, signed: false },
+        fp_ret: no_fp_struct(),
         sret: reg_none(),
         is_main: false,
         invokes: false,
@@ -883,6 +911,9 @@ fn (var self: Selector) addr(var mem_r: mem::Region, module: ir::Module, value: 
         self.store(var mem_r, held.reg3, reg, 16, 8);
         return reg;
     }
+    if held.kind == ValKind::FloatTuple {
+        return self.float_tuple_slot(var mem_r, held);
+    }
     if held.kind == ValKind::Reg or held.kind == ValKind::Const {
         let shape = self.shapes.of(module, value.type_name);
         if shape.class != Class::Aggregate {
@@ -891,6 +922,17 @@ fn (var self: Selector) addr(var mem_r: mem::Region, module: ir::Module, value: 
         return self.code_slot(var mem_r, held);
     }
     return null;
+}
+
+fn (var self: Selector) float_tuple_slot(var mem_r: mem::Region, held: Val) -> i64 {
+    let width = held.float;
+    let count = held.imm;
+    let slot = self.func.add_slot(var mem_r, count * width, width);
+    let reg = self.frame_addr(var mem_r, slot, 0);
+    for 0..count |i| {
+        self.store(var mem_r, float_tuple_reg(held, i), reg, i * width, width);
+    }
+    return reg;
 }
 
 fn (var self: Selector) vector_slot(var mem_r: mem::Region, held: Val) -> i64 {
@@ -1064,6 +1106,14 @@ fn (var self: Selector) store_value(var mem_r: mem::Region, module: ir::Module, 
         self.store(var mem_r, held.reg3, base, offset + 16, 8);
         return true;
     }
+    if held.kind == ValKind::FloatTuple {
+        let width = held.float;
+        let count = held.imm;
+        for 0..count |i| {
+            self.store(var mem_r, float_tuple_reg(held, i), base, offset + i * width, width);
+        }
+        return true;
+    }
     if held.kind == ValKind::Reg or held.kind == ValKind::Const {
         if shape.size != 8 {
             return false;
@@ -1181,6 +1231,7 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
     self.entry_splat_key.clear(mem::page_allocator());
     self.entry_splat_inst.clear(mem::page_allocator());
     self.entry_after_params = 0;
+    self.fp_ret = no_fp_struct();
     self.sret = reg_none();
     self.deferred_alloc_name = ir::empty_name();
     self.ranges.gen = self.ranges.gen + 1;
@@ -1208,6 +1259,7 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         }
         self.exports_c = true;
     }
+    self.fp_ret = self.fp_struct_return_info(module, node);
     let direct_c = (self.exports_c and !self.export_has_thunk(module, node)) or self.is_address_taken(node.name);
     if self.is_main {
         self.func.ret_words = 1;
@@ -1219,7 +1271,7 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         self.func.ret_words = 2;
         self.func.c_return = self.is_address_taken(node.name);
     } else if self.ret.class == Class::Aggregate {
-        self.func.ret_words = aggregate_result_words(module, self.ret_type, self.ret);
+        self.func.ret_words = if self.fp_ret.count > 0 { 0 } else { aggregate_result_words(module, self.ret_type, self.ret) };
         self.func.c_return = false;
     } else {
         self.func.ret_words = 1;
@@ -1574,12 +1626,22 @@ fn (var self: Selector) internal_arg_regs(module: ir::Module, node: ir::Function
         return standard;
     }
     let reg_params = self.uses_register_params(module, node);
+    let fp_ok = self.allows_internal_fp_abi(module, node);
+    let max_fp = fp_arg_regs(self.arch);
+    var fp_used = 0;
     var words = 0;
     var index = 0;
     while node.params.get(index) |param| {
         index = index + 1;
         let shape = self.shapes.of(module, param.type_name);
         if shape.class != Class::Void {
+            if fp_ok {
+                let fp_info = self.fp_struct_param_info(module, param, shape, fp_used, max_fp);
+                if fp_info.count > 0 {
+                    fp_used = fp_used + fp_info.count;
+                    continue;
+                }
+            }
             if is_slice(module, param.type_name) {
                 words = words + 2;
             } else {
@@ -1596,6 +1658,7 @@ fn (var self: Selector) internal_arg_regs(module: ir::Module, node: ir::Function
     }
     let result = self.shapes.of(module, node.return_type);
     if result.class == Class::Aggregate and !is_slice(module, node.return_type) and
+        self.fp_struct_return_info(module, node).count == 0 and
         aggregate_result_words(module, node.return_type, result) == 0 {
         return standard;
     }
@@ -1631,6 +1694,9 @@ fn (var self: Selector) uses_register_params(module: ir::Module, node: ir::Funct
         self.is_address_taken(node.name) or module.names.is(node.name, "main") {
         return false;
     }
+    let fp_ok = self.allows_internal_fp_abi(module, node);
+    let max_fp = fp_arg_regs(self.arch);
+    var fp_used = 0;
     var words = 0;
     var has_agg = false;
     var index = 0;
@@ -1639,6 +1705,13 @@ fn (var self: Selector) uses_register_params(module: ir::Module, node: ir::Funct
         let shape = self.shapes.of(module, param.type_name);
         if shape.class == Class::Void {
             continue;
+        }
+        if fp_ok {
+            let fp_info = self.fp_struct_param_info(module, param, shape, fp_used, max_fp);
+            if fp_info.count > 0 {
+                fp_used = fp_used + fp_info.count;
+                continue;
+            }
         }
         if is_slice(module, param.type_name) {
             words = words + 2;
@@ -1732,7 +1805,7 @@ fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module
         }
         return null;
     }
-    if self.ret.class == Class::Aggregate and self.func.ret_words == 0 {
+    if self.ret.class == Class::Aggregate and self.func.ret_words == 0 and self.fp_ret.count == 0 {
         self.sret = self.func.new_vreg();
         let sret_arg_1 = self.sret;
         self.mov(var mem_r, sret_arg_1, 8);
@@ -1740,6 +1813,9 @@ fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module
     let count = self.internal_arg_regs(module, node);
     self.func.extended_args = self.arch == Arch::Amd64 and count > arg_regs(self.arch);
     let reg_params = self.uses_register_params(module, node);
+    let fp_ok = self.allows_internal_fp_abi(module, node);
+    let max_fp = fp_arg_regs(self.arch);
+    var fp_used = 0;
     var word = 0;
     var index = 0;
     while node.params.get(index) |param| {
@@ -1751,6 +1827,35 @@ fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module
             },
             Unsupported => return self.fail(var mem_r, module, "parameter type", param.type_name),
             _ => {},
+        }
+        if fp_ok {
+            let fp_info = self.fp_struct_param_info(module, param, shape, fp_used, max_fp);
+            if fp_info.count > 0 {
+                var r0 = reg_none();
+                var r1 = reg_none();
+                var r2 = reg_none();
+                var r3 = reg_none();
+                for 0..fp_info.count |fi| {
+                    let freg = self.func.new_vreg();
+                    var fret = blank(MOp::FRet);
+                    fret.rd = freg;
+                    fret.imm = fp_used + fi;
+                    fret.width = fp_info.width;
+                    self.inst(var mem_r, fret);
+                    if fi == 0 {
+                        r0 = freg;
+                    } else if fi == 1 {
+                        r1 = freg;
+                    } else if fi == 2 {
+                        r2 = freg;
+                    } else {
+                        r3 = freg;
+                    }
+                }
+                fp_used = fp_used + fp_info.count;
+                self.set_val(var mem_r, param.name, float_tuple_val(fp_info.count, fp_info.width, r0, r1, r2, r3));
+                continue;
+            }
         }
         if is_slice(module, param.type_name) {
             let ptr = self.param_word_at(var mem_r, word, count);
@@ -1917,6 +2022,11 @@ fn (var self: Selector) push_val_words(var mem_r: mem::Region, module: ir::Modul
             self.store(var mem_r, held.reg, reg, 0, 8);
             self.store(var mem_r, held.reg2, reg, 8, 8);
             self.store(var mem_r, held.reg3, reg, 16, 8);
+            words.push(var mem_r, reg);
+            return true;
+        }
+        if held.kind == ValKind::FloatTuple {
+            let reg = self.float_tuple_slot(var mem_r, held);
             words.push(var mem_r, reg);
             return true;
         }
@@ -2125,6 +2235,15 @@ fn (var self: Selector) push_agg_param_words(var mem_r: mem::Region, module: ir:
         words.push(var mem_r, held.reg3);
         return true;
     }
+    if held.kind == ValKind::FloatTuple {
+        let address = self.float_tuple_slot(var mem_r, held);
+        for 0..agg_words |w| {
+            let reg = self.func.new_vreg();
+            self.load(var mem_r, reg, address, w * 8, 8, false);
+            words.push(var mem_r, reg);
+        }
+        return true;
+    }
     if held.kind == ValKind::Vector or held.kind == ValKind::VectorPair or held.kind == ValKind::VectorQuad {
         let address = self.vector_slot(var mem_r, held);
         for 0..agg_words |w| {
@@ -2145,19 +2264,120 @@ fn (var self: Selector) push_agg_param_words(var mem_r: mem::Region, module: ir:
     return true;
 }
 
+fn (var self: Selector) push_fp_struct_val(
+    var mem_r: mem::Region,
+    held: Val,
+    info: FpStructInfo,
+    var fp_regs: array::Array<i64>,
+    var fp_widths: array::Array<i64>
+) -> bool {
+    if held.kind == ValKind::FloatTuple and held.imm == info.count and held.float == info.width {
+        for 0..info.count |i| {
+            fp_regs.push(var mem_r, float_tuple_reg(held, i));
+            fp_widths.push(var mem_r, info.width);
+        }
+        return true;
+    }
+    if held.kind != ValKind::Agg {
+        return false;
+    }
+    for 0..info.count |i| {
+        let reg = self.func.new_vreg();
+        self.load(var mem_r, reg, held.reg, i * info.width, info.width, false);
+        fp_regs.push(var mem_r, reg);
+        fp_widths.push(var mem_r, info.width);
+    }
+    return true;
+}
+
+fn (var self: Selector) push_fp_struct_arg(
+    var mem_r: mem::Region,
+    module: ir::Module,
+    arg: ir::Value,
+    info: FpStructInfo,
+    var fp_regs: array::Array<i64>,
+    var fp_widths: array::Array<i64>
+) -> bool {
+    let held = self.val(arg.name);
+    if self.push_fp_struct_val(var mem_r, held, info, var fp_regs, var fp_widths) {
+        return true;
+    }
+    let base = self.addr(var mem_r, module, arg) orelse return false;
+    for 0..info.count |i| {
+        let reg = self.func.new_vreg();
+        self.load(var mem_r, reg, base, i * info.width, info.width, false);
+        fp_regs.push(var mem_r, reg);
+        fp_widths.push(var mem_r, info.width);
+    }
+    return true;
+}
+
+fn (var self: Selector) emit_fp_args(var mem_r: mem::Region, fp_regs: array::Array<i64>, fp_widths: array::Array<i64>) -> void {
+    for 0..fp_regs.len() |i| {
+        var inst = blank(MOp::FArg);
+        inst.rn = fp_regs.get_or_panic(i);
+        inst.imm = i;
+        inst.width = fp_widths.get_or_panic(i);
+        self.inst(var mem_r, inst);
+    }
+    return;
+}
+
+fn (var self: Selector) bind_fp_struct_result(var mem_r: mem::Region, result: ir::Value, slot: i64, info: FpStructInfo) -> void {
+    var r0 = reg_none();
+    var r1 = reg_none();
+    var r2 = reg_none();
+    var r3 = reg_none();
+    for 0..info.count |i| {
+        let reg = self.func.new_vreg();
+        var inst = blank(MOp::FRet);
+        inst.rd = reg;
+        inst.imm = i;
+        inst.width = info.width;
+        self.inst(var mem_r, inst);
+        if i == 0 {
+            r0 = reg;
+        } else if i == 1 {
+            r1 = reg;
+        } else if i == 2 {
+            r2 = reg;
+        } else {
+            r3 = reg;
+        }
+    }
+    if slot == reg_none() {
+        return self.set_val(var mem_r, result.name, float_tuple_val(info.count, info.width, r0, r1, r2, r3));
+    }
+    for 0..info.count |i| {
+        let reg = if i == 0 { r0 } else if i == 1 { r1 } else if i == 2 { r2 } else { r3 };
+        self.store(var mem_r, reg, slot, i * info.width, info.width);
+    }
+    return self.set_val(var mem_r, result.name, fresh_val(slot));
+}
+
 fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, callee: ir::Function, dest: i64) -> ?diagnostic::Diagnostic {
     var words = array::new<i64>(var mem_r);
+    var fp_regs = array::new<i64>(var mem_r);
+    var fp_widths = array::new<i64>(var mem_r);
     let callee_node = module.function_nodes.at(callee.node);
     let reg_params = self.uses_register_params(module, callee_node);
+    let fp_ok = self.allows_internal_fp_abi(module, callee_node);
+    let max_fp = fp_arg_regs(self.arch);
     var index = 0;
     while node.args.get(index) |arg| {
         var takes_address = false;
         var agg_words = 0;
+        var fp_info = no_fp_struct();
         if callee_node.params.get(index) |param| {
             takes_address = takes_address_of(module, param, arg.type_name);
-            if reg_params and !takes_address {
+            if !takes_address {
                 let param_shape = self.shapes.of(module, param.type_name);
-                agg_words = aggregate_param_words(module, param, param_shape);
+                if fp_ok {
+                    fp_info = self.fp_struct_param_info(module, param, param_shape, fp_regs.len(), max_fp);
+                }
+                if fp_info.count == 0 and reg_params {
+                    agg_words = aggregate_param_words(module, param, param_shape);
+                }
             }
         }
         index = index + 1;
@@ -2175,6 +2395,12 @@ fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: 
             words.push(var mem_r, address);
             continue;
         }
+        if fp_info.count > 0 {
+            if !self.push_fp_struct_arg(var mem_r, module, arg, fp_info, var fp_regs, var fp_widths) {
+                return self.fail(var mem_r, module, "argument type", arg.type_name);
+            }
+            continue;
+        }
         if agg_words > 0 {
             if !self.push_agg_param_words(var mem_r, module, self.val(arg.name), arg.type_name, agg_words, var words) {
                 return self.fail(var mem_r, module, "argument type", arg.type_name);
@@ -2189,20 +2415,26 @@ fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: 
     if shape.class == Class::Unsupported {
         return self.fail(var mem_r, module, "result type", node.result.type_name);
     }
-    let result_words = aggregate_result_words(module, node.result.type_name, shape);
+    let fp_ret = self.fp_struct_return_info(module, callee_node);
+    let result_words = if fp_ret.count > 0 { 0 } else { aggregate_result_words(module, node.result.type_name, shape) };
     var slot = dest;
     if slot == reg_none() and shape.class == Class::Aggregate and !is_slice(module, node.result.type_name) and
-        result_words != 2 and result_words != 3 {
+        result_words != 2 and result_words != 3 and fp_ret.count == 0 {
         slot = self.new_slot(var mem_r, shape);
     }
-    let sret = if result_words == 0 { slot } else { reg_none() };
+    let sret = if result_words == 0 and fp_ret.count == 0 { slot } else { reg_none() };
     let count = self.place_internal_words(var mem_r, module, callee_node, words);
     if sret != reg_none() {
         self.mov(var mem_r, 8, sret);
     }
+    self.emit_fp_args(var mem_r, fp_regs, fp_widths);
     let symbol = self.function_symbol(var mem_r, module, node.operand);
     self.call_sym(var mem_r, symbol, count, sret);
-    self.bind_internal_result(var mem_r, module, node.result, slot, result_words);
+    if fp_ret.count > 0 {
+        self.bind_fp_struct_result(var mem_r, node.result, slot, fp_ret);
+    } else {
+        self.bind_internal_result(var mem_r, module, node.result, slot, result_words);
+    }
     return null;
 }
 
