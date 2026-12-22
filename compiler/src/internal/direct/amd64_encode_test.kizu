@@ -1493,3 +1493,123 @@ test "x86-64 float_neg and float_abs avoid scratch collision when rn is xmm14 an
         }
     }
 }
+
+fn check_jump_table_after_fcmp(var mem_r: mem::Region, cond: Cond, low: i64, use_zero_head: bool, format: Format, arch: Arch) -> void {
+    var func = new_function(var mem_r);
+    var blocks = array::new<i64>(var mem_r);
+    for 0..11 |_i| {
+        let b = func.add_block(var mem_r);
+        blocks.push(var mem_r, b);
+    }
+    let miss = blocks.get_or_panic(10);
+    for 0..5 |i| {
+        let cmp_b = blocks.get_or_panic(i);
+        let arm_b = blocks.get_or_panic(5 + i);
+        let next_b = if i == 4 { miss } else { blocks.get_or_panic(i + 1) };
+        if i == 0 {
+            var fcmp = blank(MOp::FCmp);
+            fcmp.rn = first_float_reg();
+            fcmp.rm = first_float_reg() + 1;
+            fcmp.width = 8;
+            func.emit(var mem_r, cmp_b, fcmp);
+
+            var sel = blank(MOp::CSel);
+            sel.rd = 0;
+            sel.rn = 1;
+            sel.rm = 2;
+            sel.cond = cond;
+            func.emit(var mem_r, cmp_b, sel);
+        }
+        if i == 0 and use_zero_head {
+            func.end(cmp_b, Term::Zero, Cond::Eq, 0, arm_b, next_b);
+        } else {
+            var cmp = blank(MOp::CmpImm);
+            cmp.rn = 0;
+            cmp.imm = low + i;
+            func.emit(var mem_r, cmp_b, cmp);
+            func.end(cmp_b, Term::Flags, Cond::Eq, reg_none(), arm_b, next_b);
+        }
+
+        var ret_val = blank(MOp::MovImm);
+        ret_val.rd = 8;
+        ret_val.imm = 10 + i;
+        func.emit(var mem_r, arm_b, ret_val);
+        func.end(arm_b, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    }
+    var miss_val = blank(MOp::MovImm);
+    miss_val.rd = 8;
+    miss_val.imm = 99;
+    func.emit(var mem_r, miss, miss_val);
+    func.end(miss, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+    var syms = new_sym_table(var mem_r);
+    let fn_sym = syms.intern(var mem_r, "_kz_jt_after_fcmp");
+    var order = array::new<i64>(var mem_r);
+    for 0..11 |i| {
+        order.push(var mem_r, blocks.get_or_panic(i));
+    }
+    let allocation = Allocation {
+        order: move order,
+        saved: array::new<i64>(var mem_r),
+        deferred: no_deferred_frame(var mem_r),
+        split_entry: -1
+    };
+    var out = new_out(var mem_r, format);
+    out.optimized = true;
+    out.obj.x86 = true;
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    let start = out.obj.here();
+    begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+    amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    testing::expect_equal<i64>(5, out.obj.jump_table_entries.len());
+    if out.obj.sections.at(0) |section| {
+        let bytes = section.bytes.as_bytes();
+        let end = out.obj.here();
+        var leaq_at = -1;
+        var i = start;
+        while i + 7 <= end {
+            if bytes[i] == 0x4C and bytes[i + 1] == 0x8D and bytes[i + 2] == 0x1D {
+                leaq_at = i;
+                break;
+            }
+            i = i + 1;
+        }
+        testing::expect(leaq_at > start);
+        let cmp_rex: u8 = if low == 0 { 0x48 } else { 0x49 };
+        let cmp_modrm: u8 = if low == 0 {
+            if arch == Arch::Amd64Windows { 0xF9 } else { 0xFF }
+        } else {
+            0xFA
+        };
+        let short_ja = leaq_at >= start + 6 and
+            bytes[leaq_at - 6] == cmp_rex and
+            bytes[leaq_at - 5] == 0x83 and
+            bytes[leaq_at - 4] == cmp_modrm and
+            bytes[leaq_at - 3] == 0x04 and
+            bytes[leaq_at - 2] == 0x77;
+        let near_ja = leaq_at >= start + 10 and
+            bytes[leaq_at - 10] == cmp_rex and
+            bytes[leaq_at - 9] == 0x83 and
+            bytes[leaq_at - 8] == cmp_modrm and
+            bytes[leaq_at - 7] == 0x04 and
+            bytes[leaq_at - 6] == 0x0F and
+            bytes[leaq_at - 5] == 0x87;
+        testing::expect(short_ja or near_ja);
+    }
+    return;
+}
+
+test "x86-64 jump table after fcmp emits ja rather than jb or jbe" {
+    region mem_r(mem::page_backing()) {
+        check_jump_table_after_fcmp(var mem_r, Cond::Gt, 2, false, Format::Elf, Arch::Amd64);
+        check_jump_table_after_fcmp(var mem_r, Cond::Ge, 2, false, Format::Elf, Arch::Amd64);
+        check_jump_table_after_fcmp(var mem_r, Cond::Lo, 2, false, Format::Elf, Arch::Amd64);
+        check_jump_table_after_fcmp(var mem_r, Cond::Ls, 2, false, Format::Elf, Arch::Amd64);
+        check_jump_table_after_fcmp(var mem_r, Cond::Mi, 2, false, Format::Coff, Arch::Amd64Windows);
+        check_jump_table_after_fcmp(var mem_r, Cond::Gt, 2, false, Format::Coff, Arch::Amd64Windows);
+        check_jump_table_after_fcmp(var mem_r, Cond::Gt, 0, true, Format::Elf, Arch::Amd64);
+        check_jump_table_after_fcmp(var mem_r, Cond::Lo, 0, true, Format::Coff, Arch::Amd64Windows);
+    }
+}
