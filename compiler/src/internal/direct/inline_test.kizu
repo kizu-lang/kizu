@@ -621,3 +621,106 @@ test "direct inliner caps multi-site and nested cyclic callees at 72 MIR ops" {
         testing::expect(!has_call_to(single_acyclic, big_sym));
     }
 }
+
+fn build_slot_mir_callee(var mem_r: mem::Region, slot_bytes: i64) -> MFunction {
+    var func = new_function(var mem_r);
+    func.ret_words = 1;
+    let b0 = func.add_block(var mem_r);
+    let v = func.new_vreg();
+    func.emit(var mem_r, b0, test_mov_inst(v, 0));
+    if slot_bytes > 0 {
+        let s = func.add_slot(var mem_r, slot_bytes, 8);
+        let addr = func.new_vreg();
+        func.emit(var mem_r, b0, test_frame_addr_inst(addr, s, 0));
+        func.emit(var mem_r, b0, test_store_inst(v, addr, 0));
+        func.emit(var mem_r, b0, test_load_inst(v, addr, 0));
+    }
+    func.emit(var mem_r, b0, test_mov_inst(0, v));
+    func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    return move func;
+}
+
+test "direct inliner rejects large-frame callees and caps cumulative caller stack growth" {
+    region mem_r(mem::page_backing()) {
+        var syms = new_sym_table(var mem_r);
+        let huge_sym = syms.intern(var mem_r, "_kz_huge_slot");
+        let med_sym = syms.intern(var mem_r, "_kz_med_slot");
+        let zero_sym = syms.intern(var mem_r, "_kz_zero_slot");
+        let caller_sym = syms.intern(var mem_r, "_kz_stack_caller");
+
+        let huge_callee = build_slot_mir_callee(var mem_r, 2097152);
+        let med_callee = build_slot_mir_callee(var mem_r, 4096);
+        let zero_callee = build_slot_mir_callee(var mem_r, 0);
+
+        var inliner = new_inliner(var mem_r);
+        testing::expect_equal<i64>(0, inliner.remember_kind(var mem_r, huge_callee, huge_sym, stdtarget::Cpu::Baseline));
+        testing::expect_equal<i64>(1, inliner.remember_kind(var mem_r, med_callee, med_sym, stdtarget::Cpu::Baseline));
+        testing::expect_equal<i64>(1, inliner.remember_kind(var mem_r, zero_callee, zero_sym, stdtarget::Cpu::Baseline));
+
+        var caller = new_function(var mem_r);
+        caller.calls = true;
+        caller.ret_words = 1;
+        let c0 = caller.add_block(var mem_r);
+        caller.emit(var mem_r, c0, test_call_inst(huge_sym, 1, reg_none()));
+        for 0..6 |_i| {
+            caller.emit(var mem_r, c0, test_call_inst(med_sym, 1, reg_none()));
+        }
+        caller.emit(var mem_r, c0, test_call_inst(zero_sym, 1, reg_none()));
+        caller.end(c0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+        inliner.inline_into(var mem_r, var caller, caller_sym, stdtarget::Cpu::Baseline);
+
+        testing::expect(has_call_to(caller, huge_sym));
+        testing::expect_equal<i64>(2, count_calls_to_sym(caller, sym_id(med_sym)));
+        testing::expect(!has_call_to(caller, zero_sym));
+        testing::expect(mir_stack_bytes(caller) <= 16384);
+    }
+}
+
+test "place_slots_in shares mutually exclusive branch slots and separates interfering slots" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let s_a1 = func.add_slot(var mem_r, 1048576, 8);
+        let s_a2 = func.add_slot(var mem_r, 1048576, 8);
+        let s_b = func.add_slot(var mem_r, 2097152, 16);
+        let s_c = func.add_slot(var mem_r, 2097152, 8);
+        let b_entry = func.add_block(var mem_r);
+        let b_a = func.add_block(var mem_r);
+        let b_mid = func.add_block(var mem_r);
+        let b_b = func.add_block(var mem_r);
+        let b_c = func.add_block(var mem_r);
+        let v = func.new_vreg();
+        func.emit(var mem_r, b_entry, test_mov_inst(v, 0));
+        func.end(b_entry, Term::Zero, Cond::Eq, v, b_a, b_mid);
+        func.emit(var mem_r, b_a, test_frame_addr_inst(v, s_a1, 0));
+        func.emit(var mem_r, b_a, test_frame_addr_inst(v, s_a2, 0));
+        func.end(b_a, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        func.end(b_mid, Term::Zero, Cond::Eq, v, b_b, b_c);
+        func.emit(var mem_r, b_b, test_frame_addr_inst(v, s_b, 0));
+        func.end(b_b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        func.emit(var mem_r, b_c, test_frame_addr_inst(v, s_c, 0));
+        func.end(b_c, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+        let end_off = func.place_slots_in(var mem_r, 0);
+        testing::expect_equal<i64>(2097152, end_off);
+        let off_a1 = func.slots.get_or_panic(s_a1).offset;
+        let off_a2 = func.slots.get_or_panic(s_a2).offset;
+        testing::expect(off_a1 + 1048576 <= off_a2 or off_a2 + 1048576 <= off_a1);
+        testing::expect_equal<i64>(0, func.slots.get_or_panic(s_b).offset);
+        testing::expect_equal<i64>(0, func.slots.get_or_panic(s_c).offset);
+
+        var seq = new_function(var mem_r);
+        let sq1 = seq.add_slot(var mem_r, 1024, 8);
+        let sq2 = seq.add_slot(var mem_r, 1024, 8);
+        let sb0 = seq.add_block(var mem_r);
+        let sb1 = seq.add_block(var mem_r);
+        let sb2 = seq.add_block(var mem_r);
+        let sv = seq.new_vreg();
+        seq.emit(var mem_r, sb0, test_frame_addr_inst(sv, sq1, 0));
+        seq.end(sb0, Term::Jump, Cond::Eq, reg_none(), sb1, 0 - 1);
+        seq.emit(var mem_r, sb1, test_frame_addr_inst(sv, sq2, 0));
+        seq.end(sb1, Term::Jump, Cond::Eq, reg_none(), sb2, 0 - 1);
+        seq.end(sb2, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect_equal<i64>(2048, seq.place_slots_in(var mem_r, 0));
+    }
+}

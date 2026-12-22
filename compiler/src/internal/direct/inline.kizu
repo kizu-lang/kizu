@@ -93,6 +93,9 @@ fn classify_inlinable(var mem_r: mem::Region, func: MFunction, symbol: Sym) -> i
     if func.is_main or func.extended_args {
         return 0;
     }
+    if mir_stack_bytes(func) > inline_callee_stack_limit() {
+        return 0;
+    }
     let own = sym_id(symbol);
     var size = 0;
     var hot_size = 0;
@@ -214,12 +217,33 @@ fn wrapper_caller_max_blocks() -> i64 {
     return 256;
 }
 
+fn inline_callee_stack_limit() -> i64 {
+    return 4096;
+}
+
+fn inline_caller_stack_budget() -> i64 {
+    return 16384;
+}
+
+fn mir_stack_bytes(func: MFunction) -> i64 {
+    var total = 0;
+    var index = 0;
+    while func.slots.at(index) |slot| {
+        index = index + 1;
+        if slot.size > 0 {
+            total = round_up(total, slot.align) + slot.size;
+        }
+    }
+    return total;
+}
+
 pub struct Inliner {
     by_symbol: array::Array<i64>,
     bodies: array::Array<MFunction>,
     has_calls: array::Array<bool>,
     has_loops: array::Array<bool>,
     sizes: array::Array<i64>,
+    stack_bytes: array::Array<i64>,
     cpus: array::Array<stdtarget::Cpu>,
 }
 
@@ -230,6 +254,7 @@ pub fn new_inliner(var mem_r: mem::Region) -> Inliner {
         has_calls: array::new<bool>(var mem_r),
         has_loops: array::new<bool>(var mem_r),
         sizes: array::new<i64>(var mem_r),
+        stack_bytes: array::new<i64>(var mem_r),
         cpus: array::new<stdtarget::Cpu>(var mem_r)
     };
 }
@@ -272,8 +297,16 @@ fn allow_mir_inline(
     is_wrapper: bool,
     allow_wrapper: bool,
     block_cold: bool,
-    var caller_cycle: i64
+    var caller_cycle: i64,
+    inlined_stack: i64
 ) -> bool {
+    let callee_stack = inliner.stack_bytes.get_or_panic(target);
+    if callee_stack > inline_callee_stack_limit() {
+        return false;
+    }
+    if callee_stack > 0 and inlined_stack + callee_stack > inline_caller_stack_budget() {
+        return false;
+    }
     if is_wrapper {
         return allow_wrapper and !block_cold;
     }
@@ -314,6 +347,7 @@ pub fn (var self: Inliner) insert_hydrated(
     cpu: stdtarget::Cpu
 ) -> void {
     let body_size = mir_non_failing_size(body);
+    let body_stack = mir_stack_bytes(body);
     var body_has_loop = false;
     region scratch(mem_r) {
         body_has_loop = has_cycle(var scratch, body);
@@ -327,6 +361,7 @@ pub fn (var self: Inliner) insert_hydrated(
     self.has_calls.push(var mem_r, is_wrapper);
     self.has_loops.push(var mem_r, body_has_loop);
     self.sizes.push(var mem_r, body_size);
+    self.stack_bytes.push(var mem_r, body_stack);
     self.cpus.push(var mem_r, cpu);
     return;
 }
@@ -421,6 +456,7 @@ pub fn (self: Inliner) inline_into(var mem_r: mem::Region, var func: MFunction, 
     var budget = inline_sites();
     var wrapper_budget = wrapper_sites();
     var caller_cycle = 0 - 1;
+    var inlined_stack = 0;
     var start_block = 0;
     while budget > 0 {
         var found_block = 0 - 1;
@@ -441,7 +477,7 @@ pub fn (self: Inliner) inline_into(var mem_r: mem::Region, var func: MFunction, 
                                 let callee_cpu = self.cpus.get_or_panic(target);
                                 if stdtarget::cpu_allows(caller_cpu, callee_cpu) {
                                     let is_wrapper = self.has_calls.get_or_panic(target);
-                                    if allow_mir_inline(var mem_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, var caller_cycle) {
+                                    if allow_mir_inline(var mem_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, var caller_cycle, inlined_stack) {
                                         found_block = block_id;
                                         found_inst = inst_index;
                                         callee = target;
@@ -468,6 +504,7 @@ pub fn (self: Inliner) inline_into(var mem_r: mem::Region, var func: MFunction, 
         if callee_is_wrapper {
             wrapper_budget = wrapper_budget - 1;
         }
+        inlined_stack = inlined_stack + self.stack_bytes.get_or_panic(callee);
         if self.has_loops.get_or_panic(callee) {
             caller_cycle = 1;
         }
@@ -509,6 +546,7 @@ pub fn (var self: Inliner in mem_r) inline_into_observing(
     var budget = inline_sites();
     var wrapper_budget = wrapper_sites();
     var caller_cycle = 0 - 1;
+    var inlined_stack = 0;
     var start_block = 0;
     while budget > 0 {
         var found_block = 0 - 1;
@@ -533,7 +571,7 @@ pub fn (var self: Inliner in mem_r) inline_into_observing(
                                 let callee_cpu = self.cpus.get_or_panic(target);
                                 if stdtarget::cpu_allows(caller_cpu, callee_cpu) {
                                     let is_wrapper = self.has_calls.get_or_panic(target);
-                                    if allow_mir_inline(var batch_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, var caller_cycle) {
+                                    if allow_mir_inline(var batch_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, var caller_cycle, inlined_stack) {
                                         found_block = block_id;
                                         found_inst = inst_index;
                                         callee = target;
@@ -560,6 +598,7 @@ pub fn (var self: Inliner in mem_r) inline_into_observing(
         if callee_is_wrapper {
             wrapper_budget = wrapper_budget - 1;
         }
+        inlined_stack = inlined_stack + self.stack_bytes.get_or_panic(callee);
         if self.has_loops.get_or_panic(callee) {
             caller_cycle = 1;
         }
