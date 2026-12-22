@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from . import engine as E
 from .engine import Unsupported, bits, and_, not_, ite, op2, extract, zext, sext, concat
 from .mir_simd import ARM_VECTOR, MirSimd, PACKED, VECTOR_BITS, is_vector
+from .floats import theory, fcmp_flags
+from .opaque import WORLD, libm, pure
 
 FRAME_BASE = (E.TAG_STACK << 56) + 0x40000000
 FRAME_STRIDE = 0x100000
@@ -16,6 +18,11 @@ CONDS = {"Eq": 0, "Ne": 1, "Hs": 2, "Lo": 3, "Mi": 4, "Pl": 5, "Hi": 8, "Ls": 9,
 FLOAT_OPS = ("F", "VF", "PackedF", "PackF", "ExtractF", "IntToF", "VSCvtF", "PackedI32ToF", "PackedI8ToF",
              "PackedLoadI8ToF", "PackedF64ToI32")
 SIMD_OPS = ("V", "Packed")
+FLOAT_SCALAR = ("FBin", "FBinMem", "FUn", "FMAdd", "FCmp", "FCvt", "IntToF", "FArg", "FRet", "FSelect")
+FLOAT_MOVES = ("Mov", "MovImm", "Load", "Store", "CtBarrier")
+FLOAT_BINARY = {0: "add", 1: "sub", 2: "mul", 3: "div"}
+FLOAT_UNARY = {4: "neg", 5: "sqrt", 6: "floor", 7: "ceil", 8: "trunc", 11: "abs"}
+C_ARGS = {"amd64": 6, "amd64_windows": 4, "arm64": 8}
 SYSTEM_OPS = ("Aarch64",)
 
 
@@ -126,6 +133,7 @@ FLOATS = [f"f{n}" for n in range(32)]
 
 class MirLifter:
     arch = "mir"
+    opaque = None
 
     def __init__(self, functions, target):
         self.functions = functions
@@ -309,7 +317,7 @@ class MirLifter:
             if "panic" in name and trapping:
                 machine.trap(path, "true")
                 return []
-            raise Unsupported("external_call", name)
+            return self.external(machine, program, state, path, block, name)
         if callee.function.header.get("ext_args") == "1":
             raise Unsupported("unsupported_abi", "a callee takes extended register arguments")
         self.depth_of[id(callee)] = self.depth_of.get(id(program), 0) + 1
@@ -324,9 +332,12 @@ class MirLifter:
         callee, before = edge[4].extra["call"]
         result = state.copy()
         result.extra.pop("call", None)
-        keep = set(CALLEE_SAVED[self.target]) | {"sp"}
         words = int(callee.header.get("ret_words", "1"))
-        returned = {f"r{i}" for i in range(max(words, 1))}
+        self.clobber(machine, result, before, {f"r{i}" for i in range(max(words, 1))})
+        return result
+
+    def clobber(self, machine, result, before, returned):
+        keep = set(CALLEE_SAVED[self.target]) | {"sp", WORLD}
         floats, low = FLOAT_CALLEE_SAVED[self.target]
         for name in list(result.regs):
             if name in keep or name[0] == "v":
@@ -338,7 +349,52 @@ class MirLifter:
             elif name not in returned:
                 result.regs[name] = machine.ctx.fresh(self.sort(name), "c")
         self.havoc_flags(machine, result)
-        return result
+
+    def c_args(self, signature):
+        places = []
+        ints = floats = 0
+        for position, ty in enumerate(signature.params):
+            is_float = ty[0] == "float"
+            index = position if self.target == "amd64_windows" else (floats if is_float else ints)
+            if index >= (8 if is_float and self.target != "amd64_windows" else C_ARGS[self.target]):
+                raise Unsupported("unsupported_abi", f"{signature.name} takes stack arguments")
+            places.append((f"fa{index}" if is_float else f"r{index}", ty[1]))
+            if is_float:
+                floats += 1
+            else:
+                ints += 1
+        return places
+
+    def external(self, machine, program, state, path, block, name):
+        ctx = machine.ctx
+        signature = self.opaque.lookup(name) if self.opaque is not None else None
+        found = libm(name)
+        if signature is None and found is None:
+            raise Unsupported("external_call", name)
+        if signature is not None and WORLD not in state.regs:
+            raise Unsupported("external_call", f"{name} without a call trace")
+        before = dict(state.regs)
+        if signature is None:
+            kind, width = found
+            values = [extract(width - 1, 0, self.reg(state, f"fa{i}"), 64) for i in range(3 if kind == "fma" else 1)]
+            outputs = {"fa0": zext(pure(ctx.query, kind, width, values), width, 64)}
+        else:
+            values = [extract(width - 1, 0, self.reg(state, place), 64) for place, width in self.c_args(signature)]
+            result, world = self.opaque.call(signature, state.regs[WORLD], values)
+            outputs = {WORLD: world}
+            if result is not None:
+                width = signature.ret[1]
+                if signature.ret[0] == "float":
+                    outputs["fa0"] = zext(result, width, 64)
+                else:
+                    high = ctx.fresh(f"(_ BitVec {64 - width})", "c") if width < 64 else None
+                    outputs["r0"] = ctx.bind(concat(high, result)) if high else result
+        after = state.copy()
+        self.clobber(machine, after, before, set(outputs))
+        after.regs.update(outputs)
+        if block.term == "Call":
+            return [("goto", path.alive, block.tfields["to"], after)]
+        return self.terminate(machine, program, block, after, path)
 
     def step(self, machine, program, state, path, inst):
         ctx = machine.ctx
@@ -354,7 +410,10 @@ class MirLifter:
         if op in ARM_VECTOR and not self.x86:
             self.simd.arm_vector(machine, state, path, inst)
             return
-        if op == "FSelect" or (op.startswith(FLOAT_OPS) and op not in ("FrameAddr",)):
+        if op in FLOAT_SCALAR:
+            self.float_step(machine, program, state, path, inst)
+            return
+        if op.startswith(FLOAT_OPS) and op not in ("FrameAddr",):
             raise Unsupported("float_arith", op)
         if op.startswith(SIMD_OPS) and op != "VZero":
             raise Unsupported("simd", op)
@@ -367,24 +426,33 @@ class MirLifter:
         state.extra["imm"] = imm
         disp = self.number(inst, "disp")
         for name in (rd, rn, rm, ra):
-            if name is not None and name[0] == "f" and name[1:].isdigit():
+            if is_vector(name) and op not in FLOAT_MOVES:
                 raise Unsupported("float_arith", f"{op} on {name}")
         if op in ("Mov", "CtBarrier"):
+            if is_vector(rd) and is_vector(rn):
+                state.regs[rd] = self.simd.vreg(machine, state, rn, VECTOR_BITS)
+                return
             if width == 16:
                 raise Unsupported("simd", "vector move")
-            self.put(machine, state, rd, self.reg(state, rn))
+            self.put_word(machine, state, rd, self.word(machine, state, rn))
             return
         if op == "MovImm":
-            self.put(machine, state, rd, bits(imm, 64))
+            self.put_word(machine, state, rd, bits(imm, 64))
             return
         if op == "ParCopy":
-            values = []
+            moves = []
             for dst, src in inst.copies:
-                if src[0] == "f" or dst[0] == "f":
-                    raise Unsupported("float_arith", "ParCopy of a float register")
-                values.append(bits(int(src), 64) if src.lstrip("-").isdigit() else self.reg(state, src))
-            for (dst, _), value in zip(inst.copies, values):
-                self.put(machine, state, dst, value)
+                if src.lstrip("-").isdigit():
+                    moves.append((dst, bits(int(src), 64), False))
+                elif is_vector(src) and is_vector(dst):
+                    moves.append((dst, self.simd.vreg(machine, state, src, VECTOR_BITS), True))
+                else:
+                    moves.append((dst, self.word(machine, state, src), False))
+            for dst, value, whole in moves:
+                if whole:
+                    state.regs[dst] = value
+                else:
+                    self.put_word(machine, state, dst, value)
             return
         if op in ("Add", "Sub", "Mul", "And", "Orr", "Eor", "AndNot"):
             a = self.reg(state, rn)
@@ -531,13 +599,16 @@ class MirLifter:
             at = self.address(machine, state, program, inst, rn, imm)
             if op == "Load":
                 value = self.load(machine, state, path, at, width)
+                if is_vector(rd):
+                    self.simd.put(machine, state, rd, value, 8 * width)
+                    return
                 ext = sext if "signed" in inst.flags else zext
                 self.put(machine, state, rd, ext(value, 8 * width, 64))
             else:
                 if rd == "imm":
                     value = bits(self.number(inst, "vec"), 8 * width)
                 else:
-                    value = extract(8 * width - 1, 0, self.reg(state, rd), 64)
+                    value = extract(8 * width - 1, 0, self.word(machine, state, rd), 64)
                 self.store(machine, state, path, at, value, width)
             return
         if op in ("LoadIdx", "StoreIdx"):
@@ -576,6 +647,101 @@ class MirLifter:
         if op == "VZero":
             raise Unsupported("simd", op)
         raise Unsupported("unimplemented_opcode", f"MIR {op}")
+
+    def word(self, machine, state, name):
+        if is_vector(name):
+            return self.simd.vreg(machine, state, name, 64)
+        return self.reg(state, name)
+
+    def put_word(self, machine, state, name, value):
+        if is_vector(name):
+            self.simd.put(machine, state, name, value, 64)
+        else:
+            self.put(machine, state, name, value)
+
+    def fval(self, machine, state, name, width):
+        if name == "zr":
+            return bits(0, width)
+        if is_vector(name):
+            return self.simd.vreg(machine, state, name, width)
+        return extract(width - 1, 0, self.reg(state, name), 64)
+
+    def fput(self, machine, state, name, value, width):
+        value = machine.ctx.bind(value, f"(_ BitVec {width})")
+        if is_vector(name):
+            self.simd.put(machine, state, name, value, width)
+        else:
+            self.put(machine, state, name, zext(value, width, 64))
+
+    def float_step(self, machine, program, state, path, inst):
+        ctx = machine.ctx
+        floats = theory(ctx.query)
+        op = inst.op
+        size = self.width(inst)
+        if size not in (4, 8):
+            raise Unsupported("float_arith", f"{op} of {size} bytes")
+        width = 8 * size
+        kind = self.number(inst, "imm")
+        rd, rn, rm, ra = (self.operand(inst, key) for key in ("rd", "rn", "rm", "ra"))
+        if op == "FBin":
+            if kind not in FLOAT_BINARY:
+                raise Unsupported("float_arith", f"FBin kind {kind}")
+            a = self.fval(machine, state, rn, width)
+            b = self.fval(machine, state, rm, width)
+            self.fput(machine, state, rd, floats.arithmetic(FLOAT_BINARY[kind], a, b, width), width)
+            return
+        if op == "FBinMem":
+            if rm is None:
+                b = bits(self.number(inst, "vec"), width)
+            else:
+                at = self.address(machine, state, program, inst, rm, self.number(inst, "disp"))
+                b = self.load(machine, state, path, at, size)
+            if kind == 5:
+                self.fput(machine, state, rd, floats.unary("sqrt", b, width), width)
+                return
+            if kind not in FLOAT_BINARY:
+                raise Unsupported("float_arith", f"FBinMem kind {kind}")
+            a = self.fval(machine, state, rn, width)
+            self.fput(machine, state, rd, floats.arithmetic(FLOAT_BINARY[kind], a, b, width), width)
+            return
+        if op == "FUn":
+            if kind not in FLOAT_UNARY:
+                raise Unsupported("float_arith", f"FUn kind {kind}")
+            a = self.fval(machine, state, rn, width)
+            self.fput(machine, state, rd, floats.unary(FLOAT_UNARY[kind], a, width), width)
+            return
+        if op == "FMAdd":
+            values = [self.fval(machine, state, name, width) for name in (rn, rm, ra)]
+            self.fput(machine, state, rd, floats.fma(*values, width), width)
+            return
+        if op == "FCmp":
+            a = self.fval(machine, state, rn, width)
+            b = self.fval(machine, state, rm or "zr", width)
+            for name, value in fcmp_flags(floats, a, b, width).items():
+                state.flags[name] = ctx.bind(value, "Bool")
+            return
+        if op == "FCvt":
+            target = 32 if width == 64 else 64
+            self.fput(machine, state, rd, floats.resize(self.fval(machine, state, rn, width), width, target), target)
+            return
+        if op == "IntToF":
+            value = self.reg(state, rn)
+            converted = floats.from_signed(value, width) if "signed" in inst.flags else \
+                floats.from_unsigned(value, width)
+            self.fput(machine, state, rd, converted, width)
+            return
+        if op == "FArg":
+            state.regs[f"fa{kind}"] = ctx.bind(zext(self.fval(machine, state, rn, width), width, 64))
+            return
+        if op == "FRet":
+            source = state.regs.get(f"fa{kind}")
+            if source is None:
+                raise Unsupported("malformed_mir", f"FRet reads fa{kind} before a call writes it")
+            self.fput(machine, state, rd, extract(width - 1, 0, source, 64), width)
+            return
+        chosen = ite(self.cond(state, inst.fields["cond"]), self.fval(machine, state, rn, width),
+                     self.fval(machine, state, rm, width))
+        self.fput(machine, state, rd, chosen, width)
 
     def divide(self, machine, state, path, inst, rd, rn, rm, width):
         ctx = machine.ctx

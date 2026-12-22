@@ -30,6 +30,7 @@ VECTOR = re.compile(r"^([iuf])(\d+)x(\d+)$")
 FIXED = re.compile(r"^\[(\d+)\](.+)$")
 NUMBER = re.compile(r"^-?(0x[0-9a-fA-F_]+|[0-9_]+)$")
 ARITHMETIC = {"+": "bvadd", "-": "bvsub", "*": "bvmul"}
+FLOAT_ARITHMETIC = {"+": "add", "-": "sub", "*": "mul", "/": "div"}
 BITWISE = {"&": "bvand", "|": "bvor", "^": "bvxor"}
 SIGNED_COMPARE = {"<": "bvslt", "<=": "bvsle", ">": "bvsgt", ">=": "bvsge"}
 UNSIGNED_COMPARE = {"<": "bvult", "<=": "bvule", ">": "bvugt", ">=": "bvuge"}
@@ -1143,7 +1144,7 @@ class Side:
             return bits(literal(text), scalar_width(ty))
         if kind == "float":
             try:
-                number = float(text)
+                number = float.fromhex(text) if "0x" in text else float(text)
             except ValueError:
                 raise Unsupported("unsupported_const", text)
             raw = struct.unpack("<Q", struct.pack("<d", number))[0] if ty[1] == 64 else struct.unpack("<I", struct.pack("<f", number))[0]
@@ -1171,7 +1172,8 @@ class Side:
         result_ty = types.get(instr.result[0]) if instr.result else None
         args = instr.args
         if op.startswith(FLOAT_OPS):
-            raise Unsupported("float_arith", op)
+            self.define(state, instr, self.float_op(op, args, state), result_ty)
+            return
         if op.startswith(ATOMIC_OPS):
             raise Unsupported("concurrency_atomic", op)
         if op.startswith(SYSTEM_OPS):
@@ -1211,7 +1213,8 @@ class Side:
             raise Unsupported("indirect_unknown", op)
         if op.startswith("call."):
             if instr.extern:
-                raise Unsupported("extern_call", op[5:])
+                self.define(state, instr, self.extern_call(op[5:], args, state), result_ty)
+                return
             self.define(state, instr, self.call(op[5:], args, state, result_ty), result_ty)
             return
         if op.startswith("func.addr."):
@@ -1375,6 +1378,35 @@ class Side:
     def arg(self, arg, state):
         return self.operand(arg, state.env, None)
 
+    def floats(self, op):
+        if self.shared.floats is None:
+            raise Unsupported("float_arith", op)
+        return self.shared.floats
+
+    def float_op(self, op, args, state):
+        floats = self.floats(op)
+        values = [self.arg(arg, state) for arg in args]
+        width = scalar_width(self.arg_type(args[0]))
+        kind = op[len("float."):]
+        if kind in ("bits", "from_bits"):
+            return values[0]
+        if kind == "fma":
+            return floats.fma(values[0], values[1], values[2], width)
+        return floats.unary(kind, values[0], width)
+
+    def extern_call(self, name, args, state):
+        opaque = self.shared.opaque
+        if opaque is None or "world" not in state.memory:
+            raise Unsupported("extern_call", name)
+        signature = opaque.lookup(name)
+        if signature is None:
+            raise Unsupported("extern_call", name)
+        values = [self.arg(arg, state) for arg in args]
+        result, world = opaque.call(signature, state.memory["world"], values)
+        state.memory = dict(state.memory)
+        state.memory["world"] = world
+        return result
+
     def arg_type(self, arg):
         return self.types.resolve(arg[1])
 
@@ -1524,7 +1556,12 @@ class Side:
         if source == target:
             return value
         if source[0] == "float" or target[0] == "float":
-            raise Unsupported("float_arith", "cast")
+            floats = self.floats("cast")
+            if source[0] == "float" and target[0] == "float":
+                return floats.resize(value, source[1], target[1])
+            if source[0] == "int" and target[0] == "float":
+                return floats.from_int(value, source[1], source[2], target[1])
+            raise Unsupported("float_arith", f"cast {type_text(source)} to {type_text(target)}")
         if source[0] in ("int", "enum") and target[0] in ("int", "enum"):
             signed = source[0] == "int" and source[2]
             return self.resize(value, scalar_width(source), scalar_width(target), signed)
@@ -1543,7 +1580,9 @@ class Side:
         value = self.arg(arg, state)
         ty = self.arg_type(arg)
         if ty[0] == "float":
-            raise Unsupported("float_arith", f"unary {operator}")
+            if operator != "-":
+                raise Unsupported("float_arith", f"unary {operator}")
+            return self.floats("unary").unary("neg", value, ty[1])
         if operator == "!":
             if ty[0] == "bool":
                 return not_(value)
@@ -1569,7 +1608,12 @@ class Side:
         right = self.arg(args[1], state)
         ty = self.arg_type(args[0])
         kind = ty[0]
-        if kind == "float" or (kind == "vec" and ty[3] == "f"):
+        if kind == "float":
+            floats = self.floats(f"binary {operator}")
+            if operator in FLOAT_ARITHMETIC:
+                return floats.arithmetic(FLOAT_ARITHMETIC[operator], left, right, ty[1])
+            return floats.compare(operator, left, right, ty[1])
+        if kind == "vec" and ty[3] == "f":
             raise Unsupported("float_arith", f"binary {operator}")
         if kind == "bool":
             if operator in ("&", "and"):
@@ -1857,6 +1901,8 @@ class Shared:
         self.inputs = Inputs(self.types, self.query, self.values)
         self.regions = self.inputs.regions
         self.literals = {}
+        self.floats = None
+        self.opaque = None
 
     def literal(self, text):
         found = self.literals.get(text)

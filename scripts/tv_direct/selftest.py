@@ -254,6 +254,70 @@ def compare_as_test(word):
     return 0xEA000000 | (rm << 16) | (rm << 5) | 0x1F
 
 
+def table_bound_below(data, insns, arm):
+    for at, size, insn in insns:
+        if arm and insn.op == "bcond" and word_at(data, at) & 0xF == 0x8:
+            put_word(data, at, (word_at(data, at) & ~0xF) | 0x3)
+            return True
+        if not arm and insn.op == "jcc" and insn.cc == 7:
+            if data[at] == 0x77:
+                data[at] = 0x72
+            else:
+                data[at + 1] = 0x82
+            return True
+    return False
+
+
+def abs_by_andq(data, insns, arm):
+    for index in range(len(insns) - 3):
+        window = insns[index:index + 4]
+        (at, _, load), (_, _, mask), (_, _, apply), (_, _, store) = window
+        if load.op != "movd_in" or mask.op != "xmov" or apply.op != "vec" or store.op != "movd_out":
+            continue
+        if apply.ops[0].kind != "and" or mask.ops[1][:2] != ("mem", "rip"):
+            continue
+        number = load.ops[1][1]
+        span = sum(size for _, size, _ in window)
+        code = bytes.fromhex("48b8ffffffffffffff7f")
+        code += bytes([0x48 | (number >> 3) << 2, 0x21, 0xC0 | (number & 7) << 3])
+        code += bytes([0x48 | number >> 3, 0x89, 0xC0 | (number & 7)])
+        if len(code) > span:
+            return False
+        data[at:at + span] = code + bytes([0x90] * (span - len(code)))
+        return True
+    return False
+
+
+def x86_float_reload(data, at, size, insn):
+    return insn.op == "xmov_vex" and insn.ops[0][0] == "xmm" and insn.ops[1][:2] == ("mem", 4)
+
+
+def fma_operand_overwritten(data, insns, arm):
+    for index, (_, _, fma) in enumerate(insns):
+        if fma.op != "fma" or fma.ops[0] != "231":
+            continue
+        accumulator, multiplicand = fma.ops[1][1], fma.ops[2][1]
+        for at, size, load in reversed(insns[:index]):
+            if load.op != "xmov_vex" or load.ops[0] != ("xmm", accumulator):
+                continue
+            if data[at] != 0xC5 or accumulator >> 3 != multiplicand >> 3:
+                return False
+            data[at + 3] = (data[at + 3] & ~0x38) | (multiplicand & 7) << 3
+            return True
+    return False
+
+
+def fma_zero_overwritten(data, insns, arm):
+    for (at, _, zero), (_, _, fma) in zip(insns, insns[1:]):
+        word = word_at(data, at)
+        if word & 0xFFFFFFE0 != 0x9E6703E0 or fma.op != "fmadd":
+            continue
+        rn = (word_at(data, at + 4) >> 5) & 0x1F
+        put_word(data, at, 0x1E604000 | rn << 5 | (word & 0x1F))
+        return True
+    return False
+
+
 def obj_bug(short, name, mutate, source="cases", cpu="baseline"):
     return ("obj", short, name, mutate, source, cpu)
 
@@ -330,6 +394,21 @@ SELF_TESTS = [
         obj_bug("x86_64-linux", "add3", first(zero_move, zero_by_xor), "peephole"),
         obj_bug("x86_64-windows", "sub3", first(zero_move, zero_by_xor), "peephole"),
         obj_bug("aarch64-linux", "sub3", first(arm_word(0xFFE0FFFF, 0xEB0003FF), arm_edit(compare_as_test)), "peephole"),
+    ]),
+    ("jump-table bound after a float compare tested below", [
+        obj_bug("x86_64-linux", "compare_then_table", table_bound_below, "floats"),
+        obj_bug("x86_64-windows", "compare_then_table", table_bound_below, "floats"),
+        obj_bug("aarch64-linux", "compare_then_table", table_bound_below, "floats"),
+    ]),
+    ("float abs done with a flag-setting andq", [
+        obj_bug("x86_64-linux", "abs_keeps_flags", abs_by_andq, "floats"),
+    ]),
+    ("float spill reload dropped", [
+        obj_bug("x86_64-linux", "spilled_literal_add", last(x86_float_reload, nop_insn), "floats", "x86-64-v3"),
+    ]),
+    ("fma operand register overwritten", [
+        obj_bug("x86_64-linux", "spilled_fma", fma_operand_overwritten, "floats", "x86-64-v3"),
+        obj_bug("aarch64-linux", "spilled_fma_zero", fma_zero_overwritten, "floats"),
     ]),
 ]
 

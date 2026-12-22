@@ -3,13 +3,22 @@ from dataclasses import dataclass
 from . import engine as E
 from .engine import Unsupported, bits, and_, or_, not_, ite, op2, extract, zext, sext, concat
 from . import x86_64_simd as V
+from .floats import theory, ucomis_flags
+from .opaque import WORLD, libm, pure
 
 REGS = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
 FLAGS = ("CF", "ZF", "SF", "OF", "PF")
 ALU = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]
 SHIFTS = ["rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"]
-FLOAT_0F = set(range(0x51, 0x60)) | set(range(0x2A, 0x30)) | {0x14, 0x15, 0x16, 0x17, 0x12, 0x13, 0xC2, 0xC6}
+FLOAT_0F = (set(range(0x51, 0x60)) - {0x54, 0x55, 0x56}) | set(range(0x2A, 0x30)) | \
+    {0x14, 0x15, 0x16, 0x17, 0x12, 0x13, 0xC2, 0xC6}
+SCALAR = {0x51: "sqrt", 0x58: "add", 0x59: "mul", 0x5C: "sub", 0x5E: "div", 0x5A: "cvt", 0x2A: "cvtsi"}
+FMA = {0x99: "132", 0xA9: "213", 0xB9: "231"}
+SYSV_INT = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
+WIN64_INT = ["rcx", "rdx", "r8", "r9"]
+SYSV_VOLATILE = ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"]
+WIN64_VOLATILE = ["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"]
 
 
 class Undecodable(Unsupported):
@@ -391,6 +400,9 @@ def decode_sse(d, c, size):
         r, m = d.modrm(16)
         return make(d, "xxor", (("xmm", r), xmm_operand(d, m, 16)), 16)
     vmap, op = 1, c
+    scalar = scalar_float(d, c, prefix, None)
+    if scalar is not None:
+        return scalar
     if c in (0x38, 0x3A):
         vmap, op = (2 if c == 0x38 else 3), d.byte()
     elif c in FLOAT_0F:
@@ -398,6 +410,24 @@ def decode_sse(d, c, size):
         raise Unsupported("float_arith", f"0f {c:02x}")
     pp = {None: 0, 0x66: 1, 0xF3: 2, 0xF2: 3}[prefix]
     return V.decode(d, V.Fields("sse", vmap, pp, 128, None, bool(d.rex & 8)), op, make)
+
+
+def scalar_float(d, c, prefix, vvvv):
+    if c in (0x2E, 0x2F) and prefix in (None, 0x66):
+        width = 8 if prefix == 0x66 else 4
+        r, m = d.modrm(16)
+        return make(d, "ucomis", (("xmm", r), xmm_operand(d, m, width)), width)
+    if c not in SCALAR or prefix not in (0xF2, 0xF3):
+        return None
+    width = 8 if prefix == 0xF2 else 4
+    if c == 0x2A:
+        r, m = d.modrm(8 if d.rex & 8 else 4)
+        source = m if m[0] == "mem" else reg(m[1], m[2])
+    else:
+        r, m = d.modrm(16)
+        source = xmm_operand(d, m, width)
+    first = ("xmm", vvvv) if vvvv is not None else ("xmm", r)
+    return make(d, "fscalar", (SCALAR[c], ("xmm", r), first, source), width)
 
 
 def decode_vex(d, c):
@@ -447,6 +477,16 @@ def decode_vex(d, c):
     if mmmmm == 3 and op == 0xF0 and pp == 3:
         reg_field, m = d.modrm(size)
         return finish(d, make(d, "rorx", (reg(reg_field, size), m, ("imm", d.imm(1, False))), size))
+    if mmmmm == 2 and pp == 1 and op in FMA:
+        reg_field, m = d.modrm(16)
+        width = 8 if w else 4
+        return finish(d, make(d, "fma", (FMA[op], ("xmm", reg_field), ("xmm", vvvv), xmm_operand(d, m, width)),
+                              width))
+    if mmmmm == 1:
+        prefix = {0: None, 1: 0x66, 2: 0xF3, 3: 0xF2}[pp]
+        scalar = scalar_float(d, op, prefix, vvvv)
+        if scalar is not None:
+            return finish(d, scalar)
     if length == 0 and mmmmm == 1:
         prefix = {0: None, 1: 0x66, 2: 0xF3, 3: 0xF2}[pp]
         if op in (0x10, 0x11, 0x28, 0x29) or (op in (0x6F, 0x7F) and prefix in (0x66, 0xF3)):
@@ -459,7 +499,8 @@ def decode_vex(d, c):
             rm = xmm_operand(d, m, width)
             load = op in (0x10, 0x28, 0x6F)
             if width < 16 and rm[0] == "xmm":
-                raise Unsupported("simd", "vmovsd register merge")
+                dst, low = (("xmm", reg_field), rm) if load else (rm, ("xmm", reg_field))
+                return finish(d, make(d, "fscalar", ("merge", dst, ("xmm", vvvv), low), width))
             if load:
                 return finish(d, make(d, "xmov_vex", (("xmm", reg_field), rm), width))
             return finish(d, make(d, "xmov_vex", (rm, ("xmm", reg_field)), width))
@@ -524,6 +565,7 @@ class Block:
 
 class X86Lifter:
     arch = "x86_64"
+    opaque = None
 
     def __init__(self, obj, windows, vector_bits=128):
         self.obj = obj
@@ -1029,6 +1071,9 @@ class X86Lifter:
         if op == "vec":
             self.simd.step(machine, state, path, insn)
             return None
+        if op in ("fscalar", "ucomis", "fma"):
+            self.float_step(machine, state, path, insn)
+            return None
         if op == "vzeroupper":
             self.simd.vzeroupper(machine, state)
             return None
@@ -1286,7 +1331,7 @@ class X86Lifter:
             if "panic" in name:
                 machine.trap(path, "true")
                 return []
-            raise Unsupported("external_call", name)
+            return self.external(machine, state, path, insn, name)
         marker = 0x7E00000000000000 + insn.addr % (1 << 48)
         self.push(machine, state, path, bits(marker, 64))
         callee = self.program(function)
@@ -1294,6 +1339,127 @@ class X86Lifter:
 
     def after_call(self, machine, state, edge):
         return state
+
+    def scalar(self, machine, state, path, insn, operand, width):
+        if operand[0] == "xmm":
+            return self.simd.get(state, operand[1], width)
+        if operand[0] == "reg":
+            return self.gp(state, operand)
+        return self.load(machine, state, path, self.address(machine, state, insn, operand), operand[5])
+
+    def float_step(self, machine, state, path, insn):
+        ctx = machine.ctx
+        floats = theory(ctx.query)
+        width = 8 * insn.width
+        if insn.op == "ucomis":
+            a = self.simd.get(state, insn.ops[0][1], width)
+            b = self.scalar(machine, state, path, insn, insn.ops[1], width)
+            for name, value in ucomis_flags(floats, a, b, width).items():
+                state.flags[name] = ctx.bind(value, "Bool")
+            state.extra.pop("sign_of", None)
+            return
+        if insn.op == "fma":
+            order, dst, second, third = insn.ops
+            x = self.simd.get(state, dst[1], width)
+            y = self.simd.get(state, second[1], width)
+            z = self.scalar(machine, state, path, insn, third, width)
+            terms = {"132": (x, z, y), "213": (y, x, z), "231": (y, z, x)}[order]
+            self.float_write(machine, state, insn, dst, dst, floats.fma(*terms, width), width)
+            return
+        kind, dst, first, source = insn.ops
+        result_width = width
+        if kind == "merge":
+            value = self.simd.get(state, source[1], width)
+        elif kind == "cvtsi":
+            size = source[2] if source[0] == "reg" else source[5]
+            integer = self.scalar(machine, state, path, insn, source, 8 * size)
+            value = floats.from_signed(sext(integer, 8 * size, 64), width)
+        elif kind == "cvt":
+            source_width = 64 if width == 64 else 32
+            result_width = 32 if width == 64 else 64
+            value = floats.resize(self.scalar(machine, state, path, insn, source, source_width), source_width,
+                                  result_width)
+        elif kind == "sqrt":
+            value = floats.unary("sqrt", self.scalar(machine, state, path, insn, source, width), width)
+        else:
+            a = self.simd.get(state, first[1], width)
+            b = self.scalar(machine, state, path, insn, source, width)
+            value = floats.arithmetic(kind, a, b, width)
+        self.float_write(machine, state, insn, dst, first, value, result_width)
+
+    def float_write(self, machine, state, insn, dst, first, value, width):
+        value = machine.ctx.bind(value, f"(_ BitVec {width})")
+        if not insn.vex:
+            self.simd.legacy_set(machine, state, dst[1], value, width)
+            return
+        merged = concat(extract(127, width, self.simd.get(state, first[1], 128)), value)
+        self.simd.set(machine, state, dst[1], merged, 128, "vex")
+
+    def c_args(self, signature):
+        places = []
+        ints = floats = 0
+        for position, ty in enumerate(signature.params):
+            is_float = ty[0] == "float"
+            if self.windows:
+                index, limit = position, 4
+            else:
+                index, limit = (floats, 8) if is_float else (ints, 6)
+            if index >= limit:
+                raise Unsupported("unsupported_abi", f"{signature.name} takes stack arguments")
+            places.append(f"xmm{index}" if is_float else (WIN64_INT if self.windows else SYSV_INT)[index])
+            if is_float:
+                floats += 1
+            else:
+                ints += 1
+        return places
+
+    def external(self, machine, state, path, insn, name):
+        ctx = machine.ctx
+        signature = self.opaque.lookup(name) if self.opaque is not None else None
+        found = libm(name)
+        if signature is None and found is None:
+            raise Unsupported("external_call", name)
+        if signature is not None and WORLD not in state.regs:
+            raise Unsupported("external_call", f"{name} without a call trace")
+        outputs = {}
+        if signature is None:
+            kind, width = found
+            values = [self.simd.get(state, i, width) for i in range(3 if kind == "fma" else 1)]
+            outputs["xmm0"] = (pure(ctx.query, kind, width, values), width)
+        else:
+            values = [extract(ty[1] - 1, 0, state.regs[place], self.vector_bits if place.startswith("xmm") else 64)
+                      for place, ty in zip(self.c_args(signature), signature.params)]
+            result, world = self.opaque.call(signature, state.regs[WORLD], values)
+            state.regs[WORLD] = world
+            if result is not None:
+                width = signature.ret[1]
+                outputs["xmm0" if signature.ret[0] == "float" else "rax"] = (result, width)
+        self.push(machine, state, path, ctx.fresh("(_ BitVec 64)", "ret"))
+        state.regs["rsp"] = ctx.add(state.regs["rsp"], bits(8, 64))
+        if self.windows:
+            for offset in range(0, 32, 8):
+                self.store(machine, state, path, ctx.add(state.regs["rsp"], bits(offset, 64)),
+                           ctx.fresh("(_ BitVec 64)", "home"), 8)
+        for name in WIN64_VOLATILE if self.windows else SYSV_VOLATILE:
+            state.regs[name] = ctx.fresh("(_ BitVec 64)", "c")
+        for number in range(32 if self.vector_bits == 512 else 16):
+            name = f"xmm{number}"
+            if self.windows and 6 <= number <= 15:
+                if self.vector_bits > 128:
+                    high = ctx.fresh(f"(_ BitVec {self.vector_bits - 128})", "c")
+                    state.regs[name] = ctx.bind(concat(high, extract(127, 0, state.regs[name])), self.sort(name))
+                continue
+            state.regs[name] = ctx.fresh(self.sort(name), "c")
+        for name, (value, width) in outputs.items():
+            total = self.vector_bits if name.startswith("xmm") else 64
+            if width < total:
+                value = concat(ctx.fresh(f"(_ BitVec {total - width})", "c"), value)
+            state.regs[name] = ctx.bind(value, self.sort(name))
+        for flag in FLAGS:
+            state.flags[flag] = ctx.fresh("Bool", "u")
+        state.flags["YD"] = "false"
+        state.extra.pop("sign_of", None)
+        return [("goto", path.alive, insn.next, state)]
 
     def jump_through(self, machine, program, state, path, insn):
         operand = insn.ops[0]

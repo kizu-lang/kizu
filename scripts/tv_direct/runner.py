@@ -21,6 +21,8 @@ from .arrays import flatten
 from .mir_lift import parse_mir, MirLifter, INARG_BASE
 from .x86_64_lift import X86Lifter, REGS, FLAGS
 from .arm64_lift import Arm64Lifter
+from .floats import theory
+from .opaque import Opaque, WORLD, WORLD_TYPE
 
 DESCRIPTION = (
     "Prove with Z3 that the Direct backend preserves the optimized SSA of every function: the register-allocated "
@@ -28,7 +30,7 @@ DESCRIPTION = (
     "write the same memory, trap on the same inputs, and keep the calling convention."
 )
 CORPUS = ROOT / "scripts/tv-direct"
-CI_SOURCES = [CORPUS / "cases.kizu"]
+CI_SOURCES = [CORPUS / "cases.kizu", CORPUS / "floats.kizu"]
 CUT_PLAN = [
     (CORPUS / "loops.kizu", [("aarch64-linux", "aarch64-dotprod")], {"sum_i32"}),
     (CORPUS / "loops.kizu", [("x86_64-linux", "baseline")], {"xor_bytes"}),
@@ -38,9 +40,10 @@ CI_PLAN = [
     (CORPUS / "simd_wide.kizu", [("x86_64-linux", "x86-64-v3"), ("x86_64-linux", "x86-64-v4")]),
     (CORPUS / "dot.kizu", [("x86_64-linux", "x86-64-v4-vnni"), ("aarch64-linux", "aarch64-dotprod")]),
     (CORPUS / "peephole.kizu", None),
+    (CORPUS / "floats.kizu", [("x86_64-linux", "x86-64-v3")]),
 ]
 LEVELS = ["opt", "opt=size"]
-CI_FLOOR = 1150
+CI_FLOOR = 1250
 STACK_TOP = (E.TAG_STACK << 56) + 0x10000000
 MIR_SP = (E.TAG_STACK << 56) + 0x8000000
 RETURN_MARKER = 0x7F00000000000000
@@ -152,7 +155,7 @@ class Layout:
 
     def of(self, ty):
         kind = ty[0]
-        if kind == "int":
+        if kind in ("int", "float"):
             return ty[1] // 8, ty[1] // 8
         if kind == "bool":
             return 1, 1
@@ -248,7 +251,7 @@ class Placement:
 
     def pieces(self, ctx, value, ty, offset, guard, out):
         kind = ty[0]
-        if kind == "int":
+        if kind in ("int", "float"):
             out.append((offset, ty[1] // 8, value, guard))
         elif kind == "bool":
             out.append((offset, 1, ite(value, bits(1, 8), bits(0, 8)), guard))
@@ -278,6 +281,8 @@ class Placement:
         kind = ty[0]
         if kind == "int":
             return [(sext if ty[2] else zext)(value, ty[1], 64)]
+        if kind == "float":
+            return [zext(value, ty[1], 64)]
         if kind == "bool":
             return [ite(value, bits(1, 64), bits(0, 64))]
         if kind == "enum":
@@ -364,6 +369,12 @@ class Case:
         self.function = module.functions[name]
         self.shared = tv.Shared(module)
         self.ctx = E.Ctx(self.shared.query)
+        self.shared.floats = theory(self.shared.query)
+        self.shared.opaque = Opaque(self.shared.query, module, self.shared.types)
+        inputs = self.shared.inputs
+        self.world = inputs.fresh("(_ BitVec 64)", None, None)
+        inputs.regions[WORLD] = tv.Region(WORLD, WORLD_TYPE, True, None, False)
+        inputs.memory[WORLD] = self.world
         self.layout = Layout(self.shared.types)
         self.place = Placement(self.shared, self.layout)
         types = self.shared.types
@@ -537,6 +548,9 @@ class PostResult:
 
 def compare_memory(case, ctx, state, path_ok):
     terms = []
+    world = case.pre.memory.get(WORLD) if case.pre.memory is not None else None
+    if world is not None and WORLD in state.regs:
+        terms.append(eq_(state.regs[WORLD], world))
     place = case.place
     for rid, (tag, base, region) in place.bases.items():
         if not region.observable:
@@ -573,6 +587,11 @@ def compare_return(case, ctx, state, words, sret):
     if words is not None and len(words) == 1 and case.ret_ty[0] in ("int", "bool", "enum"):
         expected = case.place.words(ctx, case.pre.value, case.ret_ty)[0]
         return eq_(words[0], expected), (expected, words[0])
+    if words is not None and len(words) == 1 and case.ret_ty[0] == "float":
+        width = case.ret_ty[1]
+        expected = zext(case.pre.value, width, 64)
+        got = zext(extract(width - 1, 0, words[0], 64), width, 64)
+        return eq_(got, expected), (expected, got)
     if words is not None:
         for offset, size, term, guard in pieces:
             index = offset // 8
@@ -593,7 +612,7 @@ def return_words(case, header):
     kind = case.ret_ty[0]
     if kind == "void":
         return 0, False
-    if kind in ("int", "bool", "enum"):
+    if kind in ("int", "bool", "enum", "float"):
         return 1, False
     if kind == "slice":
         return 2, False
@@ -630,6 +649,7 @@ class MirStage:
         layout_ok(header)
         ctx = case.ctx
         lifter = MirLifter(self.functions, target.mir)
+        lifter.opaque = case.shared.opaque
         regs = {f"r{n}": ctx.fresh("(_ BitVec 64)", f"r{n}_") for n in range(31)}
         regs["sp"] = bits(MIR_SP, 64)
         stack = {}
@@ -649,6 +669,7 @@ class MirStage:
             regs["r8"] = bits(sret_base, 64)
             mem[SRET_TAG] = E.Region(SRET_TAG, E.FreshInit("sret"))
         flags = {flag: ctx.fresh("Bool", f"{flag}_") for flag in ("N", "Z", "C", "V")}
+        regs[WORLD] = case.world
         state = E.State(regs, flags, mem)
         program = lifter.program(mangle(name))
         return SimpleNamespace(lifter=lifter, program=program, function=function, state=state, nwords=nwords,
@@ -714,6 +735,7 @@ class ObjStage:
         layout_ok(header)
         ctx = case.ctx
         lifter = self.lifter()
+        lifter.opaque = case.shared.opaque
         function = self.obj.functions[mangle(name).lstrip("_")]
         program = lifter.program(function)
         count = placement(target, header, len(case.words))
@@ -765,6 +787,7 @@ class ObjStage:
         if sret:
             regs[physical(target, 8)] = bits(sret_base, 64)
             mem[SRET_TAG] = E.Region(SRET_TAG, E.FreshInit("sret"))
+        regs[WORLD] = case.world
         initial = dict(regs)
         flags = {name: ctx.fresh("Bool", f"{name}_") for name in flag_names}
         if not target.arm:
@@ -881,11 +904,12 @@ FEASIBLE_LIMIT = 64
 DECLARED = re.compile(r"^\((?:declare-const|define-fun) (\S+) ", re.M)
 BLAST_TACTIC = "(then simplify propagate-values solve-eqs ackermannize_bv bit-blast sat)"
 BIT_BLAST = f"(check-sat-using {BLAST_TACTIC})"
+UNINTERPRETED = ("(declare-fun fp_", "(declare-fun opaque_")
 PORTFOLIO = f"(check-sat-using (or-else (try-for qfbv 200) {BLAST_TACTIC}))"
 
 
 def check_command(script):
-    if any("Array" in line for line in script):
+    if any("Array" in line or line.startswith(UNINTERPRETED) for line in script):
         return "(check-sat)"
     if any(nonlinear(line) for line in script):
         return PORTFOLIO
