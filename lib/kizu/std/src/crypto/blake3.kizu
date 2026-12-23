@@ -1,0 +1,493 @@
+const blake3_iv = [8]u32{
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+};
+const blake3_msg_permutation = [16]i64{
+    2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8
+};
+const blake3_flag_chunk_start: u32 = 1;
+const blake3_flag_chunk_end: u32 = 2;
+const blake3_flag_parent: u32 = 4;
+const blake3_flag_root: u32 = 8;
+const blake3_flag_keyed_hash: u32 = 16;
+const blake3_flag_derive_key_context: u32 = 32;
+const blake3_flag_derive_key_material: u32 = 64;
+
+/// An incremental single-threaded BLAKE3 hash, keyed MAC, key derivation
+/// function, and extendable-output function (XOF) with zero heap allocation.
+/// Uses a fixed 54-entry chaining-value stack supporting inputs up to
+/// 2^64 - 1 bytes.
+pub struct Blake3 {
+    key_words: [8]u32,
+    chunk_cv: [8]u32,
+    chunk_counter: u64,
+    chunk_block: [64]u8,
+    chunk_block_len: i64,
+    blocks_compressed: i64,
+    flags: u32,
+    cv_stack: [432]u32,
+    cv_stack_len: i64,
+    root_cv: [8]u32,
+    root_words: [16]u32,
+    root_block_len: u32,
+    root_flags: u32,
+    squeeze_offset: u64,
+    squeezing: bool,
+    active: bool,
+}
+
+/// Starts an unkeyed BLAKE3 hasher.
+pub fn new_blake3() -> Blake3 {
+    return blake3_init(blake3_iv, 0);
+}
+
+/// Starts a keyed BLAKE3 MAC/PRF under a 32-byte `key`. Keys of any other
+/// length return `Error::InvalidLength`. Runs in constant time with respect to
+/// `key` bytes.
+pub fn new_blake3_keyed(key: []u8) -> Error!Blake3 {
+    let secret_key = secret<[]u8>(key);
+    if std::mem::len(secret_key) != 32 {
+        return Error::InvalidLength;
+    }
+    var key_words = [8]u32{};
+    for 0..8 |index| {
+        key_words[index] = blake3_word32_le(secret_key, index);
+    }
+    return blake3_init(key_words, blake3_flag_keyed_hash);
+}
+
+/// Starts a BLAKE3 key derivation hasher bound to domain-separation `context`.
+/// Absorb key material with `absorb`, then extract derived bytes with `finish`,
+/// `finish_xof`, or `squeeze`.
+pub fn new_blake3_derive_key(context: []u8) -> Blake3 {
+    var ctx_hasher = blake3_init(blake3_iv, blake3_flag_derive_key_context);
+    ctx_hasher.absorb(context);
+    var context_key = [32]u8{};
+    let context_key_mut = context_key.as_mut_bytes();
+    defer wipe(var context_key_mut);
+    ctx_hasher.finish(var context_key_mut);
+    var key_words = [8]u32{};
+    for 0..8 |index| {
+        key_words[index] = blake3_word32_le(context_key_mut, index);
+    }
+    return blake3_init(key_words, blake3_flag_derive_key_material);
+}
+
+/// Absorbs another message fragment before finalization or squeezing.
+pub fn (var self: Blake3) absorb(bytes: []u8) -> void {
+    blake3_require_active(self.active);
+    if self.squeezing {
+        std::internal::builtin::panic("crypto BLAKE3: absorption already closed");
+    }
+    let end = std::mem::len(bytes);
+    var at = 0;
+    while at < end {
+        let chunk_len = self.blocks_compressed * 64 + self.chunk_block_len;
+        if chunk_len == 1024 {
+            var block_words = [16]u32{};
+            {
+                let block_view = self.chunk_block.as_bytes();
+                for 0..16 |word| {
+                    block_words[word] = blake3_word32_le(block_view, word);
+                }
+            }
+            var finished_cv = [8]u32{};
+            blake3_compress_cv(
+                self.chunk_cv,
+                block_words,
+                self.chunk_counter,
+                64,
+                self.flags | blake3_flag_chunk_end,
+                var finished_cv
+            );
+            let total_chunks = self.chunk_counter + 1;
+            blake3_add_chunk_cv(var self, finished_cv, total_chunks);
+            let block_words_mut = block_words.as_mut_slice();
+            wipe_elements<u32>(var block_words_mut, 16, 0);
+            let finished_cv_mut = finished_cv.as_mut_slice();
+            wipe_elements<u32>(var finished_cv_mut, 8, 0);
+            for 0..8 |word| {
+                self.chunk_cv[word] = self.key_words[word];
+            }
+            self.chunk_counter = total_chunks;
+            for 0..64 |index| {
+                self.chunk_block[index] = 0;
+            }
+            self.chunk_block_len = 0;
+            self.blocks_compressed = 0;
+        }
+        if self.chunk_block_len == 64 {
+            var block_words = [16]u32{};
+            {
+                let block_view = self.chunk_block.as_bytes();
+                for 0..16 |word| {
+                    block_words[word] = blake3_word32_le(block_view, word);
+                }
+            }
+            let start_flag: u32 = if self.blocks_compressed == 0 { blake3_flag_chunk_start } else { 0 };
+            var next_cv = [8]u32{};
+            blake3_compress_cv(
+                self.chunk_cv,
+                block_words,
+                self.chunk_counter,
+                64,
+                self.flags | start_flag,
+                var next_cv
+            );
+            for 0..8 |word| {
+                self.chunk_cv[word] = next_cv[word];
+            }
+            let block_words_mut = block_words.as_mut_slice();
+            wipe_elements<u32>(var block_words_mut, 16, 0);
+            let next_cv_mut = next_cv.as_mut_slice();
+            wipe_elements<u32>(var next_cv_mut, 8, 0);
+            self.blocks_compressed = self.blocks_compressed + 1;
+            for 0..64 |index| {
+                self.chunk_block[index] = 0;
+            }
+            self.chunk_block_len = 0;
+        }
+        let want = 64 - self.chunk_block_len;
+        var take = end - at;
+        if take > want {
+            take = want;
+        }
+        for 0..take |offset| {
+            self.chunk_block[self.chunk_block_len + offset] = bytes[at + offset];
+        }
+        self.chunk_block_len = self.chunk_block_len + take;
+        at = at + take;
+    }
+    return;
+}
+
+/// Fills `out` with the BLAKE3 digest or extended output starting at byte 0
+/// and wipes the state. Passing a 32-byte view produces the standard digest;
+/// passing any other length produces the prefix of the XOF output stream.
+pub fn (var self: Blake3) finish(var out: []u8) -> void {
+    self.finish_xof(0, var out);
+    return;
+}
+
+/// Fills `out` with the BLAKE3 extended output starting at byte offset `seek`
+/// and wipes the state.
+pub fn (var self: Blake3) finish_xof(seek: u64, var out: []u8) -> void {
+    blake3_require_active(self.active);
+    if self.squeezing {
+        std::internal::builtin::panic("crypto BLAKE3: state is already squeezing");
+    }
+    blake3_finalize_root(var self);
+    blake3_read_xof(
+        self.root_cv,
+        self.root_words,
+        self.root_block_len,
+        self.root_flags,
+        seek,
+        var out
+    );
+    self.wipe();
+    return;
+}
+
+/// Fills `out` with the next bytes of the BLAKE3 XOF stream. The first call
+/// closes absorption. Call `wipe` when done extracting bytes.
+pub fn (var self: Blake3) squeeze(var out: []u8) -> void {
+    blake3_require_active(self.active);
+    if !self.squeezing {
+        blake3_finalize_root(var self);
+        self.squeeze_offset = 0;
+        self.squeezing = true;
+    }
+    blake3_read_xof(
+        self.root_cv,
+        self.root_words,
+        self.root_block_len,
+        self.root_flags,
+        self.squeeze_offset,
+        var out
+    );
+    self.squeeze_offset = self.squeeze_offset + cast<u64>(std::mem::len(out));
+    return;
+}
+
+/// Wipes and invalidates the BLAKE3 hasher state.
+pub fn (var self: Blake3) wipe() -> void {
+    let key_view = self.key_words.as_mut_slice();
+    wipe_elements<u32>(var key_view, 8, 0);
+    let cv_view = self.chunk_cv.as_mut_slice();
+    wipe_elements<u32>(var cv_view, 8, 0);
+    let block_view = self.chunk_block.as_mut_bytes();
+    wipe(var block_view);
+    let stack_view = self.cv_stack.as_mut_slice();
+    wipe_elements<u32>(var stack_view, 432, 0);
+    let root_cv_view = self.root_cv.as_mut_slice();
+    wipe_elements<u32>(var root_cv_view, 8, 0);
+    let root_words_view = self.root_words.as_mut_slice();
+    wipe_elements<u32>(var root_words_view, 16, 0);
+    self.chunk_counter = 0;
+    self.chunk_block_len = 0;
+    self.blocks_compressed = 0;
+    self.flags = 0;
+    self.cv_stack_len = 0;
+    self.root_block_len = 0;
+    self.root_flags = 0;
+    self.squeeze_offset = 0;
+    self.squeezing = false;
+    self.active = false;
+    return;
+}
+
+/// Writes the unkeyed BLAKE3 digest (or XOF output of `std::mem::len(out)`
+/// bytes) of `bytes` into `out`.
+pub fn blake3(bytes: []u8, var out: []u8) -> void {
+    var hasher = new_blake3();
+    hasher.absorb(bytes);
+    hasher.finish(var out);
+    return;
+}
+
+/// Writes the keyed BLAKE3 MAC/PRF output of `bytes` under a 32-byte `key`
+/// into `out` (32 bytes for standard MAC, or any length for XOF). Keys whose
+/// length is not 32 bytes return `Error::InvalidLength`.
+pub fn blake3_keyed(key: []u8, bytes: []u8, var out: []u8) -> Error!void {
+    var hasher = try new_blake3_keyed(key);
+    hasher.absorb(secret<[]u8>(bytes));
+    hasher.finish(var out);
+    return;
+}
+
+/// Derives `std::mem::len(out)` key bytes from `key_material` under domain
+/// separation string `context` using BLAKE3 key derivation mode.
+pub fn blake3_derive_key(context: []u8, key_material: []u8, var out: []u8) -> void {
+    var hasher = new_blake3_derive_key(context);
+    hasher.absorb(secret<[]u8>(key_material));
+    hasher.finish(var out);
+    return;
+}
+
+fn blake3_init(key_words: [8]u32, flags: u32) -> Blake3 {
+    return Blake3 {
+        key_words: key_words,
+        chunk_cv: key_words,
+        chunk_counter: 0,
+        chunk_block: [64]u8{},
+        chunk_block_len: 0,
+        blocks_compressed: 0,
+        flags: flags,
+        cv_stack: [432]u32{},
+        cv_stack_len: 0,
+        root_cv: [8]u32{},
+        root_words: [16]u32{},
+        root_block_len: 0,
+        root_flags: 0,
+        squeeze_offset: 0,
+        squeezing: false,
+        active: true,
+    };
+}
+
+fn blake3_require_active(active: bool) -> void {
+    if !active {
+        std::internal::builtin::panic("crypto BLAKE3: state was finished or wiped");
+    }
+    return;
+}
+
+fn blake3_add_chunk_cv(var self: Blake3, new_cv: [8]u32, total_chunks: u64) -> void {
+    var cv = new_cv;
+    var chunks = total_chunks;
+    var parent_words = [16]u32{};
+    while (chunks & 1) == 0 {
+        self.cv_stack_len = self.cv_stack_len - 1;
+        let base = self.cv_stack_len * 8;
+        for 0..8 |word| {
+            parent_words[word] = self.cv_stack[base + word];
+            parent_words[8 + word] = cv[word];
+            self.cv_stack[base + word] = 0;
+        }
+        blake3_compress_cv(
+            self.key_words,
+            parent_words,
+            0,
+            64,
+            blake3_flag_parent | self.flags,
+            var cv
+        );
+        chunks = chunks >> 1;
+    }
+    let dst = self.cv_stack_len * 8;
+    for 0..8 |word| {
+        self.cv_stack[dst + word] = cv[word];
+    }
+    self.cv_stack_len = self.cv_stack_len + 1;
+    let parent_words_mut = parent_words.as_mut_slice();
+    wipe_elements<u32>(var parent_words_mut, 16, 0);
+    let cv_mut = cv.as_mut_slice();
+    wipe_elements<u32>(var cv_mut, 8, 0);
+    return;
+}
+
+fn blake3_finalize_root(var self: Blake3) -> void {
+    var cur_cv = self.chunk_cv;
+    var cur_words = [16]u32{};
+    {
+        let block_view = self.chunk_block.as_bytes();
+        for 0..16 |word| {
+            cur_words[word] = blake3_word32_le(block_view, word);
+        }
+    }
+    var cur_counter = self.chunk_counter;
+    var cur_block_len = cast<u32>(self.chunk_block_len);
+    let start_flag: u32 = if self.blocks_compressed == 0 { blake3_flag_chunk_start } else { 0 };
+    var cur_flags = self.flags | start_flag | blake3_flag_chunk_end;
+    var remaining = self.cv_stack_len;
+    var right_cv = [8]u32{};
+    while remaining > 0 {
+        remaining = remaining - 1;
+        blake3_compress_cv(cur_cv, cur_words, cur_counter, cur_block_len, cur_flags, var right_cv);
+        let base = remaining * 8;
+        for 0..8 |word| {
+            cur_words[word] = self.cv_stack[base + word];
+            cur_words[8 + word] = right_cv[word];
+            cur_cv[word] = self.key_words[word];
+        }
+        cur_counter = 0;
+        cur_block_len = 64;
+        cur_flags = blake3_flag_parent | self.flags;
+    }
+    self.root_cv = cur_cv;
+    self.root_words = cur_words;
+    self.root_block_len = cur_block_len;
+    self.root_flags = cur_flags;
+    let right_cv_mut = right_cv.as_mut_slice();
+    wipe_elements<u32>(var right_cv_mut, 8, 0);
+    let cur_cv_mut = cur_cv.as_mut_slice();
+    wipe_elements<u32>(var cur_cv_mut, 8, 0);
+    let cur_words_mut = cur_words.as_mut_slice();
+    wipe_elements<u32>(var cur_words_mut, 16, 0);
+    return;
+}
+
+fn blake3_read_xof(
+    cv: [8]u32,
+    block_words: [16]u32,
+    block_len: u32,
+    flags: u32,
+    seek: u64,
+    var out: []u8
+) -> void {
+    let total = std::mem::len(out);
+    var written = 0;
+    var offset = seek;
+    var block_out = [16]u32{};
+    while written < total {
+        let block_counter = offset >> 6;
+        let in_block = cast<i64>(offset & 63);
+        blake3_compress_full(
+            cv,
+            block_words,
+            block_counter,
+            block_len,
+            flags | blake3_flag_root,
+            var block_out
+        );
+        var pos = in_block;
+        while pos < 64 and written < total {
+            let word = block_out[pos >> 2];
+            let shift = cast<u32>((pos & 3) * 8);
+            out[written] = declassify<u8>(cast<u8>((word >> shift) & 255));
+            pos = pos + 1;
+            written = written + 1;
+        }
+        offset = offset + cast<u64>(pos - in_block);
+    }
+    let block_out_mut = block_out.as_mut_slice();
+    wipe_elements<u32>(var block_out_mut, 16, 0);
+    return;
+}
+
+fn blake3_compress_cv(
+    cv: [8]u32,
+    block_words: [16]u32,
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+    var out_cv: [8]u32
+) -> void {
+    var full = [16]u32{};
+    blake3_compress_full(cv, block_words, counter, block_len, flags, var full);
+    for 0..8 |word| {
+        out_cv[word] = full[word];
+    }
+    let full_mut = full.as_mut_slice();
+    wipe_elements<u32>(var full_mut, 16, 0);
+    return;
+}
+
+fn blake3_compress_full(
+    cv: [8]u32,
+    block_words: [16]u32,
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+    var state: [16]u32
+) -> void {
+    for 0..8 |index| {
+        state[index] = cv[index];
+    }
+    state[8] = blake3_iv[0];
+    state[9] = blake3_iv[1];
+    state[10] = blake3_iv[2];
+    state[11] = blake3_iv[3];
+    state[12] = cast<u32>(counter & 0xFFFFFFFF);
+    state[13] = cast<u32>(counter >> 32);
+    state[14] = block_len;
+    state[15] = flags;
+    var m = block_words;
+    var permuted = [16]u32{};
+    for 0..7 |round| {
+        blake3_g(var state, 0, 4, 8, 12, m[0], m[1]);
+        blake3_g(var state, 1, 5, 9, 13, m[2], m[3]);
+        blake3_g(var state, 2, 6, 10, 14, m[4], m[5]);
+        blake3_g(var state, 3, 7, 11, 15, m[6], m[7]);
+        blake3_g(var state, 0, 5, 10, 15, m[8], m[9]);
+        blake3_g(var state, 1, 6, 11, 12, m[10], m[11]);
+        blake3_g(var state, 2, 7, 8, 13, m[12], m[13]);
+        blake3_g(var state, 3, 4, 9, 14, m[14], m[15]);
+        if round < 6 {
+            for 0..16 |index| {
+                permuted[index] = m[blake3_msg_permutation[index]];
+            }
+            m = permuted;
+        }
+    }
+    for 0..8 |index| {
+        state[index] = state[index] ^ state[index + 8];
+        state[index + 8] = state[index + 8] ^ cv[index];
+    }
+    let m_mut = m.as_mut_slice();
+    wipe_elements<u32>(var m_mut, 16, 0);
+    let perm_mut = permuted.as_mut_slice();
+    wipe_elements<u32>(var perm_mut, 16, 0);
+    return;
+}
+
+fn blake3_g(var s: [16]u32, a: i64, b: i64, c: i64, d: i64, mx: u32, my: u32) -> void {
+    s[a] = s[a] + s[b] + mx;
+    s[d] = rotr(s[d] ^ s[a], 16);
+    s[c] = s[c] + s[d];
+    s[b] = rotr(s[b] ^ s[c], 12);
+    s[a] = s[a] + s[b] + my;
+    s[d] = rotr(s[d] ^ s[a], 8);
+    s[c] = s[c] + s[d];
+    s[b] = rotr(s[b] ^ s[c], 7);
+    return;
+}
+
+fn blake3_word32_le(view: []u8, index: i64) -> u32 {
+    let at = index * 4;
+    return cast<u32>(view[at])
+        | (cast<u32>(view[at + 1]) << 8)
+        | (cast<u32>(view[at + 2]) << 16)
+        | (cast<u32>(view[at + 3]) << 24);
+}
