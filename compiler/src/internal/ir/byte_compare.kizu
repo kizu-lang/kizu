@@ -1,6 +1,7 @@
 import std::array;
 import std::map;
 import std::mem;
+import std::string;
 
 struct ByteComparison {
     left: Value,
@@ -304,4 +305,1107 @@ fn (var self: VersionWriter) compare_word(
     add_new_instr(var r, var module, block, lhs, Op::RefLoad, empty_name(), empty_name(), 1, left_address, empty_value());
     add_new_instr(var r, var module, block, rhs, Op::RefLoad, empty_name(), empty_name(), 1, right_address, empty_value());
     return self.scan_binary(var r, var module, block, "difference", "^", word, lhs, rhs);
+}
+
+struct PrefixIndex {
+    has_counter: bool,
+    has_base: bool,
+    base: Value,
+    offset: i64,
+}
+
+struct PrefixMatchLoop {
+    header: i64,
+    pre: i64,
+    latch: i64,
+    body: i64,
+    counter_phi: Instr,
+    counter: Value,
+    start: Value,
+    start_const: ?i64,
+    limit: Value,
+    limit_const: ?i64,
+    slice_a: Value,
+    idx_a: Value,
+    off_a: PrefixIndex,
+    slice_b: Value,
+    idx_b: Value,
+    off_b: PrefixIndex,
+    header_exit: Name,
+    mismatch_arm: Name,
+    inside: map::Map<i64, bool>,
+    inside_defs: map::Map<i64, bool>,
+}
+
+fn rewrite_prefix_match_loops_in_region(var r: mem::Region, var module: Module, candidates: array::Array<Function>) -> void {
+    var index = 0;
+    while candidates.get(index) |function| {
+        index = index + 1;
+        rewrite_prefix_match_loops_in(var r, var module, function);
+    }
+    return;
+}
+
+fn has_two_byte_slice_indexes(module: Module, function: Function) -> bool {
+    var count = 0;
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::SliceIndex and node.args.len() == 2 and
+                module.names.is(node.args.get_or_panic(0).type_name, "[]u8") {
+                count = count + 1;
+                if count >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn next_prefix_site(module: Module, function: Function) -> i64 {
+    var next = 1;
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        let text = name_text(module.names, module.block_name(block));
+        let bytes = text.as_bytes();
+        if mem::starts_with(bytes, "pm") {
+            var pos = 2;
+            while pos < mem::len(bytes) and bytes[pos] >= '0' and bytes[pos] <= '9' {
+                pos = pos + 1;
+            }
+            if pos > 2 and pos < mem::len(bytes) and bytes[pos] == '.' {
+                if parse_i64(bytes[2..pos]) |site| {
+                    if site >= next {
+                        next = site + 1;
+                    }
+                }
+            }
+        }
+    }
+    return next;
+}
+
+fn rewrite_prefix_match_loops_in(var r: mem::Region, var module: Module, function: Function) -> void {
+    if function_block_count(module, function) < 4 or !has_two_byte_slice_indexes(module, function) {
+        return;
+    }
+    var site = next_prefix_site(module, function);
+    var budget = 8;
+    var changed = false;
+    region fn_r(r) {
+        var seen = map::new<i64, bool>(var fn_r);
+        while budget > 0 {
+            var rewrote = false;
+            region round_r(fn_r) {
+                let blocks = block_index(var round_r, module, function);
+                let preds = block_predecessors(var round_r, module, function, blocks);
+                let tree = build_dominator_tree(var round_r, module, function, blocks, preds);
+                let defs = instr_definitions(var round_r, module, function);
+                var at = 1;
+                while at < blocks.len() {
+                    let pos = at;
+                    at = at + 1;
+                    let hname = blocks.name_at(pos);
+                    if seen.contains(name_id(hname)) {
+                        continue;
+                    }
+                    let _ = seen.put(var fn_r, name_id(hname), true);
+                    if match_prefix_loop(var round_r, module, blocks, preds, tree, defs, pos) |plan| {
+                        var spelled = string::from_bytes(var round_r, "pm");
+                        append_i64(var round_r, var spelled, site);
+                        spelled.append_byte(var round_r, '.');
+                        let spelled_bytes = spelled.as_bytes();
+                        let prefix = module.names.intern(var r, spelled_bytes);
+                        emit_prefix_match_swar(var r, var round_r, var module, function, blocks, preds, tree, prefix, plan);
+                        budget = budget - 1;
+                        site = site + 1;
+                        rewrote = true;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if !rewrote {
+                break;
+            }
+        }
+    }
+    if changed {
+        group_phis(var r, var module, function);
+    }
+    return;
+}
+
+fn collect_prefix_index(
+    module: Module,
+    defs: map::Map<i64, Instr>,
+    inside_defs: map::Map<i64, bool>,
+    counter: Name,
+    value: Value,
+    depth: i64,
+    var out: PrefixIndex
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    if same_name(value.name, counter) {
+        if out.has_counter {
+            return false;
+        }
+        out.has_counter = true;
+        return true;
+    }
+    if !inside_defs.contains(name_id(value.name)) {
+        if constant_value(module, value, defs) |c| {
+            if c >= -1048576 and c <= 1048576 and out.offset + c >= -1048576 and out.offset + c <= 1048576 {
+                out.offset = out.offset + c;
+                return true;
+            }
+        }
+        if out.has_base {
+            return false;
+        }
+        out.has_base = true;
+        out.base = value;
+        return true;
+    }
+    let instr = defs.get(name_id(value.name)) orelse return false;
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Id and node.args.len() == 1 {
+        return collect_prefix_index(module, defs, inside_defs, counter, node.args.get_or_panic(0), depth + 1, var out);
+    }
+    if node.op == Op::Const {
+        if constant_value(module, value, defs) |c| {
+            if c >= -1048576 and c <= 1048576 and out.offset + c >= -1048576 and out.offset + c <= 1048576 {
+                out.offset = out.offset + c;
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "+") {
+        return collect_prefix_index(module, defs, inside_defs, counter, node.args.get_or_panic(0), depth + 1, var out) and
+            collect_prefix_index(module, defs, inside_defs, counter, node.args.get_or_panic(1), depth + 1, var out);
+    }
+    return false;
+}
+
+fn parse_prefix_index(
+    module: Module, defs: map::Map<i64, Instr>, inside_defs: map::Map<i64, bool>, counter: Name, value: Value
+) -> ?PrefixIndex {
+    var out = PrefixIndex { has_counter: false, has_base: false, base: empty_value(), offset: 0 };
+    if !collect_prefix_index(module, defs, inside_defs, counter, value, 0, var out) or !out.has_counter {
+        return null;
+    }
+    return out;
+}
+
+fn prefix_check_matches(
+    module: Module,
+    defs: map::Map<i64, Instr>,
+    cond_fail: InstrNode,
+    slice_val: Value,
+    idx_val: Value
+) -> bool {
+    if !module.names.is(cond_fail.immediate, "bounds") or cond_fail.args.len() != 3 {
+        return false;
+    }
+    let checked_idx = cond_fail.args.get_or_panic(1);
+    let checked_len = cond_fail.args.get_or_panic(2);
+    if !same_name(checked_idx.name, idx_val.name) {
+        return false;
+    }
+    let len_instr = defs.get(name_id(checked_len.name)) orelse return false;
+    let len_node = module.instrs.at(len_instr.node);
+    if len_node.op != Op::SliceLen or len_node.args.len() != 1 or
+        !same_name(len_node.args.get_or_panic(0).name, slice_val.name) {
+        return false;
+    }
+    let cmp_instr = defs.get(name_id(cond_fail.args.get_or_panic(0).name)) orelse return false;
+    let cmp_node = module.instrs.at(cmp_instr.node);
+    if cmp_node.op != Op::Binary or cmp_node.args.len() != 2 or !module.names.is(cmp_node.operand, ">=") {
+        return false;
+    }
+    let u_idx = unsigned_of(module, defs, cmp_node.args.get_or_panic(0)) orelse return false;
+    let u_len = unsigned_of(module, defs, cmp_node.args.get_or_panic(1)) orelse return false;
+    return same_name(u_idx.name, checked_idx.name) and same_name(u_len.name, checked_len.name);
+}
+
+fn match_prefix_loop(
+    var r: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree,
+    defs: map::Map<i64, Instr>,
+    header_pos: i64
+) -> ?PrefixMatchLoop {
+    let header = blocks.block_at(header_pos);
+    let header_name = blocks.name_at(header_pos);
+    let term = module.block_terminator(header);
+    if term.op != TermOp::Branch or same_name(term.target, term.else_target) or !has_phi(module, header) {
+        return null;
+    }
+    var pre_pos = -1;
+    var latch_pos = -1;
+    if preds.at(header_pos) |incoming| {
+        if incoming.len() != 2 {
+            return null;
+        }
+        var pi = 0;
+        while incoming.get(pi) |pred| {
+            pi = pi + 1;
+            let pterm = module.block_terminator(blocks.block_at(pred));
+            if tree.dominates(header_pos, pred) {
+                if pterm.op != TermOp::Jump or !same_name(pterm.target, header_name) {
+                    return null;
+                }
+                latch_pos = pred;
+            } else {
+                if pterm.op == TermOp::Jump {
+                    if !same_name(pterm.target, header_name) {
+                        return null;
+                    }
+                } else if pterm.op == TermOp::Branch {
+                    if same_name(pterm.target, pterm.else_target) {
+                        return null;
+                    }
+                    if !same_name(pterm.target, header_name) and !same_name(pterm.else_target, header_name) {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+                pre_pos = pred;
+            }
+        }
+    }
+    if pre_pos < 0 or latch_pos < 0 {
+        return null;
+    }
+    var phi_count = 0;
+    var counter_phi: ?Instr = null;
+    var counter = empty_value();
+    var limit = empty_value();
+    var saw_cmp = false;
+    var hi = 0;
+    while block_instr_at(module, header, hi) |instr| {
+        hi = hi + 1;
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::Phi {
+            phi_count = phi_count + 1;
+            if phi_count > 1 or !module.names.is(node.result.type_name, "i64") or node.incoming.len() != 2 {
+                return null;
+            }
+            counter_phi = instr;
+            counter = node.result;
+            continue;
+        }
+        if node.op == Op::Const {
+            continue;
+        }
+        if node.op == Op::Binary and node.args.len() == 2 and same_name(node.result.name, term.cond.name) {
+            let a0 = node.args.get_or_panic(0);
+            let a1 = node.args.get_or_panic(1);
+            if module.names.is(node.operand, "<") and same_name(a0.name, counter.name) {
+                limit = a1;
+                saw_cmp = true;
+                continue;
+            }
+            if module.names.is(node.operand, ">") and same_name(a1.name, counter.name) {
+                limit = a0;
+                saw_cmp = true;
+                continue;
+            }
+        }
+        return null;
+    }
+    let phi_instr = counter_phi orelse return null;
+    if phi_count != 1 or !saw_cmp or !module.names.is(limit.type_name, "i64") {
+        return null;
+    }
+    let pre_name = blocks.name_at(pre_pos);
+    let latch_name = blocks.name_at(latch_pos);
+    let start = loop_phi_input(module, phi_instr, pre_name) orelse return null;
+    let latch_val = loop_phi_input(module, phi_instr, latch_name) orelse return null;
+    let body_pos = blocks.position_of(term.target) orelse return null;
+    let header_exit_pos = blocks.position_of(term.else_target) orelse return null;
+    if body_pos == header_pos or header_exit_pos == header_pos {
+        return null;
+    }
+    var inside = map::new<i64, bool>(var r);
+    let _ = inside.put(var r, header_pos, true);
+    var pending = array::new<i64>(var r);
+    pending.push(var r, latch_pos);
+    while pending.pop() |cur| {
+        if inside.contains(cur) {
+            continue;
+        }
+        if !tree.dominates(header_pos, cur) {
+            return null;
+        }
+        let _ = inside.put(var r, cur, true);
+        if preds.at(cur) |parents| {
+            var pi = 0;
+            while parents.get(pi) |p| {
+                pi = pi + 1;
+                pending.push(var r, p);
+            }
+        }
+    }
+    if !inside.contains(body_pos) or inside.contains(header_exit_pos) or inside.len() > 8 {
+        return null;
+    }
+    var inside_defs = map::new<i64, bool>(var r);
+    var pos = 0;
+    while pos < blocks.len() {
+        let p = pos;
+        pos = pos + 1;
+        if !inside.contains(p) {
+            continue;
+        }
+        var ii = 0;
+        while block_instr_at(module, blocks.block_at(p), ii) |instr| {
+            ii = ii + 1;
+            let res = module.instr_result(instr);
+            if !is_empty(res.name) {
+                let _ = inside_defs.put(var r, name_id(res.name), true);
+            }
+        }
+    }
+    if inside_defs.contains(name_id(limit.name)) or inside_defs.contains(name_id(start.name)) {
+        return null;
+    }
+    let start_const = constant_value(module, start, defs);
+    let limit_const = constant_value(module, limit, defs);
+    if start_const |sc| {
+        if limit_const |lc| {
+            if sc >= 0 and lc - sc < 8 {
+                return null;
+            }
+        }
+    }
+    let body_blk = blocks.block_at(body_pos);
+    let body_term = module.block_terminator(body_blk);
+    if body_term.op != TermOp::Branch or same_name(body_term.target, body_term.else_target) {
+        return null;
+    }
+    var load_count = 0;
+    var load_a_name = empty_name();
+    var load_b_name = empty_name();
+    var slice_a = empty_value();
+    var slice_b = empty_value();
+    var idx_a = empty_value();
+    var idx_b = empty_value();
+    var bi = 0;
+    while block_instr_at(module, body_blk, bi) |instr| {
+        bi = bi + 1;
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::SliceIndex {
+            if node.args.len() != 2 {
+                return null;
+            }
+            let sl = node.args.get_or_panic(0);
+            let ix = node.args.get_or_panic(1);
+            if !module.names.is(sl.type_name, "[]u8") or inside_defs.contains(name_id(sl.name)) {
+                return null;
+            }
+            if load_count == 0 {
+                load_a_name = node.result.name;
+                slice_a = sl;
+                idx_a = ix;
+            } else if load_count == 1 {
+                load_b_name = node.result.name;
+                slice_b = sl;
+                idx_b = ix;
+            } else {
+                return null;
+            }
+            load_count = load_count + 1;
+        }
+    }
+    if load_count != 2 {
+        return null;
+    }
+    let off_a = parse_prefix_index(module, defs, inside_defs, counter.name, idx_a) orelse return null;
+    let off_b = parse_prefix_index(module, defs, inside_defs, counter.name, idx_b) orelse return null;
+    var saw_byte_cmp = false;
+    var cmp_is_eq = false;
+    bi = 0;
+    while block_instr_at(module, body_blk, bi) |instr| {
+        bi = bi + 1;
+        let node = module.instrs.at(instr.node);
+        if node.cleanups.len() > 0 {
+            return null;
+        }
+        match node.op {
+            Const => {},
+            Cast => {},
+            Id => {},
+            SliceLen => {
+                if node.args.len() != 1 {
+                    return null;
+                }
+                let s = node.args.get_or_panic(0);
+                if !same_name(s.name, slice_a.name) and !same_name(s.name, slice_b.name) {
+                    return null;
+                }
+            },
+            SliceIndex => {},
+            CondFail => {
+                if !prefix_check_matches(module, defs, node, slice_a, idx_a) and
+                    !prefix_check_matches(module, defs, node, slice_b, idx_b) {
+                    return null;
+                }
+            },
+            Binary => {
+                if node.args.len() != 2 {
+                    return null;
+                }
+                if same_name(node.result.name, body_term.cond.name) {
+                    let is_eq = module.names.is(node.operand, "==");
+                    let is_ne = module.names.is(node.operand, "!=");
+                    if !is_eq and !is_ne {
+                        return null;
+                    }
+                    let l = node.args.get_or_panic(0);
+                    let rr = node.args.get_or_panic(1);
+                    let match_ord = (same_name(l.name, load_a_name) and same_name(rr.name, load_b_name)) or
+                        (same_name(l.name, load_b_name) and same_name(rr.name, load_a_name));
+                    if !match_ord {
+                        return null;
+                    }
+                    saw_byte_cmp = true;
+                    cmp_is_eq = is_eq;
+                } else if !module.names.is(node.operand, "+") and !module.names.is(node.operand, ">=") {
+                    return null;
+                }
+            },
+            _ => return null,
+        }
+    }
+    if !saw_byte_cmp {
+        return null;
+    }
+    let cont_arm = if cmp_is_eq { body_term.target } else { body_term.else_target };
+    let mismatch_arm = if cmp_is_eq { body_term.else_target } else { body_term.target };
+    let mismatch_pos = blocks.position_of(mismatch_arm) orelse return null;
+    if inside.contains(mismatch_pos) {
+        return null;
+    }
+    var visited = 2;
+    var saw_inc = false;
+    var cur_name = cont_arm;
+    while !same_name(cur_name, header_name) {
+        let cur_pos = blocks.position_of(cur_name) orelse return null;
+        if visited >= inside.len() or !inside.contains(cur_pos) or cur_pos == header_pos or cur_pos == body_pos {
+            return null;
+        }
+        let cblk = blocks.block_at(cur_pos);
+        let cterm = module.block_terminator(cblk);
+        if cterm.op != TermOp::Jump {
+            return null;
+        }
+        var ci = 0;
+        while block_instr_at(module, cblk, ci) |instr| {
+            ci = ci + 1;
+            let node = module.instrs.at(instr.node);
+            if node.cleanups.len() > 0 {
+                return null;
+            }
+            if node.op == Op::Const {
+                continue;
+            }
+            if node.op == Op::Binary and node.args.len() == 2 and
+                module.names.is(node.operand, "+") and same_name(node.result.name, latch_val.name) {
+                let a0 = node.args.get_or_panic(0);
+                let a1 = node.args.get_or_panic(1);
+                let ok1 = same_name(a0.name, counter.name) and (constant_value(module, a1, defs) orelse 0) == 1;
+                let ok2 = same_name(a1.name, counter.name) and (constant_value(module, a0, defs) orelse 0) == 1;
+                if ok1 or ok2 {
+                    saw_inc = true;
+                    continue;
+                }
+            }
+            return null;
+        }
+        cur_name = cterm.target;
+        visited = visited + 1;
+    }
+    if !saw_inc or visited != inside.len() {
+        return null;
+    }
+    pos = 0;
+    while pos < blocks.len() {
+        let p = pos;
+        pos = pos + 1;
+        if inside.contains(p) {
+            continue;
+        }
+        let blk = blocks.block_at(p);
+        var ii = 0;
+        while block_instr_at(module, blk, ii) |instr| {
+            ii = ii + 1;
+            var slot = 0;
+            while instr_read_at(module, instr, slot) |read| {
+                slot = slot + 1;
+                if !is_empty(read.name) and inside_defs.contains(name_id(read.name)) and
+                    !same_name(read.name, counter.name) {
+                    return null;
+                }
+            }
+            slot = 0;
+            while phi_incoming_at(module, instr, slot) |inc| {
+                slot = slot + 1;
+                if !is_empty(inc.value.name) and inside_defs.contains(name_id(inc.value.name)) and
+                    !same_name(inc.value.name, counter.name) {
+                    return null;
+                }
+            }
+        }
+        let bterm = module.block_terminator(blk);
+        if (!is_empty(bterm.cond.name) and inside_defs.contains(name_id(bterm.cond.name)) and
+            !same_name(bterm.cond.name, counter.name)) or
+            (!is_empty(bterm.value.name) and inside_defs.contains(name_id(bterm.value.name)) and
+            !same_name(bterm.value.name, counter.name)) {
+            return null;
+        }
+    }
+    return PrefixMatchLoop {
+        header: header_pos,
+        pre: pre_pos,
+        latch: latch_pos,
+        body: body_pos,
+        counter_phi: phi_instr,
+        counter: counter,
+        start: start,
+        start_const: start_const,
+        limit: limit,
+        limit_const: limit_const,
+        slice_a: slice_a,
+        idx_a: idx_a,
+        off_a: off_a,
+        slice_b: slice_b,
+        idx_b: idx_b,
+        off_b: off_b,
+        header_exit: term.else_target,
+        mismatch_arm: mismatch_arm,
+        inside: move inside,
+        inside_defs: move inside_defs
+    };
+}
+
+fn prefix_block_name(var r: mem::Region, var module: Module, prefix: Name, role: []u8) -> Name {
+    region scratch(r) {
+        var out = string::new(var scratch);
+        module.names.append_to_in(var scratch, var out, prefix);
+        out.append_bytes(var scratch, role);
+        let out_bytes = out.as_bytes();
+        return module.names.intern(var r, out_bytes);
+    }
+}
+
+fn emit_prefix_min_i64(
+    var r: mem::Region, var module: Module, var w: VersionWriter, block: Block, a: Value, b: Value
+) -> Value {
+    let diff = w.scan_binary(var r, var module, block, "mdiff", "-", "i64", a, b);
+    let sh = w.emit_const_i64(var r, var module, block, "msh", 63);
+    let sign = w.scan_binary(var r, var module, block, "msign", ">>", "i64", diff, sh);
+    let masked = w.scan_binary(var r, var module, block, "mmask", "&", "i64", diff, sign);
+    return w.scan_binary(var r, var module, block, "min", "+", "i64", b, masked);
+}
+
+fn emit_prefix_offset(
+    var r: mem::Region, var module: Module, var w: VersionWriter, block: Block, start: Value, start_zero: bool, info: PrefixIndex
+) -> Value {
+    var cur = start;
+    if info.has_base {
+        if start_zero {
+            cur = info.base;
+        } else {
+            cur = w.scan_binary(var r, var module, block, "off", "+", "i64", info.base, cur);
+        }
+    }
+    if info.offset != 0 {
+        let c = w.emit_const_i64(var r, var module, block, "coff", info.offset);
+        if !info.has_base and start_zero {
+            cur = c;
+        } else {
+            cur = w.scan_binary(var r, var module, block, "offc", "+", "i64", cur, c);
+        }
+    }
+    return cur;
+}
+
+fn follow_empty_jumps(module: Module, blocks: BlockIndex, start: Name) -> Name {
+    var cur = start;
+    var hops = 0;
+    while hops < 3 {
+        hops = hops + 1;
+        let pos = blocks.position_of(cur) orelse return cur;
+        let blk = blocks.block_at(pos);
+        if block_instr_count(module, blk) != 0 {
+            return cur;
+        }
+        let term = module.block_terminator(blk);
+        if term.op != TermOp::Jump {
+            return cur;
+        }
+        cur = term.target;
+    }
+    return cur;
+}
+
+fn replace_counter_outside(
+    var module: Module,
+    blocks: BlockIndex,
+    inside: map::Map<i64, bool>,
+    dest_pos: i64,
+    old_name: Name,
+    new_val: Value
+) -> void {
+    var pos = 0;
+    while pos < blocks.len() {
+        let p = pos;
+        pos = pos + 1;
+        if inside.contains(p) {
+            continue;
+        }
+        let blk = blocks.block_at(p);
+        var ii = 0;
+        while block_instr_at(module, blk, ii) |instr| {
+            ii = ii + 1;
+            if p == dest_pos and module.instr_op(instr) == Op::Phi {
+                continue;
+            }
+            if module.instrs.at_mut(instr.node) |node| {
+                var ai = 0;
+                while node.args.at_mut(ai) |arg| {
+                    ai = ai + 1;
+                    if same_name(arg.name, old_name) {
+                        arg.name = new_val.name;
+                    }
+                }
+                var fi = 0;
+                while node.fields.at_mut(fi) |field| {
+                    fi = fi + 1;
+                    if same_name(field.value.name, old_name) {
+                        field.value.name = new_val.name;
+                    }
+                }
+                var pi = 0;
+                while node.incoming.at_mut(pi) |inc| {
+                    pi = pi + 1;
+                    if same_name(inc.value.name, old_name) {
+                        inc.value.name = new_val.name;
+                    }
+                }
+            }
+        }
+        var term = module.block_terminator(blk);
+        var changed = false;
+        if same_name(term.cond.name, old_name) {
+            term.cond.name = new_val.name;
+            changed = true;
+        }
+        if same_name(term.value.name, old_name) {
+            term.value.name = new_val.name;
+            changed = true;
+        }
+        if changed {
+            module.set_terminator(blk, term);
+        }
+    }
+    return;
+}
+
+fn wire_swar_found_exit(
+    var r: mem::Region,
+    var module: Module,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree,
+    var w: VersionWriter,
+    plan: PrefixMatchLoop,
+    found_blk: Block,
+    found_name: Name,
+    mlen_found: Value
+) -> void {
+    let header_name = blocks.name_at(plan.header);
+    let m_dest_name = follow_empty_jumps(module, blocks, plan.mismatch_arm);
+    let m_dest_pos = blocks.position_of(m_dest_name) orelse -1;
+    if m_dest_pos < 0 {
+        module.set_terminator(found_blk, jump_terminator(header_name));
+        module.add_incoming(var r, plan.counter_phi, found_name, mlen_found);
+        return;
+    }
+    let m_dest_blk = blocks.block_at(m_dest_pos);
+    let m_dest_term = module.block_terminator(m_dest_blk);
+    if m_dest_term.op == TermOp::Return {
+        var can_clone_ret = true;
+        var ri = 0;
+        while block_instr_at(module, m_dest_blk, ri) |instr| {
+            ri = ri + 1;
+            if module.instr_op(instr) != Op::Const {
+                can_clone_ret = false;
+                break;
+            }
+        }
+        if can_clone_ret {
+            var ret_val = m_dest_term.value;
+            if same_name(ret_val.name, plan.counter.name) {
+                ret_val = mlen_found;
+            } else {
+                ri = 0;
+                while block_instr_at(module, m_dest_blk, ri) |instr| {
+                    ri = ri + 1;
+                    let orig_type = module.instrs.at(instr.node).result.type_name;
+                    let orig_imm = module.instrs.at(instr.node).immediate;
+                    let orig_name = module.instrs.at(instr.node).result.name;
+                    let cloned = Value { name: w.fresh_name(var r, var module, "retc"), type_name: orig_type };
+                    add_new_instr(var r, var module, found_blk, cloned, Op::Const, empty_name(), orig_imm, 0, empty_value(), empty_value());
+                    if same_name(ret_val.name, orig_name) {
+                        ret_val = cloned;
+                    }
+                }
+            }
+            module.set_terminator(found_blk, return_terminator(ret_val));
+            return;
+        }
+    }
+    var m_edge_from = blocks.name_at(plan.body);
+    if !same_name(plan.mismatch_arm, m_dest_name) {
+        var hop = plan.mismatch_arm;
+        var steps = 0;
+        while steps < 3 and !same_name(hop, m_dest_name) {
+            steps = steps + 1;
+            let hp = blocks.position_of(hop) orelse break;
+            let hblk = blocks.block_at(hp);
+            let hterm = module.block_terminator(hblk);
+            if hterm.op != TermOp::Jump {
+                break;
+            }
+            if same_name(hterm.target, m_dest_name) {
+                m_edge_from = hop;
+                break;
+            }
+            hop = hterm.target;
+        }
+    }
+    var can_extend_phis = true;
+    var pi = 0;
+    while block_instr_at(module, m_dest_blk, pi) |instr| {
+        pi = pi + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        let incoming = loop_phi_input(module, instr, m_edge_from);
+        if incoming |val| {
+            if !same_name(val.name, plan.counter.name) and plan.inside_defs.contains(name_id(val.name)) {
+                can_extend_phis = false;
+                break;
+            }
+        } else {
+            can_extend_phis = false;
+            break;
+        }
+    }
+    if !can_extend_phis {
+        module.set_terminator(found_blk, jump_terminator(header_name));
+        module.add_incoming(var r, plan.counter_phi, found_name, mlen_found);
+        return;
+    }
+    var direct_outside_use = false;
+    var all_uses_dom_by_dest = true;
+    var pos = 0;
+    while pos < blocks.len() {
+        let p = pos;
+        pos = pos + 1;
+        if plan.inside.contains(p) {
+            continue;
+        }
+        let blk = blocks.block_at(p);
+        var used_here = false;
+        var ii = 0;
+        while block_instr_at(module, blk, ii) |instr| {
+            ii = ii + 1;
+            if p == m_dest_pos and module.instr_op(instr) == Op::Phi {
+                continue;
+            }
+            var slot = 0;
+            while instr_read_at(module, instr, slot) |read| {
+                slot = slot + 1;
+                if same_name(read.name, plan.counter.name) {
+                    used_here = true;
+                }
+            }
+            slot = 0;
+            while phi_incoming_at(module, instr, slot) |inc| {
+                slot = slot + 1;
+                if same_name(inc.value.name, plan.counter.name) {
+                    used_here = true;
+                }
+            }
+        }
+        let bterm = module.block_terminator(blk);
+        if same_name(bterm.cond.name, plan.counter.name) or same_name(bterm.value.name, plan.counter.name) {
+            used_here = true;
+        }
+        if used_here {
+            direct_outside_use = true;
+            if !tree.dominates(m_dest_pos, p) {
+                all_uses_dom_by_dest = false;
+                break;
+            }
+        }
+    }
+    if direct_outside_use {
+        if !all_uses_dom_by_dest {
+            module.set_terminator(found_blk, jump_terminator(header_name));
+            module.add_incoming(var r, plan.counter_phi, found_name, mlen_found);
+            return;
+        }
+        if preds.at(m_dest_pos) |dest_preds| {
+            var k = 0;
+            while dest_preds.get(k) |dp| {
+                k = k + 1;
+                if !tree.dominates(plan.header, dp) {
+                    module.set_terminator(found_blk, jump_terminator(header_name));
+                    module.add_incoming(var r, plan.counter_phi, found_name, mlen_found);
+                    return;
+                }
+            }
+        } else {
+            module.set_terminator(found_blk, jump_terminator(header_name));
+            module.add_incoming(var r, plan.counter_phi, found_name, mlen_found);
+            return;
+        }
+    }
+    pi = 0;
+    while block_instr_at(module, m_dest_blk, pi) |instr| {
+        pi = pi + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        let incoming = loop_phi_input(module, instr, m_edge_from) orelse continue;
+        let add_val = if same_name(incoming.name, plan.counter.name) { mlen_found } else { incoming };
+        module.add_incoming(var r, instr, found_name, add_val);
+    }
+    if direct_outside_use {
+        let out_val = w.fresh(var r, var module, "out", "i64");
+        let phi_node = blank_instr_in(var r, out_val, Op::Phi, empty_name(), empty_name());
+        let out_phi = module.add_instr(var r, m_dest_blk, move phi_node);
+        if preds.at(m_dest_pos) |dest_preds| {
+            var k = 0;
+            while dest_preds.get(k) |dp| {
+                k = k + 1;
+                module.add_incoming(var r, out_phi, blocks.name_at(dp), plan.counter);
+            }
+        }
+        module.add_incoming(var r, out_phi, found_name, mlen_found);
+        replace_counter_outside(var module, blocks, plan.inside, m_dest_pos, plan.counter.name, out_val);
+    }
+    module.set_terminator(found_blk, jump_terminator(m_dest_name));
+    return;
+}
+
+fn emit_prefix_match_swar(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module in r,
+    function: Function,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree,
+    prefix: Name,
+    plan: PrefixMatchLoop
+) -> void {
+    let header_name = blocks.name_at(plan.header);
+    let pre_blk = blocks.block_at(plan.pre);
+    let pre_name = blocks.name_at(plan.pre);
+    var w = VersionWriter {
+        prefix: prefix, hoisted: map::new<i64, Value>(var r), shifted: map::new<i64, Value>(var r), next: 0
+    };
+    var added = array::new<Block>(var scratch);
+    let g0_name = prefix_block_name(var r, var module, prefix, "g0");
+    let g1_name = prefix_block_name(var r, var module, prefix, "g1");
+    let g2_name = prefix_block_name(var r, var module, prefix, "g2");
+    let fb_name = prefix_block_name(var r, var module, prefix, "fb");
+    let prep_name = prefix_block_name(var r, var module, prefix, "prep");
+    let loop_name = prefix_block_name(var r, var module, prefix, "loop");
+    let step_name = prefix_block_name(var r, var module, prefix, "step");
+    let tail_name = prefix_block_name(var r, var module, prefix, "tail");
+    let found_name = prefix_block_name(var r, var module, prefix, "found");
+
+    let g0 = new_detached_block(var r, var module, g0_name);
+    let g1 = new_detached_block(var r, var module, g1_name);
+    let g2 = new_detached_block(var r, var module, g2_name);
+    let fb = new_detached_block(var r, var module, fb_name);
+    let prep = new_detached_block(var r, var module, prep_name);
+    let swar_loop = new_detached_block(var r, var module, loop_name);
+    let swar_step = new_detached_block(var r, var module, step_name);
+    let swar_tail = new_detached_block(var r, var module, tail_name);
+    let swar_found = new_detached_block(var r, var module, found_name);
+
+    var pre_term = module.block_terminator(pre_blk);
+    if pre_term.op == TermOp::Jump {
+        pre_term.target = g0_name;
+    } else if same_name(pre_term.target, header_name) {
+        pre_term.target = g0_name;
+    } else {
+        pre_term.else_target = g0_name;
+    }
+    module.set_terminator(pre_blk, pre_term);
+
+    module.set_terminator(fb, jump_terminator(header_name));
+    scan_replace_phi_edge(var module, plan.counter_phi, pre_name, fb_name, plan.start);
+
+    var start_zero = false;
+    var start_nonneg = false;
+    if plan.start_const |sc| {
+        if sc == 0 {
+            start_zero = true;
+            start_nonneg = true;
+        } else if sc > 0 {
+            start_nonneg = true;
+        }
+    }
+    var rem_max = plan.limit;
+    if start_zero {
+        let eight = w.emit_const_i64(var r, var module, g0, "eight", 8);
+        let ok0 = w.scan_binary(var r, var module, g0, "rmok", ">=", "bool", plan.limit, eight);
+        module.set_terminator(g0, branch_terminator(ok0, g1_name, fb_name));
+    } else if start_nonneg {
+        let gt = w.scan_binary(var r, var module, g0, "lt", ">", "bool", plan.limit, plan.start);
+        rem_max = w.scan_binary(var r, var module, g0, "rmax", "-", "i64", plan.limit, plan.start);
+        let eight = w.emit_const_i64(var r, var module, g0, "eight", 8);
+        let ge8 = w.scan_binary(var r, var module, g0, "ge8", ">=", "bool", rem_max, eight);
+        let ok0 = w.scan_binary(var r, var module, g0, "rmok", "&", "bool", gt, ge8);
+        module.set_terminator(g0, branch_terminator(ok0, g1_name, fb_name));
+    } else {
+        let zero = w.emit_const_i64(var r, var module, g0, "zero", 0);
+        let s_ok = w.scan_binary(var r, var module, g0, "sok", ">=", "bool", plan.start, zero);
+        let gt = w.scan_binary(var r, var module, g0, "lt", ">", "bool", plan.limit, plan.start);
+        rem_max = w.scan_binary(var r, var module, g0, "rmax", "-", "i64", plan.limit, plan.start);
+        let eight = w.emit_const_i64(var r, var module, g0, "eight", 8);
+        let ge8 = w.scan_binary(var r, var module, g0, "ge8", ">=", "bool", rem_max, eight);
+        let ok_a = w.scan_binary(var r, var module, g0, "oka", "&", "bool", s_ok, gt);
+        let ok0 = w.scan_binary(var r, var module, g0, "rmok", "&", "bool", ok_a, ge8);
+        module.set_terminator(g0, branch_terminator(ok0, g1_name, fb_name));
+    }
+
+    let same_slice = same_name(plan.slice_a.name, plan.slice_b.name);
+    let off_a = emit_prefix_offset(var r, var module, var w, g1, plan.start, start_zero, plan.off_a);
+    let len_a = w.fresh(var r, var module, "lena", "i64");
+    add_new_instr(var r, var module, g1, len_a, Op::SliceLen, empty_name(), empty_name(), 1, plan.slice_a, empty_value());
+    let u_off_a = w.emit_cast_u64(var r, var module, g1, "uoffa", off_a);
+    let u_len_a = w.emit_cast_u64(var r, var module, g1, "ulena", len_a);
+    let ok_a = w.scan_binary(var r, var module, g1, "inba", "<", "bool", u_off_a, u_len_a);
+    let off_b = emit_prefix_offset(var r, var module, var w, g1, plan.start, start_zero, plan.off_b);
+    var len_b = len_a;
+    var u_len_b = u_len_a;
+    if !same_slice {
+        len_b = w.fresh(var r, var module, "lenb", "i64");
+        add_new_instr(var r, var module, g1, len_b, Op::SliceLen, empty_name(), empty_name(), 1, plan.slice_b, empty_value());
+        u_len_b = w.emit_cast_u64(var r, var module, g1, "ulenb", len_b);
+    }
+    let u_off_b = w.emit_cast_u64(var r, var module, g1, "uoffb", off_b);
+    let ok_b = w.scan_binary(var r, var module, g1, "inbb", "<", "bool", u_off_b, u_len_b);
+    let ok1 = w.scan_binary(var r, var module, g1, "inb", "&", "bool", ok_a, ok_b);
+    module.set_terminator(g1, branch_terminator(ok1, g2_name, fb_name));
+
+    let rem_a = w.scan_binary(var r, var module, g2, "rema", "-", "i64", len_a, off_a);
+    let rem_b = w.scan_binary(var r, var module, g2, "remb", "-", "i64", len_b, off_b);
+    let rem_ab = emit_prefix_min_i64(var r, var module, var w, g2, rem_a, rem_b);
+    let rem = emit_prefix_min_i64(var r, var module, var w, g2, rem_max, rem_ab);
+    let eight2 = w.emit_const_i64(var r, var module, g2, "eight", 8);
+    let ok2 = w.scan_binary(var r, var module, g2, "okrem", ">=", "bool", rem, eight2);
+    module.set_terminator(g2, branch_terminator(ok2, prep_name, fb_name));
+
+    let pa_raw = w.fresh(var r, var module, "paraw", "ptr<const u8>");
+    add_new_instr(var r, var module, prep, pa_raw, Op::SlicePtr, empty_name(), empty_name(), 1, plan.slice_a, empty_value());
+    let pa0 = w.fresh(var r, var module, "pa0", "ptr<const u8>");
+    add_new_instr(var r, var module, prep, pa0, Op::PtrOffset, empty_name(), empty_name(), 2, pa_raw, off_a);
+    var pb_raw = pa_raw;
+    if !same_slice {
+        pb_raw = w.fresh(var r, var module, "pbraw", "ptr<const u8>");
+        add_new_instr(var r, var module, prep, pb_raw, Op::SlicePtr, empty_name(), empty_name(), 1, plan.slice_b, empty_value());
+    }
+    let pb0 = w.fresh(var r, var module, "pb0", "ptr<const u8>");
+    add_new_instr(var r, var module, prep, pb0, Op::PtrOffset, empty_name(), empty_name(), 2, pb_raw, off_b);
+    let eight3 = w.emit_const_i64(var r, var module, prep, "eight", 8);
+    let end_t = w.scan_binary(var r, var module, prep, "endt", "-", "i64", rem, eight3);
+    let zero_t = w.emit_const_i64(var r, var module, prep, "t0", 0);
+    module.set_terminator(prep, jump_terminator(loop_name));
+
+    let t_val = w.fresh(var r, var module, "t", "i64");
+    let t_phi_node = blank_instr_in(var r, t_val, Op::Phi, empty_name(), empty_name());
+    let t_phi = module.add_instr(var r, swar_loop, move t_phi_node);
+    module.add_incoming(var r, t_phi, prep_name, zero_t);
+    let pa = w.fresh(var r, var module, "pa", "ptr<const u8>");
+    let pb = w.fresh(var r, var module, "pb", "ptr<const u8>");
+    add_new_instr(var r, var module, swar_loop, pa, Op::PtrOffset, empty_name(), empty_name(), 2, pa0, t_val);
+    add_new_instr(var r, var module, swar_loop, pb, Op::PtrOffset, empty_name(), empty_name(), 2, pb0, t_val);
+    let diff = w.compare_word(var r, var module, swar_loop, pa, pb, "u64", "ptr<const u64>");
+    let zero_u = w.emit_const_u64(var r, var module, swar_loop, "z", 0);
+    let nz = w.scan_binary(var r, var module, swar_loop, "nz", "!=", "bool", diff, zero_u);
+    module.set_terminator(swar_loop, branch_terminator(nz, found_name, step_name));
+
+    let step8 = w.emit_const_i64(var r, var module, swar_step, "s8", 8);
+    let t_next = w.scan_binary(var r, var module, swar_step, "tn", "+", "i64", t_val, step8);
+    module.add_incoming(var r, t_phi, step_name, t_next);
+    let more = w.scan_binary(var r, var module, swar_step, "more", "<=", "bool", t_next, end_t);
+    module.set_terminator(swar_step, branch_terminator(more, loop_name, tail_name));
+
+    var mlen_tail = t_next;
+    if !start_zero {
+        mlen_tail = w.scan_binary(var r, var module, swar_tail, "mtail", "+", "i64", plan.start, t_next);
+    }
+    module.set_terminator(swar_tail, jump_terminator(header_name));
+    module.add_incoming(var r, plan.counter_phi, tail_name, mlen_tail);
+
+    let tz = w.fresh(var r, var module, "tz", "u64");
+    add_new_instr(var r, var module, swar_found, tz, Op::IntCtz, empty_name(), empty_name(), 1, diff, empty_value());
+    let three_u = w.emit_const_u64(var r, var module, swar_found, "sh3", 3);
+    let boff_u = w.scan_binary(var r, var module, swar_found, "boffu", ">>", "u64", tz, three_u);
+    let boff = w.fresh(var r, var module, "boff", "i64");
+    add_new_instr(var r, var module, swar_found, boff, Op::Cast, empty_name(), empty_name(), 1, boff_u, empty_value());
+    let t_found = w.scan_binary(var r, var module, swar_found, "tf", "+", "i64", t_val, boff);
+    var mlen_found = t_found;
+    if !start_zero {
+        mlen_found = w.scan_binary(var r, var module, swar_found, "mf", "+", "i64", plan.start, t_found);
+    }
+    wire_swar_found_exit(var r, var module, blocks, preds, tree, var w, plan, swar_found, found_name, mlen_found);
+
+    added.push(var scratch, g0);
+    added.push(var scratch, g1);
+    added.push(var scratch, g2);
+    added.push(var scratch, fb);
+    added.push(var scratch, prep);
+    added.push(var scratch, swar_loop);
+    added.push(var scratch, swar_step);
+    added.push(var scratch, swar_tail);
+    added.push(var scratch, swar_found);
+
+    var ordered = array::new<Block>(var scratch);
+    var pos = 0;
+    while pos < blocks.len() {
+        if pos == plan.header {
+            var ai = 0;
+            while added.get(ai) |blk| {
+                ai = ai + 1;
+                ordered.push(var scratch, blk);
+            }
+        }
+        ordered.push(var scratch, blocks.block_at(pos));
+        pos = pos + 1;
+    }
+    set_function_blocks(var r, var module, function, ordered);
+    return;
 }
