@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 
 import { instantiateKizu } from '../lib/kizu/browser/app.mjs';
 
-const compiler = process.argv[2];
+const compiler = resolve(process.argv[2]);
+const extraBuildArgs = process.argv.slice(3);
+const label = extraBuildArgs.length > 0 ? `Wasm compiler (${extraBuildArgs.join(' ')})` : 'Wasm compiler';
 const programs = [
   'examples/hello.kizu',
   'examples/tour/basics.kizu',
@@ -43,7 +45,7 @@ async function run(bytes) {
 
 try {
   const wasmPath = join(tmp, 'compiler.wasm');
-  const build = spawnSync(compiler, ['build', '--target', 'wasm32-browser', '--emit', 'wasm', '-o', wasmPath, 'compiler'],
+  const build = spawnSync(compiler, ['build', '--target', 'wasm32-browser', '--emit', 'wasm', ...extraBuildArgs, '-o', wasmPath, 'compiler'],
     { encoding: 'utf8' });
   assert.equal(build.status, 0, build.stderr);
   assert.equal(build.stderr, '');
@@ -108,9 +110,9 @@ try {
 
   const gzip = gzipSync(wasm, { level: 9 }).length;
   const brotli = brotliCompressSync(wasm, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } }).length;
-  console.log(`Wasm compiler: ${wasm.length} bytes, gzip -9 ${gzip}, brotli ${brotli}`);
-  console.log(`Wasm compiler: std load ${loadMs.toFixed(1)} ms for ${stdFiles.length} files, memory ${settled} bytes`);
-  for (const line of timings) console.log(`Wasm compiler: ${line}`);
+  console.log(`${label}: ${wasm.length} bytes, gzip -9 ${gzip}, brotli ${brotli}`);
+  console.log(`${label}: std load ${loadMs.toFixed(1)} ms for ${stdFiles.length} files, memory ${settled} bytes`);
+  for (const line of timings) console.log(`${label}: ${line}`);
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
