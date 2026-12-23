@@ -476,57 +476,74 @@ fn (var self: Parser) retain_quoted_literal(
         }
         return tree.add_empty_text(var r);
     }
-    let raw = self.token_bytes(cur);
-    let length = mem::len(raw);
-    var index = 0;
-    while index < length and raw[index] != '\\' {
-        index = index + 1;
+    var decoded = string::new(var r);
+    var has_escape = false;
+    var err_msg: []u8 = "";
+    {
+        let raw = self.token_bytes(cur);
+        let length = mem::len(raw);
+        var index = 0;
+        while index < length and raw[index] != '\\' {
+            index = index + 1;
+        }
+        if index < length {
+            has_escape = true;
+            decoded.append_bytes(var r, raw[0..index]);
+            while index < length {
+                let byte = raw[index];
+                index = index + 1;
+                if byte != '\\' {
+                    decoded.append_byte(var r, byte);
+                    continue;
+                }
+                if index == length {
+                    err_msg = "incomplete string escape";
+                    break;
+                }
+                let escape = raw[index];
+                index = index + 1;
+                var value: u8 = 0;
+                if escape == 'x' {
+                    if index + 1 >= length {
+                        err_msg = "string hex escape requires two hexadecimal digits";
+                        break;
+                    }
+                    if digit_value(raw[index]) |hi| {
+                        if digit_value(raw[index + 1]) |lo| {
+                            value = cast<u8>(hi * 16 + lo);
+                            index = index + 2;
+                        } else {
+                            err_msg = "string hex escape requires two hexadecimal digits";
+                            break;
+                        }
+                    } else {
+                        err_msg = "string hex escape requires two hexadecimal digits";
+                        break;
+                    }
+                } else {
+                    if standard_escape(escape) |decoded_byte| {
+                        value = decoded_byte;
+                    } else {
+                        err_msg = "unknown escape sequence in string literal";
+                        break;
+                    }
+                }
+                if is_cstring and value == 0 {
+                    err_msg = "C string literal cannot contain a NUL byte";
+                    break;
+                }
+                decoded.append_byte(var r, value);
+            }
+        }
     }
-    if index == length {
+    if mem::len(err_msg) > 0 {
+        self.error_text(var r, err_msg);
+        return tree.add_empty_text(var r);
+    }
+    if !has_escape {
         return self.retain_literal_ref(var r, var tree, cur);
     }
-    var decoded = string::from_bytes(var r, raw[0..index]);
-    while index < length {
-        let byte = raw[index];
-        index = index + 1;
-        if byte != '\\' {
-            decoded.append_byte(var r, byte);
-            continue;
-        }
-        if index == length {
-            self.error_text(var r, "incomplete string escape");
-            return tree.add_empty_text(var r);
-        }
-        let escape = raw[index];
-        index = index + 1;
-        var value: u8 = 0;
-        if escape == 'x' {
-            if index + 1 >= length {
-                self.error_text(var r, "string hex escape requires two hexadecimal digits");
-                return tree.add_empty_text(var r);
-            }
-            let hi = digit_value(raw[index]) orelse
-                return self.invalid_quoted_literal(var r, var tree, "string hex escape requires two hexadecimal digits");
-            let lo = digit_value(raw[index + 1]) orelse
-                return self.invalid_quoted_literal(var r, var tree, "string hex escape requires two hexadecimal digits");
-            value = cast<u8>(hi * 16 + lo);
-            index = index + 2;
-        } else {
-            value = standard_escape(escape) orelse
-                return self.invalid_quoted_literal(var r, var tree, "unknown escape sequence in string literal");
-        }
-        if is_cstring and value == 0 {
-            self.error_text(var r, "C string literal cannot contain a NUL byte");
-            return tree.add_empty_text(var r);
-        }
-        decoded.append_byte(var r, value);
-    }
     return tree.add_text(var r, move decoded);
-}
-
-fn (var self: Parser) invalid_quoted_literal(var r: mem::Region, var tree: ast::Ast, message: []u8) -> ast::Text {
-    self.error_text(var r, message);
-    return tree.add_empty_text(var r);
 }
 
 fn standard_escape(escape: u8) -> ?u8 {
@@ -2957,8 +2974,7 @@ fn (var self: Parser) parse_match_arm(var r: mem::Region, var tree: ast::Ast) ->
         }
     } else if cur_kind == token::Kind::Byte {
         pattern_kind = ast::MatchPatternKind::Byte;
-        let raw = self.token_bytes(self.current_token());
-        match decode_byte_literal(raw) {
+        match decode_byte_literal(self.token_bytes(self.current_token())) {
             Value(byte_value) => {
                 tag = tree.small_int_text(var r, cast<i64>(byte_value));
             },
@@ -2969,14 +2985,20 @@ fn (var self: Parser) parse_match_arm(var r: mem::Region, var tree: ast::Ast) ->
         }
     } else if cur_kind == token::Kind::Int {
         pattern_kind = ast::MatchPatternKind::Int;
-        let raw = self.token_bytes(self.current_token());
-        if integer_literal_value(raw) |parsed| {
-            tag = tree.small_int_text(var r, parsed);
-        } else if integer_magnitude(raw, u64::MAX) |wide| {
-            var digits = string::new(var r);
-            stdfmt::append_u64_in(var r, var digits, wide);
-            tag = tree.add_text(var r, move digits);
-        } else {
+        var valid_int = true;
+        {
+            let raw = self.token_bytes(self.current_token());
+            if integer_literal_value(raw) |parsed| {
+                tag = tree.small_int_text(var r, parsed);
+            } else if integer_magnitude(raw, u64::MAX) |wide| {
+                var digits = string::new(var r);
+                stdfmt::append_u64_in(var r, var digits, wide);
+                tag = tree.add_text(var r, move digits);
+            } else {
+                valid_int = false;
+            }
+        }
+        if !valid_int {
             self.error_invalid_integer(var r);
             tag = tree.small_int_text(var r, 0);
         }
@@ -2985,9 +3007,8 @@ fn (var self: Parser) parse_match_arm(var r: mem::Region, var tree: ast::Ast) ->
         if !self.expect_peek(var r, token::Kind::Int) {
             return null;
         }
-        let raw = self.token_bytes(self.current_token());
         let limit = cast<u64>(1) << 63;
-        if integer_magnitude(raw, limit) |magnitude| {
+        if integer_magnitude(self.token_bytes(self.current_token()), limit) |magnitude| {
             if magnitude == 0 {
                 tag = tree.small_int_text(var r, 0);
             } else {
@@ -3658,9 +3679,8 @@ fn (var self: Parser) parse_byte_literal_expression(
     var tree: ast::Ast
 ) -> ast::Expression {
     let span = token_span_at(self);
-    let raw = self.token_bytes(self.current_token());
     var byte_val: u8 = 0;
-    match decode_byte_literal(raw) {
+    match decode_byte_literal(self.token_bytes(self.current_token())) {
         Value(decoded) => {
             byte_val = decoded;
         },
@@ -3711,40 +3731,43 @@ fn (var self: Parser) parse_int_literal_expression(
     } else {
         return tree.add_recovered_expression(var r, token_span_at(self));
     }
-    let first_bytes = self.scanner.slice(start, end);
-    let byte_len = mem::len(first_bytes);
-    if byte_len == 1 {
-        let b0 = first_bytes[0];
-        if b0 >= '0' and b0 <= '9' {
-            let retained = tree.small_int_text(var r, cast<i64>(b0 - '0'));
-            return tree.add_non_ident_expression(var r, ast::ExpressionNode::Int(
-                ast::IntExpr { value: retained }
-            ));
-        }
-    } else if byte_len == 2 {
-        let b0 = first_bytes[0];
-        let b1 = first_bytes[1];
-        if b0 >= '0' and b0 <= '9' and
-            b1 >= '0' and b1 <= '9' {
-            let value = cast<i64>(b0 - '0') * 10 + cast<i64>(b1 - '0');
-            let retained = tree.small_int_text(var r, value);
-            return tree.add_non_ident_expression(var r, ast::ExpressionNode::Int(
-                ast::IntExpr { value: retained }
-            ));
-        }
-    }
     var value = 0;
     var ok = false;
-    if integer_literal_value(first_bytes) |parsed| {
-        value = parsed;
-        ok = true;
-    } else if integer_magnitude(first_bytes, u64::MAX) |wide| {
-        tree.has_wide_ints = true;
-        var text = string::new(var r);
-        stdfmt::append_u64_in(var r, var text, wide);
-        let literal = tree.add_text(var r, move text);
-        return tree.add_non_ident_expression(var r, ast::ExpressionNode::Int(ast::IntExpr { value: literal }));
-    } else {
+    {
+        let first_bytes = self.scanner.slice(start, end);
+        let byte_len = mem::len(first_bytes);
+        if byte_len == 1 {
+            let b0 = first_bytes[0];
+            if b0 >= '0' and b0 <= '9' {
+                let retained = tree.small_int_text(var r, cast<i64>(b0 - '0'));
+                return tree.add_non_ident_expression(var r, ast::ExpressionNode::Int(
+                    ast::IntExpr { value: retained }
+                ));
+            }
+        } else if byte_len == 2 {
+            let b0 = first_bytes[0];
+            let b1 = first_bytes[1];
+            if b0 >= '0' and b0 <= '9' and
+                b1 >= '0' and b1 <= '9' {
+                let small = cast<i64>(b0 - '0') * 10 + cast<i64>(b1 - '0');
+                let retained = tree.small_int_text(var r, small);
+                return tree.add_non_ident_expression(var r, ast::ExpressionNode::Int(
+                    ast::IntExpr { value: retained }
+                ));
+            }
+        }
+        if integer_literal_value(first_bytes) |parsed| {
+            value = parsed;
+            ok = true;
+        } else if integer_magnitude(first_bytes, u64::MAX) |wide| {
+            tree.has_wide_ints = true;
+            var text = string::new(var r);
+            stdfmt::append_u64_in(var r, var text, wide);
+            let literal = tree.add_text(var r, move text);
+            return tree.add_non_ident_expression(var r, ast::ExpressionNode::Int(ast::IntExpr { value: literal }));
+        }
+    }
+    if !ok {
         self.error_invalid_integer(var r);
     }
     var retained = tree.add_empty_text(var r);
@@ -5114,12 +5137,18 @@ fn (var self: Parser) parse_static_param_list(
                 self.error_token(var r, "expected static parameter, got ", current);
                 return null;
             }
-            let current_bytes = self.token_bytes(current);
-            if seen.contains(current_bytes) {
+            var dup = false;
+            {
+                let current_bytes = self.token_bytes(current);
+                dup = seen.contains(current_bytes);
+                if !dup {
+                    let _ = seen.put(var scratch, current_bytes, true);
+                }
+            }
+            if dup {
                 self.error_literal(var r, "duplicate static parameter ", current);
                 return null;
             }
-            let _ = seen.put(var scratch, current_bytes, true);
             let name = self.retain_literal(var r, var tree, current);
             if self.peek_kind() == token::Kind::Colon {
                 self.next_token(var r);
