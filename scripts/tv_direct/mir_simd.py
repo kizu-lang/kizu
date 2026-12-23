@@ -100,6 +100,12 @@ class MirSimd:
                      total)
             return
         if op in ("PackedBitmask", "PackedMaskTest"):
+            if op == "PackedMaskTest" and lifter.number(inst, "imm") == 2 and self.arm:
+                source = self.vreg(machine, state, rn, 128)
+                parts = L.split(source, 128, 16)
+                narrowed = [extract(11, 4, part, 16) for part in parts]
+                lifter.put(machine, state, rd, machine.ctx.bind(L.join(narrowed)))
+                return
             total = 8 * width
             source = self.vreg(machine, state, rn, total)
             mask = zext(L.bitmask(source, total, 8), total // 8, 64)

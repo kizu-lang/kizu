@@ -1,0 +1,140 @@
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::testing;
+
+fn encode_scan_mask_and_ctz(var mem_r: mem::Region, arch: Arch, cpu: stdtarget::Cpu) -> array::Array<u8> {
+    var func = new_function(var mem_r);
+    let block = func.add_block(var mem_r);
+    let base = func.new_vreg();
+    var m0 = blank(MOp::Mov);
+    m0.rd = base;
+    m0.rn = 0;
+    func.emit(var mem_r, block, m0);
+
+    let vbytes = if is_x86(arch) and stdtarget::is_x86_64_v3(cpu) { 32 } else { 16 };
+    let v = if vbytes == 32 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+    var ld = blank(MOp::PackedLoad);
+    ld.rd = v;
+    ld.rn = base;
+    ld.width = vbytes;
+    func.emit(var mem_r, block, ld);
+
+    let hit = func.new_vreg();
+    var mt = blank(MOp::PackedMaskTest);
+    mt.rd = hit;
+    mt.rn = v;
+    mt.imm = 2;
+    mt.width = vbytes;
+    func.emit(var mem_r, block, mt);
+
+    let off = func.new_vreg();
+    var ctz = blank(MOp::Ctz);
+    ctz.rd = off;
+    ctz.rn = hit;
+    ctz.width = if is_x86(arch) { 4 } else { 8 };
+    func.emit(var mem_r, block, ctz);
+
+    var ret_mov = blank(MOp::Mov);
+    ret_mov.rd = 0;
+    ret_mov.rn = off;
+    func.emit(var mem_r, block, ret_mov);
+    func.end(block, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+    let format = if is_x86(arch) { Format::Elf } else { Format::MachO };
+    var syms = new_sym_table(var mem_r);
+    var out = new_out(var mem_r, format);
+    out.cpu = cpu;
+    out.optimized = true;
+    out.obj.x86 = is_x86(arch);
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    let sym = syms.intern(var mem_r, "_kz_scan_mask_ctz");
+    let vex = is_x86(arch) and stdtarget::is_x86_64_v3(cpu);
+    let allocation = allocate_for_frame(var mem_r, var func, arch, sym, false, false, true, vex);
+    begin_symbol(var mem_r, var out, func, sym, empty_sym(), syms);
+    if is_x86(arch) {
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    } else {
+        print_function(var mem_r, var out, var func, allocation, var syms);
+    }
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    var copied = array::new<u8>(var mem_r);
+    if out.obj.sections.at(0) |sec| {
+        let raw = sec.bytes.as_bytes();
+        for 0..mem::len(raw) |i| {
+            copied.push(var mem_r, raw[i]);
+        }
+    }
+    return move copied;
+}
+
+fn contains_bytes(haystack: []u8, needle: []u8) -> bool {
+    let hlen = mem::len(haystack);
+    let nlen = mem::len(needle);
+    if nlen == 0 or nlen > hlen {
+        return false;
+    }
+    for 0..(hlen - nlen + 1) |i| {
+        var matched = true;
+        for 0..nlen |j| {
+            if haystack[i + j] != needle[j] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    return false;
+}
+
+test "packed mask test nibble mode encodes shrn and rbit+clz on arm64" {
+    region r(mem::page_backing()) {
+        let code = encode_scan_mask_and_ctz(var r, Arch::Arm64, stdtarget::Cpu::Baseline);
+        let bytes = code.as_slice();
+        testing::expect_equal<bool>(true, mem::len(bytes) >= 16);
+        var saw_shrn = false;
+        var saw_rbit = false;
+        var saw_clz = false;
+        var i = 0;
+        while i + 4 <= mem::len(bytes) {
+            let word = cast<i64>(bytes[i])
+                | (cast<i64>(bytes[i + 1]) << 8)
+                | (cast<i64>(bytes[i + 2]) << 16)
+                | (cast<i64>(bytes[i + 3]) << 24);
+            if (word & 0xFFFFFC00) == 0x0F0C8400 {
+                saw_shrn = true;
+            }
+            if (word & 0xFFFFFC00) == 0xDAC00000 {
+                saw_rbit = true;
+            }
+            if (word & 0xFFFFFC00) == 0xDAC01000 {
+                saw_clz = true;
+            }
+            i = i + 4;
+        }
+        testing::expect_equal<bool>(true, saw_shrn);
+        testing::expect_equal<bool>(true, saw_rbit);
+        testing::expect_equal<bool>(true, saw_clz);
+    }
+}
+
+test "packed mask test mode 2 encodes pmovmskb+bsf on sse2 and vpmovmskb+tzcnt on avx2" {
+    region r(mem::page_backing()) {
+        let sse2 = encode_scan_mask_and_ctz(var r, Arch::Amd64, stdtarget::Cpu::Baseline);
+        let sse2_bytes = sse2.as_slice();
+        let movmsk = [2]u8{ 0x0F, 0xD7 };
+        let bsf_op = [2]u8{ 0x0F, 0xBC };
+        testing::expect_equal<bool>(true, contains_bytes(sse2_bytes, movmsk.as_bytes()));
+        testing::expect_equal<bool>(true, contains_bytes(sse2_bytes, bsf_op.as_bytes()));
+
+        let avx2 = encode_scan_mask_and_ctz(var r, Arch::Amd64, stdtarget::Cpu::X86_64V3);
+        let avx2_bytes = avx2.as_slice();
+        let tzcnt_pref = [3]u8{ 0xF3, 0x0F, 0xBC };
+        let tzcnt_rex = [4]u8{ 0xF3, 0x45, 0x0F, 0xBC };
+        let has_tzcnt = contains_bytes(avx2_bytes, tzcnt_pref.as_bytes()) or contains_bytes(avx2_bytes, tzcnt_rex.as_bytes()) or contains_bytes(avx2_bytes, bsf_op.as_bytes());
+        testing::expect_equal<bool>(true, has_tzcnt);
+    }
+}

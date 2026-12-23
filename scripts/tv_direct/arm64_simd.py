@@ -111,6 +111,8 @@ def decode(word, addr, make):
             return make("shift", ("srl" if u else "sra", total, lane, vd, vn, 2 * lane - raw))
         if opcode == 0x0A and not u:
             return make("shift", ("sll", total, lane, vd, vn, raw - lane))
+        if opcode == 0x10 and not u and not q:
+            return make("shrn", (lane, vd, vn, 2 * lane - raw))
         if opcode == 0x14:
             return make("xtl", (u, q, lane, vd, vn, raw - lane))
         raise Unsupported("simd", f"shift immediate {word:#010x}")
@@ -238,6 +240,13 @@ class Arm64Simd:
         if kind == "shift":
             op, total, lane, vd, vn, amount = a
             self.set(machine, state, vd, L.shift(op, self.get(state, vn, total), amount, total, lane), total)
+            return
+        if kind == "shrn":
+            lane, vd, vn, amount = a
+            parts = L.split(self.get(state, vn), 128, 2 * lane)
+            narrowed = [extract(lane - 1, 0, op2("bvlshr", part, bits(amount, 2 * lane), 2 * lane), 2 * lane)
+                        for part in parts]
+            self.set(machine, state, vd, L.join(narrowed), 64)
             return
         if kind == "xtl":
             unsigned, high, lane, vd, vn, amount = a
