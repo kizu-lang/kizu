@@ -9,6 +9,7 @@ struct LoopHoist {
     generation: i64,
     value: ir::Value,
     view: bool,
+    body: i64,
     data: Sym,
     length: Sym,
 }
@@ -28,6 +29,9 @@ fn (var self: Emitter) plan_loop_hoists(
 ) -> void {
     while self.loop_hoists.len() > 0 {
         let _ = self.loop_hoists.pop();
+    }
+    while self.hoist_body.len() > 0 {
+        let _ = self.hoist_body.pop();
     }
     var defined = map::new<i64, i64>(var r);
     var block_index = 0;
@@ -56,17 +60,32 @@ fn (var self: Emitter) plan_loop_hoists(
         while found.len() > 0 {
             let _ = found.pop();
         }
-        self.loop_hoist_candidates(var r, module, node, s, header, defined, var found, var changed);
+        let inside = natural_loop_body(var r, node, s, header);
+        let writes = loop_body_writes_memory(module, node, inside);
+        self.loop_hoist_candidates(var r, module, node, s, header, inside, defined, var found, var changed);
+        let body = self.hoist_body.len();
+        var body_recorded = false;
         var found_index = 0;
         while found.get(found_index) |value| {
             found_index = found_index + 1;
             if (changed.get(ir::name_id(value.name)) orelse -1) == header {
                 continue;
             }
-            count = count + 1;
             let type_text = ir::name_text(module.names, value.type_name);
             let type_bytes = type_text.as_bytes();
             let view = mem::starts_with(type_bytes, "[]");
+            if writes and !view {
+                continue;
+            }
+            if !body_recorded {
+                body_recorded = true;
+                var flag_index = 0;
+                while inside.get(flag_index) |flag| {
+                    flag_index = flag_index + 1;
+                    self.hoist_body.push(var r, flag);
+                }
+            }
+            count = count + 1;
             let data = self.hoist_local_name(var r, count, "_data");
             let length = self.hoist_local_name(var r, count, "_len");
             self.loop_hoists.push(var r, LoopHoist {
@@ -74,6 +93,7 @@ fn (var self: Emitter) plan_loop_hoists(
                 generation: self.generation,
                 value: value,
                 view: view,
+                body: body,
                 data: data,
                 length: length
             });
@@ -95,23 +115,13 @@ fn (var self: Emitter) loop_hoist_candidates(
     node: ir::FunctionNode,
     s: Structure,
     header: i64,
+    inside: array::Array<bool>,
     defined: map::Map<i64, i64>,
     var found: array::Array<ir::Value>,
     var changed: map::Map<i64, i64>
 ) -> void {
-    var inside = array::new<bool>(var r);
-    for 0..node.blocks.len() |_| {
-        inside.push(var r, false);
-    }
-    var position = 0;
-    while s.order.get(position) |index| {
-        position = position + 1;
-        if s.dominates(header, index) {
-            inside[index] = true;
-        }
-    }
     var seen = map::new<i64, bool>(var r);
-    position = 0;
+    var position = 0;
     while s.order.get(position) |index| {
         position = position + 1;
         if !(inside.get(index) orelse false) {
@@ -131,6 +141,146 @@ fn (var self: Emitter) loop_hoist_candidates(
         );
     }
     return;
+}
+
+fn natural_loop_body(var r: mem::Region, node: ir::FunctionNode, s: Structure, header: i64) -> array::Array<bool> {
+    var inside = array::new<bool>(var r);
+    for 0..node.blocks.len() |_| {
+        inside.push(var r, false);
+    }
+    inside[header] = true;
+    var work = array::new<i64>(var r);
+    mark_loop_predecessors(var r, s, header, header, var inside, var work);
+    while work.pop() |block| {
+        mark_loop_predecessors(var r, s, header, block, var inside, var work);
+    }
+    return move inside;
+}
+
+fn mark_loop_predecessors(
+    var r: mem::Region,
+    s: Structure,
+    header: i64,
+    block: i64,
+    var inside: array::Array<bool>,
+    var work: array::Array<i64>
+) -> void {
+    if s.preds.at(block) |preds| {
+        var index = 0;
+        while preds.get(index) |pred| {
+            index = index + 1;
+            if !inside.get_or_panic(pred) and s.dominates(header, pred) {
+                inside[pred] = true;
+                work.push(var r, pred);
+            }
+        }
+    }
+    return;
+}
+
+fn loop_body_writes_memory(module: ir::Module, node: ir::FunctionNode, inside: array::Array<bool>) -> bool {
+    var block_index = 0;
+    while node.blocks.get(block_index) |block| {
+        let position = block_index;
+        block_index = block_index + 1;
+        if !(inside.get(position) orelse false) {
+            continue;
+        }
+        let block_node = module.blocks.at(block.node);
+        var instr_index = 0;
+        while block_node.instrs.get(instr_index) |instr| {
+            instr_index = instr_index + 1;
+            let instr_node = module.instrs.at(instr.node);
+            if instr_node.op == ir::Op::ArraySet {
+                if instr_node.args.get(2) |stored| {
+                    if is_integer_type(module.names, stored.type_name) or is_float_type(module.names, stored.type_name) or module.names.is_scalar(stored.type_name, "bool") {
+                        continue;
+                    }
+                }
+                return true;
+            }
+            if !keeps_array_headers(instr_node.op) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn keeps_array_headers(op: ir::Op) -> bool {
+    return match op {
+        Const => true,
+        Phi => true,
+        Id => true,
+        Cast => true,
+        CondFail => true,
+        Unary => true,
+        Binary => true,
+        Field => true,
+        FieldRef => true,
+        FieldAddr => true,
+        RefLoad => true,
+        SliceLen => true,
+        SlicePtr => true,
+        SliceFromPtr => true,
+        SliceIndex => true,
+        SliceSlice => true,
+        SliceCompare => true,
+        PtrOffset => true,
+        PtrHas => true,
+        PtrValue => true,
+        OptNull => true,
+        OptSome => true,
+        OptHas => true,
+        OptValue => true,
+        ErrorOk => true,
+        ErrorError => true,
+        ErrorHas => true,
+        ErrorValue => true,
+        ErrorCode => true,
+        UnionTag => true,
+        UnionPayload => true,
+        UnionPayloadRef => true,
+        UnionLoad => true,
+        FloatBits => true,
+        FloatFromBits => true,
+        FloatSqrt => true,
+        FloatAbs => true,
+        FloatFloor => true,
+        FloatCeil => true,
+        FloatTrunc => true,
+        FloatFma => true,
+        IntPopcount => true,
+        IntCtz => true,
+        IntClz => true,
+        IntBswap => true,
+        IntMulWide => true,
+        IntAddCarry => true,
+        IntSubBorrow => true,
+        VectorLoad => true,
+        VectorLane => true,
+        VectorCompare => true,
+        VectorSelect => true,
+        VectorAny => true,
+        VectorAll => true,
+        VectorBitmask => true,
+        VectorReduceAdd => true,
+        ArrayLen => true,
+        ArrayCapacity => true,
+        ArrayGet => true,
+        ArrayGetOrPanic => true,
+        ArrayAt => true,
+        ArrayAtMut => true,
+        ArrayAsBytes => true,
+        MapAt => true,
+        MapGet => true,
+        MapContains => true,
+        MapLen => true,
+        PanicFail => true,
+        CtSecret => true,
+        CtDeclassify => true,
+        _ => false,
+    };
 }
 
 fn (var self: Emitter) visit_block_reads(
@@ -291,7 +441,7 @@ fn (var self: Emitter) write_loop_hoist_locals(var r: mem::Region) -> void {
 
 fn (self: Emitter) hoisted_of(name: ir::Name) -> ?LoopHoist {
     if self.hoisted.get(ir::name_id(name)) |hoist| {
-        if hoist.generation == self.generation {
+        if hoist.generation == self.generation and self.hoist_block >= 0 and (self.hoist_body.get(hoist.body + self.hoist_block) orelse false) {
             return hoist;
         }
     }
