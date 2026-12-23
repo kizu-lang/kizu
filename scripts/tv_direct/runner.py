@@ -514,7 +514,7 @@ class Feasible:
         self.checks += 1
         solver = self.solver
         if self.sent is None:
-            solver.fresh(FEASIBLE_TIMEOUT)
+            solver.fresh(FEASIBLE_RLIMIT)
             self.sent = 0
         if self.sent < len(self.lines):
             solver.send("\n".join(self.lines[self.sent:]))
@@ -890,17 +890,17 @@ class Solver(tv.Solver):
         super().__init__(z3, timeout)
         self.cache = {}
 
-    def fresh(self, timeout=None, rlimit=0):
+    def fresh(self, rlimit=0):
         self.recycle()
         self.send("(reset)")
-        self.send(f"(set-option :timeout {int((timeout or self.timeout) * 1000)})")
+        self.send(f"(set-option :timeout {int(self.timeout * 1000)})")
         self.send(f"(set-option :rlimit {rlimit})")
         self.send("(set-logic ALL)")
 
 
-ABSTRACT_TIMEOUT = 2
-PRODUCT_ABSTRACT_TIMEOUT = 0.3
-FEASIBLE_TIMEOUT = 2
+ABSTRACT_RLIMIT = 5_000_000
+PRODUCT_ABSTRACT_RLIMIT = 1_500_000
+FEASIBLE_RLIMIT = 1_000_000
 FEASIBLE_LIMIT = 64
 DECLARED = re.compile(r"^\((?:declare-const|define-fun) (\S+) ", re.M)
 BLAST_TACTIC = "(then simplify propagate-values solve-eqs ackermannize_bv bit-blast sat)"
@@ -965,7 +965,7 @@ def prove_uncached(solver, problem):
     abstracted = abstract(problem.script, problem.check) if divides else None
     if abstracted is not None and check_command(abstracted[0]) != PORTFOLIO:
         script, check = abstracted
-        solver.fresh(min(PRODUCT_ABSTRACT_TIMEOUT if products else ABSTRACT_TIMEOUT, solver.timeout))
+        solver.fresh(PRODUCT_ABSTRACT_RLIMIT if products else ABSTRACT_RLIMIT)
         solver.send("\n".join(script))
         solver.send(f"(assert {check})")
         solver.send(f"(check-sat-using {BLAST_TACTIC})")

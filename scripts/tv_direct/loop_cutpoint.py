@@ -185,7 +185,7 @@ class Checker:
         self.command = CHECK
         self.sent = 0
         self.names = 0
-        solver.fresh(rlimit=CHECK_RLIMIT)
+        solver.fresh(CHECK_RLIMIT)
         self.preamble = f"(set-option :rlimit {CHECK_RLIMIT})"
 
     def flush(self):
