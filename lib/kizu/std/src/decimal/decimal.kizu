@@ -1,0 +1,984 @@
+import std::math;
+import std::mem;
+import std::string;
+
+/// A decimal scale from 0 through 28 fractional digits.
+pub type Scale = i64 where 0..=28;
+
+/// Error reports why a decimal operation or parse did not produce a value.
+pub error Error {
+    Overflow,
+    DivisionByZero,
+    InvalidFormat,
+}
+
+/// Rounding selects how an inexact decimal result is rounded to a target scale.
+pub enum Rounding {
+    /// Rounds to the nearest value, with exact ties rounded to an even last digit.
+    HalfEven,
+    /// Rounds to the nearest value, with exact ties rounded away from zero.
+    HalfUp,
+    /// Truncates toward zero.
+    Down,
+    /// Rounds toward negative infinity.
+    Floor,
+    /// Rounds toward positive infinity.
+    Ceiling,
+}
+
+/// Decimal is a 16-byte exact fixed-point base-10 value with a 96-bit unsigned
+/// mantissa, a scale in 0..=28, and a sign bit. Zero values are always stored
+/// as non-negative while preserving their scale.
+pub struct Decimal {
+    lo: u64,
+    hi_meta: u64,
+}
+
+struct U96 {
+    lo: u64,
+    hi: u64,
+}
+
+struct U192 {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+}
+
+struct U64Div10 {
+    q: u64,
+    rem: u64,
+}
+
+struct U96Div10 {
+    q: U96,
+    rem: u64,
+}
+
+struct U192Div10 {
+    q: U192,
+    rem: u64,
+}
+
+fn sign_bit() -> u64 {
+    return cast<u64>(1) << 63;
+}
+
+fn hi_mask() -> u64 {
+    return 0xFFFFFFFF;
+}
+
+fn make_decimal(lo: u64, hi: u64, scale: i64, negative: bool) -> Decimal {
+    let is_zero_val = lo == 0 and (hi & hi_mask()) == 0;
+    let neg_bits = if negative and !is_zero_val { sign_bit() } else { 0 };
+    let meta = (hi & hi_mask()) | (cast<u64>(scale) << 48) | neg_bits;
+    return Decimal { lo: lo, hi_meta: meta };
+}
+
+fn (self: Decimal) mantissa() -> U96 {
+    return U96 { lo: self.lo, hi: self.hi_meta & hi_mask() };
+}
+
+fn i64_magnitude(value: i64) -> u64 {
+    if value >= 0 {
+        return cast<u64>(value);
+    }
+    return cast<u64>(0 - (value + 1)) + 1;
+}
+
+fn pow10_u64(exp: i64) -> u64 {
+    var result: u64 = 1;
+    var i = 0;
+    while i < exp {
+        result = result * 10;
+        i = i + 1;
+    }
+    return result;
+}
+
+fn div_rem_u64_by_10(rem_in: u64, word: u64) -> U64Div10 {
+    let top = (rem_in << 32) | (word >> 32);
+    let q_hi = top / 10;
+    let r_mid = top - q_hi * 10;
+    let bot = (r_mid << 32) | (word & 0xFFFFFFFF);
+    let q_lo = bot / 10;
+    let r_out = bot - q_lo * 10;
+    return U64Div10 { q: (q_hi << 32) | q_lo, rem: r_out };
+}
+
+fn u96_div10(v: U96) -> U96Div10 {
+    let q_hi = v.hi / 10;
+    let r_hi = v.hi - q_hi * 10;
+    let low = div_rem_u64_by_10(r_hi, v.lo);
+    return U96Div10 { q: U96 { lo: low.q, hi: q_hi }, rem: low.rem };
+}
+
+fn u96_add_u64_checked(v: U96, addend: u64) -> ?U96 {
+    let s0 = math::add_carry_u64(v.lo, addend, 0);
+    let hi = v.hi + s0.carry;
+    if hi > hi_mask() {
+        return null;
+    }
+    return U96 { lo: s0.value, hi: hi };
+}
+
+fn u96_mul_u64_checked(v: U96, factor: u64) -> ?U96 {
+    let p0 = math::mul_wide_u64(v.lo, factor);
+    let p1 = math::mul_wide_u64(v.hi, factor);
+    if p1.hi != 0 {
+        return null;
+    }
+    let hi_sum = math::add_carry_u64(p1.lo, p0.hi, 0);
+    if hi_sum.carry != 0 or hi_sum.value > hi_mask() {
+        return null;
+    }
+    return U96 { lo: p0.lo, hi: hi_sum.value };
+}
+
+fn u96_mul_pow10_checked(v: U96, exp: i64) -> ?U96 {
+    if v.lo == 0 and v.hi == 0 {
+        return v;
+    }
+    if exp > 28 {
+        return null;
+    }
+    var cur = v;
+    var rem = exp;
+    while rem > 0 {
+        let step = if rem > 19 { 19 } else { rem };
+        if u96_mul_u64_checked(cur, pow10_u64(step)) |next| {
+            cur = next;
+        } else {
+            return null;
+        }
+        rem = rem - step;
+    }
+    return cur;
+}
+
+fn u96_mul_u96(a: U96, b: U96) -> U192 {
+    let p0 = math::mul_wide_u64(a.lo, b.lo);
+    let p1 = math::mul_wide_u64(a.lo, b.hi);
+    let p2 = math::mul_wide_u64(a.hi, b.lo);
+    let p3 = a.hi * b.hi;
+    let c1 = math::add_carry_u64(p0.hi, p1.lo, 0);
+    let c2 = math::add_carry_u64(c1.value, p2.lo, 0);
+    let w2 = p1.hi + p2.hi + p3 + c1.carry + c2.carry;
+    return U192 { w0: p0.lo, w1: c2.value, w2: w2 };
+}
+
+fn u192_from_u96(v: U96) -> U192 {
+    return U192 { w0: v.lo, w1: v.hi, w2: 0 };
+}
+
+fn u192_is_zero(v: U192) -> bool {
+    return v.w0 == 0 and v.w1 == 0 and v.w2 == 0;
+}
+
+fn u192_fits_u96(v: U192) -> bool {
+    return v.w2 == 0 and v.w1 <= hi_mask();
+}
+
+fn u192_cmp(a: U192, b: U192) -> i64 {
+    if a.w2 < b.w2 {
+        return -1;
+    }
+    if a.w2 > b.w2 {
+        return 1;
+    }
+    if a.w1 < b.w1 {
+        return -1;
+    }
+    if a.w1 > b.w1 {
+        return 1;
+    }
+    if a.w0 < b.w0 {
+        return -1;
+    }
+    if a.w0 > b.w0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn u192_add(a: U192, b: U192) -> U192 {
+    let s0 = math::add_carry_u64(a.w0, b.w0, 0);
+    let s1 = math::add_carry_u64(a.w1, b.w1, s0.carry);
+    let s2 = math::add_carry_u64(a.w2, b.w2, s1.carry);
+    return U192 { w0: s0.value, w1: s1.value, w2: s2.value };
+}
+
+fn u192_sub(a: U192, b: U192) -> U192 {
+    let d0 = math::sub_borrow_u64(a.w0, b.w0, 0);
+    let d1 = math::sub_borrow_u64(a.w1, b.w1, d0.carry);
+    let d2 = math::sub_borrow_u64(a.w2, b.w2, d1.carry);
+    return U192 { w0: d0.value, w1: d1.value, w2: d2.value };
+}
+
+fn u192_mul_u64(a: U192, factor: u64) -> U192 {
+    let p0 = math::mul_wide_u64(a.w0, factor);
+    let p1 = math::mul_wide_u64(a.w1, factor);
+    let p2 = math::mul_wide_u64(a.w2, factor);
+    let s1 = math::add_carry_u64(p1.lo, p0.hi, 0);
+    let s2 = math::add_carry_u64(p2.lo, p1.hi, s1.carry);
+    return U192 { w0: p0.lo, w1: s1.value, w2: s2.value };
+}
+
+fn u192_mul_pow10(a: U192, exp: i64) -> U192 {
+    var cur = a;
+    var rem = exp;
+    while rem > 0 {
+        let step = if rem > 19 { 19 } else { rem };
+        cur = u192_mul_u64(cur, pow10_u64(step));
+        rem = rem - step;
+    }
+    return cur;
+}
+
+fn u192_div10(v: U192) -> U192Div10 {
+    let d2 = div_rem_u64_by_10(0, v.w2);
+    let d1 = div_rem_u64_by_10(d2.rem, v.w1);
+    let d0 = div_rem_u64_by_10(d1.rem, v.w0);
+    return U192Div10 {
+        q: U192 { w0: d0.q, w1: d1.q, w2: d2.q },
+        rem: d0.rem,
+    };
+}
+
+fn limbs_mul_u64(var a: []u64, factor: u64) -> void {
+    var carry: u64 = 0;
+    var i = 0;
+    while i < 5 {
+        let p = math::mul_wide_u64(a[i], factor);
+        let s = math::add_carry_u64(p.lo, carry, 0);
+        a[i] = s.value;
+        carry = p.hi + s.carry;
+        i = i + 1;
+    }
+    return;
+}
+
+fn limbs_mul_pow10(var a: []u64, exp: i64) -> void {
+    var rem = exp;
+    while rem > 0 {
+        let step = if rem > 19 { 19 } else { rem };
+        limbs_mul_u64(var a, pow10_u64(step));
+        rem = rem - step;
+    }
+    return;
+}
+
+fn limbs_pow10(exp: i64) -> [5]u64 {
+    var out = [5]u64{ 1, 0, 0, 0, 0 };
+    if exp > 0 {
+        var s = out.as_mut_slice();
+        limbs_mul_pow10(var s, exp);
+    }
+    return out;
+}
+
+fn limbs_u96_pow10(v: U96, exp: i64) -> [5]u64 {
+    var out = [5]u64{ v.lo, v.hi, 0, 0, 0 };
+    if exp > 0 {
+        var s = out.as_mut_slice();
+        limbs_mul_pow10(var s, exp);
+    }
+    return out;
+}
+
+fn limbs_bit_len(a: []u64) -> i64 {
+    var i = 4;
+    while i >= 0 {
+        if a[i] != 0 {
+            return i * 64 + (64 - cast<i64>(math::leading_zeros<u64>(a[i])));
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn limbs_is_zero(a: []u64) -> bool {
+    return a[0] == 0 and a[1] == 0 and a[2] == 0 and a[3] == 0 and a[4] == 0;
+}
+
+fn limbs_cmp(a: []u64, b: []u64) -> i64 {
+    var i = 4;
+    while i >= 0 {
+        if a[i] < b[i] {
+            return -1;
+        }
+        if a[i] > b[i] {
+            return 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn limbs_sub_assign(var a: []u64, b: []u64) -> void {
+    var borrow: u64 = 0;
+    var i = 0;
+    while i < 5 {
+        let d = math::sub_borrow_u64(a[i], b[i], borrow);
+        a[i] = d.value;
+        borrow = d.carry;
+        i = i + 1;
+    }
+    return;
+}
+
+fn limbs_shl(var a: []u64, shift: i64) -> void {
+    if shift == 0 {
+        return;
+    }
+    let word_shift = shift / 64;
+    let bit_shift = shift - word_shift * 64;
+    var i = 4;
+    while i >= 0 {
+        let src = i - word_shift;
+        if src < 0 {
+            a[i] = 0;
+        } else {
+            if bit_shift == 0 {
+                a[i] = a[src];
+            } else {
+                let hi_part = a[src] << cast<u64>(bit_shift);
+                let lo_part = if src > 0 { a[src - 1] >> cast<u64>(64 - bit_shift) } else { 0 };
+                a[i] = hi_part | lo_part;
+            }
+        }
+        i = i - 1;
+    }
+    return;
+}
+
+fn limbs_shr1(var a: []u64) -> void {
+    a[0] = (a[0] >> 1) | (a[1] << 63);
+    a[1] = (a[1] >> 1) | (a[2] << 63);
+    a[2] = (a[2] >> 1) | (a[3] << 63);
+    a[3] = (a[3] >> 1) | (a[4] << 63);
+    a[4] = a[4] >> 1;
+    return;
+}
+
+fn limbs_shl1(var a: []u64) -> void {
+    a[4] = (a[4] << 1) | (a[3] >> 63);
+    a[3] = (a[3] << 1) | (a[2] >> 63);
+    a[2] = (a[2] << 1) | (a[1] >> 63);
+    a[1] = (a[1] << 1) | (a[0] >> 63);
+    a[0] = a[0] << 1;
+    return;
+}
+
+fn should_round_up(q: U96, half_cmp: i64, negative: bool, mode: Rounding) -> bool {
+    return match mode {
+        HalfEven => if half_cmp > 0 { true } else { if half_cmp < 0 { false } else { (q.lo & 1) != 0 } },
+        HalfUp => half_cmp >= 0,
+        Down => false,
+        Floor => negative,
+        Ceiling => !negative,
+    };
+}
+
+fn limbs_div_round(num_in: [5]u64, den_in: [5]u64, negative: bool, mode: Rounding) -> Error!U96 {
+    var rem = num_in;
+    var shifted = den_in;
+    var rem_s = rem.as_mut_slice();
+    var shifted_s = shifted.as_mut_slice();
+    let den_s = den_in.as_slice();
+    let bn = limbs_bit_len(rem_s);
+    let bd = limbs_bit_len(den_s);
+    var q = U96 { lo: 0, hi: 0 };
+    if bn >= bd {
+        let diff = bn - bd;
+        if diff >= 97 {
+            return Error::Overflow;
+        }
+        limbs_shl(var shifted_s, diff);
+        var bit = diff;
+        while bit >= 0 {
+            if limbs_cmp(rem_s, shifted_s) >= 0 {
+                limbs_sub_assign(var rem_s, shifted_s);
+                if bit >= 96 {
+                    return Error::Overflow;
+                }
+                if bit < 64 {
+                    q.lo = q.lo | (cast<u64>(1) << cast<u64>(bit));
+                } else {
+                    q.hi = q.hi | (cast<u64>(1) << cast<u64>(bit - 64));
+                }
+            }
+            if bit > 0 {
+                limbs_shr1(var shifted_s);
+            }
+            bit = bit - 1;
+        }
+    }
+    if limbs_is_zero(rem_s) {
+        return q;
+    }
+    limbs_shl1(var rem_s);
+    let half_cmp = limbs_cmp(rem_s, den_s);
+    if !should_round_up(q, half_cmp, negative, mode) {
+        return q;
+    }
+    if u96_add_u64_checked(q, 1) |rounded| {
+        return rounded;
+    }
+    return Error::Overflow;
+}
+
+/// Returns the decimal value `0` with scale 0.
+pub fn zero() -> Decimal {
+    return Decimal { lo: 0, hi_meta: 0 };
+}
+
+/// Returns the decimal value `1` with scale 0.
+pub fn one() -> Decimal {
+    return Decimal { lo: 1, hi_meta: 0 };
+}
+
+/// Converts a signed 64-bit integer to an exact Decimal with scale 0.
+pub fn from_i64(value: i64) -> Decimal {
+    return make_decimal(i64_magnitude(value), 0, 0, value < 0);
+}
+
+/// Converts an unsigned 64-bit integer to an exact Decimal with scale 0.
+pub fn from_u64(value: u64) -> Decimal {
+    return make_decimal(value, 0, 0, false);
+}
+
+/// Constructs a Decimal representing `mantissa * 10^(-scale)`.
+pub fn from_scaled_i64(mantissa: i64, scale: Scale) -> Decimal {
+    return make_decimal(i64_magnitude(mantissa), 0, scale.get(), mantissa < 0);
+}
+
+fn is_ascii_digit(byte: u8) -> bool {
+    return byte >= '0' and byte <= '9';
+}
+
+/// Parses an ASCII decimal string with optional sign, fractional part, and
+/// `e`/`E` exponent into an exact Decimal. Rejects whitespace, malformed input,
+/// mantissas exceeding 2^96 - 1, and non-zero precision beyond scale 28.
+pub fn parse(text: []u8) -> Error!Decimal {
+    let length = mem::len(text);
+    if length == 0 {
+        return Error::InvalidFormat;
+    }
+    var idx = 0;
+    var negative = false;
+    if text[idx] == '-' {
+        negative = true;
+        idx = idx + 1;
+    } else {
+        if text[idx] == '+' {
+            idx = idx + 1;
+        }
+    }
+    var m = U96 { lo: 0, hi: 0 };
+    var has_digit = false;
+    var has_nonzero = false;
+    var seen_dot = false;
+    var frac_digits = 0;
+    var trailing_zeros = 0;
+    var mantissa_overflow = false;
+    while idx < length {
+        let ch = text[idx];
+        if ch == '.' {
+            if seen_dot {
+                return Error::InvalidFormat;
+            }
+            seen_dot = true;
+            idx = idx + 1;
+            continue;
+        }
+        if !is_ascii_digit(ch) {
+            break;
+        }
+        has_digit = true;
+        idx = idx + 1;
+        if seen_dot {
+            if frac_digits < 1000000000 {
+                frac_digits = frac_digits + 1;
+            }
+        }
+        let digit = cast<u64>(ch - '0');
+        if digit == 0 {
+            if has_nonzero {
+                if trailing_zeros < 1000000000 {
+                    trailing_zeros = trailing_zeros + 1;
+                }
+            }
+        } else {
+            if !mantissa_overflow {
+                if has_nonzero and trailing_zeros > 0 {
+                    if u96_mul_pow10_checked(m, trailing_zeros) |scaled| {
+                        m = scaled;
+                    } else {
+                        mantissa_overflow = true;
+                    }
+                    trailing_zeros = 0;
+                }
+                if !mantissa_overflow {
+                    if u96_mul_u64_checked(m, 10) |shifted| {
+                        if u96_add_u64_checked(shifted, digit) |added| {
+                            m = added;
+                        } else {
+                            mantissa_overflow = true;
+                        }
+                    } else {
+                        mantissa_overflow = true;
+                    }
+                }
+            } else {
+                trailing_zeros = 0;
+            }
+            has_nonzero = true;
+        }
+    }
+    if !has_digit {
+        return Error::InvalidFormat;
+    }
+    var exp: i64 = 0;
+    if idx < length {
+        let ch = text[idx];
+        if ch != 'e' and ch != 'E' {
+            return Error::InvalidFormat;
+        }
+        idx = idx + 1;
+        var exp_neg = false;
+        if idx < length {
+            if text[idx] == '-' {
+                exp_neg = true;
+                idx = idx + 1;
+            } else {
+                if text[idx] == '+' {
+                    idx = idx + 1;
+                }
+            }
+        }
+        var exp_digits = 0;
+        while idx < length and is_ascii_digit(text[idx]) {
+            let d = cast<i64>(text[idx] - '0');
+            if exp < 1000000000 {
+                exp = exp * 10 + d;
+            }
+            exp_digits = exp_digits + 1;
+            idx = idx + 1;
+        }
+        if exp_digits == 0 or idx != length {
+            return Error::InvalidFormat;
+        }
+        if exp_neg {
+            exp = 0 - exp;
+        }
+    }
+    if mantissa_overflow {
+        return Error::Overflow;
+    }
+    if !has_nonzero {
+        let raw_scale = frac_digits - exp;
+        if raw_scale <= 0 {
+            return zero();
+        }
+        let clamped = if raw_scale > 28 { 28 } else { raw_scale };
+        return make_decimal(0, 0, clamped, false);
+    }
+    let eff_exp = exp - frac_digits + trailing_zeros;
+    let desired_scale = frac_digits - exp;
+    if eff_exp < -28 {
+        return Error::Overflow;
+    }
+    var cur_m = m;
+    var cur_scale = 0;
+    if eff_exp >= 0 {
+        if u96_mul_pow10_checked(m, eff_exp) |scaled| {
+            cur_m = scaled;
+        } else {
+            return Error::Overflow;
+        }
+        cur_scale = 0;
+    } else {
+        cur_scale = 0 - eff_exp;
+    }
+    let target_scale = if desired_scale > 28 { 28 } else { desired_scale };
+    while cur_scale < target_scale {
+        if u96_mul_u64_checked(cur_m, 10) |next| {
+            cur_m = next;
+            cur_scale = cur_scale + 1;
+        } else {
+            break;
+        }
+    }
+    return make_decimal(cur_m.lo, cur_m.hi, cur_scale, negative);
+}
+
+/// Returns the number of fractional digits (0..=28).
+pub fn (self: Decimal) scale() -> i64 {
+    return cast<i64>((self.hi_meta >> 48) & 0xFF);
+}
+
+/// Reports whether the decimal value is zero.
+pub fn (self: Decimal) is_zero() -> bool {
+    return self.lo == 0 and (self.hi_meta & hi_mask()) == 0;
+}
+
+/// Reports whether the decimal value is strictly negative.
+pub fn (self: Decimal) is_negative() -> bool {
+    return (self.hi_meta & sign_bit()) != 0;
+}
+
+/// Returns the negated decimal value. Zero remains non-negative.
+pub fn (self: Decimal) negate() -> Decimal {
+    if self.is_zero() {
+        return self;
+    }
+    return Decimal { lo: self.lo, hi_meta: self.hi_meta ^ sign_bit() };
+}
+
+/// Returns the absolute decimal value.
+pub fn (self: Decimal) abs() -> Decimal {
+    return Decimal { lo: self.lo, hi_meta: self.hi_meta & ~sign_bit() };
+}
+
+/// Strips trailing fractional zeros. Any zero value normalizes to `0` (scale 0).
+pub fn (self: Decimal) normalize() -> Decimal {
+    if self.is_zero() {
+        return zero();
+    }
+    var m = self.mantissa();
+    var s = self.scale();
+    while s > 0 {
+        let div = u96_div10(m);
+        if div.rem != 0 {
+            break;
+        }
+        m = div.q;
+        s = s - 1;
+    }
+    return make_decimal(m.lo, m.hi, s, self.is_negative());
+}
+
+/// Compares two decimals by mathematical value, returning -1, 0, or 1.
+pub fn (self: Decimal) cmp(other: Decimal) -> i64 {
+    let a_zero = self.is_zero();
+    let b_zero = other.is_zero();
+    if a_zero and b_zero {
+        return 0;
+    }
+    if a_zero {
+        return if other.is_negative() { 1 } else { -1 };
+    }
+    if b_zero {
+        return if self.is_negative() { -1 } else { 1 };
+    }
+    let a_neg = self.is_negative();
+    let b_neg = other.is_negative();
+    if a_neg != b_neg {
+        return if a_neg { -1 } else { 1 };
+    }
+    let sa = self.scale();
+    let sb = other.scale();
+    var ma = u192_from_u96(self.mantissa());
+    var mb = u192_from_u96(other.mantissa());
+    if sa < sb {
+        ma = u192_mul_pow10(ma, sb - sa);
+    } else {
+        if sb < sa {
+            mb = u192_mul_pow10(mb, sa - sb);
+        }
+    }
+    let mag_cmp = u192_cmp(ma, mb);
+    return if a_neg { 0 - mag_cmp } else { mag_cmp };
+}
+
+/// Reports whether two decimals have equal mathematical value regardless of scale.
+pub fn (self: Decimal) equal(other: Decimal) -> bool {
+    return self.cmp(other) == 0;
+}
+
+/// Returns the exact sum `self + other`, or `Error::Overflow` if the exact sum
+/// cannot be represented in 96 bits.
+pub fn (self: Decimal) add(other: Decimal) -> Error!Decimal {
+    let sa = self.scale();
+    let sb = other.scale();
+    var s = if sa >= sb { sa } else { sb };
+    var ma = u192_from_u96(self.mantissa());
+    var mb = u192_from_u96(other.mantissa());
+    if sa < s {
+        ma = u192_mul_pow10(ma, s - sa);
+    }
+    if sb < s {
+        mb = u192_mul_pow10(mb, s - sb);
+    }
+    let a_neg = self.is_negative();
+    let b_neg = other.is_negative();
+    var sum = U192 { w0: 0, w1: 0, w2: 0 };
+    var neg = false;
+    if a_neg == b_neg {
+        sum = u192_add(ma, mb);
+        neg = a_neg;
+    } else {
+        let ord = u192_cmp(ma, mb);
+        if ord >= 0 {
+            sum = u192_sub(ma, mb);
+            neg = a_neg;
+        } else {
+            sum = u192_sub(mb, ma);
+            neg = b_neg;
+        }
+    }
+    if u192_is_zero(sum) {
+        return make_decimal(0, 0, s, false);
+    }
+    while !u192_fits_u96(sum) and s > 0 {
+        let div = u192_div10(sum);
+        if div.rem != 0 {
+            return Error::Overflow;
+        }
+        sum = div.q;
+        s = s - 1;
+    }
+    if !u192_fits_u96(sum) {
+        return Error::Overflow;
+    }
+    return make_decimal(sum.w0, sum.w1, s, neg);
+}
+
+/// Returns the exact difference `self - other`, or `Error::Overflow`.
+pub fn (self: Decimal) sub(other: Decimal) -> Error!Decimal {
+    return self.add(other.negate());
+}
+
+/// Returns the exact product `self * other`. Trailing fractional zeros are
+/// reduced only as needed to fit within scale 28 and 96 bits before returning
+/// `Error::Overflow`.
+pub fn (self: Decimal) mul(other: Decimal) -> Error!Decimal {
+    let neg = self.is_negative() != other.is_negative();
+    var s = self.scale() + other.scale();
+    var prod = u96_mul_u96(self.mantissa(), other.mantissa());
+    if u192_is_zero(prod) {
+        let clamped = if s > 28 { 28 } else { s };
+        return make_decimal(0, 0, clamped, false);
+    }
+    while (s > 28 or !u192_fits_u96(prod)) and s > 0 {
+        let div = u192_div10(prod);
+        if div.rem != 0 {
+            return Error::Overflow;
+        }
+        prod = div.q;
+        s = s - 1;
+    }
+    if s > 28 or !u192_fits_u96(prod) {
+        return Error::Overflow;
+    }
+    return make_decimal(prod.w0, prod.w1, s, neg);
+}
+
+/// Multiplies `self` by `other` and rounds the exact 192-bit product directly
+/// to `scale` using `mode`, without double rounding.
+pub fn (self: Decimal) mul_round(other: Decimal, scale: Scale, mode: Rounding) -> Error!Decimal {
+    let target = scale.get();
+    let neg = self.is_negative() != other.is_negative();
+    let prod = u96_mul_u96(self.mantissa(), other.mantissa());
+    if u192_is_zero(prod) {
+        return make_decimal(0, 0, target, false);
+    }
+    let raw_scale = self.scale() + other.scale();
+    if target >= raw_scale {
+        if !u192_fits_u96(prod) {
+            return Error::Overflow;
+        }
+        let base = U96 { lo: prod.w0, hi: prod.w1 };
+        if u96_mul_pow10_checked(base, target - raw_scale) |scaled| {
+            return make_decimal(scaled.lo, scaled.hi, target, neg);
+        }
+        return Error::Overflow;
+    }
+    let shift = raw_scale - target;
+    let num = [5]u64{ prod.w0, prod.w1, prod.w2, 0, 0 };
+    let den = limbs_pow10(shift);
+    let q = try limbs_div_round(num, den, neg, mode);
+    return make_decimal(q.lo, q.hi, target, neg);
+}
+
+/// Divides `self` by `other` and rounds the exact quotient directly to `scale`
+/// using `mode`, without double rounding.
+pub fn (self: Decimal) div_round(other: Decimal, scale: Scale, mode: Rounding) -> Error!Decimal {
+    if other.is_zero() {
+        return Error::DivisionByZero;
+    }
+    let target = scale.get();
+    if self.is_zero() {
+        return make_decimal(0, 0, target, false);
+    }
+    let neg = self.is_negative() != other.is_negative();
+    let ma = self.mantissa();
+    let mb = other.mantissa();
+    let shift = target + other.scale() - self.scale();
+    let num = if shift > 0 { limbs_u96_pow10(ma, shift) } else { [5]u64{ ma.lo, ma.hi, 0, 0, 0 } };
+    let den = if shift < 0 { limbs_u96_pow10(mb, 0 - shift) } else { [5]u64{ mb.lo, mb.hi, 0, 0, 0 } };
+    let q = try limbs_div_round(num, den, neg, mode);
+    return make_decimal(q.lo, q.hi, target, neg);
+}
+
+/// Rescales `self` to `scale`, rounding with `mode` when reducing precision.
+pub fn (self: Decimal) rescale(scale: Scale, mode: Rounding) -> Error!Decimal {
+    let target = scale.get();
+    let cur = self.scale();
+    if cur == target {
+        return self;
+    }
+    if self.is_zero() {
+        return make_decimal(0, 0, target, false);
+    }
+    let m = self.mantissa();
+    if target > cur {
+        if u96_mul_pow10_checked(m, target - cur) |scaled| {
+            return make_decimal(scaled.lo, scaled.hi, target, self.is_negative());
+        }
+        return Error::Overflow;
+    }
+    let shift = cur - target;
+    let num = [5]u64{ m.lo, m.hi, 0, 0, 0 };
+    let den = limbs_pow10(shift);
+    let q = try limbs_div_round(num, den, self.is_negative(), mode);
+    return make_decimal(q.lo, q.hi, target, self.is_negative());
+}
+
+/// Converts `self` to `i64` if it has no non-zero fractional part and fits in
+/// `[i64::MIN, i64::MAX]`, returning `Error::Overflow` otherwise.
+pub fn (self: Decimal) to_i64_exact() -> Error!i64 {
+    let n = self.normalize();
+    if n.scale() != 0 {
+        return Error::Overflow;
+    }
+    let m = n.mantissa();
+    if m.hi != 0 {
+        return Error::Overflow;
+    }
+    if n.is_negative() {
+        let min_mag = cast<u64>(1) << 63;
+        if m.lo > min_mag {
+            return Error::Overflow;
+        }
+        if m.lo == min_mag {
+            return 0 - 9223372036854775807 - 1;
+        }
+        return 0 - cast<i64>(m.lo);
+    }
+    if m.lo > 9223372036854775807 {
+        return Error::Overflow;
+    }
+    return cast<i64>(m.lo);
+}
+
+fn (self: Decimal) format_raw(var out: []u8) -> i64 {
+    var digits = [32]u8{};
+    var d_at = 32;
+    var m = self.mantissa();
+    while m.lo != 0 or m.hi != 0 {
+        let div = u96_div10(m);
+        d_at = d_at - 1;
+        digits[d_at] = cast<u8>(48 + div.rem);
+        m = div.q;
+    }
+    let d_count = 32 - d_at;
+    let s = self.scale();
+    var pos = 0;
+    if self.is_negative() {
+        out[pos] = '-';
+        pos = pos + 1;
+    }
+    if s == 0 {
+        if d_count == 0 {
+            out[pos] = '0';
+            pos = pos + 1;
+        } else {
+            var i = 0;
+            while i < d_count {
+                out[pos] = digits[d_at + i];
+                pos = pos + 1;
+                i = i + 1;
+            }
+        }
+        return pos;
+    }
+    if d_count <= s {
+        out[pos] = '0';
+        pos = pos + 1;
+        out[pos] = '.';
+        pos = pos + 1;
+        var z = s - d_count;
+        while z > 0 {
+            out[pos] = '0';
+            pos = pos + 1;
+            z = z - 1;
+        }
+        var i = 0;
+        while i < d_count {
+            out[pos] = digits[d_at + i];
+            pos = pos + 1;
+            i = i + 1;
+        }
+        return pos;
+    }
+    let int_digits = d_count - s;
+    var i = 0;
+    while i < int_digits {
+        out[pos] = digits[d_at + i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    out[pos] = '.';
+    pos = pos + 1;
+    while i < d_count {
+        out[pos] = digits[d_at + i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    return pos;
+}
+
+/// Formats `self` into `buf` without allocating and returns the written prefix.
+/// Any Decimal fits in at most 31 bytes; returns `Error::Overflow` if `buf` is
+/// too small.
+pub fn (self: Decimal) format_into(var buf: []u8) -> Error![]u8 {
+    var tmp = [32]u8{};
+    var tmp_s = tmp.as_mut_bytes();
+    let written = self.format_raw(var tmp_s);
+    if mem::len(buf) < written {
+        return Error::Overflow;
+    }
+    var i = 0;
+    while i < written {
+        buf[i] = tmp_s[i];
+        i = i + 1;
+    }
+    return buf[0..written];
+}
+
+/// Appends the decimal representation of `self` to `out` in `Region r`.
+pub fn (self: Decimal) append(var r: mem::Region, var out: string::String) -> void {
+    var tmp = [32]u8{};
+    var tmp_s = tmp.as_mut_bytes();
+    let written = self.format_raw(var tmp_s);
+    out.append_bytes(var r, tmp_s[0..written]);
+    return;
+}
+
+/// Appends the decimal representation of `self` to `out` using `allocator`.
+pub fn (self: Decimal) append_alloc(allocator: Allocator, var out: string::String) -> mem::Error!void {
+    var tmp = [32]u8{};
+    var tmp_s = tmp.as_mut_bytes();
+    let written = self.format_raw(var tmp_s);
+    try out.append_bytes_alloc(allocator, tmp_s[0..written]);
+    return;
+}
+
+/// Formats `self` as a `String` allocated in `Region r`.
+pub fn (self: Decimal) to_string(var r: mem::Region) -> string::String {
+    var out = string::new(var r);
+    self.append(var r, var out);
+    return move out;
+}
