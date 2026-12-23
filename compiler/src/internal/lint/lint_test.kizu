@@ -432,7 +432,7 @@ test "lint checks std declarations, receiver visibility, internal modules, and t
         good_targets.push(var r, move methods_target);
         var sources = source::new(var r);
         var diagnostics = array::new<diagnostic::Diagnostic>(var r);
-        if try lint_targets(io, var r, good_targets, var sources, var diagnostics) |err| {
+        if try lint_comment_targets(io, var r, good_targets, var sources, var diagnostics) |err| {
             let err_bytes = err.as_bytes();
             testing::fail(err_bytes);
         }
@@ -443,7 +443,7 @@ test "lint checks std declarations, receiver visibility, internal modules, and t
         pkg_targets.push(var r, move pkg_target);
         var pkg_sources = source::new(var r);
         var pkg_diagnostics = array::new<diagnostic::Diagnostic>(var r);
-        if try lint_targets(io, var r, pkg_targets, var pkg_sources, var pkg_diagnostics) |err| {
+        if try lint_comment_targets(io, var r, pkg_targets, var pkg_sources, var pkg_diagnostics) |err| {
             let err_bytes = err.as_bytes();
             testing::fail(err_bytes);
         }
@@ -1232,5 +1232,253 @@ test "lint reports lock order cycles across distinct fields and ignores same-typ
             testing::expect_equal<i64>(2, diag.related.len());
             testing::expect_equal<i64>(19, diag.span.start.line);
         }
+    }
+}
+
+fn lint_package_failure(io: Io, var r: mem::Region, lib_dir: []u8, root: []u8) -> Error!string::String {
+    var targets = array::new<string::String>(var r);
+    let target_copy = string::from_bytes(var r, root);
+    targets.push(var r, move target_copy);
+    var sources = source::new(var r);
+    var diagnostics = array::new<diagnostic::Diagnostic>(var r);
+    if try lint_targets_with_options(
+        io, var r, lib_dir, targets, false, var sources, var diagnostics
+    ) |failure| {
+        return move failure;
+    }
+    testing::fail("lint reported success for a program it could not load");
+    return string::new(var r);
+}
+
+test "lint fails when the library tree or the program cannot load and comment checks still run alone" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let lib_dir = test_lib_dir(var r);
+        let lib_dir_bytes = lib_dir.as_bytes();
+        let root = try fsutil::create_temp_dir(io, var r, "kizu-lint-test-load");
+        let root_bytes = root.as_bytes();
+        defer cleanup_tree(io, var r, root_bytes);
+        let manifest =
+            \\[package]
+            \\name = "load_demo"
+            \\version = "0.1.0"
+            \\
+            \\[modules]
+            \\paths = ["src"]
+            \\
+        ;
+        let valid =
+            \\fn dead_helper() -> i64 {
+            \\    return 1;
+            \\}
+            \\
+            \\fn main() -> void {
+            \\    return;
+            \\}
+            \\
+        ;
+        try write_tree_file(io, var r, root_bytes, "kizu.toml", manifest);
+        try write_tree_file(io, var r, root_bytes, "src/main.kizu", valid);
+
+        let missing_lib = fsutil::path_join(var r, root_bytes, "missing-lib");
+        let missing_lib_bytes = missing_lib.as_bytes();
+        let no_std = try lint_package_failure(io, var r, missing_lib_bytes, root_bytes);
+        let no_std_bytes = no_std.as_bytes();
+        testing::expect(contains_bytes(no_std_bytes, "missing-lib/std/kizu.toml: no such file or directory"));
+
+        var targets = array::new<string::String>(var r);
+        let target_copy = string::from_bytes(var r, root_bytes);
+        targets.push(var r, move target_copy);
+        var sources = source::new(var r);
+        var diagnostics = array::new<diagnostic::Diagnostic>(var r);
+        if try lint_comment_targets(io, var r, targets, var sources, var diagnostics) |err| {
+            let err_bytes = err.as_bytes();
+            testing::fail(err_bytes);
+        }
+        testing::expect_equal<i64>(0, diagnostics.len());
+
+        let unparsable =
+            \\fn main() -> void {
+            \\    return
+            \\}
+            \\
+        ;
+        try write_tree_file(io, var r, root_bytes, "src/main.kizu", unparsable);
+        let parse_failure = try lint_package_failure(io, var r, lib_dir_bytes, root_bytes);
+        let parse_bytes = parse_failure.as_bytes();
+        testing::expect(contains_bytes(parse_bytes, "expected expression"));
+
+        let unresolved =
+            \\import nowhere::thing;
+            \\
+            \\fn main() -> void {
+            \\    return;
+            \\}
+            \\
+        ;
+        try write_tree_file(io, var r, root_bytes, "src/main.kizu", unresolved);
+        let import_failure = try lint_package_failure(io, var r, lib_dir_bytes, root_bytes);
+        let import_bytes = import_failure.as_bytes();
+        testing::expect(contains_bytes(import_bytes, "missing import `nowhere::thing`"));
+    }
+}
+
+test "lint counts region parameters that anchor other parameters as used and reports the rest" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let root = try fsutil::create_temp_dir(io, var r, "kizu-lint-test-anchor");
+        let root_bytes = root.as_bytes();
+        defer cleanup_tree(io, var r, root_bytes);
+        let manifest =
+            \\[package]
+            \\name = "anchor_demo"
+            \\version = "0.1.0"
+            \\
+            \\[modules]
+            \\paths = ["src"]
+            \\
+        ;
+        let lib_src =
+            \\import std::mem;
+            \\import std::string;
+            \\
+            \\struct Bag {
+            \\    count: i64,
+            \\}
+            \\
+            \\fn (var self: Bag in owner) bump(var owner: mem::Region) -> void {
+            \\    self.count = self.count + 1;
+            \\    return;
+            \\}
+            \\
+            \\fn fill(var arena: mem::Region, var bag: Bag in arena) -> void {
+            \\    bag.count = 2;
+            \\    return;
+            \\}
+            \\
+            \\fn pick(var keep: mem::Region, first: []u8 in keep, second: []u8) -> []u8 in keep {
+            \\    if mem::len(second) > 0 {
+            \\        return first;
+            \\    }
+            \\    return first;
+            \\}
+            \\
+            \\fn (var self: Bag) clear(var pool: mem::Region) -> void {
+            \\    self.count = 0;
+            \\    return;
+            \\}
+            \\
+            \\fn idle(var spare: mem::Region) -> i64 {
+            \\    return 1;
+            \\}
+            \\
+            \\fn split(var left: mem::Region, var right: mem::Region, var bag: Bag) -> void {
+            \\    bag.count = 3;
+            \\    return;
+            \\}
+            \\
+            \\fn scalar(ignored: i64) -> i64 {
+            \\    return 1;
+            \\}
+            \\
+            \\fn scoped(var base: mem::Region) -> i64 {
+            \\    var total: i64 = 0;
+            \\    region empty_block(base) {
+            \\        total = total + 1;
+            \\    }
+            \\    region used_block(base) {
+            \\        let text = string::from_bytes(var used_block, "ab");
+            \\        total = total + text.len();
+            \\    }
+            \\    return total;
+            \\}
+            \\
+            \\pub fn run() -> i64 {
+            \\    var total: i64 = 0;
+            \\    region r(mem::page_backing()) {
+            \\        var bag = Bag { count: 0 };
+            \\        fill(var r, var bag);
+            \\        bag.bump(var r);
+            \\        bag.clear(var r);
+            \\        region other(mem::page_backing()) {
+            \\            split(var r, var other, var bag);
+            \\        }
+            \\        total = idle(var r) + scalar(1) + scoped(var r) + bag.count;
+            \\        let picked = pick(var r, "ab", "c");
+            \\        total = total + mem::len(picked);
+            \\    }
+            \\    return total;
+            \\}
+            \\
+        ;
+        try write_tree_file(io, var r, root_bytes, "kizu.toml", manifest);
+        try write_tree_file(io, var r, root_bytes, "src/lib.kizu", lib_src);
+
+        var diagnostics = array::new<diagnostic::Diagnostic>(var r);
+        try lint_package(io, var r, root_bytes, var diagnostics);
+        testing::expect(!has_diag_containing(diagnostics, "`owner`"));
+        testing::expect(!has_diag_containing(diagnostics, "`arena`"));
+        testing::expect(!has_diag_containing(diagnostics, "`keep`"));
+        testing::expect(!has_diag_containing(diagnostics, "`pool`"));
+        testing::expect(!has_diag_containing(diagnostics, "`used_block`"));
+        testing::expect(has_diag_containing(diagnostics, "unused parameter `spare`"));
+        testing::expect(has_diag_containing(diagnostics, "unused parameter `left`"));
+        testing::expect(has_diag_containing(diagnostics, "unused parameter `right`"));
+        testing::expect(has_diag_containing(diagnostics, "unused parameter `ignored`"));
+        testing::expect(has_diag_containing(diagnostics, "unused local `empty_block`"));
+        testing::expect_equal<i64>(5, diagnostics.len());
+    }
+}
+
+test "lint does not treat pub declarations in internal modules as package roots" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let root = try fsutil::create_temp_dir(io, var r, "kizu-lint-test-internal-roots");
+        let root_bytes = root.as_bytes();
+        defer cleanup_tree(io, var r, root_bytes);
+        let manifest =
+            \\[package]
+            \\name = "roots_demo"
+            \\version = "0.1.0"
+            \\
+            \\[modules]
+            \\paths = ["src"]
+            \\
+        ;
+        let main_src =
+            \\import roots_demo::internal::util;
+            \\
+            \\fn main() -> void {
+            \\    print(util::used());
+            \\}
+            \\
+        ;
+        let util_src =
+            \\pub fn used() -> i64 {
+            \\    return 1;
+            \\}
+            \\
+            \\pub fn never_called() -> i64 {
+            \\    return 2;
+            \\}
+            \\
+        ;
+        let api_src =
+            \\pub fn exported() -> i64 {
+            \\    return 3;
+            \\}
+            \\
+        ;
+        try write_tree_file(io, var r, root_bytes, "kizu.toml", manifest);
+        try write_tree_file(io, var r, root_bytes, "src/main.kizu", main_src);
+        try write_tree_file(io, var r, root_bytes, "src/internal/util/util.kizu", util_src);
+        try write_tree_file(io, var r, root_bytes, "src/api.kizu", api_src);
+
+        var diagnostics = array::new<diagnostic::Diagnostic>(var r);
+        try lint_package(io, var r, root_bytes, var diagnostics);
+        testing::expect(has_diag_containing(diagnostics, "unused function `never_called`"));
+        testing::expect(!has_diag_containing(diagnostics, "`used`"));
+        testing::expect(!has_diag_containing(diagnostics, "`exported`"));
+        testing::expect_equal<i64>(1, diagnostics.len());
     }
 }
