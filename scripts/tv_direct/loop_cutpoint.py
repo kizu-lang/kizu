@@ -18,7 +18,7 @@ REGISTER = re.compile(r"\b([rf]\d+)\b")
 HOUDINI_ROUNDS = 64
 SEGMENT_BOUND = 8
 MAX_STEPS = 64
-CHECK_TIMEOUT = 2
+CHECK_RLIMIT = 10_000_000
 CHECK = "(check-sat-using (or-else qfbv smt))"
 SIMPLIFY = "(check-sat-using (then (! simplify :som true :flat true) propagate-values solve-eqs (! simplify :som true :flat true)))"
 
@@ -185,8 +185,8 @@ class Checker:
         self.command = CHECK
         self.sent = 0
         self.names = 0
-        solver.fresh(CHECK_TIMEOUT)
-        self.preamble = f"(set-option :timeout {CHECK_TIMEOUT * 1000})"
+        solver.fresh(rlimit=CHECK_RLIMIT)
+        self.preamble = f"(set-option :rlimit {CHECK_RLIMIT})"
 
     def flush(self):
         if self.sent < len(self.lines):
@@ -204,6 +204,12 @@ class Checker:
             solver.send(f"(assert {clause})")
         solver.send(command or self.command)
         verdict, errors = solver.answer()
+        if verdict == "unknown" and command is None:
+            solver.send("(get-info :reason-unknown)")
+            reason = "exited" if solver.dead else solver.process.stdout.readline().strip()
+            self.pop()
+            reason = errors or re.sub(r'^\(:reason-unknown "(.*)"\)$', r"\1", reason)
+            raise Unsupported("z3_unknown", f"z3 gave up ({reason}) within rlimit {CHECK_RLIMIT}")
         return verdict, errors
 
     def pop(self):
@@ -246,9 +252,6 @@ class Checker:
             if verdict == "unsat":
                 self.pop()
                 return alive
-            if verdict != "sat":
-                self.pop()
-                raise Unsupported("cutpoint", f"z3 answered {verdict} while pruning invariants")
             keys = list(alive)
             names = []
             for key in keys:
@@ -598,7 +601,7 @@ class CutProof:
             changed = False
             for cut in self.cuts:
                 pre, state, terms = starts[cut]
-                keys = set(alive[cut]) | set(fixed[cut] if fixed is not None else ())
+                keys = dict.fromkeys([*alive[cut], *(fixed[cut] if fixed is not None else ())])
                 for number, (target, cond, after) in enumerate(runs[cut].arrivals):
                     if checked.get((cut, number)) == set(alive[cut]):
                         continue
@@ -646,7 +649,7 @@ class CutProof:
         assumptions = [entry.arrived] if loop.pure_entry else []
         post_entry = self.post_run(self.setup.state, None)
         shape = self.phase(SHAPE_FAMILIES, None, entry, post_entry, assumptions, base_env)
-        fixed = {cut: set(shape.alive[cut]) for cut in self.cuts}
+        fixed = {cut: dict.fromkeys(shape.alive[cut]) for cut in self.cuts}
         found = self.phase(VALUE_FAMILIES, fixed, entry, post_entry, assumptions, base_env)
         failures = []
         pre0 = entry.next

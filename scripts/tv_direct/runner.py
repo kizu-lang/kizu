@@ -890,10 +890,11 @@ class Solver(tv.Solver):
         super().__init__(z3, timeout)
         self.cache = {}
 
-    def fresh(self, timeout=None):
+    def fresh(self, timeout=None, rlimit=0):
         self.recycle()
         self.send("(reset)")
         self.send(f"(set-option :timeout {int((timeout or self.timeout) * 1000)})")
+        self.send(f"(set-option :rlimit {rlimit})")
         self.send("(set-logic ALL)")
 
 
@@ -1151,9 +1152,8 @@ def main(argv=None):
         for short, record in cuts.items():
             print(f"tv-direct cut-point [{short}/mir]: {len(record.proved)} proved, {len(record.failed)} failed, "
                   f"{len(record.skipped)} unsupported, VF {','.join(map(str, sorted(record.steps)))}")
-            if args.verbose:
-                for title, reason, detail in record.skipped:
-                    print(f"  SKIP:{reason} {title}: {detail}")
+            for title, reason, detail in record.skipped:
+                print(f"  SKIP:{reason} {title}: {detail}")
             cut_proved += record.proved
             cut_steps |= record.steps
             if record.failed or (args.ci and record.skipped):
