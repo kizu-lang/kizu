@@ -1089,7 +1089,7 @@ class Side:
         if then is other:
             return then
         merged = {}
-        for rid in set(then) | set(other):
+        for rid in dict.fromkeys([*then, *other]):
             if rid not in then:
                 merged[rid] = other[rid]
                 continue

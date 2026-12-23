@@ -744,15 +744,15 @@ class Machine:
         states = [item[1] for item in incoming]
         conds = [item[0] for item in incoming]
         regs = {}
-        for name in set(states[0].regs).intersection(*[set(s.regs) for s in states[1:]]):
+        for name in [k for k in states[0].regs if all(k in s.regs for s in states[1:])]:
             values = [s.regs[name] for s in states]
             regs[name] = self.join(conds, values, self.lifter.sort(name))
         flags = {}
-        for name in set(states[0].flags).intersection(*[set(s.flags) for s in states[1:]]):
+        for name in [k for k in states[0].flags if all(k in s.flags for s in states[1:])]:
             values = [s.flags[name] for s in states]
             flags[name] = self.join(conds, values, "Bool")
         mem = {}
-        for tag in set(states[0].mem).intersection(*[set(s.mem) for s in states[1:]]):
+        for tag in [k for k in states[0].mem if all(k in s.mem for s in states[1:])]:
             regions = [s.mem[tag] for s in states]
             if all(r is regions[0] for r in regions):
                 mem[tag] = regions[0]
