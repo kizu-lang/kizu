@@ -115,6 +115,332 @@ pub fn rsa_pss_sign(hash: Hash, key: RsaPrivateKey, digest: []u8, salt: []u8, va
     return;
 }
 
+/// rsa_oaep_encrypt encrypts `plaintext` under the RSA public key (`modulus`,
+/// `exponent`) using RFC 8017 §7.1.1 RSAES-OAEP with `hash` for both the label
+/// digest and MGF1, drawing a fresh `digest_length(hash)`-byte seed from `io`
+/// via temporary storage in `r`. Writes the modulus-sized ciphertext into
+/// `ciphertext`. A `null` label is treated as the empty byte string. Invalid
+/// keys return `Error::InvalidKey`; oversized plaintexts or a `ciphertext`
+/// view whose length differs from the modulus return `Error::InvalidLength`.
+pub fn rsa_oaep_encrypt(
+    io: Io,
+    var r: std::mem::Region,
+    hash: Hash,
+    modulus: []u8,
+    exponent: []u8,
+    label: ?[]u8,
+    plaintext: []u8,
+    var ciphertext: []u8
+) -> Error!void {
+    let h_len = digest_length(hash);
+    var seed_buffer = [64]u8{};
+    let seed_mut = seed_buffer.as_mut_bytes();
+    defer wipe(var seed_mut);
+    region scratch(r) {
+        let allocator = std::mem::region_allocator(var scratch);
+        var random = try random_bytes_alloc(io, allocator, h_len);
+        defer random.deinit(allocator);
+        let drawn = random.as_mut_bytes();
+        defer wipe(var drawn);
+        for 0..h_len |index| {
+            seed_mut[index] = drawn[index];
+        }
+    }
+    return rsa_oaep_encrypt_with_seed(
+        hash,
+        modulus,
+        exponent,
+        label,
+        seed_mut[0..h_len],
+        plaintext,
+        var ciphertext
+    );
+}
+
+/// rsa_oaep_encrypt_with_seed encrypts `plaintext` using RFC 8017 §7.1.1
+/// RSAES-OAEP with the caller-supplied `seed` (which must be
+/// `digest_length(hash)` bytes) and writes the modulus-sized ciphertext into
+/// `ciphertext`. Intended for deterministic known-answer tests and callers
+/// supplying externally audited randomness. Runs in constant time with respect
+/// to `seed` and `plaintext`.
+pub fn rsa_oaep_encrypt_with_seed(
+    hash: Hash,
+    modulus: []u8,
+    exponent: []u8,
+    label: ?[]u8,
+    seed: []u8,
+    plaintext: []u8,
+    var ciphertext: []u8
+) -> Error!void {
+    let h_len = digest_length(hash);
+    let n_bytes = without_leading_zeros(modulus);
+    let e_bytes = without_leading_zeros(exponent);
+    let k = std::mem::len(n_bytes);
+    let e_len = std::mem::len(e_bytes);
+    if k == 0 or k > 512 or (n_bytes[k - 1] & 1) == 0 or k < 2 * h_len + 2 {
+        return Error::InvalidKey;
+    }
+    if e_len == 0 or e_len > 4 or (e_bytes[e_len - 1] & 1) == 0 or (e_len == 1 and e_bytes[0] < 3) {
+        return Error::InvalidKey;
+    }
+    if std::mem::len(seed) != h_len {
+        return Error::InvalidLength;
+    }
+    if std::mem::len(ciphertext) != k {
+        return Error::InvalidLength;
+    }
+    let m_len = std::mem::len(plaintext);
+    let max_msg_len = k - 2 * h_len - 2;
+    if m_len > max_msg_len {
+        return Error::InvalidLength;
+    }
+    let l_bytes = label orelse "";
+    var l_hash_buf = [64]u8{};
+    let l_hash = l_hash_buf.as_mut_bytes();
+    digest_of(hash, l_bytes, var l_hash);
+
+    let db_len = k - h_len - 1;
+    var db_buf = [512]u8{};
+    let db = db_buf.as_mut_bytes();
+    defer wipe(var db);
+    for 0..h_len |index| {
+        db[index] = l_hash[index];
+    }
+    let ps_len = max_msg_len - m_len;
+    db[h_len + ps_len] = 1;
+    let secret_plain = secret<[]u8>(plaintext);
+    for 0..m_len |index| {
+        db[h_len + ps_len + 1 + index] = secret_plain[index];
+    }
+
+    let secret_seed = secret<[]u8>(seed);
+    var db_mask_buf = [512]u8{};
+    let db_mask = db_mask_buf.as_mut_bytes();
+    defer wipe(var db_mask);
+    mgf1(hash, secret_seed, var db_mask, db_len);
+    for 0..db_len |index| {
+        db[index] = db[index] ^ db_mask[index];
+    }
+
+    var seed_mask_buf = [64]u8{};
+    let seed_mask = seed_mask_buf.as_mut_bytes();
+    defer wipe(var seed_mask);
+    mgf1(hash, db[0..db_len], var seed_mask, h_len);
+
+    var em_buf = [512]u8{};
+    let em = em_buf.as_mut_bytes();
+    defer wipe(var em);
+    em[0] = 0;
+    for 0..h_len |index| {
+        em[1 + index] = secret_seed[index] ^ seed_mask[index];
+    }
+    for 0..db_len |index| {
+        em[1 + h_len + index] = db[index];
+    }
+
+    let count = (k + 3) / 4;
+    var n_buffer = [128]u64{};
+    let n = n_buffer.as_mut_slice();
+    limbs_of_padded_bytes(var n, n_bytes, count);
+    let n_view = n[0..count];
+    var m_buffer = [257]u64{};
+    let m = m_buffer.as_mut_slice();
+    fill_modulus(var m, n_view);
+    let m_view = m[0..count * 2 + 1];
+
+    var em_limbs_buf = [128]u64{};
+    var sm_buf = [128]u64{};
+    var power_buf = [128]u64{};
+    var ct_limbs_buf = [128]u64{};
+    let em_limbs = em_limbs_buf.as_mut_slice();
+    let sm = sm_buf.as_mut_slice();
+    let power = power_buf.as_mut_slice();
+    let ct_limbs = ct_limbs_buf.as_mut_slice();
+    defer wipe_limbs(var em_limbs);
+    defer wipe_limbs(var sm);
+    defer wipe_limbs(var power);
+    defer wipe_limbs(var ct_limbs);
+    limbs_of_padded_bytes(var em_limbs, em[0..k], count);
+    to_mont(var sm, em_limbs[0..count], m_view);
+    mont_pow(var power, sm, e_bytes, m_view);
+    from_mont(var ct_limbs, power, m_view);
+
+    var padded_buf = [512]u8{};
+    let padded = padded_buf.as_mut_bytes();
+    defer wipe(var padded);
+    bytes_of_limbs(var padded, ct_limbs[0..count]);
+    let skip = count * 4 - k;
+    for 0..k |index| {
+        ciphertext[index] = declassify<u8>(padded[skip + index]);
+    }
+    return;
+}
+
+/// rsa_oaep_decrypt decrypts `ciphertext` under `key` using RFC 8017 §7.1.2
+/// RSAES-OAEP with `hash` for both the label digest and MGF1, writing the
+/// recovered plaintext to the front of `out` and returning its byte length.
+/// The CRT exponentiation, mask generation, padding scan, and plaintext shift
+/// run in constant time to resist Manger oracle attacks. On any key, length,
+/// padding, label, or output-capacity error, `out` is wiped and only
+/// `Error::AuthenticationFailed` is returned.
+pub fn rsa_oaep_decrypt(
+    hash: Hash,
+    key: RsaPrivateKey,
+    label: ?[]u8,
+    ciphertext: []u8,
+    var out: []u8
+) -> Error!i64 {
+    let h_len = digest_length(hash);
+    let n_bytes = without_leading_zeros(key.modulus);
+    let k = std::mem::len(n_bytes);
+    if k == 0 or k > 512 or k < 2 * h_len + 2 or std::mem::len(ciphertext) != k {
+        wipe(var out);
+        return Error::AuthenticationFailed;
+    }
+    let count = (k + 3) / 4;
+    var n_buffer = [128]u64{};
+    var c_buffer = [128]u64{};
+    let n = n_buffer.as_mut_slice();
+    let c = c_buffer.as_mut_slice();
+    limbs_of_padded_bytes(var n, n_bytes, count);
+    limbs_of_padded_bytes(var c, ciphertext, count);
+    if !less_than_constant_time(c[0..count], n[0..count]) {
+        wipe(var out);
+        return Error::AuthenticationFailed;
+    }
+
+    var em_buf = [512]u8{};
+    let em = em_buf.as_mut_bytes();
+    defer wipe(var em);
+    var crt_bad: u64 = 0;
+    if crt_modular_exp_secret(
+        n_bytes,
+        key.public_exponent,
+        key.prime1,
+        key.prime2,
+        key.exponent1,
+        key.exponent2,
+        key.coefficient,
+        ciphertext,
+        var em,
+        var crt_bad
+    ) {} else |_| {
+        wipe(var out);
+        return Error::AuthenticationFailed;
+    }
+
+    let l_bytes = label orelse "";
+    var l_hash_buf = [64]u8{};
+    let l_hash = l_hash_buf.as_mut_bytes();
+    digest_of(hash, l_bytes, var l_hash);
+
+    let db_len = k - h_len - 1;
+    let masked_seed = em[1..1 + h_len];
+    let masked_db = em[1 + h_len..k];
+
+    var seed_mask_buf = [64]u8{};
+    let seed_mask = seed_mask_buf.as_mut_bytes();
+    defer wipe(var seed_mask);
+    mgf1(hash, masked_db, var seed_mask, h_len);
+
+    var seed_buf = [64]u8{};
+    let seed = seed_buf.as_mut_bytes();
+    defer wipe(var seed);
+    for 0..h_len |index| {
+        seed[index] = masked_seed[index] ^ seed_mask[index];
+    }
+
+    var db_mask_buf = [512]u8{};
+    let db_mask = db_mask_buf.as_mut_bytes();
+    defer wipe(var db_mask);
+    mgf1(hash, seed[0..h_len], var db_mask, db_len);
+
+    var db_buf = [512]u8{};
+    let db = db_buf.as_mut_bytes();
+    defer wipe(var db);
+    for 0..db_len |index| {
+        db[index] = masked_db[index] ^ db_mask[index];
+    }
+
+    let y_bad = ct_nonzero_mask_u8(em[0]);
+    let lhash_bad: u8 = 255 ^ equal_mask(db[0..h_len], l_hash[0..h_len]);
+    var found_one: u8 = 0;
+    var pad_bad: u8 = 0;
+    var msg_index: u64 = cast<u64>(db_len);
+    for h_len..db_len |index| {
+        let b = db[index];
+        let is_zero = ct_eq_mask_u8(b, 0);
+        let is_one = ct_eq_mask_u8(b, 1);
+        let looking = 255 ^ found_one;
+        let first_one = looking & is_one;
+        let bad_byte = looking & (255 ^ is_zero) & (255 ^ is_one);
+        pad_bad = pad_bad | bad_byte;
+        found_one = found_one | first_one;
+        let idx_mask = ct_u64_mask_from_u8(first_one);
+        let candidate = cast<u64>(index + 1);
+        msg_index = (candidate & idx_mask) | (msg_index & (~idx_mask));
+    }
+    pad_bad = pad_bad | (255 ^ found_one);
+
+    let max_msg_len = db_len - h_len - 1;
+    let msg_len = cast<u64>(db_len) - msg_index;
+    let out_too_small_u64 = ct_lt_mask_u64(cast<u64>(std::mem::len(out)), msg_len);
+    let out_too_small_mask = cast<u8>(out_too_small_u64 & 255);
+    let crt_bad_mask = cast<u8>((0 - crt_bad) & 255);
+    let bad = y_bad | lhash_bad | pad_bad | out_too_small_mask | crt_bad_mask;
+
+    var plain_buf = [512]u8{};
+    let plain_mut = plain_buf.as_mut_bytes();
+    defer wipe(var plain_mut);
+    for 0..max_msg_len |index| {
+        plain_mut[index] = db[h_len + 1 + index];
+    }
+    let shift = msg_index - cast<u64>(h_len + 1);
+    var step = 1;
+    for 0..9 |bit| {
+        let take_mask = cast<u8>((0 - ((shift >> cast<u64>(bit)) & 1)) & 255);
+        let keep_mask = 255 ^ take_mask;
+        for 0..max_msg_len |index| {
+            var shifted: u8 = 0;
+            if index + step < max_msg_len {
+                shifted = plain_mut[index + step];
+            }
+            plain_mut[index] = (shifted & take_mask) | (plain_mut[index] & keep_mask);
+        }
+        step = step * 2;
+    }
+
+    if declassify<u8>(bad) != 0 {
+        wipe(var out);
+        return Error::AuthenticationFailed;
+    }
+    let plain_len = cast<i64>(declassify<u64>(msg_len));
+    for 0..plain_len |index| {
+        out[index] = declassify<u8>(plain_mut[index]);
+    }
+    return plain_len;
+}
+
+fn ct_nonzero_mask_u8(b: u8) -> u8 {
+    let x = cast<u32>(b);
+    let nz = (x | (0 - x)) >> 31;
+    return cast<u8>(0 - nz);
+}
+
+fn ct_eq_mask_u8(a: u8, b: u8) -> u8 {
+    return 255 ^ ct_nonzero_mask_u8(a ^ b);
+}
+
+fn ct_u64_mask_from_u8(mask: u8) -> u64 {
+    return 0 - cast<u64>(mask & 1);
+}
+
+fn ct_lt_mask_u64(a: u64, b: u64) -> u64 {
+    let diff = a - b;
+    let borrow = ((~a & b) | ((~a | b) & diff)) >> 63;
+    return 0 - borrow;
+}
+
 fn sign_encoded(key: RsaPrivateKey, n_bytes: []u8, encoded: []u8, var signature: []u8) -> Error!void {
     return sign_parts(
         n_bytes,
@@ -140,8 +466,45 @@ fn sign_parts(
     encoded: []u8,
     var signature: []u8
 ) -> Error!void {
+    var sig_buf = [512]u8{};
+    let sig_mut = sig_buf.as_mut_bytes();
+    defer wipe(var sig_mut);
+    var crt_bad: u64 = 0;
+    try crt_modular_exp_secret(
+        n_bytes,
+        public_exponent,
+        prime1,
+        prime2,
+        exponent1,
+        exponent2,
+        coefficient,
+        encoded,
+        var sig_mut,
+        var crt_bad
+    );
+    if declassify<u64>(crt_bad) != 0 {
+        return Error::InvalidKey;
+    }
+    for 0..std::mem::len(n_bytes) |index| {
+        signature[index] = declassify<u8>(sig_mut[index]);
+    }
+    return;
+}
+
+fn crt_modular_exp_secret(
+    n_bytes: []u8,
+    public_exponent: []u8,
+    prime1: []u8,
+    prime2: []u8,
+    exponent1: []u8,
+    exponent2: []u8,
+    coefficient: []u8,
+    encoded: []u8,
+    var out_secret: []u8,
+    var crt_bad_out: u64
+) -> Error!void {
     let length = std::mem::len(n_bytes);
-    if n_bytes[length - 1] & 1 == 0 {
+    if length == 0 or length > 512 or n_bytes[length - 1] & 1 == 0 {
         return Error::InvalidKey;
     }
     let count = (length + 3) / 4;
@@ -159,6 +522,9 @@ fn sign_parts(
     let p = p_buffer.as_mut_slice();
     let q = q_buffer.as_mut_slice();
     let qinv = qinv_buffer.as_mut_slice();
+    defer wipe_limbs(var p);
+    defer wipe_limbs(var q);
+    defer wipe_limbs(var qinv);
     limbs_of_padded_bytes(var m, encoded, half * 2);
     let p_spill = limbs_of_secret_bytes(var p, secret<[]u8>(prime1), half);
     let q_spill = limbs_of_secret_bytes(var q, secret<[]u8>(prime2), half);
@@ -167,6 +533,8 @@ fn sign_parts(
     var dq_buffer = [256]u8{};
     let dp = dp_buffer.as_mut_bytes();
     let dq = dq_buffer.as_mut_bytes();
+    defer wipe(var dp);
+    defer wipe(var dq);
     let dp_spill = bytes_of_fixed_width(var dp, secret<[]u8>(exponent1), half * 4);
     let dq_spill = bytes_of_fixed_width(var dq, secret<[]u8>(exponent2), half * 4);
     let m_wide = m[0..half * 2];
@@ -184,6 +552,8 @@ fn sign_parts(
     var mq_buffer = [131]u64{};
     let mp = mp_buffer.as_mut_slice();
     let mq = mq_buffer.as_mut_slice();
+    defer wipe_limbs(var mp);
+    defer wipe_limbs(var mq);
     fill_modulus_secret(var mp, p_view);
     fill_modulus_secret(var mq, q_view);
     let mp_view = mp[0..half * 2 + 1];
@@ -193,6 +563,8 @@ fn sign_parts(
     var xq_buffer = [130]u64{};
     let xp = xp_buffer.as_mut_slice();
     let xq = xq_buffer.as_mut_slice();
+    defer wipe_limbs(var xp);
+    defer wipe_limbs(var xq);
     power_of_wide(var xp, m_wide, dp_view, mp_view);
     power_of_wide(var xq, m_wide, dq_view, mq_view);
 
@@ -202,6 +574,9 @@ fn sign_parts(
     let t = t_buffer.as_mut_slice();
     let u = u_buffer.as_mut_slice();
     let h = h_buffer.as_mut_slice();
+    defer wipe_limbs(var t);
+    defer wipe_limbs(var u);
+    defer wipe_limbs(var h);
     for half..half * 2 |index| {
         xq[index] = 0;
     }
@@ -217,6 +592,7 @@ fn sign_parts(
 
     var s_buffer = [130]u64{};
     let s = s_buffer.as_mut_slice();
+    defer wipe_limbs(var s);
     let h_view = h[0..half];
     mul_limbs_wide(var s, h_view, q_view, half);
     add_in_place(var s, xq_wide);
@@ -230,28 +606,32 @@ fn sign_parts(
     fill_modulus(var mn, n_view);
     let mn_view = mn[0..count * 2 + 1];
     let s_secret = s[0..count];
-    let s_view = declassify<[]u64>(s_secret);
-    if !less_than_constant_time(s_view, n_view) {
-        return Error::InvalidKey;
-    }
+    let in_range = less_flag(s_secret, n_view);
     var check_buffer = [130]u64{};
     var power_buffer = [130]u64{};
     let check = check_buffer.as_mut_slice();
     let power = power_buffer.as_mut_slice();
-    to_mont(var check, s_view, mn_view);
+    defer wipe_limbs(var check);
+    defer wipe_limbs(var power);
+    to_mont(var check, s_secret, mn_view);
     mont_pow(var power, check, e_bytes, mn_view);
     from_mont(var check, power, mn_view);
     let back = check[0..count];
     let m_view = m[0..count];
-    if !equal_limbs(back, m_view) {
-        return Error::InvalidKey;
+    var differ: u64 = 0;
+    for 0..count |index| {
+        differ = differ | (back[index] ^ m_view[index]);
     }
-    var padded = [520]u8{};
-    bytes_of_limbs(var padded, s_view);
+    let crt_bad = (1 ^ in_range) | nonzero_flag(differ);
+    var padded_buf = [520]u8{};
+    let padded = padded_buf.as_mut_bytes();
+    defer wipe(var padded);
+    bytes_of_limbs(var padded, s_secret);
     let skip = count * 4 - length;
     for 0..length |index| {
-        signature[index] = padded[skip + index];
+        out_secret[index] = padded[skip + index];
     }
+    crt_bad_out = crt_bad;
     return;
 }
 
@@ -543,13 +923,16 @@ fn pss_encoded(message: []u8, modulus_bits: i64, hash: Hash, digest: []u8) -> bo
 
 fn mgf1(hash: Hash, seed: []u8, var out: []u8, length: i64) -> void {
     let hash_length = digest_length(hash);
-    var input = [68]u8{};
+    var input_buffer = [516]u8{};
+    let input = input_buffer.as_mut_bytes();
+    defer wipe(var input);
     let seed_length = std::mem::len(seed);
     for 0..seed_length |index| {
         input[index] = seed[index];
     }
     var block_buffer = [64]u8{};
     let block = block_buffer.as_mut_bytes();
+    defer wipe(var block);
     var at = 0;
     var counter = 0;
     while at < length {
@@ -557,8 +940,7 @@ fn mgf1(hash: Hash, seed: []u8, var out: []u8, length: i64) -> void {
         input[seed_length + 1] = cast<u8>((counter >> 16) & 255);
         input[seed_length + 2] = cast<u8>((counter >> 8) & 255);
         input[seed_length + 3] = cast<u8>(counter & 255);
-        let input_bytes = input.as_bytes();
-        let input_view = input_bytes[0..seed_length + 4];
+        let input_view = input[0..seed_length + 4];
         digest_of(hash, input_view, var block);
         var index = 0;
         while index < hash_length and at < length {

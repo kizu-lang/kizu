@@ -1,0 +1,228 @@
+/// An incremental legacy FIPS 180-4 SHA-1 digest for protocol interoperability
+/// such as RFC 6455 WebSocket handshakes and RFC 6238 TOTP. SHA-1 is collision
+/// broken and deliberately excluded from `Hash` so signature and KDF APIs
+/// reject it at compile time.
+pub struct Sha1Legacy {
+    state: [5]u32,
+    block: [64]u8,
+    filled: i64,
+    total: u64,
+    active: bool,
+}
+
+/// Starts a legacy SHA-1 digest.
+pub fn new_sha1_legacy() -> Sha1Legacy {
+    return Sha1Legacy {
+        state: [5]u32{ 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0 },
+        block: [64]u8{},
+        filled: 0,
+        total: 0,
+        active: true,
+    };
+}
+
+/// Absorbs another message fragment into a legacy SHA-1 digest. The state must
+/// still be active.
+pub fn (var self: Sha1Legacy) absorb(bytes: []u8) -> void {
+    sha1_legacy_require_active(self.active);
+    let end = std::mem::len(bytes);
+    self.total = self.total + cast<u64>(end);
+    var at = 0;
+    if self.filled > 0 {
+        while self.filled < 64 and at < end {
+            self.block[self.filled] = bytes[at];
+            self.filled = self.filled + 1;
+            at = at + 1;
+        }
+        if self.filled < 64 {
+            return;
+        }
+        {
+            let full = self.block.as_bytes();
+            sha1_legacy_compress(var self.state, full);
+        }
+        self.filled = 0;
+    }
+    while at + 64 <= end {
+        sha1_legacy_compress(var self.state, bytes[at..at + 64]);
+        at = at + 64;
+    }
+    while at < end {
+        self.block[self.filled] = bytes[at];
+        self.filled = self.filled + 1;
+        at = at + 1;
+    }
+    return;
+}
+
+/// Writes the 20-byte legacy SHA-1 digest to the front of `out` and wipes the
+/// state. A view shorter than 20 bytes traps.
+pub fn (var self: Sha1Legacy) finish(var out: []u8) -> void {
+    sha1_legacy_require_active(self.active);
+    if std::mem::len(out) < 20 {
+        std::internal::builtin::panic("crypto SHA-1 legacy: output shorter than 20 bytes");
+    }
+    let total_bits = self.total << 3;
+    self.block[self.filled] = 0x80;
+    var index = self.filled + 1;
+    if self.filled + 9 > 64 {
+        while index < 64 {
+            self.block[index] = 0;
+            index = index + 1;
+        }
+        {
+            let full = self.block.as_bytes();
+            sha1_legacy_compress(var self.state, full);
+        }
+        index = 0;
+    }
+    while index < 56 {
+        self.block[index] = 0;
+        index = index + 1;
+    }
+    for 0..8 |offset| {
+        let shift = cast<u64>((7 - offset) * 8);
+        self.block[56 + offset] = cast<u8>((total_bits >> shift) & 255);
+    }
+    {
+        let last = self.block.as_bytes();
+        sha1_legacy_compress(var self.state, last);
+    }
+    for 0..5 |word| {
+        set_word(var out, word, self.state[word]);
+    }
+    self.wipe();
+    return;
+}
+
+/// Wipes and invalidates the legacy SHA-1 digest state.
+pub fn (var self: Sha1Legacy) wipe() -> void {
+    let state_view = self.state.as_mut_slice();
+    wipe_elements<u32>(var state_view, 5, 0);
+    let block_view = self.block.as_mut_bytes();
+    wipe(var block_view);
+    self.filled = 0;
+    self.total = 0;
+    self.active = false;
+    return;
+}
+
+/// Writes the 20-byte legacy SHA-1 digest of `bytes` to the front of `out`.
+/// SHA-1 is collision broken and intended only for legacy interoperability
+/// such as WebSocket handshakes. A view shorter than 20 bytes traps.
+pub fn sha1_legacy(bytes: []u8, var out: []u8) -> void {
+    var state = new_sha1_legacy();
+    state.absorb(bytes);
+    state.finish(var out);
+    return;
+}
+
+/// Writes the 20-byte RFC 2104 HMAC-SHA1 tag of `message` under `key` to the
+/// front of `out`, for legacy interoperability such as RFC 6238 TOTP. Runs in
+/// constant time with respect to `key` and `message` bytes and wipes temporary
+/// buffers before returning. A view shorter than 20 bytes traps.
+pub fn hmac_sha1_legacy(key: []u8, message: []u8, var out: []u8) -> void {
+    if std::mem::len(out) < 20 {
+        std::internal::builtin::panic("crypto HMAC-SHA1 legacy: output shorter than 20 bytes");
+    }
+    let secret_key = secret<[]u8>(key);
+    let secret_msg = secret<[]u8>(message);
+    var key_block = [64]u8{};
+    let key_mut = key_block.as_mut_bytes();
+    defer wipe(var key_mut);
+    if std::mem::len(secret_key) > 64 {
+        sha1_legacy(secret_key, var key_mut);
+    } else {
+        for 0..std::mem::len(secret_key) |index| {
+            key_mut[index] = secret_key[index];
+        }
+    }
+    var inner_pad = [64]u8{};
+    var outer_pad = [64]u8{};
+    let inner_pad_mut = inner_pad.as_mut_bytes();
+    let outer_pad_mut = outer_pad.as_mut_bytes();
+    defer wipe(var inner_pad_mut);
+    defer wipe(var outer_pad_mut);
+    for 0..64 |index| {
+        inner_pad_mut[index] = key_mut[index] ^ 54;
+        outer_pad_mut[index] = key_mut[index] ^ 92;
+    }
+    var inner_digest = [20]u8{};
+    let inner_digest_mut = inner_digest.as_mut_bytes();
+    defer wipe(var inner_digest_mut);
+    var inner = new_sha1_legacy();
+    inner.absorb(inner_pad_mut);
+    inner.absorb(secret_msg);
+    inner.finish(var inner_digest_mut);
+
+    var outer_digest = [20]u8{};
+    let outer_digest_mut = outer_digest.as_mut_bytes();
+    defer wipe(var outer_digest_mut);
+    var outer = new_sha1_legacy();
+    outer.absorb(outer_pad_mut);
+    outer.absorb(inner_digest_mut);
+    outer.finish(var outer_digest_mut);
+
+    for 0..20 |index| {
+        out[index] = declassify<u8>(outer_digest_mut[index]);
+    }
+    return;
+}
+
+fn sha1_legacy_require_active(active: bool) -> void {
+    if !active {
+        std::internal::builtin::panic("crypto SHA-1 legacy: state was finished or wiped");
+    }
+    return;
+}
+
+fn sha1_legacy_compress(var state: [5]u32, block: []u8) -> void {
+    var schedule = [80]u32{};
+    for 0..16 |t| {
+        schedule[t] = word_at(block, t);
+    }
+    for 16..80 |t| {
+        let mixed = schedule[t - 3] ^ schedule[t - 8] ^ schedule[t - 14] ^ schedule[t - 16];
+        schedule[t] = sha1_legacy_rotl(mixed, 1);
+    }
+    var a = state[0];
+    var b = state[1];
+    var c = state[2];
+    var d = state[3];
+    var e = state[4];
+    for 0..80 |t| {
+        var f: u32 = 0;
+        var k: u32 = 0;
+        if t < 20 {
+            f = (b & c) | (~b & d);
+            k = 0x5a827999;
+        } else if t < 40 {
+            f = b ^ c ^ d;
+            k = 0x6ed9eba1;
+        } else if t < 60 {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8f1bbcdc;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xca62c1d6;
+        }
+        let temp = sha1_legacy_rotl(a, 5) + f + e + k + schedule[t];
+        e = d;
+        d = c;
+        c = sha1_legacy_rotl(b, 30);
+        b = a;
+        a = temp;
+    }
+    state[0] = state[0] + a;
+    state[1] = state[1] + b;
+    state[2] = state[2] + c;
+    state[3] = state[3] + d;
+    state[4] = state[4] + e;
+    let schedule_view = schedule.as_mut_slice();
+    wipe_elements<u32>(var schedule_view, 80, 0);
+    return;
+}
+
+fn sha1_legacy_rotl(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32 - n));
+}
