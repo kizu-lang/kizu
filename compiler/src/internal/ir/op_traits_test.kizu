@@ -1,0 +1,126 @@
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::testing;
+
+test "op_traits covers all IR ops and satisfies orthogonal invariants" {
+    var count = 0;
+    for 0..165 |code| {
+        var ok = true;
+        let op = code_to_op(code, var ok);
+        testing::expect(ok);
+        testing::expect_equal<i64>(code, op_to_code(op));
+        let t = op_traits(op);
+        count = count + 1;
+        testing::expect_equal<bool>(op_carries_operand(op), t.carries_operand);
+        if t.alias == AliasKind::TransparentValue {
+            testing::expect(t.arity == ArityRule::Exact1);
+            testing::expect(t.mem == MemEffect::None);
+            testing::expect(t.produces_value);
+        }
+        if t.mutates_container_header {
+            testing::expect(t.mem == MemEffect::Write or t.mem == MemEffect::ReadWrite or t.mem == MemEffect::Barrier);
+        }
+        if t.produces_aggregate {
+            testing::expect(t.produces_value);
+        }
+        if t.sret_safe {
+            testing::expect(t.mem == MemEffect::None or t.mem == MemEffect::Read);
+            testing::expect(t.trap == TrapKind::Never or t.trap == TrapKind::BinaryDivOrRem);
+        }
+        if t.ct == CtClass::AtomicReadModify {
+            testing::expect(t.mem == MemEffect::ReadWrite);
+            testing::expect(t.keep_alive_without_uses);
+        }
+        if t.ct == CtClass::ScalarTagRead or t.ct == CtClass::PublicLengthRead {
+            testing::expect(t.arity == ArityRule::Exact1);
+            testing::expect(t.produces_value);
+        }
+    }
+    testing::expect_equal<i64>(165, count);
+    var out_of_range = true;
+    let _ = code_to_op(165, var out_of_range);
+    testing::expect(!out_of_range);
+}
+
+test "op_traits pins key security, aliasing, and aggregate classifications" {
+    let ct_secret = op_traits(Op::CtSecret);
+    testing::expect(ct_secret.keep_alive_without_uses);
+    testing::expect(ct_secret.alias == AliasKind::TransparentValue);
+    testing::expect(ct_secret.sret_safe);
+    testing::expect(ct_secret.ct == CtClass::SecretMarker);
+
+    let ct_declassify = op_traits(Op::CtDeclassify);
+    testing::expect(!ct_declassify.keep_alive_without_uses);
+    testing::expect(ct_declassify.alias == AliasKind::TransparentValue);
+    testing::expect(ct_declassify.sret_safe);
+    testing::expect(ct_declassify.ct == CtClass::DeclassifyMarker);
+
+    testing::expect(op_traits(Op::Id).alias == AliasKind::TransparentValue);
+    testing::expect(op_traits(Op::PtrValue).alias == AliasKind::TransparentValue);
+    testing::expect(op_traits(Op::SliceSlice).alias == AliasKind::InnerSubobjectProj);
+
+    testing::expect(op_traits(Op::CallIndirect).ct == CtClass::IndirectCall);
+    testing::expect(op_traits(Op::AtomicRmw).ct == CtClass::AtomicReadModify);
+    testing::expect(op_traits(Op::AtomicCas).ct == CtClass::AtomicReadModify);
+    testing::expect(op_traits(Op::ArenaAt).ct == CtClass::IndexedArg1);
+    testing::expect(op_traits(Op::ArenaAtMut).ct == CtClass::IndexedArg1);
+    testing::expect(op_traits(Op::PtrHas).ct == CtClass::ScalarTagRead);
+
+    testing::expect(op_traits(Op::ErrorValue).produces_aggregate);
+    testing::expect(op_traits(Op::ErrorTry).produces_aggregate);
+    testing::expect(op_traits(Op::OptValue).produces_aggregate);
+    testing::expect(op_traits(Op::UnionPayload).produces_aggregate);
+    testing::expect(op_traits(Op::UnionLoad).produces_aggregate);
+    testing::expect(op_traits(Op::VolatileLoad).produces_aggregate);
+    testing::expect(op_traits(Op::AtomicLoad).produces_aggregate);
+    testing::expect(op_traits(Op::AtomicRmw).produces_aggregate);
+    testing::expect(op_traits(Op::AtomicCas).produces_aggregate);
+    testing::expect(op_traits(Op::IntMulWide).produces_aggregate);
+    testing::expect(op_traits(Op::IntAddCarry).produces_aggregate);
+    testing::expect(op_traits(Op::IntSubBorrow).produces_aggregate);
+    testing::expect(op_traits(Op::BoxNew).produces_aggregate);
+    testing::expect(op_traits(Op::ArenaAdd).produces_aggregate);
+}
+
+test "dead_code_eliminate preserves unused CtSecret instructions" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let slice_ty = module.names.intern(var r, "[]u8");
+        let void_ty = module.names.intern(var r, "void");
+        let f_name = module.names.intern(var r, "keep_ct_secret");
+        var params = array::new<Param>(var r);
+        let p_name = module.names.intern(var r, "%buf");
+        params.push(var r, Param { name: p_name, type_name: slice_ty, passing: Passing::Value });
+        let fn_node = FunctionNode {
+            name: f_name,
+            params: move params,
+            return_type: void_ty,
+            blocks: array::new<Block>(var r),
+            export_abi: empty_name(),
+            export_name: empty_name(),
+            workgroup_x: 0,
+            workgroup_y: 0,
+            workgroup_z: 0,
+            var_params: 0,
+            module: empty_name(),
+            instance: false,
+            cpu: stdtarget::Cpu::Baseline
+        };
+        let func = Function { node: module.function_nodes.add(var r, move fn_node) };
+        module.functions.push(var r, func);
+        module.has_ct_secrets = true;
+        let entry_name = module.names.intern(var r, "entry");
+        let entry = module.add_block(var r, func, entry_name);
+        let param_val = Value { name: p_name, type_name: slice_ty };
+        let unused_sec = Value { name: module.names.intern(var r, "%sec"), type_name: slice_ty };
+        let _ = module.emit_instr1(var r, entry, unused_sec, Op::CtSecret, empty_name(), empty_name(), param_val);
+        module.set_terminator(entry, return_terminator(empty_value()));
+
+        dead_code_eliminate(var r, var module);
+
+        let body = module.blocks.at(entry.node);
+        testing::expect_equal<i64>(1, body.instrs.len());
+        testing::expect(module.instr_op(body.instrs.get_or_panic(0)) == Op::CtSecret);
+    }
+}

@@ -1724,6 +1724,8 @@ test "direct sret construction eliminates temp slots for nested StructNew in Err
         testing::expect(is_sret_safe_op(ir::Op::ErrorOk));
         testing::expect(is_sret_safe_op(ir::Op::UnionNew));
         testing::expect(is_sret_safe_op(ir::Op::OptSome));
+        testing::expect(is_sret_safe_op(ir::Op::CtSecret));
+        testing::expect(is_sret_safe_op(ir::Op::CtDeclassify));
         testing::expect(!is_sret_safe_op(ir::Op::Call));
         testing::expect(!is_sret_safe_op(ir::Op::CallIndirect));
         testing::expect(!is_sret_safe_op(ir::Op::ErrorTry));
@@ -4511,6 +4513,155 @@ test "loop_split promotes spilled scalar f64 across call-free inner loop on all 
             let alloc = allocate_for_frame(var mem_r, var func, arch, empty_sym(), false, false, true, false);
             testing::expect_equal<i64>(0, count_frame_mem_in_block(func, b1));
             encode_test_function(var mem_r, var func, alloc, arch);
+        }
+    }
+}
+
+fn le_lsl_imm_inst(rd: i64, rn: i64, shift: i64) -> MInst {
+    var inst = blank(MOp::LslImm);
+    inst.rd = rd;
+    inst.rn = rn;
+    inst.imm = shift;
+    return inst;
+}
+
+fn le_orr_inst(rd: i64, rn: i64, rm: i64) -> MInst {
+    var inst = blank(MOp::Orr);
+    inst.rd = rd;
+    inst.rn = rn;
+    inst.rm = rm;
+    return inst;
+}
+
+test "fuse_le_loads_in_block respects PackedStoreNarrow barrier and refuses volatile byte loads" {
+    region mem_r(mem::page_backing()) {
+        for 0..3 |mode| {
+            var func = new_function(var mem_r);
+            let b = func.add_block(var mem_r);
+            let base = func.new_vreg();
+            let vec_src = func.new_vreg();
+            let b0 = func.new_vreg();
+            let b1 = func.new_vreg();
+            let b2 = func.new_vreg();
+            let b3 = func.new_vreg();
+            let s1 = func.new_vreg();
+            let s2 = func.new_vreg();
+            let s3 = func.new_vreg();
+            let o1 = func.new_vreg();
+            let o2 = func.new_vreg();
+            let o3 = func.new_vreg();
+            var l0 = load_inst(b0, base, 0, 1, false);
+            var l1 = load_inst(b1, base, 1, 1, false);
+            var l2 = load_inst(b2, base, 2, 1, false);
+            var l3 = load_inst(b3, base, 3, 1, false);
+            if mode == 2 {
+                l0.volatile = true;
+                l1.volatile = true;
+                l2.volatile = true;
+                l3.volatile = true;
+            }
+            let pad0 = func.new_vreg();
+            let pad1 = func.new_vreg();
+            func.emit(var mem_r, b, mov_imm_inst(pad0, 0));
+            func.emit(var mem_r, b, mov_imm_inst(pad1, 1));
+            func.emit(var mem_r, b, l0);
+            func.emit(var mem_r, b, l1);
+            if mode == 1 {
+                var narrow = blank(MOp::PackedStoreNarrow);
+                narrow.rd = vec_src;
+                narrow.rn = base;
+                func.emit(var mem_r, b, narrow);
+            }
+            func.emit(var mem_r, b, l2);
+            func.emit(var mem_r, b, l3);
+            func.emit(var mem_r, b, le_lsl_imm_inst(s1, b1, 8));
+            func.emit(var mem_r, b, le_orr_inst(o1, b0, s1));
+            func.emit(var mem_r, b, le_lsl_imm_inst(s2, b2, 16));
+            func.emit(var mem_r, b, le_orr_inst(o2, o1, s2));
+            func.emit(var mem_r, b, le_lsl_imm_inst(s3, b3, 24));
+            func.emit(var mem_r, b, le_orr_inst(o3, o2, s3));
+            func.end(b, Term::Return, Cond::Eq, o3, 0 - 1, 0 - 1);
+
+            let fused = fuse_le_loads(var mem_r, var func);
+            if mode == 0 {
+                testing::expect(fused);
+            } else {
+                testing::expect(!fused);
+            }
+        }
+    }
+}
+
+test "sched_inst_ok and pure-window scheduling never reorder volatile loads" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b = func.add_block(var mem_r);
+        let base = func.new_vreg();
+        let idx = func.new_vreg();
+
+        var normal_ld = load_inst(func.new_vreg(), base, 0, 8, false);
+        testing::expect(sched_inst_ok(normal_ld));
+
+        var vol_ld = load_inst(func.new_vreg(), base, 0, 8, false);
+        vol_ld.volatile = true;
+        testing::expect(!sched_inst_ok(vol_ld));
+
+        var vol_idx = blank(MOp::LoadIdx);
+        vol_idx.rd = func.new_vreg();
+        vol_idx.rn = base;
+        vol_idx.rm = idx;
+        vol_idx.width = 8;
+        vol_idx.volatile = true;
+        testing::expect(!sched_inst_ok(vol_idx));
+
+        var regs = array::new<i64>(var mem_r);
+        for 0..18 |k| {
+            let v = func.new_vreg();
+            var ld = load_inst(v, base, k * 8, 8, false);
+            ld.volatile = true;
+            func.emit(var mem_r, b, ld);
+            regs.push(var mem_r, v);
+        }
+        var acc = regs.get_or_panic(0);
+        for 1..18 |k| {
+            let nxt = func.new_vreg();
+            func.emit(var mem_r, b, add_inst(nxt, acc, regs.get_or_panic(k)));
+            acc = nxt;
+        }
+        func.end(b, Term::Return, Cond::Eq, acc, 0 - 1, 0 - 1);
+
+        var before = 0;
+        if func.blocks.at(b) |blk| {
+            before = blk.insts.len();
+        }
+        testing::expect(before >= 32);
+        var moved = false;
+        if func.blocks.at_mut(b) |blk| {
+            var pos = 0;
+            while pos < blk.insts.len() {
+                if !sched_inst_ok(blk.insts.get_or_panic(pos)) {
+                    pos = pos + 1;
+                    continue;
+                }
+                let start = pos;
+                while pos < blk.insts.len() and sched_inst_ok(blk.insts.get_or_panic(pos)) {
+                    pos = pos + 1;
+                }
+                if schedule_pure_window(var mem_r, var blk, start, pos, func.vregs, func.copies) {
+                    moved = true;
+                }
+            }
+        }
+        testing::expect(!moved);
+        if func.blocks.at(b) |blk| {
+            for 0..18 |k| {
+                let inst = blk.insts.get_or_panic(k);
+                testing::expect(inst.op == MOp::Load);
+                testing::expect(inst.volatile);
+                testing::expect_equal<i64>(k * 8, inst.imm);
+            }
+        } else {
+            testing::expect(false);
         }
     }
 }
