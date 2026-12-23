@@ -1,0 +1,275 @@
+const blake2b_iv = [8]u64{
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179
+};
+const blake2b_sigma = [192]i64{
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+    11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+    7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+    9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+    2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+    12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+    13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+    6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+    10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3
+};
+
+/// Digest byte length for RFC 7693 BLAKE2b, bounded to 1..=64 bytes.
+pub type Blake2bLength = i64 where 1..=64;
+
+/// An incremental RFC 7693 BLAKE2b digest or keyed MAC with zero heap
+/// allocation. `absorb` accepts fragments split anywhere and `finish` writes
+/// the digest to the front of `out` and wipes the state.
+pub struct Blake2b {
+    h: [8]u64,
+    block: [128]u8,
+    filled: i64,
+    total_lo: u64,
+    total_hi: u64,
+    out_len: i64,
+    active: bool,
+}
+
+/// Starts an unkeyed RFC 7693 BLAKE2b digest with `out_len` output bytes.
+pub fn new_blake2b(out_len: Blake2bLength) -> Blake2b {
+    return blake2b_init(out_len.get(), 0);
+}
+
+/// Starts a keyed RFC 7693 BLAKE2b MAC with `out_len` output bytes under `key`
+/// (0..=64 bytes). Keys longer than 64 bytes return `Error::InvalidLength`.
+pub fn new_blake2b_keyed(key: []u8, out_len: Blake2bLength) -> Error!Blake2b {
+    let secret_key = secret<[]u8>(key);
+    let key_len = std::mem::len(secret_key);
+    if key_len > 64 {
+        return Error::InvalidLength;
+    }
+    var state = blake2b_init(out_len.get(), key_len);
+    if key_len > 0 {
+        for 0..key_len |index| {
+            state.block[index] = secret_key[index];
+        }
+        state.filled = 128;
+    }
+    return state;
+}
+
+/// Absorbs another message fragment. The digest must still be active.
+pub fn (var self: Blake2b) absorb(bytes: []u8) -> void {
+    blake2b_require_active(self.active);
+    let end = std::mem::len(bytes);
+    if end == 0 {
+        return;
+    }
+    var at = 0;
+    if self.filled == 128 {
+        blake2b_add_total(var self, 128);
+        {
+            let full = self.block.as_bytes();
+            blake2b_compress(var self.h, full, self.total_lo, self.total_hi, false);
+        }
+        self.filled = 0;
+    }
+    if self.filled > 0 {
+        while self.filled < 128 and at < end {
+            self.block[self.filled] = bytes[at];
+            self.filled = self.filled + 1;
+            at = at + 1;
+        }
+        if at == end {
+            return;
+        }
+        blake2b_add_total(var self, 128);
+        {
+            let full = self.block.as_bytes();
+            blake2b_compress(var self.h, full, self.total_lo, self.total_hi, false);
+        }
+        self.filled = 0;
+    }
+    while at + 128 < end {
+        blake2b_add_total(var self, 128);
+        blake2b_compress(var self.h, bytes[at..at + 128], self.total_lo, self.total_hi, false);
+        at = at + 128;
+    }
+    while at < end {
+        self.block[self.filled] = bytes[at];
+        self.filled = self.filled + 1;
+        at = at + 1;
+    }
+    return;
+}
+
+/// Writes `out_len` digest bytes to the front of `out` and wipes the state.
+/// A view shorter than `out_len` traps.
+pub fn (var self: Blake2b) finish(var out: []u8) -> void {
+    blake2b_require_active(self.active);
+    let out_len = self.out_len;
+    if std::mem::len(out) < out_len {
+        std::internal::builtin::panic("crypto BLAKE2b: output shorter than digest length");
+    }
+    var tmp = [64]u8{};
+    let tmp_mut = tmp.as_mut_bytes();
+    defer wipe(var tmp_mut);
+    blake2b_finish_raw(var self, var tmp_mut);
+    for 0..out_len |index| {
+        out[index] = declassify<u8>(tmp_mut[index]);
+    }
+    return;
+}
+
+/// Wipes and invalidates the digest state.
+pub fn (var self: Blake2b) wipe() -> void {
+    let h_view = self.h.as_mut_slice();
+    wipe_elements<u64>(var h_view, 8, 0);
+    let block_view = self.block.as_mut_bytes();
+    wipe(var block_view);
+    self.filled = 0;
+    self.total_lo = 0;
+    self.total_hi = 0;
+    self.out_len = 0;
+    self.active = false;
+    return;
+}
+
+/// Writes the unkeyed RFC 7693 BLAKE2b digest of `bytes` (`out_len` bytes) to
+/// the front of `digest`. A view shorter than `out_len` traps.
+pub fn blake2b(bytes: []u8, out_len: Blake2bLength, var digest: []u8) -> void {
+    var state = new_blake2b(out_len);
+    state.absorb(bytes);
+    state.finish(var digest);
+    return;
+}
+
+/// Writes the keyed RFC 7693 BLAKE2b MAC of `bytes` under `key` (`out_len`
+/// bytes) to the front of `tag`. Rejects keys longer than 64 bytes or `tag`
+/// shorter than `out_len` with `Error::InvalidLength`.
+pub fn blake2b_keyed(
+    key: []u8,
+    bytes: []u8,
+    out_len: Blake2bLength,
+    var tag: []u8
+) -> Error!void {
+    if std::mem::len(tag) < out_len.get() {
+        return Error::InvalidLength;
+    }
+    var state = try new_blake2b_keyed(key, out_len);
+    state.absorb(bytes);
+    state.finish(var tag);
+    return;
+}
+
+fn blake2b_init(out_len: i64, key_len: i64) -> Blake2b {
+    var h = [8]u64{
+        blake2b_iv[0], blake2b_iv[1], blake2b_iv[2], blake2b_iv[3],
+        blake2b_iv[4], blake2b_iv[5], blake2b_iv[6], blake2b_iv[7]
+    };
+    h[0] = h[0] ^ 0x01010000 ^ (cast<u64>(key_len) << 8) ^ cast<u64>(out_len);
+    return Blake2b {
+        h: h,
+        block: [128]u8{},
+        filled: 0,
+        total_lo: 0,
+        total_hi: 0,
+        out_len: out_len,
+        active: true,
+    };
+}
+
+fn blake2b_finish_raw(var self: Blake2b, var out: []u8) -> void {
+    blake2b_require_active(self.active);
+    let out_len = self.out_len;
+    let filled = self.filled;
+    blake2b_add_total(var self, cast<u64>(filled));
+    var index = self.filled;
+    while index < 128 {
+        self.block[index] = 0;
+        index = index + 1;
+    }
+    {
+        let last = self.block.as_bytes();
+        blake2b_compress(var self.h, last, self.total_lo, self.total_hi, true);
+    }
+    for 0..out_len |at| {
+        let word = self.h[at >> 3];
+        let shift = cast<u64>((at & 7) * 8);
+        out[at] = cast<u8>((word >> shift) & 255);
+    }
+    self.wipe();
+    return;
+}
+
+fn blake2b_add_total(var self: Blake2b, inc: u64) -> void {
+    let next = self.total_lo + inc;
+    if next < self.total_lo {
+        self.total_hi = self.total_hi + 1;
+    }
+    self.total_lo = next;
+    return;
+}
+
+fn blake2b_require_active(active: bool) -> void {
+    if !active {
+        std::internal::builtin::panic("crypto BLAKE2b: state was finished or wiped");
+    }
+    return;
+}
+
+fn blake2b_compress(var h: [8]u64, block: []u8, t_lo: u64, t_hi: u64, last: bool) -> void {
+    var m = [16]u64{};
+    for 0..16 |index| {
+        m[index] = blake2b_word64_le(block, index);
+    }
+    var v = [16]u64{};
+    for 0..8 |index| {
+        v[index] = h[index];
+        v[index + 8] = blake2b_iv[index];
+    }
+    v[12] = v[12] ^ t_lo;
+    v[13] = v[13] ^ t_hi;
+    if last {
+        v[14] = ~v[14];
+    }
+    for 0..12 |round| {
+        let s = round * 16;
+        blake2b_g(var v, 0, 4, 8, 12, m[blake2b_sigma[s + 0]], m[blake2b_sigma[s + 1]]);
+        blake2b_g(var v, 1, 5, 9, 13, m[blake2b_sigma[s + 2]], m[blake2b_sigma[s + 3]]);
+        blake2b_g(var v, 2, 6, 10, 14, m[blake2b_sigma[s + 4]], m[blake2b_sigma[s + 5]]);
+        blake2b_g(var v, 3, 7, 11, 15, m[blake2b_sigma[s + 6]], m[blake2b_sigma[s + 7]]);
+        blake2b_g(var v, 0, 5, 10, 15, m[blake2b_sigma[s + 8]], m[blake2b_sigma[s + 9]]);
+        blake2b_g(var v, 1, 6, 11, 12, m[blake2b_sigma[s + 10]], m[blake2b_sigma[s + 11]]);
+        blake2b_g(var v, 2, 7, 8, 13, m[blake2b_sigma[s + 12]], m[blake2b_sigma[s + 13]]);
+        blake2b_g(var v, 3, 4, 9, 14, m[blake2b_sigma[s + 14]], m[blake2b_sigma[s + 15]]);
+    }
+    for 0..8 |index| {
+        h[index] = h[index] ^ v[index] ^ v[index + 8];
+    }
+    let m_view = m.as_mut_slice();
+    wipe_elements<u64>(var m_view, 16, 0);
+    let v_view = v.as_mut_slice();
+    wipe_elements<u64>(var v_view, 16, 0);
+    return;
+}
+
+fn blake2b_g(var v: [16]u64, a: i64, b: i64, c: i64, d: i64, x: u64, y: u64) -> void {
+    v[a] = v[a] + v[b] + x;
+    v[d] = rotr64(v[d] ^ v[a], 32);
+    v[c] = v[c] + v[d];
+    v[b] = rotr64(v[b] ^ v[c], 24);
+    v[a] = v[a] + v[b] + y;
+    v[d] = rotr64(v[d] ^ v[a], 16);
+    v[c] = v[c] + v[d];
+    v[b] = rotr64(v[b] ^ v[c], 63);
+    return;
+}
+
+fn blake2b_word64_le(view: []u8, index: i64) -> u64 {
+    let at = index * 8;
+    var value: u64 = 0;
+    for 0..8 |offset| {
+        let shift = cast<u64>(offset * 8);
+        value = value | (cast<u64>(view[at + offset]) << shift);
+    }
+    return value;
+}
