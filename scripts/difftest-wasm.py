@@ -423,6 +423,13 @@ def main():
             label = f"generated seed {args.seed}, {args.cases} cases"
             if result != "MATCH":
                 print(f"{result} {label}: {detail}", file=sys.stderr)
+                print(
+                    f"Bisect hint:\n"
+                    f"  mkdir -p /tmp/kizu-repro/src/data\n"
+                    f"  {args.kizu} run scripts/difftest-gen/main.kizu -- {args.seed} {args.cases} /tmp/kizu-repro\n"
+                    f"  scripts/tv-direct.sh bisect {args.kizu} /tmp/kizu-repro/src/main.kizu",
+                    file=sys.stderr,
+                )
                 return 1
             print(f"WASI difftest: {label} match (WASI default, --opt, and --opt=size; native default, --opt, --opt=size, and -g)")
             return 0
@@ -482,6 +489,8 @@ def main():
                 counts[result] += 1
                 if detail:
                     print(f"{result} {case[0]}: {detail}", file=sys.stderr)
+                    if result == "FAIL":
+                        print(f"Bisect hint: scripts/tv-direct.sh bisect {args.kizu} {case[0]}", file=sys.stderr)
         print(f"WASI difftest: {counts['MATCH']} example cases match "
               f"(native default, --opt, and -g), {counts['SKIP']} skipped, {counts['FAIL']} failed")
         return int(counts["FAIL"] != 0 or counts["MATCH"] == 0)
