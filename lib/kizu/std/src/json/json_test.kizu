@@ -1,0 +1,445 @@
+import std::array;
+import std::decimal;
+import std::map;
+import std::mem;
+import std::string;
+import std::testing;
+
+pub struct DecimalOrder {
+    pub id: u64,
+    pub price: decimal::Decimal,
+    pub discount: ?decimal::Decimal,
+    pub taxes: array::Array<decimal::Decimal>,
+}
+
+fn (move self: DecimalOrder) deinit(allocator: Allocator) -> void {
+    self.taxes.deinit(allocator);
+    return;
+}
+
+pub union PriceTag {
+    Free,
+    Amount(decimal::Decimal),
+}
+
+fn must_decimal(text: []u8) -> decimal::Decimal {
+    if decimal::parse(text) |value| {
+        return value;
+    } else |_| {
+        testing::fail("unexpected decimal parse failure");
+        return decimal::zero();
+    }
+}
+
+fn expect_decimal_eq(expected: []u8, actual: decimal::Decimal) -> void {
+    let want = must_decimal(expected);
+    testing::expect(actual.equal(want));
+    testing::expect_equal<i64>(want.scale(), actual.scale());
+    return;
+}
+
+fn decode_error_name<T>(allocator: Allocator, document: []u8) -> []u8 {
+    if decode_alloc<T>(allocator, document) |val| {
+        comptime if std::meta::is_owner<T>() {
+            val.deinit(allocator);
+        } else {
+            let _ = val;
+        }
+        return "ok";
+    } else |err| {
+        return match err {
+            UnexpectedToken => "unexpected_token",
+            InvalidNumber => "invalid_number",
+            InvalidEscape => "invalid_escape",
+            _ => "other",
+        };
+    }
+}
+
+fn decode_region_error_name<T>(var r: mem::Region, document: []u8) -> []u8 {
+    if decode<T>(var r, document) |_| {
+        return "ok";
+    } else |err| {
+        return match err {
+            UnexpectedToken => "unexpected_token",
+            InvalidNumber => "invalid_number",
+            InvalidEscape => "invalid_escape",
+            _ => "other",
+        };
+    }
+}
+
+test "Encoder write_u64 and write_u64_field cover full u64 range" {
+    let allocator = mem::page_allocator();
+    let max_i64: u64 = 9223372036854775807;
+    let min_u64_only: u64 = 9223372036854775808;
+    let max_u64: u64 = 18446744073709551615;
+
+    var scalar_enc = encoder(allocator);
+    defer scalar_enc.deinit(allocator);
+    try scalar_enc.write_u64(max_u64);
+    var scalar_out = string::new_alloc(allocator);
+    defer scalar_out.deinit(allocator);
+    try scalar_enc.finish_into_alloc(allocator, var scalar_out);
+    testing::expect_equal<[]u8>("18446744073709551615", scalar_out.as_bytes());
+
+    var enc = encoder(allocator);
+    defer enc.deinit(allocator);
+    try enc.begin_object();
+    try enc.write_u64_field("zero", 0);
+    try enc.write_u64_field("i64_max", max_i64);
+    try enc.write_u64_field("i64_max_plus_1", min_u64_only);
+    try enc.write_u64_field("u64_max", max_u64);
+    try enc.begin_array_field("list");
+    try enc.write_u64(0);
+    try enc.write_u64(max_i64);
+    try enc.write_u64(min_u64_only);
+    try enc.write_u64(max_u64);
+    try enc.end_array();
+    try enc.end_object();
+
+    var out = string::new_alloc(allocator);
+    defer out.deinit(allocator);
+    try enc.finish_into_alloc(allocator, var out);
+    let expected =
+        \\{"zero":0,"i64_max":9223372036854775807,"i64_max_plus_1":9223372036854775808,"u64_max":18446744073709551615,"list":[0,9223372036854775807,9223372036854775808,18446744073709551615]}
+    ;
+    testing::expect_equal<[]u8>(expected, out.as_bytes());
+}
+
+test "Value decodes and round-trips I64 and U64 boundaries in alloc and region paths" {
+    let allocator = mem::page_allocator();
+    let doc =
+        \\{"zero":0,"neg":-42,"i64_min":-9223372036854775808,"i64_max":9223372036854775807,"u64_min":9223372036854775808,"u64_max":18446744073709551615,"flt":1.5}
+    ;
+
+    var val_alloc = try decode_alloc<Value>(allocator, doc);
+    defer val_alloc.deinit(allocator);
+    var out_alloc = string::new_alloc(allocator);
+    defer out_alloc.deinit(allocator);
+    try encode_alloc<Value>(allocator, val_alloc, var out_alloc);
+    testing::expect_equal<[]u8>(doc, out_alloc.as_bytes());
+
+    if val_alloc.get("i64_max") |v| {
+        let is_i64 = match v {
+            I64(n) => n == 9223372036854775807,
+            _ => false,
+        };
+        testing::expect(is_i64);
+    } else {
+        testing::fail("missing i64_max");
+    }
+
+    if val_alloc.get("u64_min") |v| {
+        let is_u64 = match v {
+            U64(u) => u == 9223372036854775808,
+            _ => false,
+        };
+        testing::expect(is_u64);
+    } else {
+        testing::fail("missing u64_min");
+    }
+
+    if val_alloc.get("u64_max") |v| {
+        let is_u64 = match v {
+            U64(u) => u == 18446744073709551615,
+            _ => false,
+        };
+        testing::expect(is_u64);
+    } else {
+        testing::fail("missing u64_max");
+    }
+
+    region r(mem::page_backing()) {
+        let val_r = try decode<Value>(var r, doc);
+        let out_r = encode<Value>(var r, val_r);
+        testing::expect_equal<[]u8>(doc, out_r.as_bytes());
+
+        testing::expect_equal<[]u8>("invalid_number", decode_region_error_name<Value>(var r, "18446744073709551616"));
+        testing::expect_equal<[]u8>("invalid_number", decode_region_error_name<Value>(var r, "-9223372036854775809"));
+    }
+
+    testing::expect_equal<[]u8>("invalid_number", decode_error_name<Value>(allocator, "18446744073709551616"));
+    testing::expect_equal<[]u8>("invalid_number", decode_error_name<Value>(allocator, "-9223372036854775809"));
+}
+
+test "Value accessors cover all variants and chained zero-copy lookup" {
+    region r(mem::page_backing()) {
+        let doc =
+            \\{"n":null,"b":true,"i":-7,"p":42,"imax":9223372036854775807,"u":18446744073709551615,"f":2.5,"s":"hello","empty":"","a":[{"k":"v"},[10,9223372036854775808]]}
+        ;
+        let root = try decode<Value>(var r, doc);
+
+        testing::expect(!root.is_null());
+        testing::expect(root.as_bool() == null);
+        testing::expect(root.as_i64() == null);
+        testing::expect(root.as_u64() == null);
+        testing::expect(root.as_f64() == null);
+        if root.as_str() |_| {
+            testing::fail("object is not str");
+        }
+        if root.at(0) |_| {
+            testing::fail("object is not arr");
+        }
+        if root.get("missing") |_| {
+            testing::fail("missing key returned value");
+        }
+
+        if root.get("n") |v| {
+            testing::expect(v.is_null());
+            testing::expect(v.as_bool() == null);
+            testing::expect(v.as_i64() == null);
+            testing::expect(v.as_u64() == null);
+            testing::expect(v.as_f64() == null);
+        } else {
+            testing::fail("missing n");
+        }
+
+        if root.get("b") |v| {
+            testing::expect(!v.is_null());
+            testing::expect_equal<bool>(true, v.as_bool() orelse false);
+            testing::expect(v.as_i64() == null);
+            testing::expect(v.as_u64() == null);
+            testing::expect(v.as_f64() == null);
+        } else {
+            testing::fail("missing b");
+        }
+
+        if root.get("i") |v| {
+            testing::expect_equal<i64>(-7, v.as_i64() orelse 0);
+            testing::expect(v.as_u64() == null);
+            testing::expect_equal<f64>(-7.0, v.as_f64() orelse 0.0);
+        } else {
+            testing::fail("missing i");
+        }
+
+        if root.get("p") |v| {
+            testing::expect_equal<i64>(42, v.as_i64() orelse 0);
+            testing::expect_equal<u64>(42, v.as_u64() orelse 0);
+            testing::expect_equal<f64>(42.0, v.as_f64() orelse 0.0);
+        } else {
+            testing::fail("missing p");
+        }
+
+        if root.get("imax") |v| {
+            testing::expect_equal<i64>(9223372036854775807, v.as_i64() orelse 0);
+            testing::expect_equal<u64>(9223372036854775807, v.as_u64() orelse 0);
+        } else {
+            testing::fail("missing imax");
+        }
+
+        if root.get("u") |v| {
+            testing::expect(v.as_i64() == null);
+            testing::expect_equal<u64>(18446744073709551615, v.as_u64() orelse 0);
+            testing::expect((v.as_f64() orelse 0.0) > 1.8e19);
+        } else {
+            testing::fail("missing u");
+        }
+
+        if root.get("f") |v| {
+            testing::expect(v.as_i64() == null);
+            testing::expect(v.as_u64() == null);
+            testing::expect_equal<f64>(2.5, v.as_f64() orelse 0.0);
+        } else {
+            testing::fail("missing f");
+        }
+
+        if root.get("s") |v| {
+            if v.as_str() |text| {
+                testing::expect_equal<[]u8>("hello", text);
+            } else {
+                testing::fail("expected str");
+            }
+            if v.get("x") |_| {
+                testing::fail("str is not obj");
+            }
+        } else {
+            testing::fail("missing s");
+        }
+
+        if root.get("empty") |v| {
+            if v.as_str() |text| {
+                testing::expect_equal<[]u8>("", text);
+            } else {
+                testing::fail("expected empty str");
+            }
+        } else {
+            testing::fail("missing empty");
+        }
+
+        if root.get("a") |arr| {
+            if arr.at(0) |first| {
+                if first.get("k") |k| {
+                    if k.as_str() |text| {
+                        testing::expect_equal<[]u8>("v", text);
+                    } else {
+                        testing::fail("expected v");
+                    }
+                } else {
+                    testing::fail("missing k");
+                }
+            } else {
+                testing::fail("missing a[0]");
+            }
+            if arr.at(1) |second| {
+                if second.at(1) |big| {
+                    testing::expect_equal<u64>(9223372036854775808, big.as_u64() orelse 0);
+                } else {
+                    testing::fail("missing a[1][1]");
+                }
+                if second.at(2) |_| {
+                    testing::fail("out of bounds index returned value");
+                }
+                if second.at(-1) |_| {
+                    testing::fail("negative index returned value");
+                }
+            } else {
+                testing::fail("missing a[1]");
+            }
+        } else {
+            testing::fail("missing a");
+        }
+    }
+}
+
+fn check_decimal_roundtrip(allocator: Allocator, var r: mem::Region, text: []u8) -> DecodeError!void {
+    let d = must_decimal(text);
+    let encoded = encode<decimal::Decimal>(var r, d);
+    var quoted = string::new(var r);
+    quoted.append_byte(var r, '"');
+    quoted.append_bytes(var r, text);
+    quoted.append_byte(var r, '"');
+    testing::expect_equal<[]u8>(quoted.as_bytes(), encoded.as_bytes());
+
+    let from_str = try decode<decimal::Decimal>(var r, encoded.as_bytes());
+    expect_decimal_eq(text, from_str);
+
+    let from_num = try decode<decimal::Decimal>(var r, text);
+    expect_decimal_eq(text, from_num);
+
+    let from_str_alloc = try decode_alloc<decimal::Decimal>(allocator, encoded.as_bytes());
+    expect_decimal_eq(text, from_str_alloc);
+
+    let from_num_alloc = try decode_alloc<decimal::Decimal>(allocator, text);
+    expect_decimal_eq(text, from_num_alloc);
+    return;
+}
+
+test "Decimal encodes as JSON string and decodes from string and number" {
+    let allocator = mem::page_allocator();
+    region r(mem::page_backing()) {
+        try check_decimal_roundtrip(allocator, var r, "0");
+        try check_decimal_roundtrip(allocator, var r, "123.45");
+        try check_decimal_roundtrip(allocator, var r, "-0.0001");
+        try check_decimal_roundtrip(allocator, var r, "79228162514264337593543950335");
+        try check_decimal_roundtrip(allocator, var r, "-79228162514264337593543950335");
+        try check_decimal_roundtrip(allocator, var r, "0.0000000000000000000000000001");
+
+        let from_exp_num = try decode<decimal::Decimal>(var r, "1e5");
+        expect_decimal_eq("100000", from_exp_num);
+
+        let from_exp_str = try decode<decimal::Decimal>(var r, "\"1e5\"");
+        expect_decimal_eq("100000", from_exp_str);
+
+        let from_escaped = try decode<decimal::Decimal>(var r, "\"1\\u0039.99\"");
+        expect_decimal_eq("19.99", from_escaped);
+
+        let opt_some = try decode<?decimal::Decimal>(var r, "19.99");
+        testing::expect(opt_some != null);
+        if opt_some |v| {
+            expect_decimal_eq("19.99", v);
+        }
+        let opt_none = try decode<?decimal::Decimal>(var r, "null");
+        testing::expect(opt_none == null);
+    }
+}
+
+test "Decimal works in structs, arrays, maps, boxes, and unions" {
+    let allocator = mem::page_allocator();
+    let doc =
+        \\{"id":18446744073709551615,"price":19.99,"discount":"2.50","taxes":["0.80",1.20]}
+    ;
+    let expected =
+        \\{"id":18446744073709551615,"price":"19.99","discount":"2.50","taxes":["0.80","1.20"]}
+    ;
+
+    var order_alloc = try decode_alloc<DecimalOrder>(allocator, doc);
+    defer order_alloc.deinit(allocator);
+    testing::expect_equal<u64>(18446744073709551615, order_alloc.id);
+    expect_decimal_eq("19.99", order_alloc.price);
+    if order_alloc.discount |disc| {
+        expect_decimal_eq("2.50", disc);
+    } else {
+        testing::fail("missing discount");
+    }
+    testing::expect_equal<i64>(2, order_alloc.taxes.len());
+    var out_alloc = string::new_alloc(allocator);
+    defer out_alloc.deinit(allocator);
+    try encode_alloc<DecimalOrder>(allocator, order_alloc, var out_alloc);
+    testing::expect_equal<[]u8>(expected, out_alloc.as_bytes());
+
+    let omitted_doc =
+        \\{"id":1,"price":"5.00","taxes":[]}
+    ;
+    var omitted = try decode_alloc<DecimalOrder>(allocator, omitted_doc);
+    defer omitted.deinit(allocator);
+    testing::expect(omitted.discount == null);
+
+    var boxed = try decode_alloc<mem::Box<decimal::Decimal>>(allocator, "\"42.5\"");
+    defer boxed.deinit(allocator);
+    expect_decimal_eq("42.5", boxed.borrow());
+    var boxed_out = string::new_alloc(allocator);
+    defer boxed_out.deinit(allocator);
+    try encode_alloc<mem::Box<decimal::Decimal>>(allocator, boxed, var boxed_out);
+    testing::expect_equal<[]u8>("\"42.5\"", boxed_out.as_bytes());
+
+    region r(mem::page_backing()) {
+        let order_r = try decode<DecimalOrder>(var r, doc);
+        let out_r = encode<DecimalOrder>(var r, order_r);
+        testing::expect_equal<[]u8>(expected, out_r.as_bytes());
+
+        let rates = try decode<map::Map<[]u8, decimal::Decimal>>(var r, "{\"us\":0.0825,\"eu\":\"0.20\"}");
+        if rates.get("us") |us| {
+            expect_decimal_eq("0.0825", us);
+        } else {
+            testing::fail("missing us");
+        }
+        let rates_out = encode<map::Map<[]u8, decimal::Decimal>>(var r, rates);
+        testing::expect_equal<[]u8>("{\"us\":\"0.0825\",\"eu\":\"0.20\"}", rates_out.as_bytes());
+
+        let tag = try decode<PriceTag>(var r, "{\"Amount\":9.95}");
+        let tag_out = encode<PriceTag>(var r, tag);
+        testing::expect_equal<[]u8>("{\"Amount\":\"9.95\"}", tag_out.as_bytes());
+    }
+}
+
+fn expect_decimal_decode_error(allocator: Allocator, var r: mem::Region, doc: []u8, expected: []u8) -> void {
+    testing::expect_equal<[]u8>(expected, decode_error_name<decimal::Decimal>(allocator, doc));
+    testing::expect_equal<[]u8>(expected, decode_region_error_name<decimal::Decimal>(var r, doc));
+    return;
+}
+
+test "Decimal JSON decode rejects malformed and overflowing inputs" {
+    let allocator = mem::page_allocator();
+    region r(mem::page_backing()) {
+        expect_decimal_decode_error(allocator, var r, "\"\"", "invalid_number");
+        expect_decimal_decode_error(allocator, var r, "\"abc\"", "invalid_number");
+        expect_decimal_decode_error(allocator, var r, "\" 1.23\"", "invalid_number");
+        expect_decimal_decode_error(allocator, var r, "\"79228162514264337593543950336\"", "invalid_number");
+        expect_decimal_decode_error(allocator, var r, "79228162514264337593543950336", "invalid_number");
+        expect_decimal_decode_error(allocator, var r, "1e400", "invalid_number");
+        expect_decimal_decode_error(allocator, var r, "\"0.00000000000000000000000000001\"", "invalid_number");
+        expect_decimal_decode_error(allocator, var r, "0.00000000000000000000000000001", "invalid_number");
+
+        expect_decimal_decode_error(allocator, var r, "true", "unexpected_token");
+        expect_decimal_decode_error(allocator, var r, "null", "unexpected_token");
+        expect_decimal_decode_error(allocator, var r, "{}", "unexpected_token");
+        expect_decimal_decode_error(allocator, var r, "[]", "unexpected_token");
+        expect_decimal_decode_error(allocator, var r, "01", "unexpected_token");
+        expect_decimal_decode_error(allocator, var r, "+1", "unexpected_token");
+
+        expect_decimal_decode_error(allocator, var r, "\"\\uDC00\"", "invalid_escape");
+        expect_decimal_decode_error(allocator, var r, "\"\\q\"", "invalid_escape");
+        expect_decimal_decode_error(allocator, var r, "\"\\uD800\"", "unexpected_token");
+    }
+}
