@@ -38,6 +38,7 @@ enum CtReason {
     Zeros,
     Compare,
     Indirect,
+    IndirectArg,
     Foreign,
 }
 
@@ -51,6 +52,7 @@ fn reason_text(reason: CtReason) -> []u8 {
         Zeros => "counting the leading or trailing zeros of a secret value takes a variable time",
         Compare => "comparing secret bytes stops at the first difference",
         Indirect => "the function an indirect call reaches depends on a secret value",
+        IndirectArg => "a secret value reaches an indirect call target the check cannot follow",
         Foreign => "a secret value reaches a C function the check cannot follow",
     };
 }
@@ -396,9 +398,9 @@ fn visit_instr(
     if sink_reason(module, run, node) |reason| {
         return reason;
     }
-    match node.op {
-        CtDeclassify => return null,
-        CtSecret => {
+    match op_traits(node.op).ct {
+        DeclassifyMarker => return null,
+        SecretMarker => {
             mark_all(var run_r, var run, node.result);
             if node.args.get(0) |source| {
                 if carries_memory(module, source.type_name) {
@@ -407,7 +409,7 @@ fn visit_instr(
             }
             return null;
         },
-        FieldAddr => {
+        FieldAddress => {
             let base = node.args.get(0) orelse return null;
             let part = part_at(run, node.result);
             if part != CtPart::Contents and scalars_tainted(module, run, base, 8) {
@@ -417,24 +419,18 @@ fn visit_instr(
             }
             return null;
         },
-        Cast => {
+        CastOp => {
             let source = node.args.get(0) orelse return null;
             if carries_memory(module, source.type_name) and module.names.is_integer_type(node.result.type_name) {
                 return null;
             }
+            propagate_inputs(var run_r, module, var run, node);
+            return null;
         },
-        FieldRef => return visit_field(var run_r, module, var run, node),
-        Field => return visit_field(var run_r, module, var run, node),
-        ErrorHas => return visit_scalar_tag(var run_r, module, var run, node),
-        ErrorCode => return visit_scalar_tag(var run_r, module, var run, node),
-        OptHas => return visit_scalar_tag(var run_r, module, var run, node),
-        UnionTag => return visit_scalar_tag(var run_r, module, var run, node),
-        SliceLen => return null,
-        ArrayLen => return null,
-        ArrayCapacity => return null,
-        MapLen => return null,
-        ArenaLen => return null,
-        Call => {
+        FieldRead => return visit_field(var run_r, module, var run, node),
+        ScalarTagRead => return visit_scalar_tag(var run_r, module, var run, node),
+        PublicLengthRead => return null,
+        DirectCall => {
             if is_empty(node.extern_abi) {
                 if state.functions.get(name_id(node.operand)) |callee| {
                     if has_body(module, callee) {
@@ -454,39 +450,137 @@ fn visit_instr(
             }
             return null;
         },
-        _ => {},
-    }
-    if is_store(node.op) {
-        var arg_index = 1;
-        var stored = false;
-        while node.args.get(arg_index) |arg| {
-            arg_index = arg_index + 1;
-            if memory_tainted(module, run, arg, 8) {
-                stored = true;
-            }
-        }
-        if stored {
-            if node.args.get(0) |target| {
-                taint_memory(var run_r, module, var run, target, 8, true, stores_scalars(module, node));
-            }
-            mark(var run_r, var run, node.result);
-        }
-        return null;
-    }
-    if is_load(node.op) {
-        if node.args.get(0) |source| {
-            if memory_tainted(module, run, source, 8) {
-                mark(var run_r, var run, node.result);
-            }
-            if !plain_scalar(module, node.result.type_name) and scalars_tainted(module, run, source, 8) {
-                mark_scalars(var run_r, var run, node.result);
-            }
+        IndirectCall => return null,
+        StoreScalarToArg0 => return visit_store(var run_r, module, var run, node, true),
+        StoreToArg0 => return visit_store(var run_r, module, var run, node, false),
+        IndexedStoreArg1 => return visit_store(var run_r, module, var run, node, false),
+        VectorStoreIndexed => return visit_store(var run_r, module, var run, node, false),
+        LoadFromArg0 => return visit_load(var run_r, module, var run, node),
+        IndexedLoadArg1 => return visit_load(var run_r, module, var run, node),
+        VectorLoadIndexed => return visit_load(var run_r, module, var run, node),
+        AtomicReadModify => return visit_atomic_rmw(var run_r, module, var run, node),
+        PropagateValue => {
+            propagate_inputs(var run_r, module, var run, node);
             return null;
-        }
+        },
+        BinaryOp => {
+            propagate_inputs(var run_r, module, var run, node);
+            return null;
+        },
+        UnaryOp => {
+            propagate_inputs(var run_r, module, var run, node);
+            return null;
+        },
+        FloatOp => {
+            propagate_inputs(var run_r, module, var run, node);
+            return null;
+        },
+        BitZeroCount => {
+            propagate_inputs(var run_r, module, var run, node);
+            return null;
+        },
+        SecretCompare => {
+            propagate_inputs(var run_r, module, var run, node);
+            return null;
+        },
+        IndexedArg1 => {
+            propagate_inputs(var run_r, module, var run, node);
+            return null;
+        },
+        IndexedArg1To2 => {
+            propagate_inputs(var run_r, module, var run, node);
+            return null;
+        },
+        IndexedRangeArg1 => {
+            propagate_inputs(var run_r, module, var run, node);
+            return null;
+        },
+        IndexedTableArg0 => {
+            propagate_inputs(var run_r, module, var run, node);
+            return null;
+        },
+        NoSecretFlow => {
+            propagate_inputs(var run_r, module, var run, node);
+            return null;
+        },
     }
+}
+
+fn propagate_inputs(var run_r: mem::Region, module: Module, var run: CtRun in run_r, node: InstrNode) -> void {
     if any_input_tainted(run, node) {
         mark(var run_r, var run, node.result);
         if !plain_scalar(module, node.result.type_name) and any_input_scalars(module, run, node) {
+            mark_scalars(var run_r, var run, node.result);
+        }
+    }
+    return;
+}
+
+fn visit_store(var run_r: mem::Region, module: Module, var run: CtRun in run_r, node: InstrNode, scalar_cell: bool) -> ?CtReason {
+    var arg_index = 1;
+    var stored = false;
+    while node.args.get(arg_index) |arg| {
+        arg_index = arg_index + 1;
+        if memory_tainted(module, run, arg, 8) {
+            stored = true;
+        }
+    }
+    if stored {
+        var writes_scalars = false;
+        if scalar_cell {
+            if node.args.get(1) |stored_val| {
+                writes_scalars = holds_scalars(module, stored_val.type_name);
+            }
+        }
+        if node.args.get(0) |target| {
+            taint_memory(var run_r, module, var run, target, 8, true, writes_scalars);
+        }
+        mark(var run_r, var run, node.result);
+    }
+    return null;
+}
+
+fn visit_load(var run_r: mem::Region, module: Module, var run: CtRun in run_r, node: InstrNode) -> ?CtReason {
+    if node.args.get(0) |source| {
+        if memory_tainted(module, run, source, 8) {
+            mark(var run_r, var run, node.result);
+        }
+        if !plain_scalar(module, node.result.type_name) and scalars_tainted(module, run, source, 8) {
+            mark_scalars(var run_r, var run, node.result);
+        }
+        return null;
+    }
+    propagate_inputs(var run_r, module, var run, node);
+    return null;
+}
+
+fn visit_atomic_rmw(var run_r: mem::Region, module: Module, var run: CtRun in run_r, node: InstrNode) -> ?CtReason {
+    var arg_index = 1;
+    var stored = false;
+    var stored_scalars = false;
+    while node.args.get(arg_index) |arg| {
+        arg_index = arg_index + 1;
+        if memory_tainted(module, run, arg, 8) {
+            stored = true;
+            if holds_scalars(module, arg.type_name) {
+                stored_scalars = true;
+            }
+        }
+    }
+    if stored {
+        if node.args.get(0) |target| {
+            taint_memory(var run_r, module, var run, target, 8, true, stored_scalars);
+        }
+        mark(var run_r, var run, node.result);
+        if !plain_scalar(module, node.result.type_name) {
+            mark_scalars(var run_r, var run, node.result);
+        }
+    }
+    if node.args.get(0) |source| {
+        if memory_tainted(module, run, source, 8) {
+            mark(var run_r, var run, node.result);
+        }
+        if !plain_scalar(module, node.result.type_name) and scalars_tainted(module, run, source, 8) {
             mark_scalars(var run_r, var run, node.result);
         }
     }
@@ -600,8 +694,8 @@ fn visit_call(
 }
 
 fn sink_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason {
-    match node.op {
-        Binary => {
+    match op_traits(node.op).ct {
+        BinaryOp => {
             let left = node.args.get(0) orelse return null;
             let right = node.args.get(1) orelse return null;
             if module.names.is_float_type(left.type_name) and (is_tainted(run, left) or is_tainted(run, right)) {
@@ -619,14 +713,14 @@ fn sink_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason {
             }
             return null;
         },
-        Unary => {
+        UnaryOp => {
             let operand = node.args.get(0) orelse return null;
             if module.names.is_float_type(operand.type_name) and is_tainted(run, operand) {
                 return CtReason::Float;
             }
             return null;
         },
-        Cast => {
+        CastOp => {
             let source = node.args.get(0) orelse return null;
             if !is_tainted(run, source) {
                 return null;
@@ -640,73 +734,59 @@ fn sink_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason {
             }
             return null;
         },
-        FloatBits => return float_reason(run, node),
-        FloatFromBits => return float_reason(run, node),
-        FloatSqrt => return float_reason(run, node),
-        FloatAbs => return float_reason(run, node),
-        FloatFloor => return float_reason(run, node),
-        FloatCeil => return float_reason(run, node),
-        FloatTrunc => return float_reason(run, node),
-        FloatFma => return float_reason(run, node),
-        IntClz => {
+        FloatOp => return float_reason(run, node),
+        BitZeroCount => {
             if any_input_tainted(run, node) {
                 return CtReason::Zeros;
             }
             return null;
         },
-        IntCtz => {
-            if any_input_tainted(run, node) {
-                return CtReason::Zeros;
-            }
-            return null;
-        },
-        SliceCompare => {
+        SecretCompare => {
             if any_memory_tainted(module, run, node) {
                 return CtReason::Compare;
             }
             return null;
         },
-        CallIndirect => {
+        IndirectCall => {
             let callee = node.args.get(0) orelse return null;
             if is_tainted(run, callee) {
                 return CtReason::Indirect;
             }
+            var arg_index = 1;
+            while node.args.get(arg_index) |arg| {
+                arg_index = arg_index + 1;
+                if memory_tainted(module, run, arg, 8) or scalars_tainted(module, run, arg, 8) {
+                    return CtReason::IndirectArg;
+                }
+            }
             return null;
         },
-        Call => {
+        DirectCall => {
             if module.names.is(node.extern_abi, "c") and any_memory_tainted(module, run, node) {
                 return CtReason::Foreign;
             }
             return null;
         },
-        TableGet => return index_reason(run, node, 0, 64),
-        SliceIndex => return index_reason(run, node, 1, 2),
-        SliceSlice => return index_reason(run, node, 1, 64),
-        SliceStore => return index_reason(run, node, 1, 2),
-        SliceFromPtr => return index_reason(run, node, 1, 2),
-        BufferAddr => return index_reason(run, node, 1, 64),
-        PtrOffset => return index_reason(run, node, 1, 2),
-        ArrayGet => return index_reason(run, node, 1, 2),
-        ArrayGetOrPanic => return index_reason(run, node, 1, 2),
-        ArrayAt => return index_reason(run, node, 1, 2),
-        ArrayAtMut => return index_reason(run, node, 1, 2),
-        ArraySet => return index_reason(run, node, 1, 2),
-        ArrayReplace => return index_reason(run, node, 1, 2),
-        ArraySwap => return index_reason(run, node, 1, 3),
-        ArrayTruncate => return index_reason(run, node, 1, 2),
-        ArrayReserve => return index_reason(run, node, 1, 2),
-        MapAt => return index_reason(run, node, 1, 2),
-        MapAtMut => return index_reason(run, node, 1, 2),
-        MapContains => return index_reason(run, node, 1, 2),
-        MapGet => return index_reason(run, node, 1, 2),
-        MapInsert => return index_reason(run, node, 1, 2),
-        MapRemove => return index_reason(run, node, 1, 2),
-        MapReplace => return index_reason(run, node, 1, 2),
-        MapKeyAt => return index_reason(run, node, 1, 2),
-        MapTakeValueAt => return index_reason(run, node, 1, 2),
-        VectorLoad => return scalar_index_reason(module, run, node),
-        VectorStore => return scalar_index_reason(module, run, node),
-        _ => return null,
+        IndexedTableArg0 => return index_reason(run, node, 0, 64),
+        IndexedArg1 => return index_reason(run, node, 1, 2),
+        IndexedArg1To2 => return index_reason(run, node, 1, 3),
+        IndexedLoadArg1 => return index_reason(run, node, 1, 2),
+        IndexedStoreArg1 => return index_reason(run, node, 1, 2),
+        IndexedRangeArg1 => return index_reason(run, node, 1, 64),
+        VectorLoadIndexed => return scalar_index_reason(module, run, node),
+        VectorStoreIndexed => return scalar_index_reason(module, run, node),
+        PropagateValue => return null,
+        SecretMarker => return null,
+        DeclassifyMarker => return null,
+        ScalarTagRead => return null,
+        PublicLengthRead => return null,
+        FieldRead => return null,
+        FieldAddress => return null,
+        LoadFromArg0 => return null,
+        StoreScalarToArg0 => return null,
+        StoreToArg0 => return null,
+        AtomicReadModify => return null,
+        NoSecretFlow => return null,
     }
 }
 
@@ -740,86 +820,30 @@ fn scalar_index_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason
     return null;
 }
 
-fn is_store(op: Op) -> bool {
-    return match op {
-        RefStore => true,
-        VolatileStore => true,
-        AtomicStore => true,
-        SliceStore => true,
-        SliceFill => true,
-        FieldRefSet => true,
-        ArraySet => true,
-        ArrayAppend => true,
-        ArrayAppendBytes => true,
-        ArrayReplace => true,
-        MapInsert => true,
-        MapReplace => true,
-        ArenaAdd => true,
-        VectorStore => true,
-        _ => false,
-    };
-}
-
-fn is_load(op: Op) -> bool {
-    return match op {
-        RefLoad => true,
-        VolatileLoad => true,
-        AtomicLoad => true,
-        SliceIndex => true,
-        ArrayGet => true,
-        ArrayGetOrPanic => true,
-        ArrayPop => true,
-        ArrayPopOrPanic => true,
-        MapGet => true,
-        MapTakeValueAt => true,
-        ArenaPopOrPanic => true,
-        VectorLoad => true,
-        BoxTake => true,
-        _ => false,
-    };
-}
-
 fn derives_memory(op: Op) -> bool {
-    return op == Op::FieldAddr or same_object(op) or inner_object(op);
+    return match op_traits(op).alias {
+        TransparentValue => true,
+        SameObjectProj => true,
+        InnerSubobjectProj => true,
+        None => false,
+    };
 }
 
 fn same_object(op: Op) -> bool {
-    return match op {
-        Id => true,
-        Cast => true,
-        LocalSlot => true,
-        RefLoad => true,
-        PtrValue => true,
-        BoxBorrow => true,
-        BoxBorrowMut => true,
-        OptValue => true,
-        ErrorValue => true,
-        UnionPayload => true,
-        UnionPayloadRef => true,
-        CtSecret => true,
-        CtDeclassify => true,
-        _ => false,
+    return match op_traits(op).alias {
+        TransparentValue => true,
+        SameObjectProj => true,
+        InnerSubobjectProj => false,
+        None => false,
     };
 }
 
 fn inner_object(op: Op) -> bool {
-    return match op {
-        Field => true,
-        FieldRef => true,
-        SliceSlice => true,
-        SlicePtr => true,
-        SliceFromPtr => true,
-        PtrOffset => true,
-        BufferAsBytes => true,
-        BufferAddr => true,
-        ArrayAt => true,
-        ArrayAtMut => true,
-        ArrayAsBytes => true,
-        ArenaAt => true,
-        ArenaAtMut => true,
-        MapAt => true,
-        MapAtMut => true,
-        _ => false,
+    return match op_traits(op).alias {
+        InnerSubobjectProj => op != Op::FieldAddr,
+        TransparentValue => false,
+        SameObjectProj => false,
+        None => false,
     };
 }
 
@@ -849,17 +873,6 @@ fn part_of(var run_r: mem::Region, module: Module, type_name: Name) -> CtPart {
 fn plain_scalar(module: Module, type_name: Name) -> bool {
     return module.names.is_integer_type(type_name) or module.names.is_float_type(type_name) or module.names.is(type_name, "bool") or
         module.has_enum_or_error_set(type_name);
-}
-
-fn stores_scalars(module: Module, node: InstrNode) -> bool {
-    let stored = node.args.get(1) orelse return false;
-    return match node.op {
-        RefStore => holds_scalars(module, stored.type_name),
-        VolatileStore => holds_scalars(module, stored.type_name),
-        AtomicStore => holds_scalars(module, stored.type_name),
-        FieldRefSet => holds_scalars(module, stored.type_name),
-        _ => false,
-    };
 }
 
 fn holds_scalars(module: Module, type_name: Name) -> bool {
@@ -1056,7 +1069,7 @@ fn taint_memory(
         return;
     }
     let base = node.args.get(0) orelse return;
-    if node.op == Op::LocalSlot and !carries_memory(module, base.type_name) {
+    if (node.op == Op::LocalSlot or node.op == Op::Cast) and !carries_memory(module, base.type_name) {
         return;
     }
     var base_scalars = false;

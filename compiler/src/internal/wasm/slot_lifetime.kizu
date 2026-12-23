@@ -59,38 +59,12 @@ fn (var self: Emitter) slot_lifetimes(
 }
 
 fn slot_tracks_uses(op: ir::Op) -> bool {
-    return match op {
-        StructNew => true,
-        IntMulWide => true,
-        IntAddCarry => true,
-        IntSubBorrow => true,
-        BufferNew => true,
-        Call => true,
-        CallIndirect => true,
-        RefLoad => true,
-        LocalSlot => true,
-        Field => true,
-        FieldRef => true,
-        FieldSet => true,
-        FieldAddr => true,
-        BufferAddr => true,
-        ErrorOk => true,
-        ErrorError => true,
-        ErrorTry => true,
-        ErrorValue => true,
-        OptSome => true,
-        OptNull => true,
-        OptValue => true,
-        UnionNew => true,
-        UnionPayload => true,
-        SliceFromPtr => true,
-        SliceSlice => true,
-        SliceIndex => true,
-        ArrayGetOrPanic => true,
-        BoxNew => true,
-        BoxTake => true,
-        _ => false,
-    };
+    if op == ir::Op::Phi {
+        return false;
+    }
+    let t = ir::op_traits(op);
+    return t.produces_aggregate or op == ir::Op::LocalSlot or op == ir::Op::FieldAddr or
+        op == ir::Op::BufferAddr or op == ir::Op::SliceFromPtr or op == ir::Op::SliceSlice;
 }
 
 fn (self: Emitter) slot_last_use(
@@ -118,8 +92,13 @@ fn (self: Emitter) slot_last_use(
         }
         let user = module.instrs.at(body.instrs.get_or_panic(use.position).node);
         var end = use.position;
-        let projection = use.arg == 0 and (user.op == ir::Op::FieldAddr or user.op == ir::Op::BufferAddr or
-            self.has_place(user.result.name));
+        let projection = use.arg == 0 and match ir::op_traits(user.op).alias {
+            TransparentValue => false,
+            SameObjectProj => self.has_place(user.result.name),
+            InnerSubobjectProj => user.op == ir::Op::FieldAddr or user.op == ir::Op::BufferAddr or
+                self.has_place(user.result.name),
+            None => self.has_place(user.result.name),
+        };
         if projection {
             let downstream = lifetimes.get(ir::name_id(user.result.name)) orelse return null;
             end = downstream.last;
@@ -137,23 +116,71 @@ fn (self: Emitter) slot_last_use(
             return null;
         }
         if user.op == ir::Op::Call or user.op == ir::Op::CallIndirect {
-            end = call_result_end(uses, user, b, end) orelse return null;
+            let call_end = call_result_end(module, body, uses, user, b, use.position) orelse return null;
+            end = wasm_max(end, call_end);
         }
         last = wasm_max(last, end);
     }
     return last;
 }
 
-fn call_result_end(uses: PlaceUses, call: ir::InstrNode, b: i64, start: i64) -> ?i64 {
+fn call_result_end(
+    module: ir::Module, body: ir::BlockNode, uses: PlaceUses, call: ir::InstrNode, b: i64, start: i64
+) -> ?i64 {
+    return value_alias_end(module, body, uses, call.result.name, b, start, 16);
+}
+
+fn value_alias_end(
+    module: ir::Module, body: ir::BlockNode, uses: PlaceUses, name: ir::Name,
+    b: i64, start: i64, depth: i64
+) -> ?i64 {
+    if depth <= 0 {
+        return null;
+    }
     var end = start;
-    var index = uses.first(call.result.name);
+    var index = uses.first(name);
     while index >= 0 {
         let use = uses.list.get_or_panic(index);
         index = use.next;
-        if use.block != b {
+        if use.block != b or use.position <= start {
             return null;
         }
-        end = wasm_max(end, use.position);
+        var u_end = use.position;
+        if use.position < body.instrs.len() {
+            if !use.direct {
+                return null;
+            }
+            let consumer = module.instrs.at(body.instrs.get_or_panic(use.position).node);
+            let t = ir::op_traits(consumer.op);
+            match t.alias {
+                TransparentValue => {
+                    u_end = value_alias_end(module, body, uses, consumer.result.name, b, use.position, depth - 1) orelse return null;
+                },
+                SameObjectProj => {
+                    u_end = value_alias_end(module, body, uses, consumer.result.name, b, use.position, depth - 1) orelse return null;
+                },
+                InnerSubobjectProj => {
+                    u_end = value_alias_end(module, body, uses, consumer.result.name, b, use.position, depth - 1) orelse return null;
+                },
+                None => {
+                    if consumer.op == ir::Op::Call or consumer.op == ir::Op::CallIndirect or
+                        consumer.op == ir::Op::StructNew or consumer.op == ir::Op::OptSome or
+                        consumer.op == ir::Op::ErrorOk or consumer.op == ir::Op::UnionNew or
+                        consumer.op == ir::Op::FieldSet {
+                        u_end = value_alias_end(module, body, uses, consumer.result.name, b, use.position, depth - 1) orelse return null;
+                    } else if t.mem == ir::MemEffect::Write or t.mem == ir::MemEffect::ReadWrite {
+                        let write_through_target = use.arg == 0 and (consumer.op == ir::Op::SliceStore or
+                            consumer.op == ir::Op::SliceFill or consumer.op == ir::Op::VectorStore);
+                        if !write_through_target {
+                            return null;
+                        }
+                    }
+                },
+            }
+        } else if body.terminator.op != ir::TermOp::Return and body.terminator.op != ir::TermOp::Branch {
+            return null;
+        }
+        end = wasm_max(end, u_end);
     }
     return end;
 }

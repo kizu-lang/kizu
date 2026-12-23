@@ -1057,22 +1057,9 @@ fn is_x86_packed_mem_op(op: MOp) -> bool {
         op == MOp::PackedLoadF64;
 }
 
-fn is_mem_write_or_barrier(op: MOp) -> bool {
-    return match op {
-        Store => true,
-        StoreIdx => true,
-        PackedStore => true,
-        PackedStoreNarrow => true,
-        CopyToFrame => true,
-        Call => true,
-        CallReg => true,
-        Atomic => true,
-        Trap => true,
-        ParCopy => true,
-        SDiv => true,
-        UDiv => true,
-        _ => is_vector(op),
-    };
+fn is_mem_write_or_barrier(inst: MInst) -> bool {
+    return inst_blocks_mem_forwarding(inst) or inst.op == MOp::SDiv or inst.op == MOp::UDiv or
+        is_vector(inst.op);
 }
 
 fn build_cfg_preds(var mem_r: mem::Region, func: MFunction) -> array::Array<array::Array<i64>> {
@@ -3447,7 +3434,8 @@ fn expand_promoted_copies(var mem_r: mem::Region, var func: MFunction, base: arr
 }
 
 fn is_sinkable_load(inst: MInst) -> bool {
-    return inst.op == MOp::Load and is_vreg(inst.rd) and is_vreg(inst.rn);
+    return inst_is_reorderable_load(inst) and inst.op == MOp::Load and
+        is_vreg(inst.rd) and is_vreg(inst.rn);
 }
 
 fn note_sink_use(var use_count: array::Array<i64>, var use_block: array::Array<i64>, place: array::Array<i64>, idom: array::Array<i64>, reg: i64, block: i64) -> void {
@@ -3484,7 +3472,7 @@ fn has_conditional_load(func: MFunction) -> bool {
             while index > 0 {
                 index = index - 1;
                 let inst = block.insts.get_or_panic(index);
-                if !is_load_sink_barrier_free(inst.op) {
+                if !is_load_sink_barrier_free(inst) {
                     break;
                 }
                 if is_sinkable_load(inst) {
@@ -3620,7 +3608,7 @@ fn sink_conditional_loads(var mem_r: mem::Region, var func: MFunction) -> void {
         }
         if func.blocks.at_mut(b) |block| {
             var first = block.insts.len();
-            while first > 0 and is_load_sink_barrier_free(block.insts.get_or_panic(first - 1).op) {
+            while first > 0 and is_load_sink_barrier_free(block.insts.get_or_panic(first - 1)) {
                 first = first - 1;
             }
             let guard = branch_load_guard(block, first);
@@ -4641,23 +4629,8 @@ fn propagate_local_copies(var mem_r: mem::Region, var func: MFunction) -> bool {
     return changed;
 }
 
-fn is_le_load_barrier(op: MOp) -> bool {
-    return match op {
-        Store => true,
-        StoreIdx => true,
-        PackedStore => true,
-        CopyToFrame => true,
-        Call => true,
-        CallReg => true,
-        Atomic => true,
-        Aarch64Sys => true,
-        Aarch64Mrs => true,
-        Aarch64Msr => true,
-        Aarch64Call => true,
-        Trap => true,
-        VStr => true,
-        _ => false,
-    };
+fn is_le_load_barrier(inst: MInst) -> bool {
+    return inst_blocks_mem_forwarding(inst);
 }
 
 fn le_root_index(block: MBlock, idx_reg: i64, last_def: array::Array<i64>, load_pos: i64, var base_idx: i64, var extra_off: i64) -> void {
@@ -4703,7 +4676,7 @@ fn unwrap_le_byte_load(block: MBlock, reg_in: i64, last_def: array::Array<i64>, 
             return 0 - 1;
         }
         let inst = block.insts.get_or_panic(pos);
-        if (inst.op == MOp::Load or inst.op == MOp::LoadIdx) and inst.rd == reg and
+        if inst_is_reorderable_load(inst) and inst.rd == reg and
             inst.width == 1 and !inst.signed {
             if inst.op == MOp::Load and (inst.rn == reg_frame() or inst.rn == reg_inarg() or inst.rn == reg_sp()) {
                 return 0 - 1;
@@ -4737,7 +4710,7 @@ fn fuse_le_loads_in_block(var mem_r: mem::Region, var block: MBlock, nv: i64, co
         let inst = block.insts.get_or_panic(i);
         if inst.op == MOp::Orr {
             or_count = or_count + 1;
-        } else if (inst.op == MOp::Load or inst.op == MOp::LoadIdx) and inst.width == 1 and !inst.signed {
+        } else if inst_is_reorderable_load(inst) and inst.width == 1 and !inst.signed {
             byte_loads = byte_loads + 1;
         }
     }
@@ -4756,7 +4729,7 @@ fn fuse_le_loads_in_block(var mem_r: mem::Region, var block: MBlock, nv: i64, co
     var cur_epoch = 0;
     for 0..n |i| {
         let inst = block.insts.get_or_panic(i);
-        if is_le_load_barrier(inst.op) {
+        if is_le_load_barrier(inst) {
             cur_epoch = cur_epoch + 1;
         }
         epoch.push(var mem_r, cur_epoch);
@@ -4994,7 +4967,10 @@ fn is_pure_sched_op(op: MOp) -> bool {
 }
 
 fn sched_inst_ok(inst: MInst) -> bool {
-    if !is_pure_sched_op(inst.op) or !is_vreg(inst.rd) {
+    if inst.volatile or !is_pure_sched_op(inst.op) or !is_vreg(inst.rd) {
+        return false;
+    }
+    if (inst.op == MOp::Load or inst.op == MOp::LoadIdx) and !inst_is_reorderable_load(inst) {
         return false;
     }
     if inst.op == MOp::Load and (inst.rn == reg_frame() or inst.rn == reg_inarg() or inst.rn == reg_sp()) {
@@ -6032,7 +6008,7 @@ fn fuse_packed_load_i8_to_f32(var mem_r: mem::Region, var func: MFunction, arch:
             while k < q - 1 {
                 let mid = block.insts.get_or_panic(k);
                 k = k + 1;
-                if is_mem_write_or_barrier(mid.op) {
+                if is_mem_write_or_barrier(mid) {
                     clean = false;
                     break;
                 }
@@ -6186,7 +6162,7 @@ fn fuse_evex_broadcast_fma(var mem_r: mem::Region, var func: MFunction) -> bool 
                 while k < q - 1 {
                     let mid = block.insts.get_or_panic(k);
                     k = k + 1;
-                    if is_mem_write_or_barrier(mid.op) {
+                    if is_mem_write_or_barrier(mid) {
                         clean = false;
                         break;
                     }
@@ -7629,60 +7605,16 @@ fn load_foldable(load: MInst, width: i64, slot_count: i64) -> bool {
     return false;
 }
 
-fn is_load_sink_barrier_free(op: MOp) -> bool {
-    return match op {
-        Store => false,
-        StoreIdx => false,
-        PackedStore => false,
-        PackedLoad => false,
-        PackedLoadF64 => false,
-        PackedZero => false,
-        PackedSplat => false,
-        PackedIBin => false,
-        PackedIShift => false,
-        PackedMaskTest => false,
-        PackedBitmask => false,
-        PackedShuffleB => false,
-        PackedConcat128 => false,
-        PackedSadZero => false,
-        PackedReduce => false,
-        PackedWiden => false,
-        PackedSelect => false,
-        PackedFCmp => false,
-        PackedIBinMem => false,
-        PackedFBinMem => false,
-        PackedLoadWiden => false,
-        PackedI32ToF64 => false,
-        PackedF64ToI32 => false,
-        PackedStoreNarrow => false,
-        PackedFMAdd => false,
-        PackedFMAddBcast => false,
-        PackedFSplat => false,
-        PackedBroadcastLoad => false,
-        PackedFNeg => false,
-        PackedFReduceAdd => false,
-        PackedI8ToF32 => false,
-        PackedLoadI8ToF32 => false,
-        PackedI32ToF32 => false,
-        PackedSDot => false,
-        PackedUDot => false,
-        PackedExtractHi128 => false,
-        CopyToFrame => false,
-        Call => false,
-        CallReg => false,
-        Atomic => false,
-        Aarch64Sys => false,
-        Aarch64Mrs => false,
-        Aarch64Msr => false,
-        Aarch64Call => false,
-        Trap => false,
-        ParCopy => false,
-        SDiv => false,
-        UDiv => false,
-        FArg => false,
-        FRet => false,
-        _ => !is_vector(op),
-    };
+fn is_load_sink_barrier_free(inst: MInst) -> bool {
+    if inst_blocks_mem_forwarding(inst) {
+        return false;
+    }
+    let t = mop_traits(inst.op);
+    if t.vector_class == 1 or t.vector_class == 3 or inst.op == MOp::PackedLoadF64 {
+        return false;
+    }
+    return inst.op != MOp::SDiv and inst.op != MOp::UDiv and
+        inst.op != MOp::FArg and inst.op != MOp::FRet;
 }
 
 fn find_foldable_load(block: MBlock, q: i64, target: i64, width: i64, slot_count: i64, def_count: array::Array<i64>, use_count: array::Array<i64>) -> i64 {
@@ -7711,7 +7643,7 @@ fn find_foldable_load(block: MBlock, q: i64, target: i64, width: i64, slot_count
                 }
                 return 0 - 1;
             }
-            if (cand.op != MOp::Load and cand.op != MOp::LoadIdx) or cand.volatile or !load_foldable(cand, width, slot_count) {
+            if !inst_is_reorderable_load(cand) or !load_foldable(cand, width, slot_count) {
                 return 0 - 1;
             }
             var k = p + 1;
@@ -7724,7 +7656,7 @@ fn find_foldable_load(block: MBlock, q: i64, target: i64, width: i64, slot_count
             }
             return p;
         }
-        if !is_load_sink_barrier_free(cand.op) {
+        if !is_load_sink_barrier_free(cand) {
             return 0 - 1;
         }
         p = p - 1;
