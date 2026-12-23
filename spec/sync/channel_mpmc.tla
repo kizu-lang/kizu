@@ -1,7 +1,7 @@
 ---------------------------- MODULE channel_mpmc ----------------------------
 EXTENDS Naturals, FiniteSets, Sequences
 
-CONSTANTS Capacity, WakeOneOnClose, EarlyRingFree
+CONSTANTS Capacity, WakeOneOnClose, EarlyRingFree, ForwardWakeOnTimeout
 Tx == {1, 2}
 Rx == {3, 4}
 Threads == Tx \cup Rx
@@ -75,6 +75,17 @@ ReturnFromFutex(t) ==
     /\ pc' = [pc EXCEPT ![t] = "retry"]
     /\ waiters' = [waiters EXCEPT ![Side(t)] = @ - 1]
     /\ UNCHANGED <<lock, ring, head, tail, count, history, delivered, pending, refs, closed, seq, observed, freed>>
+
+Timeout(t) ==
+    /\ pc[t] \in Waiting
+    /\ waiters' = [waiters EXCEPT ![Side(t)] = @ - 1]
+    /\ LET stages == [pc EXCEPT ![t] = "ready"]
+           parked == {u \in Threads : Side(u) = Side(t) /\ stages[u] = "parked"}
+       IN IF ForwardWakeOnTimeout /\ waiters[Side(t)] > 1 /\ parked # {}
+          THEN \E u \in parked : pc' = [stages EXCEPT ![u] = "woken"]
+          ELSE pc' = stages
+    /\ UNCHANGED <<lock, ring, head, tail, count, history, delivered, pending, refs, closed,
+                   seq, observed, freed>>
 
 Send(t) ==
     /\ lock = t
@@ -156,7 +167,7 @@ Release(t) ==
 
 Next ==
     \E t \in Threads :
-        Acquire(t) \/ Register(t) \/ EnterFutex(t) \/ ReturnFromFutex(t) \/
+        Acquire(t) \/ Register(t) \/ EnterFutex(t) \/ ReturnFromFutex(t) \/ Timeout(t) \/
         Unlock(t) \/ Clone(t) \/ Close(t) \/ Release(t) \/
         (IF t \in Tx THEN Send(t) ELSE Recv(t) \/ Disconnect(t))
 
@@ -191,6 +202,11 @@ NoStrandedWaiter ==
         (pc[t] = "parked" /\ CanProceed(t)) =>
             \E u \in Threads :
                 Side(u) = Side(t) /\ pc[u] \in {"ready", "registered", "woken", "retry"}
+NoLostSignalOnTimeout ==
+    \A t \in Threads :
+        (pc[t] = "parked" /\ CanProceed(t)) =>
+            \E u \in Threads :
+                Side(u) = Side(t) /\ pc[u] \in {"registered", "woken", "retry"}
 NoUseAfterFree == freed <=> (\A t \in Threads : pc[t] \in {"absent", "done"})
 
 NotReachedFull == count < Capacity

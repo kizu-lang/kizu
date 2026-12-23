@@ -6,6 +6,7 @@ import std::string;
 import std::sync;
 import std::testing;
 import std::thread;
+import std::time;
 
 const channel_messages = 64;
 
@@ -340,6 +341,523 @@ test "channel endpoints require transferable payloads and can be shared" {
     testing::expect(!meta::is_shareable<sync::Receiver<ptr<i64>>>());
     testing::expect(!meta::is_transferable<sync::Channel<ptr<i64>>>());
     testing::expect(!meta::is_shareable<sync::Channel<ptr<i64>>>());
+}
+
+resource struct DelayedSendContext {
+    tx: sync::Sender<i64>,
+    ready: sync::AtomicU32,
+}
+
+fn (move self: DelayedSendContext) deinit(allocator: Allocator) -> void {
+    self.tx.deinit(allocator);
+}
+
+fn delayed_send_worker(context: DelayedSendContext, move value: i64) -> void {
+    while context.ready.load(sync::Ordering::Acquire) == 0 {
+        sync::spin_loop_hint();
+    }
+    time::sleep(io::blocking(), time::millis(5));
+    context.tx.send(value) catch testing::fail("delayed send failed");
+}
+
+struct DelayedCloseTxContext {
+    ready: sync::AtomicU32,
+}
+
+fn delayed_close_tx_worker(context: DelayedCloseTxContext, move tx: sync::Sender<i64>) -> void {
+    while context.ready.load(sync::Ordering::Acquire) == 0 {
+        sync::spin_loop_hint();
+    }
+    time::sleep(io::blocking(), time::millis(5));
+    tx.deinit(mem::page_allocator());
+}
+
+test "recv_until handles ready values, timeouts, concurrent wakes, and closed senders" {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    let channel = try sync::channel<i64>(allocator, 2);
+    let tx = move channel.tx;
+    let rx = move channel.rx;
+    defer rx.deinit(allocator);
+
+    tx.send(41) catch testing::fail("initial send failed");
+    tx.send(42) catch testing::fail("second send failed");
+    if rx.recv_until(time::instant(0)) |first| {
+        testing::expect_equal<i64>(41, first);
+    } else |_| {
+        testing::fail("ready recv_until failed");
+    }
+    if rx.recv_until(time::instant(0 - 5)) |second| {
+        testing::expect_equal<i64>(42, second);
+    } else |_| {
+        testing::fail("negative deadline ready recv_until failed");
+    }
+
+    if rx.recv_until(time::instant(0)) |_| {
+        testing::fail("empty channel returned a value on past deadline");
+    } else |err| {
+        testing::expect(err == sync::RecvUntilError::TimedOut);
+    }
+
+    let before = time::now(io);
+    if rx.recv_until(time::after(io, time::millis(10))) |_| {
+        testing::fail("empty channel returned a value before timeout");
+    } else |err| {
+        testing::expect(err == sync::RecvUntilError::TimedOut);
+    }
+    testing::expect(time::now(io).since(before).as_millis() >= 5);
+
+    let send_ctx = DelayedSendContext {
+        tx: tx.clone(),
+        ready: sync::atomic_u32(0)
+    };
+    {
+        var scope = try thread::scope<DelayedSendContext>(io, allocator, send_ctx);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(delayed_send_worker, 99) {
+            Started => {},
+            Failed(failure) => {
+                let _ = failure.take_state();
+                testing::fail("delayed sender failed to start");
+            },
+        }
+        send_ctx.ready.store(1, sync::Ordering::Release);
+        if rx.recv_until(time::after(io, time::millis(5000))) |woken| {
+            testing::expect_equal<i64>(99, woken);
+        } else |_| {
+            testing::fail("recv_until did not wake on send");
+        }
+    }
+    send_ctx.deinit(allocator);
+
+    let close_ctx = DelayedCloseTxContext { ready: sync::atomic_u32(0) };
+    {
+        var scope = try thread::scope<DelayedCloseTxContext>(io, allocator, close_ctx);
+        defer scope.deinit(allocator);
+        match scope.spawn<sync::Sender<i64>>(delayed_close_tx_worker, move tx) {
+            Started => {},
+            Failed(failure) => {
+                let unsent = failure.take_state();
+                unsent.deinit(allocator);
+                testing::fail("delayed closer failed to start");
+            },
+        }
+        close_ctx.ready.store(1, sync::Ordering::Release);
+        if rx.recv_until(time::after(io, time::millis(5000))) |_| {
+            testing::fail("closed channel returned a value");
+        } else |err| {
+            testing::expect(err == sync::RecvUntilError::Closed);
+        }
+    }
+
+    if rx.recv_until(time::instant(0)) |_| {
+        testing::fail("already-closed channel returned a value");
+    } else |err| {
+        testing::expect(err == sync::RecvUntilError::Closed);
+    }
+}
+
+resource struct DelayedDrainContext {
+    rx: sync::Receiver<i64>,
+    ready: sync::AtomicU32,
+}
+
+fn (move self: DelayedDrainContext) deinit(allocator: Allocator) -> void {
+    self.rx.deinit(allocator);
+}
+
+fn delayed_drain_worker(context: DelayedDrainContext, move disconnect: i64) -> void {
+    while context.ready.load(sync::Ordering::Acquire) == 0 {
+        sync::spin_loop_hint();
+    }
+    time::sleep(io::blocking(), time::millis(5));
+    if disconnect == 0 {
+        if context.rx.recv() |value| {
+            testing::expect_equal<i64>(10, value);
+        } else |_| {
+            testing::fail("delayed drain recv failed");
+        }
+    } else {
+        context.rx.disconnect();
+    }
+}
+
+test "send_until handles ready slots, timeouts, concurrent wakes, and disconnected receivers" {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    let channel = try sync::channel<i64>(allocator, 1);
+    let tx = move channel.tx;
+    defer tx.deinit(allocator);
+    let drain_ctx = DelayedDrainContext {
+        rx: move channel.rx,
+        ready: sync::atomic_u32(0)
+    };
+    defer drain_ctx.deinit(allocator);
+
+    tx.send_until(10, time::instant(0)) catch testing::fail("ready send_until failed");
+    if tx.send_until(11, time::instant(0)) {
+        testing::fail("full channel accepted value on past deadline");
+    } else |err| {
+        testing::expect(err == sync::SendUntilError::TimedOut);
+    }
+
+    let before = time::now(io);
+    if tx.send_until(12, time::after(io, time::millis(10))) {
+        testing::fail("full channel accepted value before timeout");
+    } else |err| {
+        testing::expect(err == sync::SendUntilError::TimedOut);
+    }
+    testing::expect(time::now(io).since(before).as_millis() >= 5);
+
+    {
+        var scope = try thread::scope<DelayedDrainContext>(io, allocator, drain_ctx);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(delayed_drain_worker, 0) {
+            Started => {},
+            Failed(failure) => {
+                let _ = failure.take_state();
+                testing::fail("delayed drainer failed to start");
+            },
+        }
+        drain_ctx.ready.store(1, sync::Ordering::Release);
+        tx.send_until(20, time::after(io, time::millis(5000))) catch testing::fail("send_until did not wake on recv");
+    }
+
+    drain_ctx.ready.store(0, sync::Ordering::Release);
+    {
+        var scope = try thread::scope<DelayedDrainContext>(io, allocator, drain_ctx);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(delayed_drain_worker, 1) {
+            Started => {},
+            Failed(failure) => {
+                let _ = failure.take_state();
+                testing::fail("delayed disconnector failed to start");
+            },
+        }
+        drain_ctx.ready.store(1, sync::Ordering::Release);
+        if tx.send_until(30, time::after(io, time::millis(5000))) {
+            testing::fail("disconnected channel accepted value");
+        } else |err| {
+            testing::expect(err == sync::SendUntilError::Closed);
+        }
+    }
+
+    if tx.send_until(31, time::instant(0)) {
+        testing::fail("already-disconnected channel accepted value");
+    } else |err| {
+        testing::expect(err == sync::SendUntilError::Closed);
+    }
+
+    if drain_ctx.rx.try_recv() |remaining| {
+        testing::expect_equal<i64>(20, remaining);
+    } else |_| {
+        testing::fail("buffered value missing after disconnect");
+    }
+}
+
+resource struct DelayedTokenDrainContext {
+    rx: sync::Receiver<ChannelToken>,
+    ready: sync::AtomicU32,
+}
+
+fn (move self: DelayedTokenDrainContext) deinit(allocator: Allocator) -> void {
+    self.rx.deinit(allocator);
+}
+
+fn delayed_token_drain_worker(context: DelayedTokenDrainContext, move disconnect: i64) -> void {
+    while context.ready.load(sync::Ordering::Acquire) == 0 {
+        sync::spin_loop_hint();
+    }
+    time::sleep(io::blocking(), time::millis(5));
+    if disconnect == 0 {
+        if context.rx.recv() |token| {
+            token.consume(101);
+        } else |_| {
+            testing::fail("delayed token recv failed");
+        }
+    } else {
+        context.rx.disconnect();
+    }
+}
+
+test "send_owned_until preserves linear ownership on Sent, TimedOut, and Closed" {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    let channel = try sync::channel<ChannelToken>(allocator, 1);
+    let tx = move channel.tx;
+    defer tx.deinit(allocator);
+    let drain_ctx = DelayedTokenDrainContext {
+        rx: move channel.rx,
+        ready: sync::atomic_u32(0)
+    };
+    defer drain_ctx.deinit(allocator);
+
+    let first = ChannelToken { value: 101 };
+    let first_outcome = tx.send_owned_until(move first, time::instant(0));
+    match first_outcome {
+        Sent => {},
+        TimedOut(returned) => {
+            returned.consume(101);
+            testing::fail("ready send_owned_until timed out");
+        },
+        Closed(returned) => {
+            returned.consume(101);
+            testing::fail("ready send_owned_until saw Closed");
+        },
+    }
+
+    let timed_out = ChannelToken { value: 102 };
+    let timed_out_outcome = tx.send_owned_until(move timed_out, time::after(io, time::millis(5)));
+    match timed_out_outcome {
+        Sent => testing::fail("full channel accepted linear token"),
+        TimedOut(returned) => returned.consume(102),
+        Closed(returned) => {
+            returned.consume(102);
+            testing::fail("open channel reported Closed");
+        },
+    }
+
+    {
+        var scope = try thread::scope<DelayedTokenDrainContext>(io, allocator, drain_ctx);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(delayed_token_drain_worker, 0) {
+            Started => {},
+            Failed(failure) => {
+                let _ = failure.take_state();
+                testing::fail("token drainer failed to start");
+            },
+        }
+        drain_ctx.ready.store(1, sync::Ordering::Release);
+        let woken = ChannelToken { value: 103 };
+        let woken_outcome = tx.send_owned_until(move woken, time::after(io, time::millis(5000)));
+        match woken_outcome {
+            Sent => {},
+            TimedOut(returned) => {
+                returned.consume(103);
+                testing::fail("send_owned_until timed out despite drain");
+            },
+            Closed(returned) => {
+                returned.consume(103);
+                testing::fail("send_owned_until saw Closed despite open receiver");
+            },
+        }
+    }
+
+    drain_ctx.ready.store(0, sync::Ordering::Release);
+    {
+        var scope = try thread::scope<DelayedTokenDrainContext>(io, allocator, drain_ctx);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(delayed_token_drain_worker, 1) {
+            Started => {},
+            Failed(failure) => {
+                let _ = failure.take_state();
+                testing::fail("token disconnector failed to start");
+            },
+        }
+        drain_ctx.ready.store(1, sync::Ordering::Release);
+        let closed_wait = ChannelToken { value: 104 };
+        let closed_wait_outcome = tx.send_owned_until(move closed_wait, time::after(io, time::millis(5000)));
+        match closed_wait_outcome {
+            Sent => testing::fail("disconnected channel accepted linear token"),
+            TimedOut(returned) => {
+                returned.consume(104);
+                testing::fail("disconnected channel timed out instead of Closed");
+            },
+            Closed(returned) => returned.consume(104),
+        }
+    }
+
+    let closed_now = ChannelToken { value: 105 };
+    let closed_now_outcome = tx.send_owned_until(move closed_now, time::instant(0));
+    match closed_now_outcome {
+        Sent => testing::fail("already-disconnected channel accepted linear token"),
+        TimedOut(returned) => {
+            returned.consume(105);
+            testing::fail("already-disconnected channel reported TimedOut");
+        },
+        Closed(returned) => returned.consume(105),
+    }
+
+    if drain_ctx.rx.try_recv() |token| {
+        token.consume(103);
+    } else |_| {
+        testing::fail("missing buffered token after send_owned_until");
+    }
+}
+
+resource struct MultiWaitRxContext {
+    rx: sync::Receiver<i64>,
+    entered: sync::AtomicU32,
+    short_done: sync::AtomicU32,
+    short_got: sync::AtomicU32,
+    long_got: sync::AtomicU32,
+}
+
+fn (move self: MultiWaitRxContext) deinit(allocator: Allocator) -> void {
+    self.rx.deinit(allocator);
+}
+
+fn multi_wait_rx_worker(context: MultiWaitRxContext, move mode: i64) -> void {
+    let io = io::blocking();
+    let _ = context.entered.fetch_add(1, sync::Ordering::Release);
+    if mode == 0 {
+        if context.rx.recv_until(time::after(io, time::millis(1))) |_| {
+            context.short_got.store(1, sync::Ordering::Release);
+        } else |err| {
+            testing::expect(err == sync::RecvUntilError::TimedOut);
+        }
+        context.short_done.store(1, sync::Ordering::Release);
+    } else {
+        if context.rx.recv_until(time::after(io, time::millis(5000))) |_| {
+            context.long_got.store(1, sync::Ordering::Release);
+        } else |_| {
+            testing::fail("second waiting receiver lost wake signal on peer timeout");
+        }
+    }
+}
+
+resource struct MultiWaitTxContext {
+    tx: sync::Sender<i64>,
+    entered: sync::AtomicU32,
+    short_done: sync::AtomicU32,
+    short_sent: sync::AtomicU32,
+    long_sent: sync::AtomicU32,
+}
+
+fn (move self: MultiWaitTxContext) deinit(allocator: Allocator) -> void {
+    self.tx.deinit(allocator);
+}
+
+fn multi_wait_tx_worker(context: MultiWaitTxContext, move mode: i64) -> void {
+    let io = io::blocking();
+    let _ = context.entered.fetch_add(1, sync::Ordering::Release);
+    if mode == 0 {
+        if context.tx.send_until(1, time::after(io, time::millis(1))) {
+            context.short_sent.store(1, sync::Ordering::Release);
+        } else |err| {
+            testing::expect(err == sync::SendUntilError::TimedOut);
+        }
+        context.short_done.store(1, sync::Ordering::Release);
+    } else {
+        if context.tx.send_until(2, time::after(io, time::millis(5000))) {
+            context.long_sent.store(1, sync::Ordering::Release);
+        } else |_| {
+            testing::fail("second waiting sender lost wake signal on peer timeout");
+        }
+    }
+}
+
+test "multi-waiter timeout forwards single wake to remaining parked peer" {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+
+    let rx_channel = try sync::channel<i64>(allocator, 2);
+    let tx = move rx_channel.tx;
+    defer tx.deinit(allocator);
+    let rx_ctx = MultiWaitRxContext {
+        rx: move rx_channel.rx,
+        entered: sync::atomic_u32(0),
+        short_done: sync::atomic_u32(0),
+        short_got: sync::atomic_u32(0),
+        long_got: sync::atomic_u32(0)
+    };
+    defer rx_ctx.deinit(allocator);
+
+    for 0..16 |round| {
+        rx_ctx.entered.store(0, sync::Ordering::Release);
+        rx_ctx.short_done.store(0, sync::Ordering::Release);
+        rx_ctx.short_got.store(0, sync::Ordering::Release);
+        rx_ctx.long_got.store(0, sync::Ordering::Release);
+        var scope = try thread::scope<MultiWaitRxContext>(io, allocator, rx_ctx);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(multi_wait_rx_worker, 1) {
+            Started => {},
+            Failed(failure) => {
+                let _ = failure.take_state();
+                testing::fail("long receiver failed to start");
+            },
+        }
+        match scope.spawn<i64>(multi_wait_rx_worker, 0) {
+            Started => {},
+            Failed(failure) => {
+                let _ = failure.take_state();
+                testing::fail("short receiver failed to start");
+            },
+        }
+        while rx_ctx.entered.load(sync::Ordering::Acquire) != 2 {
+            sync::spin_loop_hint();
+        }
+        if round % 2 == 0 {
+            time::sleep(io, time::millis(1));
+        }
+        tx.send(round) catch testing::fail("single wake send failed");
+        while rx_ctx.short_done.load(sync::Ordering::Acquire) == 0 {
+            sync::spin_loop_hint();
+        }
+        if rx_ctx.short_got.load(sync::Ordering::Acquire) == 1 {
+            tx.send(round + 100) catch testing::fail("followup send failed");
+        }
+    }
+    testing::expect_equal<u32>(1, rx_ctx.long_got.load(sync::Ordering::Acquire));
+
+    let tx_channel = try sync::channel<i64>(allocator, 1);
+    let rx = move tx_channel.rx;
+    defer rx.deinit(allocator);
+    let tx_ctx = MultiWaitTxContext {
+        tx: move tx_channel.tx,
+        entered: sync::atomic_u32(0),
+        short_done: sync::atomic_u32(0),
+        short_sent: sync::atomic_u32(0),
+        long_sent: sync::atomic_u32(0)
+    };
+    defer tx_ctx.deinit(allocator);
+
+    for 0..16 |round| {
+        tx_ctx.tx.send(0) catch testing::fail("prefill send failed");
+        tx_ctx.entered.store(0, sync::Ordering::Release);
+        tx_ctx.short_done.store(0, sync::Ordering::Release);
+        tx_ctx.short_sent.store(0, sync::Ordering::Release);
+        tx_ctx.long_sent.store(0, sync::Ordering::Release);
+        {
+            var scope = try thread::scope<MultiWaitTxContext>(io, allocator, tx_ctx);
+            defer scope.deinit(allocator);
+            match scope.spawn<i64>(multi_wait_tx_worker, 1) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("long sender failed to start");
+                },
+            }
+            match scope.spawn<i64>(multi_wait_tx_worker, 0) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("short sender failed to start");
+                },
+            }
+            while tx_ctx.entered.load(sync::Ordering::Acquire) != 2 {
+                sync::spin_loop_hint();
+            }
+            if round % 2 == 0 {
+                time::sleep(io, time::millis(1));
+            }
+            if rx.recv() |_| {} else |_| {
+                testing::fail("single wake recv failed");
+            }
+            while tx_ctx.short_done.load(sync::Ordering::Acquire) == 0 {
+                sync::spin_loop_hint();
+            }
+            if tx_ctx.short_sent.load(sync::Ordering::Acquire) == 1 {
+                if rx.recv() |_| {} else |_| {
+                    testing::fail("followup recv failed");
+                }
+            }
+        }
+        if rx.recv() |_| {} else |_| {
+            testing::fail("drain round value failed");
+        }
+    }
+    testing::expect_equal<u32>(1, tx_ctx.long_sent.load(sync::Ordering::Acquire));
 }
 
 // test
