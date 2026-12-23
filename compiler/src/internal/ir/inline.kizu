@@ -49,6 +49,14 @@ fn inline_caller_stack_budget() -> i64 {
     return 16384;
 }
 
+fn recursive_inline_callee_stack_limit() -> i64 {
+    return 64;
+}
+
+fn recursive_inline_caller_stack_budget() -> i64 {
+    return 128;
+}
+
 struct InlineTypeLayout {
     size: i64,
     align: i64,
@@ -82,14 +90,16 @@ fn inline_calls_in_region(
         }
         var callers = map::new<i64, Name>(var inline_r);
         var call_sites = map::new<i64, i64>(var inline_r);
-        let order = callee_first_order(var inline_r, var r, module, functions, !unlimited, var callers, var call_sites, var recursive);
+        var recursive_cycle = map::new<i64, bool>(var inline_r);
+        let order = callee_first_order(var inline_r, var r, module, !unlimited, var callers, var call_sites, var recursive_cycle, var recursive);
         var shapes = map::new<i64, CalleeShape>(var inline_r);
         var type_sizes = map::new<i64, InlineTypeLayout>(var inline_r);
         index = 0;
         var field_helpers = false;
         while order.get(index) |function| {
             index = index + 1;
-            inline_into(var r, var inline_r, var module, function, functions, shapes, var type_sizes, callers, call_sites, unlimited, level, field_helpers);
+            let caller_recursive = recursive_cycle.contains(name_id(module.function_name(function)));
+            inline_into(var r, var inline_r, var module, function, functions, shapes, var type_sizes, callers, call_sites, unlimited, level, field_helpers, caller_recursive);
             var shape = callee_shape(var inline_r, module, function, var type_sizes);
             if promote_fields and scalar_helper_budget(shape) and has_mutable_struct_parameter(module, function) {
                 shape.scalar_ref_write = has_scalar_ref_write(module, function);
@@ -105,93 +115,140 @@ fn inline_calls_in_region(
     return;
 }
 
-struct OrderFrame {
-    function: Function,
-    start: i64,
-    next: i64,
-}
-
 fn callee_first_order(
     var r: mem::Region,
     var rec_r: mem::Region,
     module: Module,
-    functions: map::Map<i64, Function>, collect_recursive: bool,
-    var callers: map::Map<i64, Name> in r, var call_sites: map::Map<i64, i64> in r, var recursive: array::Array<Function> in rec_r
+    collect_recursive: bool,
+    var callers: map::Map<i64, Name> in r, var call_sites: map::Map<i64, i64> in r,
+    var recursive_cycle: map::Map<i64, bool> in r, var recursive: array::Array<Function> in rec_r
 ) -> array::Array<Function> in r {
-    var order = array::new<Function>(var r);
+    let fn_count = module.functions.len();
+    var order = array::with_capacity<Function>(var r, fn_count);
     region scratch(r) {
-        var seen = map::new<i64, bool>(var scratch);
+        var fn_indices = map::new<i64, i64>(var scratch);
+        for 0..fn_count |fi| {
+            let function = module.functions.get_or_panic(fi);
+            let _ = fn_indices.put(var scratch, name_id(module.function_name(function)), fi);
+        }
+        var starts = array::with_capacity<i64>(var scratch, fn_count + 1);
+        var edges = array::new<i64>(var scratch);
         var pending = array::new<Name>(var scratch);
-        var stack = array::new<OrderFrame>(var scratch);
-        var root_index = 0;
-        while module.functions.get(root_index) |root| {
-            root_index = root_index + 1;
-            if seen.contains(name_id(module.function_name(root))) {
+        for 0..fn_count |fi| {
+            starts.push(var scratch, edges.len());
+            let function = module.functions.get_or_panic(fi);
+            let self_recursive = append_direct_callees(var scratch, module, function, var pending);
+            if self_recursive and collect_recursive {
+                recursive.push(var rec_r, function);
+            }
+            let caller = module.function_name(function);
+            var index = 0;
+            while pending.get(index) |callee| {
+                index = index + 1;
+                let id = name_id(callee);
+                if call_sites.at_mut(id) |var count| {
+                    count = count + 1;
+                } else {
+                    let _ = call_sites.put(var r, id, 1);
+                }
+                if callers.at_mut(id) |var known| {
+                    if !same_name(known, caller) {
+                        known = empty_name();
+                    }
+                } else {
+                    let _ = callers.put(var r, id, caller);
+                }
+                if fn_indices.get(id) |target_idx| {
+                    edges.push(var scratch, target_idx);
+                }
+            }
+            while pending.pop() |_| {}
+        }
+        starts.push(var scratch, edges.len());
+        var disc = array::with_capacity<i64>(var scratch, fn_count);
+        var low = array::with_capacity<i64>(var scratch, fn_count);
+        var on_stack = array::with_capacity<bool>(var scratch, fn_count);
+        var self_loop = array::with_capacity<bool>(var scratch, fn_count);
+        for 0..fn_count |_i| {
+            disc.push(var scratch, 0 - 1);
+            low.push(var scratch, 0);
+            on_stack.push(var scratch, false);
+            self_loop.push(var scratch, false);
+        }
+        var dfs_v = array::new<i64>(var scratch);
+        var dfs_edge = array::new<i64>(var scratch);
+        var tarjan = array::new<i64>(var scratch);
+        var scc = array::new<i64>(var scratch);
+        var timer = 0;
+        for 0..fn_count |root| {
+            if disc.get_or_panic(root) >= 0 {
                 continue;
             }
-            let _ = seen.put(var scratch, name_id(module.function_name(root)), true);
-            push_order_frame(var scratch, var r, var rec_r, module, root, var pending, var stack, collect_recursive, var callers, var call_sites, var recursive);
-            while stack.pop() |top| {
-                if pending.get(top.next) |callee_name| {
-                    var advanced = top;
-                    advanced.next = top.next + 1;
-                    stack.push(var scratch, advanced);
-                    if functions.get(name_id(callee_name)) |callee| {
-                        if !seen.contains(name_id(callee_name)) {
-                            let _ = seen.put(var scratch, name_id(callee_name), true);
-                            push_order_frame(var scratch, var r, var rec_r, module, callee, var pending, var stack, collect_recursive, var callers, var call_sites, var recursive);
+            disc[root] = timer;
+            low[root] = timer;
+            timer = timer + 1;
+            on_stack[root] = true;
+            tarjan.push(var scratch, root);
+            dfs_v.push(var scratch, root);
+            dfs_edge.push(var scratch, starts.get_or_panic(root));
+            while dfs_v.len() > 0 {
+                let top = dfs_v.len() - 1;
+                let v = dfs_v.get_or_panic(top);
+                let ei = dfs_edge.get_or_panic(top);
+                if ei < starts.get_or_panic(v + 1) {
+                    dfs_edge[top] = ei + 1;
+                    let w = edges.get_or_panic(ei);
+                    if w == v {
+                        self_loop[v] = true;
+                    } else if disc.get_or_panic(w) < 0 {
+                        disc[w] = timer;
+                        low[w] = timer;
+                        timer = timer + 1;
+                        on_stack[w] = true;
+                        tarjan.push(var scratch, w);
+                        dfs_v.push(var scratch, w);
+                        dfs_edge.push(var scratch, starts.get_or_panic(w));
+                    } else if on_stack.get_or_panic(w) {
+                        let dw = disc.get_or_panic(w);
+                        if dw < low.get_or_panic(v) {
+                            low[v] = dw;
                         }
                     }
                     continue;
                 }
-                order.push(var r, top.function);
-                while pending.len() > top.start {
-                    let _ = pending.pop();
+                let _ = dfs_v.pop();
+                let _ = dfs_edge.pop();
+                if dfs_v.len() > 0 {
+                    let parent = dfs_v.get_or_panic(dfs_v.len() - 1);
+                    let lv = low.get_or_panic(v);
+                    if lv < low.get_or_panic(parent) {
+                        low[parent] = lv;
+                    }
+                }
+                if low.get_or_panic(v) == disc.get_or_panic(v) {
+                    while scc.pop() |_| {}
+                    while tarjan.pop() |member| {
+                        on_stack[member] = false;
+                        scc.push(var scratch, member);
+                        if member == v {
+                            break;
+                        }
+                    }
+                    let cyclic = scc.len() > 1 or self_loop.get_or_panic(v);
+                    var si = 0;
+                    while scc.get(si) |member| {
+                        si = si + 1;
+                        let member_fn = module.functions.get_or_panic(member);
+                        if cyclic {
+                            let _ = recursive_cycle.put(var r, name_id(module.function_name(member_fn)), true);
+                        }
+                        order.push(var r, member_fn);
+                    }
                 }
             }
         }
     }
     return move order;
-}
-
-fn push_order_frame(
-    var r: mem::Region,
-    var callers_r: mem::Region,
-    var rec_r: mem::Region,
-    module: Module,
-    function: Function,
-    var pending: array::Array<Name> in r,
-    var stack: array::Array<OrderFrame> in r,
-    collect_recursive: bool,
-    var callers: map::Map<i64, Name> in callers_r,
-    var call_sites: map::Map<i64, i64> in callers_r,
-    var recursive: array::Array<Function> in rec_r
-) -> void {
-    let start = pending.len();
-    let self_recursive = append_direct_callees(var r, module, function, var pending);
-    if self_recursive and collect_recursive {
-        recursive.push(var rec_r, function);
-    }
-    let caller = module.function_name(function);
-    var index = start;
-    while pending.get(index) |callee| {
-        index = index + 1;
-        let id = name_id(callee);
-        if call_sites.at_mut(id) |var count| {
-            count = count + 1;
-        } else {
-            let _ = call_sites.put(var callers_r, id, 1);
-        }
-        if callers.at_mut(id) |var known| {
-            if !same_name(known, caller) {
-                known = empty_name();
-            }
-        } else {
-            let _ = callers.put(var callers_r, id, caller);
-        }
-    }
-    stack.push(var r, OrderFrame { function: function, start: start, next: start });
-    return;
 }
 
 fn return_tried_unions(var r: mem::Region, var module: Module, function: Function) -> void {
@@ -255,7 +312,8 @@ fn inline_into(
     call_sites: map::Map<i64, i64>,
     unlimited: bool,
     level: OptLevel,
-    field_helpers: bool
+    field_helpers: bool,
+    caller_recursive: bool
 ) -> void {
     region fn_r(r) {
         var site = 0;
@@ -288,7 +346,7 @@ fn inline_into(
                     instr_index = instr_index + 1;
                     continue;
                 }
-                if inline_callee(var fn_r, var inline_r, module, function, block, instr_index, call, functions, shapes, var type_sizes, callers, call_sites, var constants, results, constant_sites, unlimited, level, in_loop, var caller_size, inlined_stack) |callee| {
+                if inline_callee(var fn_r, var inline_r, module, function, block, instr_index, call, functions, shapes, var type_sizes, callers, call_sites, var constants, results, constant_sites, unlimited, level, in_loop, caller_recursive, var caller_size, inlined_stack) |callee| {
                     let callee_info = known_shape(var inline_r, module, shapes, callee, var type_sizes);
                     let inlined_size = callee_info.size;
                     inlined_stack = clamp_stack_add(inlined_stack, callee_info.stack_bytes);
@@ -779,6 +837,7 @@ fn inline_callee(
     unlimited: bool,
     level: OptLevel,
     in_loop: bool,
+    caller_recursive: bool,
     var caller_size: i64,
     inlined_stack: i64
 ) -> ?Function {
@@ -814,21 +873,31 @@ fn inline_callee(
         return null;
     }
     if !unlimited {
-        if shape.stack_bytes > inline_callee_stack_limit() {
+        let callee_stack_limit = if caller_recursive {
+            recursive_inline_callee_stack_limit()
+        } else {
+            inline_callee_stack_limit()
+        };
+        let caller_stack_budget = if caller_recursive {
+            recursive_inline_caller_stack_budget()
+        } else {
+            inline_caller_stack_budget()
+        };
+        if shape.stack_bytes > callee_stack_limit {
             return null;
         }
-        if shape.stack_bytes > 0 and clamp_stack_add(inlined_stack, shape.stack_bytes) > inline_caller_stack_budget() {
+        if shape.stack_bytes > 0 and clamp_stack_add(inlined_stack, shape.stack_bytes) > caller_stack_budget {
             return null;
         }
     }
     let sites = call_sites.get(name_id(node.operand)) orelse 0;
     if level == OptLevel::Size and !unlimited {
-        return size_inline_callee(module, callee, shape, callee_node, sites);
+        return size_inline_callee(module, callee, shape, callee_node, sites, caller_recursive);
     }
     var limit = inline_limit();
     if !shape.calls {
         limit = leaf_inline_limit();
-        if shape.eligible and !unlimited and shape.size > limit and shape.size <= constant_leaf_inline_limit() and
+        if shape.eligible and !unlimited and !caller_recursive and shape.size > limit and shape.size <= constant_leaf_inline_limit() and
             constant_sites > 0 and constants.has_argument(var r, module, function, node.args, results) {
             let caller_blocks = caller_node.blocks.len();
             if !shape.has_loop {
@@ -847,14 +916,14 @@ fn inline_callee(
         limit = leaf_inline_limit();
     }
     let max_single_blocks = if !shape.calls { 20 } else { 14 };
-    if shape.size > limit and shape.size <= 128 and callee_node.blocks.len() <= max_single_blocks and
+    if !caller_recursive and shape.size > limit and shape.size <= 128 and callee_node.blocks.len() <= max_single_blocks and
         !shape.other_calls and shape.external_calls <= 1 and is_empty(callee_node.export_abi) and
         sites <= 2 and
         same_name(callers.get(name_id(node.operand)) orelse empty_name(), caller_name) and
         has_small_inline_arguments(module, callee_node.params) {
         limit = 128;
     }
-    if shape.size > limit and shape.size <= 140 and callee_node.blocks.len() <= 40 and
+    if !caller_recursive and shape.size > limit and shape.size <= 140 and callee_node.blocks.len() <= 40 and
         shape.other_calls and shape.external_calls == 0 and !shape.has_buffer_or_io and
         is_empty(callee_node.export_abi) and
         sites >= 1 and sites <= 2 and
@@ -869,7 +938,7 @@ fn inline_callee(
             limit = 140;
         }
     }
-    if shape.size > limit and shape.size <= 450 and
+    if !caller_recursive and shape.size > limit and shape.size <= 450 and
         shape.external_calls == 0 and !shape.has_buffer_or_io and
         is_empty(callee_node.export_abi) and
         sites == 1 and
@@ -913,7 +982,7 @@ fn forwards_one_call(module: Module, callee_node: FunctionNode) -> bool {
     return calls <= 1;
 }
 
-fn size_inline_callee(module: Module, callee: Function, shape: CalleeShape, callee_node: FunctionNode, sites: i64) -> ?Function {
+fn size_inline_callee(module: Module, callee: Function, shape: CalleeShape, callee_node: FunctionNode, sites: i64, caller_recursive: bool) -> ?Function {
     if !shape.eligible {
         return null;
     }
@@ -921,7 +990,9 @@ fn size_inline_callee(module: Module, callee: Function, shape: CalleeShape, call
         return callee;
     }
     if sites == 1 and callee_node.blocks.len() <= size_single_site_blocks() and is_empty(callee_node.export_abi) {
-        return callee;
+        if !caller_recursive or (!shape.other_calls and !shape.has_loop and shape.size <= leaf_inline_limit()) {
+            return callee;
+        }
     }
     return null;
 }
@@ -1309,7 +1380,20 @@ fn ir_allocates_aggregate(op: Op) -> bool {
         Phi => true,
         BoxTake => true,
         SliceIndex => true,
+        ArrayNew => true,
+        ArrayGet => true,
         ArrayGetOrPanic => true,
+        ArrayPop => true,
+        ArrayPopOrPanic => true,
+        ArrayReplace => true,
+        ArenaNew => true,
+        ArenaPopOrPanic => true,
+        MapNew => true,
+        MapGet => true,
+        MapKeyAt => true,
+        MapRemove => true,
+        MapReplace => true,
+        MapTakeValueAt => true,
         _ => false,
     };
 }
