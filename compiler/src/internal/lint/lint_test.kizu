@@ -1231,7 +1231,480 @@ test "lint reports lock order cycles across distinct fields and ignores same-typ
         if diagnostics.at(0) |diag| {
             testing::expect_equal<i64>(2, diag.related.len());
             testing::expect_equal<i64>(19, diag.span.start.line);
+            let help = diag.help.as_bytes();
+            testing::expect(contains_bytes(help, "sync::lock_pair"));
         }
+    }
+}
+
+fn diag_help_contains_for(
+    diagnostics: array::Array<diagnostic::Diagnostic>,
+    msg_needle: []u8,
+    help_needle: []u8
+) -> bool {
+    var idx = 0;
+    while diagnostics.at(idx) |diag| {
+        idx = idx + 1;
+        let msg = diag.message.as_bytes();
+        if contains_bytes(msg, msg_needle) {
+            let help = diag.help.as_bytes();
+            return contains_bytes(help, help_needle);
+        }
+    }
+    return false;
+}
+
+test "lint detects lock order cycles on inferred locals, captures, and nested field paths" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let root = try fsutil::create_temp_dir(io, var r, "kizu-lint-test-lock-inferred");
+        let root_bytes = root.as_bytes();
+        defer cleanup_tree(io, var r, root_bytes);
+        let manifest =
+            \\[package]
+            \\name = "inferred_lock_demo"
+            \\version = "0.1.0"
+            \\
+            \\[modules]
+            \\paths = ["src"]
+            \\
+        ;
+        let main_src =
+            \\import std::sync;
+            \\
+            \\resource struct Pair {
+            \\    cfg: sync::RwLock<i64>,
+            \\    stats: sync::Mutex<i64>,
+            \\}
+            \\
+            \\resource struct Inner {
+            \\    a: sync::Mutex<i64>,
+            \\    b: sync::Mutex<i64>,
+            \\}
+            \\
+            \\resource struct Outer {
+            \\    inner: Inner,
+            \\}
+            \\
+            \\resource struct Boxed {
+            \\    x: sync::Mutex<i64>,
+            \\    y: sync::Mutex<i64>,
+            \\}
+            \\
+            \\resource union MaybeBoxed {
+            \\    Empty,
+            \\    Present(Boxed),
+            \\}
+            \\
+            \\fn make_pair() -> Pair {
+            \\    return Pair { cfg: sync::rwlock<i64>(0), stats: sync::mutex<i64>(0) };
+            \\}
+            \\
+            \\fn make_outer() -> Outer {
+            \\    return Outer { inner: Inner { a: sync::mutex<i64>(0), b: sync::mutex<i64>(0) } };
+            \\}
+            \\
+            \\fn maybe_boxed(flag: bool) -> ?Boxed {
+            \\    if flag {
+            \\        return Boxed { x: sync::mutex<i64>(0), y: sync::mutex<i64>(0) };
+            \\    }
+            \\    return null;
+            \\}
+            \\
+            \\fn make_boxed_union(flag: bool) -> MaybeBoxed {
+            \\    if flag {
+            \\        return MaybeBoxed::Present(Boxed { x: sync::mutex<i64>(0), y: sync::mutex<i64>(0) });
+            \\    }
+            \\    return MaybeBoxed::Empty;
+            \\}
+            \\
+            \\fn pair_cfg_stats() -> void {
+            \\    let p = make_pair();
+            \\    {
+            \\        let g1 = p.cfg.read_lock();
+            \\        defer g1.unlock();
+            \\        let g2 = p.stats.lock();
+            \\        defer g2.unlock();
+            \\    }
+            \\    p.cfg.deinit();
+            \\    p.stats.deinit();
+            \\}
+            \\
+            \\fn pair_stats_cfg() -> void {
+            \\    let p = make_pair();
+            \\    {
+            \\        let g1 = p.stats.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = p.cfg.write_lock();
+            \\        defer g2.unlock();
+            \\    }
+            \\    p.cfg.deinit();
+            \\    p.stats.deinit();
+            \\}
+            \\
+            \\fn outer_ab() -> void {
+            \\    let s = make_outer();
+            \\    {
+            \\        let g1 = s.inner.a.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = s.inner.b.lock();
+            \\        defer g2.unlock();
+            \\    }
+            \\    s.inner.a.deinit();
+            \\    s.inner.b.deinit();
+            \\}
+            \\
+            \\fn outer_ba() -> void {
+            \\    let s = make_outer();
+            \\    {
+            \\        let g1 = s.inner.b.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = s.inner.a.lock();
+            \\        defer g2.unlock();
+            \\    }
+            \\    s.inner.a.deinit();
+            \\    s.inner.b.deinit();
+            \\}
+            \\
+            \\fn boxed_captures(flag: bool) -> void {
+            \\    if maybe_boxed(flag) |b| {
+            \\        {
+            \\            with b.x |mx| {
+            \\                let g1 = mx.lock();
+            \\                defer g1.unlock();
+            \\                let g2 = b.y.lock();
+            \\                defer g2.unlock();
+            \\            }
+            \\        }
+            \\        b.x.deinit();
+            \\        b.y.deinit();
+            \\    }
+            \\    match make_boxed_union(flag) {
+            \\        Empty => {},
+            \\        Present(b) => {
+            \\            {
+            \\                let g1 = b.y.lock();
+            \\                defer g1.unlock();
+            \\                let g2 = b.x.lock();
+            \\                defer g2.unlock();
+            \\            }
+            \\            b.x.deinit();
+            \\            b.y.deinit();
+            \\        },
+            \\    }
+            \\}
+            \\
+            \\fn main() -> void {
+            \\    pair_cfg_stats();
+            \\    pair_stats_cfg();
+            \\    outer_ab();
+            \\    outer_ba();
+            \\    boxed_captures(true);
+            \\}
+            \\
+        ;
+        try write_tree_file(io, var r, root_bytes, "kizu.toml", manifest);
+        try write_tree_file(io, var r, root_bytes, "src/main.kizu", main_src);
+
+        var diagnostics = array::new<diagnostic::Diagnostic>(var r);
+        try lint_package(io, var r, root_bytes, var diagnostics);
+        testing::expect(has_diag_containing(diagnostics, "lock order cycle `inferred_lock_demo::Pair.cfg` -> `inferred_lock_demo::Pair.stats` -> `inferred_lock_demo::Pair.cfg` can deadlock"));
+        testing::expect(has_diag_containing(diagnostics, "lock order cycle `inferred_lock_demo::Outer.inner.a` -> `inferred_lock_demo::Outer.inner.b` -> `inferred_lock_demo::Outer.inner.a` can deadlock"));
+        testing::expect(has_diag_containing(diagnostics, "lock order cycle `inferred_lock_demo::Boxed.x` -> `inferred_lock_demo::Boxed.y` -> `inferred_lock_demo::Boxed.x` can deadlock"));
+        testing::expect(!diag_help_contains_for(diagnostics, "Pair.cfg", "sync::lock_pair"));
+        testing::expect(diag_help_contains_for(diagnostics, "Pair.cfg", "acquire these locks in one global order everywhere"));
+        testing::expect(diag_help_contains_for(diagnostics, "Outer.inner.a", "sync::lock_pair"));
+        testing::expect(diag_help_contains_for(diagnostics, "Boxed.x", "sync::lock_pair"));
+        testing::expect_equal<i64>(3, count_diags_containing(diagnostics, "lock order cycle"));
+        testing::expect_equal<i64>(3, diagnostics.len());
+    }
+}
+
+test "lint detects direct local and parameter lock cycles without cross-function false positives" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let root = try fsutil::create_temp_dir(io, var r, "kizu-lint-test-lock-locals");
+        let root_bytes = root.as_bytes();
+        defer cleanup_tree(io, var r, root_bytes);
+        let manifest =
+            \\[package]
+            \\name = "local_lock_demo"
+            \\version = "0.1.0"
+            \\
+            \\[modules]
+            \\paths = ["src"]
+            \\
+        ;
+        let main_src =
+            \\import std::sync;
+            \\
+            \\fn branch_params(a: sync::Mutex<i64>, b: sync::Mutex<i64>, flag: bool) -> void {
+            \\    if flag {
+            \\        let g1 = a.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = b.lock();
+            \\        defer g2.unlock();
+            \\    } else {
+            \\        let g1 = b.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = a.lock();
+            \\        defer g2.unlock();
+            \\    }
+            \\}
+            \\
+            \\fn branch_locals(flag: bool) -> void {
+            \\    let m1 = sync::mutex<i64>(0);
+            \\    let m2 = sync::mutex<i64>(0);
+            \\    if flag {
+            \\        let g1 = m1.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = m2.lock();
+            \\        defer g2.unlock();
+            \\    } else {
+            \\        let g1 = m2.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = m1.lock();
+            \\        defer g2.unlock();
+            \\    }
+            \\    m1.deinit();
+            \\    m2.deinit();
+            \\}
+            \\
+            \\fn lock_both(x: sync::Mutex<i64>, y: sync::Mutex<i64>) -> void {
+            \\    let g1 = x.lock();
+            \\    defer g1.unlock();
+            \\    let g2 = y.lock();
+            \\    defer g2.unlock();
+            \\}
+            \\
+            \\fn cross_call_abba() -> void {
+            \\    let p1 = sync::mutex<i64>(0);
+            \\    let p2 = sync::mutex<i64>(0);
+            \\    lock_both(p1, p2);
+            \\    lock_both(p2, p1);
+            \\    p1.deinit();
+            \\    p2.deinit();
+            \\}
+            \\
+            \\fn unrelated_ab(a: sync::Mutex<i64>, b: sync::Mutex<i64>) -> void {
+            \\    let g1 = a.lock();
+            \\    defer g1.unlock();
+            \\    let g2 = b.lock();
+            \\    defer g2.unlock();
+            \\}
+            \\
+            \\fn unrelated_ba(a: sync::Mutex<i64>, b: sync::Mutex<i64>) -> void {
+            \\    let g1 = b.lock();
+            \\    defer g1.unlock();
+            \\    let g2 = a.lock();
+            \\    defer g2.unlock();
+            \\}
+            \\
+            \\fn shadowed_blocks() -> void {
+            \\    {
+            \\        let s1 = sync::mutex<i64>(0);
+            \\        let s2 = sync::mutex<i64>(0);
+            \\        {
+            \\            let g1 = s1.lock();
+            \\            defer g1.unlock();
+            \\            let g2 = s2.lock();
+            \\            defer g2.unlock();
+            \\        }
+            \\        s1.deinit();
+            \\        s2.deinit();
+            \\    }
+            \\    {
+            \\        let s1 = sync::mutex<i64>(0);
+            \\        let s2 = sync::mutex<i64>(0);
+            \\        {
+            \\            let g1 = s2.lock();
+            \\            defer g1.unlock();
+            \\            let g2 = s1.lock();
+            \\            defer g2.unlock();
+            \\        }
+            \\        s1.deinit();
+            \\        s2.deinit();
+            \\    }
+            \\}
+            \\
+            \\fn main() -> void {
+            \\    let k1 = sync::mutex<i64>(0);
+            \\    let k2 = sync::mutex<i64>(0);
+            \\    branch_params(k1, k2, true);
+            \\    k1.deinit();
+            \\    k2.deinit();
+            \\    branch_locals(true);
+            \\    cross_call_abba();
+            \\    let u1 = sync::mutex<i64>(0);
+            \\    let u2 = sync::mutex<i64>(0);
+            \\    let u3 = sync::mutex<i64>(0);
+            \\    let u4 = sync::mutex<i64>(0);
+            \\    unrelated_ab(u1, u2);
+            \\    unrelated_ba(u3, u4);
+            \\    u1.deinit();
+            \\    u2.deinit();
+            \\    u3.deinit();
+            \\    u4.deinit();
+            \\    shadowed_blocks();
+            \\}
+            \\
+        ;
+        try write_tree_file(io, var r, root_bytes, "kizu.toml", manifest);
+        try write_tree_file(io, var r, root_bytes, "src/main.kizu", main_src);
+
+        var diagnostics = array::new<diagnostic::Diagnostic>(var r);
+        try lint_package(io, var r, root_bytes, var diagnostics);
+        testing::expect(has_diag_containing(diagnostics, "lock order cycle `a` -> `b` -> `a` can deadlock"));
+        testing::expect(has_diag_containing(diagnostics, "lock order cycle `m1` -> `m2` -> `m1` can deadlock"));
+        testing::expect(has_diag_containing(diagnostics, "lock order cycle `p1` -> `p2` -> `p1` can deadlock"));
+        testing::expect(!has_diag_containing(diagnostics, "`k1`"));
+        testing::expect(!has_diag_containing(diagnostics, "`u1`"));
+        testing::expect(!has_diag_containing(diagnostics, "`u3`"));
+        testing::expect(!has_diag_containing(diagnostics, "`s1`"));
+        testing::expect_equal<i64>(3, count_diags_containing(diagnostics, "lock order cycle"));
+        testing::expect_equal<i64>(3, diagnostics.len());
+    }
+}
+
+test "lint tailors lock order help text to homogeneous two-mutex cycles" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let root = try fsutil::create_temp_dir(io, var r, "kizu-lint-test-lock-help");
+        let root_bytes = root.as_bytes();
+        defer cleanup_tree(io, var r, root_bytes);
+        let manifest =
+            \\[package]
+            \\name = "help_lock_demo"
+            \\version = "0.1.0"
+            \\
+            \\[modules]
+            \\paths = ["src"]
+            \\
+        ;
+        let main_src =
+            \\import std::sync;
+            \\
+            \\resource struct SamePair {
+            \\    left: sync::Mutex<i64>,
+            \\    right: sync::Mutex<i64>,
+            \\}
+            \\
+            \\resource struct HeteroPair {
+            \\    num: sync::Mutex<i64>,
+            \\    flag: sync::Mutex<bool>,
+            \\}
+            \\
+            \\resource struct RwPair {
+            \\    first: sync::RwLock<i64>,
+            \\    second: sync::RwLock<i64>,
+            \\}
+            \\
+            \\resource struct Triple {
+            \\    one: sync::Mutex<i64>,
+            \\    two: sync::Mutex<i64>,
+            \\    three: sync::Mutex<i64>,
+            \\}
+            \\
+            \\fn same_cycle(s: SamePair, rev: bool) -> void {
+            \\    if rev {
+            \\        let g1 = s.right.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = s.left.lock();
+            \\        defer g2.unlock();
+            \\    } else {
+            \\        let g1 = s.left.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = s.right.lock();
+            \\        defer g2.unlock();
+            \\    }
+            \\}
+            \\
+            \\fn hetero_cycle(h: HeteroPair, rev: bool) -> void {
+            \\    if rev {
+            \\        let g1 = h.flag.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = h.num.lock();
+            \\        defer g2.unlock();
+            \\    } else {
+            \\        let g1 = h.num.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = h.flag.lock();
+            \\        defer g2.unlock();
+            \\    }
+            \\}
+            \\
+            \\fn rw_cycle(w: RwPair, rev: bool) -> void {
+            \\    if rev {
+            \\        let g1 = w.second.write_lock();
+            \\        defer g1.unlock();
+            \\        let g2 = w.first.read_lock();
+            \\        defer g2.unlock();
+            \\    } else {
+            \\        let g1 = w.first.read_lock();
+            \\        defer g1.unlock();
+            \\        let g2 = w.second.write_lock();
+            \\        defer g2.unlock();
+            \\    }
+            \\}
+            \\
+            \\fn triple_cycle(t: Triple, step: i64) -> void {
+            \\    if step == 0 {
+            \\        let g1 = t.one.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = t.two.lock();
+            \\        defer g2.unlock();
+            \\    } else if step == 1 {
+            \\        let g1 = t.two.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = t.three.lock();
+            \\        defer g2.unlock();
+            \\    } else {
+            \\        let g1 = t.three.lock();
+            \\        defer g1.unlock();
+            \\        let g2 = t.one.lock();
+            \\        defer g2.unlock();
+            \\    }
+            \\}
+            \\
+            \\fn main() -> void {
+            \\    let s = SamePair { left: sync::mutex<i64>(0), right: sync::mutex<i64>(0) };
+            \\    let h = HeteroPair { num: sync::mutex<i64>(0), flag: sync::mutex<bool>(false) };
+            \\    let w = RwPair { first: sync::rwlock<i64>(0), second: sync::rwlock<i64>(0) };
+            \\    let t = Triple { one: sync::mutex<i64>(0), two: sync::mutex<i64>(0), three: sync::mutex<i64>(0) };
+            \\    same_cycle(s, false);
+            \\    hetero_cycle(h, false);
+            \\    rw_cycle(w, false);
+            \\    triple_cycle(t, 0);
+            \\    s.left.deinit();
+            \\    s.right.deinit();
+            \\    h.num.deinit();
+            \\    h.flag.deinit();
+            \\    w.first.deinit();
+            \\    w.second.deinit();
+            \\    t.one.deinit();
+            \\    t.two.deinit();
+            \\    t.three.deinit();
+            \\}
+            \\
+        ;
+        try write_tree_file(io, var r, root_bytes, "kizu.toml", manifest);
+        try write_tree_file(io, var r, root_bytes, "src/main.kizu", main_src);
+
+        var diagnostics = array::new<diagnostic::Diagnostic>(var r);
+        try lint_package(io, var r, root_bytes, var diagnostics);
+        testing::expect(has_diag_containing(diagnostics, "SamePair.right"));
+        testing::expect(has_diag_containing(diagnostics, "HeteroPair.flag"));
+        testing::expect(has_diag_containing(diagnostics, "RwPair.second"));
+        testing::expect(has_diag_containing(diagnostics, "Triple.one"));
+        testing::expect(diag_help_contains_for(diagnostics, "SamePair", "sync::lock_pair"));
+        testing::expect(!diag_help_contains_for(diagnostics, "HeteroPair", "sync::lock_pair"));
+        testing::expect(diag_help_contains_for(diagnostics, "HeteroPair", "acquire these locks in one global order everywhere"));
+        testing::expect(!diag_help_contains_for(diagnostics, "RwPair", "sync::lock_pair"));
+        testing::expect(diag_help_contains_for(diagnostics, "RwPair", "acquire these locks in one global order everywhere"));
+        testing::expect(!diag_help_contains_for(diagnostics, "Triple", "sync::lock_pair"));
+        testing::expect(diag_help_contains_for(diagnostics, "Triple", "acquire these locks in one global order everywhere"));
+        testing::expect_equal<i64>(4, count_diags_containing(diagnostics, "lock order cycle"));
+        testing::expect_equal<i64>(4, diagnostics.len());
     }
 }
 
