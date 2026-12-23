@@ -1,5 +1,6 @@
 import std::array;
 import std::mem;
+import std::time;
 
 /// The receive side of a channel has disconnected or closed.
 pub error SendError {
@@ -11,6 +12,14 @@ pub error SendError {
 pub error TrySendError {
     /// The buffer is full.
     Full,
+    /// The receive side is closed.
+    Closed,
+}
+
+/// A deadline-bounded send did not enqueue its value.
+pub error SendUntilError {
+    /// The deadline expired while the buffer remained full.
+    TimedOut,
     /// The receive side is closed.
     Closed,
 }
@@ -29,6 +38,14 @@ pub error TryRecvError {
     Closed,
 }
 
+/// A deadline-bounded receive did not dequeue a value.
+pub error RecvUntilError {
+    /// The deadline expired while the buffer was empty and a sender remained.
+    TimedOut,
+    /// All senders have closed and the buffer is empty.
+    Closed,
+}
+
 /// The result of a blocking send that takes ownership of its payload.
 pub resource union SendOutcome<T> {
     /// The channel took ownership of the value.
@@ -43,6 +60,16 @@ pub resource union TrySendOutcome<T> {
     Sent,
     /// The buffer is full. This variant returns the value.
     Full(T),
+    /// The receiver side closed. This variant returns the value.
+    Closed(T),
+}
+
+/// The result of a deadline-bounded send that takes ownership of its payload.
+pub resource union SendUntilOutcome<T> {
+    /// The channel took ownership of the value.
+    Sent,
+    /// The deadline expired while the buffer remained full. This variant returns the value.
+    TimedOut(T),
     /// The receiver side closed. This variant returns the value.
     Closed(T),
 }
@@ -157,12 +184,21 @@ fn channel_control(handle: usize) -> ptr<ChannelControl> {
     return unsafe ptr_from_int<ptr<ChannelControl>>(handle);
 }
 
-fn channel_wait(control: ptr<ChannelControl>, signal: ChannelSignal) -> void {
+fn channel_deadline_millis(deadline: time::Instant) -> i64 {
+    let millis = deadline.as_millis();
+    return if millis < 0 { 0 } else { millis };
+}
+
+fn channel_wait(control: ptr<ChannelControl>, signal: ChannelSignal, deadline: i64) -> bool {
     let observed = signal.sequence.load(Ordering::Relaxed);
     let _ = signal.waiters.fetch_add(1, Ordering::Relaxed);
     mutex_release(unsafe control.*.lock);
-    let _ = futex_wait(signal.sequence, observed, 0 - 1);
-    let _ = signal.waiters.fetch_sub(1, Ordering::Relaxed);
+    let notified = futex_wait(signal.sequence, observed, deadline);
+    let previous = signal.waiters.fetch_sub(1, Ordering::AcqRel);
+    if !notified and previous > 1 {
+        futex_wake_one(signal.sequence);
+    }
+    return notified;
 }
 
 fn channel_signal_blocked(signal: ChannelSignal) -> void {
@@ -182,7 +218,7 @@ fn channel_signal_ready(signal: ChannelSignal, all: bool) -> void {
     }
 }
 
-fn channel_reserve_send(control: ptr<ChannelControl>, blocking: bool) -> TrySendError!void {
+fn channel_reserve_send(control: ptr<ChannelControl>, blocking: bool, deadline: i64) -> TrySendError!void {
     while true {
         mutex_acquire(unsafe control.*.lock, false);
         if (unsafe control.*.flags & rx_closed) != 0 {
@@ -196,7 +232,9 @@ fn channel_reserve_send(control: ptr<ChannelControl>, blocking: bool) -> TrySend
             mutex_release(unsafe control.*.lock);
             return TrySendError::Full;
         }
-        channel_wait(control, unsafe control.*.not_full);
+        if !channel_wait(control, unsafe control.*.not_full, deadline) {
+            return TrySendError::Full;
+        }
     }
     return TrySendError::Closed;
 }
@@ -217,7 +255,7 @@ fn channel_enqueue<T>(control: ptr<ChannelControl>, move value: T) -> void {
     mutex_release(unsafe control.*.lock);
 }
 
-fn channel_receive<T>(control: ptr<ChannelControl>, blocking: bool) -> TryRecvError!T {
+fn channel_receive<T>(control: ptr<ChannelControl>, blocking: bool, deadline: i64) -> TryRecvError!T {
     while true {
         mutex_acquire(unsafe control.*.lock, false);
         let count = unsafe control.*.count;
@@ -245,7 +283,9 @@ fn channel_receive<T>(control: ptr<ChannelControl>, blocking: bool) -> TryRecvEr
             mutex_release(unsafe control.*.lock);
             return TryRecvError::Empty;
         }
-        channel_wait(control, unsafe control.*.not_empty);
+        if !channel_wait(control, unsafe control.*.not_empty, deadline) {
+            return TryRecvError::Empty;
+        }
     }
     return TryRecvError::Closed;
 }
@@ -296,7 +336,7 @@ pub fn (self: Sender<T>) clone() -> Sender<T> {
 /// Waits for space and sends the value, or returns it when the receive side closes.
 pub fn (self: Sender<T>) send_owned(move value: T) -> SendOutcome<T> {
     let control = channel_control(self.handle);
-    if channel_reserve_send(control, true) {
+    if channel_reserve_send(control, true, 0 - 1) {
         channel_enqueue<T>(control, move value);
         return SendOutcome::Sent;
     } else |_| {
@@ -307,7 +347,7 @@ pub fn (self: Sender<T>) send_owned(move value: T) -> SendOutcome<T> {
 /// Sends the value if space is available, or returns it with the reason.
 pub fn (self: Sender<T>) try_send_owned(move value: T) -> TrySendOutcome<T> {
     let control = channel_control(self.handle);
-    if channel_reserve_send(control, false) {
+    if channel_reserve_send(control, false, 0 - 1) {
         channel_enqueue<T>(control, move value);
         return TrySendOutcome::Sent;
     } else |err| {
@@ -318,10 +358,24 @@ pub fn (self: Sender<T>) try_send_owned(move value: T) -> TrySendOutcome<T> {
     }
 }
 
+/// Waits up to the monotonic deadline for space and sends the value, or returns it with the reason.
+pub fn (self: Sender<T>) send_owned_until(move value: T, deadline: time::Instant) -> SendUntilOutcome<T> {
+    let control = channel_control(self.handle);
+    if channel_reserve_send(control, true, channel_deadline_millis(deadline)) {
+        channel_enqueue<T>(control, move value);
+        return SendUntilOutcome::Sent;
+    } else |err| {
+        if err == TrySendError::Full {
+            return SendUntilOutcome::TimedOut(move value);
+        }
+        return SendUntilOutcome::Closed(move value);
+    }
+}
+
 /// Waits for space and sends a Copy value, or returns Closed.
 pub fn (self: Sender<T>) send(value: T) -> SendError!void {
     let control = channel_control(self.handle);
-    if channel_reserve_send(control, true) {} else |_| {
+    if channel_reserve_send(control, true, 0 - 1) {} else |_| {
         return SendError::Closed;
     }
     channel_enqueue<T>(control, move value);
@@ -331,7 +385,20 @@ pub fn (self: Sender<T>) send(value: T) -> SendError!void {
 /// Sends a Copy value if space is available, or returns Full or Closed.
 pub fn (self: Sender<T>) try_send(value: T) -> TrySendError!void {
     let control = channel_control(self.handle);
-    try channel_reserve_send(control, false);
+    try channel_reserve_send(control, false, 0 - 1);
+    channel_enqueue<T>(control, move value);
+    return;
+}
+
+/// Waits up to the monotonic deadline for space and sends a Copy value, or returns TimedOut or Closed.
+pub fn (self: Sender<T>) send_until(value: T, deadline: time::Instant) -> SendUntilError!void {
+    let control = channel_control(self.handle);
+    if channel_reserve_send(control, true, channel_deadline_millis(deadline)) {} else |err| {
+        if err == TrySendError::Full {
+            return SendUntilError::TimedOut;
+        }
+        return SendUntilError::Closed;
+    }
     channel_enqueue<T>(control, move value);
     return;
 }
@@ -358,7 +425,7 @@ pub fn (self: Receiver<T>) clone() -> Receiver<T> {
 
 /// Receives the oldest buffered value, waiting while a sender can still send.
 pub fn (self: Receiver<T>) recv() -> RecvError!T {
-    if channel_receive<T>(channel_control(self.handle), true) |value| {
+    if channel_receive<T>(channel_control(self.handle), true, 0 - 1) |value| {
         return move value;
     } else |_| {
         return RecvError::Closed;
@@ -367,7 +434,19 @@ pub fn (self: Receiver<T>) recv() -> RecvError!T {
 
 /// Receives the oldest buffered value, or returns Empty or Closed.
 pub fn (self: Receiver<T>) try_recv() -> TryRecvError!T {
-    return channel_receive<T>(channel_control(self.handle), false);
+    return channel_receive<T>(channel_control(self.handle), false, 0 - 1);
+}
+
+/// Receives the oldest buffered value, waiting up to the monotonic deadline while a sender can still send.
+pub fn (self: Receiver<T>) recv_until(deadline: time::Instant) -> RecvUntilError!T {
+    if channel_receive<T>(channel_control(self.handle), true, channel_deadline_millis(deadline)) |value| {
+        return move value;
+    } else |err| {
+        if err == TryRecvError::Empty {
+            return RecvUntilError::TimedOut;
+        }
+        return RecvUntilError::Closed;
+    }
 }
 
 /// Prevents further sends and wakes all senders. Buffered values remain available.
