@@ -225,6 +225,18 @@ fn inline_caller_stack_budget() -> i64 {
     return 16384;
 }
 
+fn recursive_inline_callee_stack_limit() -> i64 {
+    return 64;
+}
+
+fn recursive_inline_caller_stack_budget() -> i64 {
+    return 128;
+}
+
+fn recursive_inline_size() -> i64 {
+    return 64;
+}
+
 fn mir_stack_bytes(func: MFunction) -> i64 {
     var total = 0;
     var index = 0;
@@ -245,6 +257,7 @@ pub struct Inliner {
     sizes: array::Array<i64>,
     stack_bytes: array::Array<i64>,
     cpus: array::Array<stdtarget::Cpu>,
+    recursive_syms: array::Array<bool>,
 }
 
 pub fn new_inliner(var mem_r: mem::Region) -> Inliner {
@@ -255,8 +268,22 @@ pub fn new_inliner(var mem_r: mem::Region) -> Inliner {
         has_loops: array::new<bool>(var mem_r),
         sizes: array::new<i64>(var mem_r),
         stack_bytes: array::new<i64>(var mem_r),
-        cpus: array::new<stdtarget::Cpu>(var mem_r)
+        cpus: array::new<stdtarget::Cpu>(var mem_r),
+        recursive_syms: array::new<bool>(var mem_r)
     };
+}
+
+pub fn (var self: Inliner) mark_recursive(var mem_r: mem::Region, symbol: Sym) -> void {
+    let sid = sym_id(symbol);
+    while self.recursive_syms.len() <= sid {
+        self.recursive_syms.push(var mem_r, false);
+    }
+    self.recursive_syms[sid] = true;
+    return;
+}
+
+pub fn (self: Inliner) is_recursive(symbol: Sym) -> bool {
+    return self.recursive_syms.get(sym_id(symbol)) orelse false;
 }
 
 fn mir_non_failing_size(func: MFunction) -> i64 {
@@ -297,15 +324,32 @@ fn allow_mir_inline(
     is_wrapper: bool,
     allow_wrapper: bool,
     block_cold: bool,
+    caller_recursive: bool,
     var caller_cycle: i64,
     inlined_stack: i64
 ) -> bool {
     let callee_stack = inliner.stack_bytes.get_or_panic(target);
-    if callee_stack > inline_callee_stack_limit() {
+    let callee_limit = if caller_recursive {
+        recursive_inline_callee_stack_limit()
+    } else {
+        inline_callee_stack_limit()
+    };
+    let caller_budget = if caller_recursive {
+        recursive_inline_caller_stack_budget()
+    } else {
+        inline_caller_stack_budget()
+    };
+    if callee_stack > callee_limit {
         return false;
     }
-    if callee_stack > 0 and inlined_stack + callee_stack > inline_caller_stack_budget() {
+    if callee_stack > 0 and inlined_stack + callee_stack > caller_budget {
         return false;
+    }
+    if caller_recursive {
+        if is_wrapper or inliner.has_loops.get_or_panic(target) or inliner.sizes.get_or_panic(target) > recursive_inline_size() {
+            return false;
+        }
+        return true;
     }
     if is_wrapper {
         return allow_wrapper and !block_cold;
@@ -366,10 +410,11 @@ pub fn (var self: Inliner) insert_hydrated(
     return;
 }
 
-pub fn callee_first(var mem_r: mem::Region, module: ir::Module, selector: Selector) -> array::Array<i64> {
-    var order = array::new<i64>(var mem_r);
+pub fn callee_first(var mem_r: mem::Region, module: ir::Module, var selector: Selector, var inliner: Inliner) -> array::Array<i64> {
+    let fn_count = module.functions.len();
+    var order = array::with_capacity<i64>(var mem_r, fn_count);
     region scratch(mem_r) {
-        var starts = array::new<i64>(var scratch);
+        var starts = array::with_capacity<i64>(var scratch, fn_count + 1);
         var edges = array::new<i64>(var scratch);
         var index = 0;
         while module.functions.get(index) |function| {
@@ -405,36 +450,87 @@ pub fn callee_first(var mem_r: mem::Region, module: ir::Module, selector: Select
             }
         }
         starts.push(var scratch, edges.len());
-        var seen = array::new<bool>(var scratch);
-        for 0..module.functions.len() |_f| {
-            seen.push(var scratch, false);
+        var disc = array::with_capacity<i64>(var scratch, fn_count);
+        var low = array::with_capacity<i64>(var scratch, fn_count);
+        var on_stack = array::with_capacity<bool>(var scratch, fn_count);
+        var self_loop = array::with_capacity<bool>(var scratch, fn_count);
+        for 0..fn_count |_f| {
+            disc.push(var scratch, 0 - 1);
+            low.push(var scratch, 0);
+            on_stack.push(var scratch, false);
+            self_loop.push(var scratch, false);
         }
-        var stack = array::new<i64>(var scratch);
-        var next = array::new<i64>(var scratch);
-        for 0..module.functions.len() |root| {
-            if seen.get_or_panic(root) {
+        var dfs_v = array::new<i64>(var scratch);
+        var dfs_edge = array::new<i64>(var scratch);
+        var tarjan = array::new<i64>(var scratch);
+        var scc = array::new<i64>(var scratch);
+        var timer = 0;
+        for 0..fn_count |root| {
+            if disc.get_or_panic(root) >= 0 {
                 continue;
             }
-            seen[root] = true;
-            stack.push(var scratch, root);
-            next.push(var scratch, starts.get_or_panic(root));
-            while stack.len() > 0 {
-                let top = stack.len() - 1;
-                let f = stack.get_or_panic(top);
-                let edge = next.get_or_panic(top);
-                if edge < starts.get_or_panic(f + 1) {
-                    next[top] = edge + 1;
-                    let target = edges.get_or_panic(edge);
-                    if !seen.get_or_panic(target) {
-                        seen[target] = true;
-                        stack.push(var scratch, target);
-                        next.push(var scratch, starts.get_or_panic(target));
+            disc[root] = timer;
+            low[root] = timer;
+            timer = timer + 1;
+            on_stack[root] = true;
+            tarjan.push(var scratch, root);
+            dfs_v.push(var scratch, root);
+            dfs_edge.push(var scratch, starts.get_or_panic(root));
+            while dfs_v.len() > 0 {
+                let top = dfs_v.len() - 1;
+                let v = dfs_v.get_or_panic(top);
+                let edge = dfs_edge.get_or_panic(top);
+                if edge < starts.get_or_panic(v + 1) {
+                    dfs_edge[top] = edge + 1;
+                    let w = edges.get_or_panic(edge);
+                    if w == v {
+                        self_loop[v] = true;
+                    } else if disc.get_or_panic(w) < 0 {
+                        disc[w] = timer;
+                        low[w] = timer;
+                        timer = timer + 1;
+                        on_stack[w] = true;
+                        tarjan.push(var scratch, w);
+                        dfs_v.push(var scratch, w);
+                        dfs_edge.push(var scratch, starts.get_or_panic(w));
+                    } else if on_stack.get_or_panic(w) {
+                        let dw = disc.get_or_panic(w);
+                        if dw < low.get_or_panic(v) {
+                            low[v] = dw;
+                        }
                     }
                     continue;
                 }
-                order.push(var mem_r, f);
-                if stack.truncate(mem::page_allocator(), top) {} else |_| {}
-                if next.truncate(mem::page_allocator(), top) {} else |_| {}
+                let _ = dfs_v.pop();
+                let _ = dfs_edge.pop();
+                if dfs_v.len() > 0 {
+                    let parent = dfs_v.get_or_panic(dfs_v.len() - 1);
+                    let lv = low.get_or_panic(v);
+                    if lv < low.get_or_panic(parent) {
+                        low[parent] = lv;
+                    }
+                }
+                if low.get_or_panic(v) == disc.get_or_panic(v) {
+                    while scc.pop() |_| {}
+                    while tarjan.pop() |member| {
+                        on_stack[member] = false;
+                        scc.push(var scratch, member);
+                        if member == v {
+                            break;
+                        }
+                    }
+                    let cyclic = scc.len() > 1 or self_loop.get_or_panic(v);
+                    var si = 0;
+                    while scc.get(si) |member| {
+                        si = si + 1;
+                        if cyclic {
+                            let member_fn = module.functions.get_or_panic(member);
+                            let member_sym = selector.function_symbol(var mem_r, module, module.function_name(member_fn));
+                            inliner.mark_recursive(var mem_r, member_sym);
+                        }
+                        order.push(var mem_r, member);
+                    }
+                }
             }
         }
     }
@@ -453,6 +549,7 @@ pub fn (self: Inliner) inline_into(var mem_r: mem::Region, var func: MFunction, 
         return;
     }
     let own = sym_id(symbol);
+    let caller_recursive = self.is_recursive(symbol);
     var budget = inline_sites();
     var wrapper_budget = wrapper_sites();
     var caller_cycle = 0 - 1;
@@ -477,7 +574,7 @@ pub fn (self: Inliner) inline_into(var mem_r: mem::Region, var func: MFunction, 
                                 let callee_cpu = self.cpus.get_or_panic(target);
                                 if stdtarget::cpu_allows(caller_cpu, callee_cpu) {
                                     let is_wrapper = self.has_calls.get_or_panic(target);
-                                    if allow_mir_inline(var mem_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, var caller_cycle, inlined_stack) {
+                                    if allow_mir_inline(var mem_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, caller_recursive, var caller_cycle, inlined_stack) {
                                         found_block = block_id;
                                         found_inst = inst_index;
                                         callee = target;
@@ -543,6 +640,7 @@ pub fn (var self: Inliner in mem_r) inline_into_observing(
     var observed: array::Array<Sym> in batch_r
 ) -> void {
     let own = sym_id(symbol);
+    let caller_recursive = self.is_recursive(symbol);
     var budget = inline_sites();
     var wrapper_budget = wrapper_sites();
     var caller_cycle = 0 - 1;
@@ -571,7 +669,7 @@ pub fn (var self: Inliner in mem_r) inline_into_observing(
                                 let callee_cpu = self.cpus.get_or_panic(target);
                                 if stdtarget::cpu_allows(caller_cpu, callee_cpu) {
                                     let is_wrapper = self.has_calls.get_or_panic(target);
-                                    if allow_mir_inline(var batch_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, var caller_cycle, inlined_stack) {
+                                    if allow_mir_inline(var batch_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, caller_recursive, var caller_cycle, inlined_stack) {
                                         found_block = block_id;
                                         found_inst = inst_index;
                                         callee = target;
