@@ -938,6 +938,65 @@ def exercise(kizu, root):
            expected="test: 1 matched, 1 filtered out\nselected\ntest: ok")
     invoke("test", "--filter", "missing", tests,
            expected="test: 0 matched, 2 filtered out", error="no tests matched the filter")
+
+    dc_pkg = root / "dc_pkg"
+    (dc_pkg / "src" / "sub").mkdir(parents=True)
+    (dc_pkg / "src" / "other").mkdir(parents=True)
+    (dc_pkg / "kizu.toml").write_text('[package]\nname = "dc_pkg"\n', encoding="utf-8")
+    (dc_pkg / "src" / "main.kizu").write_text(
+        'fn root_helper(x: i64) -> i64 { return x + 100; }\n'
+        'fn main() -> void { let _ = root_helper(0); }\n',
+        encoding="utf-8",
+    )
+    (dc_pkg / "src" / "main_test.kizu").write_text(
+        'import std::testing;\n'
+        'test "root::case" {\n'
+        '    let f: fn(i64) -> i64 = root_helper;\n'
+        '    testing::expect_equal<i64>(105, f(5));\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    (dc_pkg / "src" / "sub" / "mod.kizu").write_text(
+        'fn helper(x: i64) -> i64 { return x + 1; }\n'
+        'pub fn run(x: i64) -> i64 { return helper(x); }\n',
+        encoding="utf-8",
+    )
+    (dc_pkg / "src" / "sub" / "mod_test.kizu").write_text(
+        'import std::testing;\n'
+        'test "foo::bar" { let f: fn(i64) -> i64 = helper; testing::expect_equal<i64>(2, f(1)); }\n'
+        'test "a::b::c" { let f: fn(i64) -> i64 = helper; testing::expect_equal<i64>(3, f(2)); }\n'
+        'test "::leading" { let f: fn(i64) -> i64 = helper; testing::expect_equal<i64>(4, f(3)); }\n'
+        'test "trailing::" { let f: fn(i64) -> i64 = helper; testing::expect_equal<i64>(5, f(4)); }\n'
+        'test "a::::b" { let f: fn(i64) -> i64 = helper; testing::expect_equal<i64>(6, f(5)); }\n'
+        'test "a::b" { let f: fn(i64) -> i64 = helper; testing::expect_equal<i64>(7, f(6)); }\n'
+        'test "a__b" { let f: fn(i64) -> i64 = helper; testing::expect_equal<i64>(8, f(7)); }\n',
+        encoding="utf-8",
+    )
+    (dc_pkg / "src" / "other" / "mod.kizu").write_text(
+        'fn helper(x: i64) -> i64 { return x + 1000; }\n'
+        'pub fn run(x: i64) -> i64 { return helper(x); }\n',
+        encoding="utf-8",
+    )
+    (dc_pkg / "src" / "other" / "mod_test.kizu").write_text(
+        'import std::testing;\n'
+        'test "foo::bar" { let f: fn(i64) -> i64 = helper; testing::expect_equal<i64>(1001, f(1)); }\n',
+        encoding="utf-8",
+    )
+    invoke("test", dc_pkg, expected="test: ok")
+    invoke("test", "--opt", dc_pkg, expected="test: ok")
+    invoke("test", "--opt=size", dc_pkg, expected="test: ok")
+    invoke("test", "-g", dc_pkg, expected="test: ok")
+    invoke("test", "--filter", "foo::bar", dc_pkg,
+           expected="test: 2 matched, 7 filtered out\ntest: ok")
+    invoke("test", "--filter", "::leading", dc_pkg,
+           expected="test: 1 matched, 8 filtered out\ntest: ok")
+    invoke("test", "--filter", "trailing::", dc_pkg,
+           expected="test: 1 matched, 8 filtered out\ntest: ok")
+    invoke("test", "--filter", "a::::b", dc_pkg,
+           expected="test: 1 matched, 8 filtered out\ntest: ok")
+    invoke("test", "--filter", "a__b", dc_pkg,
+           expected="test: 1 matched, 8 filtered out\ntest: ok")
+
     argv_program = root / "argv.kizu"
     argv_body = (
         '    for 0..process::arg_count() |index| {\n'
