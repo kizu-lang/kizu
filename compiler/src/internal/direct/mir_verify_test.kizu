@@ -1,0 +1,165 @@
+import std::mem;
+import std::testing;
+
+fn mir_rejects_with(var r: mem::Region, func: MFunction, stage: []u8, needle: []u8) -> bool {
+    if verify_mir(var r, func, stage) |failed| {
+        return mem::contains(failed.message.as_bytes(), needle);
+    }
+    return false;
+}
+
+fn valid_sample_mir(var r: mem::Region) -> MFunction {
+    var func = new_function(var r);
+    let b0 = func.add_block(var r);
+    let b1 = func.add_block(var r);
+    let b2 = func.add_block(var r);
+    let slot0 = func.add_slot(var r, 8, 8);
+    let v0 = func.new_vreg();
+    let v1 = func.new_vreg();
+    var addr = blank(MOp::FrameAddr);
+    addr.rd = v0;
+    addr.slot = slot0;
+    func.emit(var r, b0, addr);
+    var ld = blank(MOp::Load);
+    ld.rd = v1;
+    ld.rn = reg_frame();
+    ld.slot = slot0;
+    func.emit(var r, b0, ld);
+    let copy_start = func.copies.len();
+    func.copies.push(var r, Copy { dst: v0, src: v1, imm: 0, src_imm: false });
+    var pc = blank(MOp::ParCopy);
+    pc.slot = copy_start;
+    pc.imm = 1;
+    func.emit(var r, b0, pc);
+    func.end(b0, Term::NonZero, Cond::Ne, v1, b1, b2);
+    func.end(b1, Term::Jump, Cond::Eq, reg_none(), b2, 0 - 1);
+    func.end(b2, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    return move func;
+}
+
+test "verify_mir accepts a well-formed MFunction" {
+    region r(mem::page_backing()) {
+        let func = valid_sample_mir(var r);
+        if verify_mir(var r, func, "select_function") |failed| {
+            testing::fail(failed.message.as_bytes());
+        }
+    }
+}
+
+test "verify_mir rejects Term::Open block" {
+    region r(mem::page_backing()) {
+        var func = new_function(var r);
+        let _ = func.add_block(var r);
+        testing::expect(mir_rejects_with(var r, func, "select_function", "select_function: block 0: block has open terminator"));
+
+        var jump_to_open = new_function(var r);
+        let b0 = jump_to_open.add_block(var r);
+        let b1 = jump_to_open.add_block(var r);
+        jump_to_open.end(b0, Term::Jump, Cond::Eq, reg_none(), b1, 0 - 1);
+        testing::expect(mir_rejects_with(var r, jump_to_open, "select_function", "select_function: block 0: jump targets open block"));
+    }
+}
+
+test "verify_mir rejects out-of-bounds successors and missing branch treg" {
+    region r(mem::page_backing()) {
+        var bad_jump = new_function(var r);
+        let b0 = bad_jump.add_block(var r);
+        bad_jump.end(b0, Term::Jump, Cond::Eq, reg_none(), 2, 0 - 1);
+        testing::expect(mir_rejects_with(var r, bad_jump, "direct/inline", "direct/inline: block 0: jump succ0 out of bounds"));
+
+        var bad_jump_s1 = new_function(var r);
+        let b1 = bad_jump_s1.add_block(var r);
+        bad_jump_s1.end(b1, Term::Jump, Cond::Eq, reg_none(), 0, 0);
+        testing::expect(mir_rejects_with(var r, bad_jump_s1, "direct/inline", "direct/inline: block 0: jump must have succ1 == -1"));
+
+        var bad_flags = new_function(var r);
+        let bf = bad_flags.add_block(var r);
+        bad_flags.end(bf, Term::Flags, Cond::Eq, reg_none(), 0, 3);
+        testing::expect(mir_rejects_with(var r, bad_flags, "direct/pre_regalloc", "direct/pre_regalloc: block 0: flags branch successor out of bounds"));
+
+        var bad_zero = new_function(var r);
+        let bz = bad_zero.add_block(var r);
+        bad_zero.end(bz, Term::Zero, Cond::Eq, reg_none(), 0, 0);
+        testing::expect(mir_rejects_with(var r, bad_zero, "direct/pre_regalloc", "direct/pre_regalloc: block 0: zero branch missing treg"));
+    }
+}
+
+test "verify_mir rejects out-of-bounds ParCopy range" {
+    region r(mem::page_backing()) {
+        var func = new_function(var r);
+        let b0 = func.add_block(var r);
+        var pc = blank(MOp::ParCopy);
+        pc.slot = 0;
+        pc.imm = 2;
+        func.emit(var r, b0, pc);
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(mir_rejects_with(var r, func, "direct/pre_regalloc", "direct/pre_regalloc: block 0 inst 0: ParCopy slice out of bounds"));
+    }
+}
+
+test "verify_mir rejects out-of-bounds FrameAddr and reg_frame slots" {
+    region r(mem::page_backing()) {
+        var bad_fa = new_function(var r);
+        let b0 = bad_fa.add_block(var r);
+        let v0 = bad_fa.new_vreg();
+        var fa = blank(MOp::FrameAddr);
+        fa.rd = v0;
+        fa.slot = 0;
+        bad_fa.emit(var r, b0, fa);
+        bad_fa.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(mir_rejects_with(var r, bad_fa, "select_function", "select_function: block 0 inst 0: frame slot index out of bounds"));
+
+        var bad_rf = new_function(var r);
+        let b1 = bad_rf.add_block(var r);
+        let _ = bad_rf.add_slot(var r, 8, 8);
+        let v1 = bad_rf.new_vreg();
+        var ld = blank(MOp::Load);
+        ld.rd = v1;
+        ld.rn = reg_frame();
+        ld.slot = 1;
+        bad_rf.emit(var r, b1, ld);
+        bad_rf.end(b1, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(mir_rejects_with(var r, bad_rf, "direct/inline", "direct/inline: block 0 inst 0: frame slot index out of bounds"));
+    }
+}
+
+test "verify_mir rejects out-of-bounds vregs in instructions, ParCopy, and branch treg" {
+    region r(mem::page_backing()) {
+        var bad_rd = new_function(var r);
+        let b0 = bad_rd.add_block(var r);
+        let _ = bad_rd.new_vreg();
+        var mov = blank(MOp::MovImm);
+        mov.rd = first_vreg() + 5;
+        mov.imm = 42;
+        bad_rd.emit(var r, b0, mov);
+        bad_rd.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(mir_rejects_with(var r, bad_rd, "direct/inline", "vreg 73 out of bounds (limit 69)"));
+
+        var bad_rn = new_function(var r);
+        let b1 = bad_rn.add_block(var r);
+        let v0 = bad_rn.new_vreg();
+        var add = blank(MOp::Add);
+        add.rd = v0;
+        add.rn = v0;
+        add.rm = first_vreg() + 3;
+        bad_rn.emit(var r, b1, add);
+        bad_rn.end(b1, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(mir_rejects_with(var r, bad_rn, "direct/pre_regalloc", "vreg 71 out of bounds (limit 69)"));
+
+        var bad_pc = new_function(var r);
+        let b2 = bad_pc.add_block(var r);
+        let v1 = bad_pc.new_vreg();
+        bad_pc.copies.push(var r, Copy { dst: v1, src: first_vreg() + 2, imm: 0, src_imm: false });
+        var pc = blank(MOp::ParCopy);
+        pc.slot = 0;
+        pc.imm = 1;
+        bad_pc.emit(var r, b2, pc);
+        bad_pc.end(b2, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(mir_rejects_with(var r, bad_pc, "direct/pre_regalloc", "vreg 70 out of bounds (limit 69)"));
+
+        var bad_treg = new_function(var r);
+        let b3 = bad_treg.add_block(var r);
+        bad_treg.end(b3, Term::NonZero, Cond::Ne, first_vreg() + 1, 0, 0);
+        testing::expect(mir_rejects_with(var r, bad_treg, "select_function", "vreg 69 out of bounds (limit 68)"));
+    }
+}

@@ -1,0 +1,271 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import std::array;
+import std::io;
+import std::mem;
+import std::string;
+
+fn mir_fail(var mem_r: mem::Region, stage: []u8, block_id: i64, detail: []u8) -> diagnostic::Diagnostic {
+    var out = string::from_bytes(var mem_r, "direct mir verify error: ");
+    out.append_bytes(var mem_r, stage);
+    out.append_bytes(var mem_r, ": block ");
+    append_i64(var mem_r, var out, block_id);
+    out.append_bytes(var mem_r, ": ");
+    out.append_bytes(var mem_r, detail);
+    return diagnostic::from_text_in(var mem_r, diagnostic::Severity::Error, ast::zero_span(), out.as_bytes());
+}
+
+fn mir_fail_inst(var mem_r: mem::Region, stage: []u8, block_id: i64, inst_id: i64, detail: []u8) -> diagnostic::Diagnostic {
+    var out = string::from_bytes(var mem_r, "direct mir verify error: ");
+    out.append_bytes(var mem_r, stage);
+    out.append_bytes(var mem_r, ": block ");
+    append_i64(var mem_r, var out, block_id);
+    out.append_bytes(var mem_r, " inst ");
+    append_i64(var mem_r, var out, inst_id);
+    out.append_bytes(var mem_r, ": ");
+    out.append_bytes(var mem_r, detail);
+    return diagnostic::from_text_in(var mem_r, diagnostic::Severity::Error, ast::zero_span(), out.as_bytes());
+}
+
+fn mir_fail_vreg(
+    var mem_r: mem::Region,
+    stage: []u8,
+    block_id: i64,
+    inst_id: i64,
+    reg: i64,
+    vreg_limit: i64
+) -> diagnostic::Diagnostic {
+    var out = string::from_bytes(var mem_r, "direct mir verify error: ");
+    out.append_bytes(var mem_r, stage);
+    out.append_bytes(var mem_r, ": block ");
+    append_i64(var mem_r, var out, block_id);
+    if inst_id >= 0 {
+        out.append_bytes(var mem_r, " inst ");
+        append_i64(var mem_r, var out, inst_id);
+    }
+    out.append_bytes(var mem_r, ": vreg ");
+    append_i64(var mem_r, var out, reg);
+    out.append_bytes(var mem_r, " out of bounds (limit ");
+    append_i64(var mem_r, var out, vreg_limit);
+    out.append_byte(var mem_r, ')');
+    return diagnostic::from_text_in(var mem_r, diagnostic::Severity::Error, ast::zero_span(), out.as_bytes());
+}
+
+fn mir_vreg_oob(reg: i64, vreg_limit: i64) -> bool {
+    return is_vreg(reg) and reg >= vreg_limit;
+}
+
+fn target_is_open(func: MFunction, target: i64) -> bool {
+    if func.blocks.at(target) |blk| {
+        return blk.term == Term::Open;
+    }
+    return true;
+}
+
+pub fn verify_mir(var mem_r: mem::Region, func: MFunction, stage: []u8) -> ?diagnostic::Diagnostic {
+    if func.vregs < 0 {
+        return mir_fail(var mem_r, stage, 0, "negative vreg count");
+    }
+    let block_count = func.blocks.len();
+    let copy_count = func.copies.len();
+    let slot_count = func.slots.len();
+    let vreg_limit = first_vreg() + func.vregs;
+    var block_id = 0;
+    while block_id < block_count {
+        if func.blocks.at(block_id) |block| {
+            let s0 = block.succ0;
+            let s1 = block.succ1;
+            match block.term {
+                Open => {
+                    if block_id == 0 or block.insts.len() != 0 or s0 != 0 - 1 or s1 != 0 - 1 {
+                        return mir_fail(var mem_r, stage, block_id, "block has open terminator");
+                    }
+                    block_id = block_id + 1;
+                    continue;
+                },
+                Jump => {
+                    if s0 < 0 or s0 >= block_count {
+                        return mir_fail(var mem_r, stage, block_id, "jump succ0 out of bounds");
+                    }
+                    if target_is_open(func, s0) {
+                        return mir_fail(var mem_r, stage, block_id, "jump targets open block");
+                    }
+                    if s1 != 0 - 1 {
+                        return mir_fail(var mem_r, stage, block_id, "jump must have succ1 == -1");
+                    }
+                },
+                Flags => {
+                    if s0 < 0 or s0 >= block_count or s1 < 0 or s1 >= block_count {
+                        return mir_fail(var mem_r, stage, block_id, "flags branch successor out of bounds");
+                    }
+                    if target_is_open(func, s0) or target_is_open(func, s1) {
+                        return mir_fail(var mem_r, stage, block_id, "flags branch targets open block");
+                    }
+                },
+                Zero => {
+                    if s0 < 0 or s0 >= block_count or s1 < 0 or s1 >= block_count {
+                        return mir_fail(var mem_r, stage, block_id, "zero branch successor out of bounds");
+                    }
+                    if target_is_open(func, s0) or target_is_open(func, s1) {
+                        return mir_fail(var mem_r, stage, block_id, "zero branch targets open block");
+                    }
+                    if block.treg == reg_none() {
+                        return mir_fail(var mem_r, stage, block_id, "zero branch missing treg");
+                    }
+                    if mir_vreg_oob(block.treg, vreg_limit) {
+                        return mir_fail_vreg(var mem_r, stage, block_id, 0 - 1, block.treg, vreg_limit);
+                    }
+                },
+                NonZero => {
+                    if s0 < 0 or s0 >= block_count or s1 < 0 or s1 >= block_count {
+                        return mir_fail(var mem_r, stage, block_id, "nonzero branch successor out of bounds");
+                    }
+                    if target_is_open(func, s0) or target_is_open(func, s1) {
+                        return mir_fail(var mem_r, stage, block_id, "nonzero branch targets open block");
+                    }
+                    if block.treg == reg_none() {
+                        return mir_fail(var mem_r, stage, block_id, "nonzero branch missing treg");
+                    }
+                    if mir_vreg_oob(block.treg, vreg_limit) {
+                        return mir_fail_vreg(var mem_r, stage, block_id, 0 - 1, block.treg, vreg_limit);
+                    }
+                },
+                Return => {
+                    if s0 != 0 - 1 or s1 != 0 - 1 {
+                        return mir_fail(var mem_r, stage, block_id, "return terminator must have succ0 == -1 and succ1 == -1");
+                    }
+                },
+                TailCall => {
+                    if s0 != 0 - 1 or s1 != 0 - 1 {
+                        return mir_fail(var mem_r, stage, block_id, "tailcall terminator must have succ0 == -1 and succ1 == -1");
+                    }
+                },
+                Stop => {
+                    if s0 != 0 - 1 or s1 != 0 - 1 {
+                        return mir_fail(var mem_r, stage, block_id, "stop terminator must have succ0 == -1 and succ1 == -1");
+                    }
+                },
+            }
+            let inst_count = block.insts.len();
+            let insts = block.insts.as_slice();
+            var inst_id = 0;
+            while inst_id < inst_count {
+                let inst = insts[inst_id];
+                if inst.op == MOp::ParCopy {
+                    if inst.slot < 0 or inst.imm < 0 or inst.slot + inst.imm > copy_count {
+                        return mir_fail_inst(var mem_r, stage, block_id, inst_id, "ParCopy slice out of bounds");
+                    }
+                    var ci = 0;
+                    while ci < inst.imm {
+                        let copy = func.copies.get_or_panic(inst.slot + ci);
+                        ci = ci + 1;
+                        if mir_vreg_oob(copy.dst, vreg_limit) {
+                            return mir_fail_vreg(var mem_r, stage, block_id, inst_id, copy.dst, vreg_limit);
+                        }
+                        if !copy.src_imm and mir_vreg_oob(copy.src, vreg_limit) {
+                            return mir_fail_vreg(var mem_r, stage, block_id, inst_id, copy.src, vreg_limit);
+                        }
+                    }
+                } else {
+                    if inst.op == MOp::FrameAddr or inst.op == MOp::CopyToFrame or
+                        inst.rn == reg_frame() or inst.rm == reg_frame() or inst.ra == reg_frame() {
+                        if inst.slot < 0 or inst.slot >= slot_count {
+                            return mir_fail_inst(var mem_r, stage, block_id, inst_id, "frame slot index out of bounds");
+                        }
+                    }
+                    if inst.rd >= vreg_limit or inst.rn >= vreg_limit or inst.rm >= vreg_limit or
+                        inst.ra >= vreg_limit or inst.rx >= vreg_limit {
+                        let traits = mop_traits(inst.op);
+                        if traits.writes_rd and mir_vreg_oob(inst.rd, vreg_limit) {
+                            return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rd, vreg_limit);
+                        }
+                        match traits.reg_reads {
+                            None => {},
+                            Rn => {
+                                if mir_vreg_oob(inst.rn, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rn, vreg_limit);
+                                }
+                            },
+                            RnRm => {
+                                if mir_vreg_oob(inst.rn, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rn, vreg_limit);
+                                }
+                                if mir_vreg_oob(inst.rm, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rm, vreg_limit);
+                                }
+                            },
+                            RnRmRa => {
+                                if mir_vreg_oob(inst.rn, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rn, vreg_limit);
+                                }
+                                if mir_vreg_oob(inst.rm, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rm, vreg_limit);
+                                }
+                                if mir_vreg_oob(inst.ra, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.ra, vreg_limit);
+                                }
+                            },
+                            RnRmRaRx => {
+                                if mir_vreg_oob(inst.rn, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rn, vreg_limit);
+                                }
+                                if mir_vreg_oob(inst.rm, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rm, vreg_limit);
+                                }
+                                if mir_vreg_oob(inst.ra, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.ra, vreg_limit);
+                                }
+                                if mir_vreg_oob(inst.rx, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rx, vreg_limit);
+                                }
+                            },
+                            RdRn => {
+                                if mir_vreg_oob(inst.rd, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rd, vreg_limit);
+                                }
+                                if mir_vreg_oob(inst.rn, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rn, vreg_limit);
+                                }
+                            },
+                            RdRnRm => {
+                                if mir_vreg_oob(inst.rd, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rd, vreg_limit);
+                                }
+                                if mir_vreg_oob(inst.rn, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rn, vreg_limit);
+                                }
+                                if mir_vreg_oob(inst.rm, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rm, vreg_limit);
+                                }
+                            },
+                            AtomicSpecial => {
+                                if mir_vreg_oob(inst.rn, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rn, vreg_limit);
+                                }
+                                if mir_vreg_oob(inst.rm, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.rm, vreg_limit);
+                                }
+                                if mir_vreg_oob(inst.ra, vreg_limit) {
+                                    return mir_fail_vreg(var mem_r, stage, block_id, inst_id, inst.ra, vreg_limit);
+                                }
+                            },
+                            ParCopySpecial => {},
+                        }
+                    }
+                }
+                inst_id = inst_id + 1;
+            }
+        }
+        block_id = block_id + 1;
+    }
+    return null;
+}
+
+pub fn assert_mir_valid(var mem_r: mem::Region, func: MFunction, stage: []u8) -> void {
+    if verify_mir(var mem_r, func, stage) |failed| {
+        if io::write_stderr_line(io::blocking(), failed.message.as_bytes()) {} else |_| {}
+        var trap = array::new<i64>(var mem_r);
+        let _ = trap.get_or_panic(0);
+    }
+    return;
+}

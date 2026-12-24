@@ -336,3 +336,75 @@ test "verify rejects a branch whose condition is missing or not a bool" {
         }
     }
 }
+
+fn verify_changed_passes(
+    io: Io, var r: mem::Region, source: []u8, target: stdtarget::Target, level: ir::OptLevel, arm64: bool
+) -> CliError!void {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => testing::fail("could not load the std cache"),
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "", source, std_cache);
+            match loaded {
+                Error(failed) => {
+                    let text = failed.error_in(var r, loader.sources);
+                    testing::fail(text.as_bytes());
+                },
+                Program(program) => {
+                    if types::check_in_region(var r, var tree, program) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    var checker = ownership::new_checker(var r, tree, program);
+                    if checker.check_program(var r, var tree, program) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    if ir::optimize_verifying_changed_passes(var r, var lowerer.module, target, level, arm64) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                    }
+                },
+            }
+        },
+    }
+    return;
+}
+
+test "ChangedOnly pass verification accepts tricky shapes and rejects injected corruption with pass name" {
+    region r(mem::page_backing()) {
+        if verify_changed_passes(
+            io::blocking(), var r, tricky_shapes_source(), stdtarget::Target::NativeDarwinArm64, ir::OptLevel::Speed, true
+        ) {} else |_| {
+            testing::fail("ChangedOnly verify failed to load std");
+        }
+        var module = ir::new_module(var r);
+        let caller = hand_function(var r, var module, "caller", "i64");
+        let x = hand_param(var r, var module, caller, "%x", "i64");
+        let entry = hand_block(var r, var module, caller, "entry");
+        let res = ir::Value { name: module.names.intern(var r, "%r"), type_name: module.names.intern(var r, "i64") };
+        var bad = ir::blank_instr_in(var r, res, ir::Op::Unary, ir::empty_name(), ir::empty_name());
+        bad.args.push(var r, x);
+        let _ = module.add_instr(var r, entry, move bad);
+        module.set_terminator(entry, ir::return_terminator(res));
+        var dirty = array::new<ir::Function>(var r);
+        dirty.push(var r, caller);
+        var mode = ir::PassVerify::ChangedOnly;
+        if ir::verify_changed_after_pass(var r, module, var mode, "injected_pass", dirty) |failed| {
+            let msg = failed.message.as_bytes();
+            testing::expect(mem::contains(msg, "after optimizer pass injected_pass: caller: op unary. in block entry requires a non-empty operand name"));
+        } else {
+            testing::fail("ChangedOnly accepted injected corruption");
+        }
+    }
+}

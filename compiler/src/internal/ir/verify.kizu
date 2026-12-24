@@ -122,6 +122,9 @@ fn new_verifier(var r: mem::Region, module: Module, limit: i64, index_calls: boo
         slot = slot + 1;
     }
     var verifier = Verifier {
+        index_calls: index_calls,
+        check_types: true,
+        indexed_funcs: 0,
         func_index: move func_index,
         block_gen: move block_gen,
         block_pos: move block_pos,
@@ -165,7 +168,123 @@ fn new_verifier(var r: mem::Region, module: Module, limit: i64, index_calls: boo
         }
         index = index + 1;
     }
+    verifier.indexed_funcs = index;
     return move verifier;
+}
+
+fn (var self: Verifier) ensure_module_capacity(var scratch: mem::Region, module: Module) -> void {
+    let limit = module.names.id_limit();
+    while self.block_gen.len() < limit {
+        self.block_gen.push(var scratch, 0);
+        self.block_pos.push(var scratch, 0);
+        self.defined_gen.push(var scratch, 0);
+        self.defined_block.push(var scratch, 0);
+        self.defined_step.push(var scratch, 0);
+        self.param_gen.push(var scratch, 0);
+    }
+    if !self.index_calls {
+        return;
+    }
+    while self.func_index.len() < limit {
+        self.func_index.push(var scratch, -1);
+    }
+    let fn_count = module.functions.len();
+    if fn_count != self.indexed_funcs {
+        var idx = 0;
+        while idx < fn_count {
+            let function = module.functions.get_or_panic(idx);
+            let id = name_id(module.function_name(function));
+            if id > 0 and id < limit {
+                self.func_index[id] = idx;
+            }
+            idx = idx + 1;
+        }
+        self.indexed_funcs = fn_count;
+    }
+    return;
+}
+
+fn (var self: Verifier in r) verify_function_after_pass(
+    var r: mem::Region,
+    module: Module,
+    function: Function,
+    pass: []u8
+) -> ?diagnostic::Diagnostic {
+    self.ensure_module_capacity(var r, module);
+    if self.verify_function(var r, module, function) {
+        return self.take_pass_failure(var r, pass);
+    }
+    return null;
+}
+
+fn (var self: Verifier in _) take_pass_failure(
+    var r: mem::Region,
+    pass: []u8
+) -> ?diagnostic::Diagnostic {
+    let diag = self.failed.pop() orelse return null;
+    var text = string::from_bytes(var r, "ir verify error: after optimizer pass ");
+    text.append_bytes(var r, pass);
+    text.append_bytes(var r, ": ");
+    text.append_string(var r, diag.message);
+    let bytes = text.as_bytes();
+    return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), bytes);
+}
+
+fn (var self: Verifier in scratch) verify_list_after_pass(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    module: Module,
+    functions: array::Array<Function>,
+    pass: []u8
+) -> ?diagnostic::Diagnostic in r {
+    if functions.len() == 0 {
+        return null;
+    }
+    self.ensure_module_capacity(var scratch, module);
+    var index = 0;
+    while functions.get(index) |function| {
+        index = index + 1;
+        if self.verify_function(var scratch, module, function) {
+            return self.take_pass_failure(var r, pass);
+        }
+    }
+    return null;
+}
+
+fn (var self: Verifier in scratch) verify_all_after_pass(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    module: Module,
+    pass: []u8
+) -> ?diagnostic::Diagnostic in r {
+    self.ensure_module_capacity(var scratch, module);
+    var index = 0;
+    while module.functions.get(index) |function| {
+        index = index + 1;
+        if self.verify_function(var scratch, module, function) {
+            return self.take_pass_failure(var r, pass);
+        }
+    }
+    return null;
+}
+
+fn (var self: Verifier in scratch) verify_all_final(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    module: Module
+) -> ?diagnostic::Diagnostic in r {
+    self.ensure_module_capacity(var scratch, module);
+    var index = 0;
+    while module.functions.get(index) |function| {
+        index = index + 1;
+        if self.verify_function(var scratch, module, function) {
+            if self.failed.pop() |diag| {
+                return diag.clone(var r);
+            }
+            return null;
+        }
+    }
+    return null;
 }
 
 struct PhiSite {
@@ -174,6 +293,9 @@ struct PhiSite {
 }
 
 struct Verifier {
+    index_calls: bool,
+    check_types: bool,
+    indexed_funcs: i64,
     func_index: array::Array<i64>,
     block_gen: array::Array<i64>,
     block_pos: array::Array<i64>,
@@ -208,6 +330,7 @@ struct Verifier {
 
 union VerifyArg {
     Str(Name),
+    Bytes([]u8),
     Int(i64),
     None,
 }
@@ -460,6 +583,161 @@ fn (self: BlockIndex) block_at(position: i64) -> Block {
 }
 
 fn (var self: Verifier in scratch) verify_instr(var scratch: mem::Region, module: Module, node: InstrNode) -> bool {
+    let traits = op_traits(node.op);
+    let arg_count = node.args.len();
+    match traits.arity {
+        Exact0 => {
+            if arg_count != 0 {
+                return self.failure(
+                    var scratch, module, "op %s in block %s expects 0 args, got %d",
+                    VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+                    VerifyArg::Int(arg_count), VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+        Exact1 => {
+            if arg_count != 1 {
+                return self.failure(
+                    var scratch, module, "op %s in block %s expects 1 arg, got %d",
+                    VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+                    VerifyArg::Int(arg_count), VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+        Exact2 => {
+            if arg_count != 2 {
+                return self.failure(
+                    var scratch, module, "op %s in block %s expects 2 args, got %d",
+                    VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+                    VerifyArg::Int(arg_count), VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+        Exact3 => {
+            if arg_count != 3 {
+                return self.failure(
+                    var scratch, module, "op %s in block %s expects 3 args, got %d",
+                    VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+                    VerifyArg::Int(arg_count), VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+        Exact4 => {
+            if arg_count != 4 {
+                return self.failure(
+                    var scratch, module, "op %s in block %s expects 4 args, got %d",
+                    VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+                    VerifyArg::Int(arg_count), VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+        VariadicArgs => {},
+        StructFields => {
+            if arg_count != 0 {
+                return self.failure(
+                    var scratch, module, "op %s in block %s expects 0 positional args, got %d",
+                    VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+                    VerifyArg::Int(arg_count), VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+        PhiIncoming => {
+            if arg_count != 0 {
+                return self.failure(
+                    var scratch, module, "op %s in block %s expects 0 positional args, got %d",
+                    VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+                    VerifyArg::Int(arg_count), VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+    }
+    if node.op != Op::Phi and node.incoming.len() != 0 {
+        return self.failure(
+            var scratch, module, "non-phi op %s in block %s carries %d incoming entries",
+            VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+            VerifyArg::Int(node.incoming.len()), VerifyArg::None, VerifyArg::None,
+            VerifyArg::None, VerifyArg::None
+        );
+    }
+    if node.op != Op::StructNew and node.fields.len() != 0 {
+        return self.failure(
+            var scratch, module, "non-struct.new op %s in block %s carries %d field entries",
+            VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+            VerifyArg::Int(node.fields.len()), VerifyArg::None, VerifyArg::None,
+            VerifyArg::None, VerifyArg::None
+        );
+    }
+    match traits.operand {
+        Required => {
+            if is_empty(node.operand) {
+                return self.failure(
+                    var scratch, module, "op %s in block %s requires a non-empty operand name",
+                    VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+                    VerifyArg::None, VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+        None => {
+            if !is_empty(node.operand) {
+                return self.failure(
+                    var scratch, module, "op %s in block %s carries unexpected operand %s",
+                    VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+                    VerifyArg::Str(node.operand), VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+        Optional => {},
+    }
+    if !traits.produces_value and !module.names.is_void_type(node.result.type_name) and
+        (!is_empty(node.result.type_name) or !is_empty(node.result.name)) {
+        return self.failure(
+            var scratch, module, "void op %s in block %s defines non-void result %s of type %s",
+            VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+            VerifyArg::Str(node.result.name), VerifyArg::Str(node.result.type_name),
+            VerifyArg::None, VerifyArg::None, VerifyArg::None
+        );
+    }
+    let cleanup_count = node.cleanups.len();
+    if cleanup_count > 0 {
+        let total_args = module.cleanup_args.len();
+        let total_params = module.cleanup_params.len();
+        let cleanups = node.cleanups.as_slice();
+        var ci = 0;
+        while ci < cleanup_count {
+            let cleanup = cleanups[ci];
+            ci = ci + 1;
+            if cleanup.args_start < 0 or cleanup.args_len < 0 or
+                cleanup.args_start + cleanup.args_len > total_args {
+                return self.failure(
+                    var scratch, module, "op %s in block %s has out-of-bounds cleanup args slice [%d..+%d] (len %d)",
+                    VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+                    VerifyArg::Int(cleanup.args_start), VerifyArg::Int(cleanup.args_len),
+                    VerifyArg::Int(total_args), VerifyArg::None, VerifyArg::None
+                );
+            }
+            if cleanup.params_start < 0 or cleanup.params_len < 0 or
+                cleanup.params_start + cleanup.params_len > total_params {
+                return self.failure(
+                    var scratch, module, "op %s in block %s has out-of-bounds cleanup params slice [%d..+%d] (len %d)",
+                    VerifyArg::Bytes(op_spelling(node.op)), VerifyArg::Str(self.block_name),
+                    VerifyArg::Int(cleanup.params_start), VerifyArg::Int(cleanup.params_len),
+                    VerifyArg::Int(total_params), VerifyArg::None, VerifyArg::None
+                );
+            }
+        }
+    }
+    if !self.check_types {
+        return false;
+    }
     match node.op {
         Call => return self.verify_call(var scratch, module, node, node.operand),
         FuncAddr => return false,
@@ -744,12 +1022,57 @@ fn (var self: Verifier in scratch) verify_terminator_and_preds(
     block_node: BlockNode
 ) -> bool {
     let term = block_node.terminator;
-    if term.op == TermOp::None {
-        return self.failure(
-            var scratch, module, "block %s has no terminator",
-            VerifyArg::Str(self.block_name), VerifyArg::None, VerifyArg::None, VerifyArg::None,
-            VerifyArg::None, VerifyArg::None, VerifyArg::None
-        );
+    match term.op {
+        None => {
+            return self.failure(
+                var scratch, module, "block %s has no terminator",
+                VerifyArg::Str(self.block_name), VerifyArg::None, VerifyArg::None, VerifyArg::None,
+                VerifyArg::None, VerifyArg::None, VerifyArg::None
+            );
+        },
+        Jump => {
+            if is_empty(term.target) {
+                return self.failure(
+                    var scratch, module, "jump terminator in block %s is missing its target",
+                    VerifyArg::Str(self.block_name), VerifyArg::None, VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None, VerifyArg::None
+                );
+            }
+            if !is_empty(term.else_target) or !is_empty(term.cond.name) or !is_empty(term.cond.type_name) {
+                return self.failure(
+                    var scratch, module, "jump terminator in block %s carries non-empty else target or condition",
+                    VerifyArg::Str(self.block_name), VerifyArg::None, VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+        Branch => {
+            if is_empty(term.target) or is_empty(term.else_target) {
+                return self.failure(
+                    var scratch, module, "branch terminator in block %s requires both target and else target",
+                    VerifyArg::Str(self.block_name), VerifyArg::None, VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+        Return => {
+            if !is_empty(term.target) or !is_empty(term.else_target) {
+                return self.failure(
+                    var scratch, module, "return terminator in block %s must not carry branch targets",
+                    VerifyArg::Str(self.block_name), VerifyArg::None, VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
+        Unreachable => {
+            if !is_empty(term.target) or !is_empty(term.else_target) {
+                return self.failure(
+                    var scratch, module, "unreachable terminator in block %s must not carry branch targets",
+                    VerifyArg::Str(self.block_name), VerifyArg::None, VerifyArg::None, VerifyArg::None,
+                    VerifyArg::None, VerifyArg::None, VerifyArg::None
+                );
+            }
+        },
     }
     if !is_empty(term.target) {
         if self.block_position(term.target) |to| {
@@ -898,6 +1221,10 @@ fn append_verify_arg(var r: mem::Region, var out: string::String, module: Module
     match arg {
         Str(name) => {
             module.names.append_to_in(var r, var out, name);
+            return;
+        },
+        Bytes(text) => {
+            out.append_bytes(var r, text);
             return;
         },
         Int(value) => {
