@@ -213,6 +213,15 @@ def parse_instr(line):
         parts = split_top(rest)
         target = parts[1].strip() if len(parts) > 1 else result[1]
         return Instr(result, op, [split_value(parts[0])], target, extern)
+    cleanup = None
+    if rest.startswith("cleanup "):
+        cleanup = rest
+        rest = ""
+    else:
+        cleanup_at = find_top(rest, ", cleanup ")
+        if cleanup_at >= 0:
+            cleanup = rest[cleanup_at + 2:].strip()
+            rest = rest[:cleanup_at].strip()
     args = []
     immediates = []
     for part in split_top(rest):
@@ -220,6 +229,8 @@ def parse_instr(line):
             args.append(split_value(part))
         else:
             immediates.append(part.strip())
+    if cleanup is not None:
+        immediates.append(cleanup)
     return Instr(result, op, args, immediates, extern)
 
 
@@ -2327,9 +2338,45 @@ def budget_holds():
     return False
 
 
+def cleanup_guard_holds(solver, steps):
+    instr = parse_instr(
+        "%4: i64 = error.try %3: Bad!i64, cleanup call.bump %e: &var i64, %2: i64; call.bump %d: &var i64, %1: i64"
+    )
+    if len(instr.args) != 1 or not any(text.startswith("cleanup ") for text in instr.detail):
+        return False
+    ir_text = "\n".join((
+        "error Bad { First = 1 }",
+        "fn bump(%n: &var i64, %by: i64) -> void {",
+        "entry:",
+        "  %0: i64 = ref.load %n: &var i64",
+        "  %1: i64 = binary.+ %0: i64, %by: i64",
+        "  ref.store %n: &var i64, %1: i64",
+        "  return",
+        "}",
+        "fn try_cleanup(%v: Bad!i64, %e: &var i64) -> Bad!i64 {",
+        "entry:",
+        "  %1: i64 = const 3",
+        "  %2: i64 = error.try %v: Bad!i64, cleanup call.bump %e: &var i64, %1: i64",
+        "  %3: Bad!i64 = error.ok %2: i64",
+        "  return %3: Bad!i64",
+        "}",
+    ))
+    report = check_module(solver, ir_text, ir_text, "opt", steps, names={"try_cleanup"})
+    return (
+        not report.proved
+        and not report.bounded
+        and not report.refuted
+        and not report.unknown
+        and any(reason == "unsupported_op:error.try" for _, reason, _ in report.skipped)
+    )
+
+
 def self_test(solver, kizu, steps):
     if not budget_holds():
         print(f"tv-ssa self-test: a doubling term is not stopped at the {QUERY_BYTES} byte query budget")
+        return False
+    if not cleanup_guard_holds(solver, steps):
+        print("tv-ssa self-test: error.try cleanup annotation bypassed the unsupported guard")
         return False
     source = CORPUS / "cases.kizu"
     pre_text = kizu_ir(kizu, source, None)
