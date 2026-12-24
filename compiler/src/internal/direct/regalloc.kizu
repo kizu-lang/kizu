@@ -2380,6 +2380,19 @@ fn meet_at(var meet: array::Array<i64>, wanted: array::Array<bool>, place: array
     return;
 }
 
+fn is_phys_arg_setup(inst: MInst) -> bool {
+    if inst.op == MOp::FArg {
+        return true;
+    }
+    if inst.op == MOp::Store and inst.rn == reg_sp() {
+        return true;
+    }
+    if writes_rd(inst.op) and ((inst.rd >= 0 and inst.rd <= 8) or inst.rd == scratch0() or inst.rd == scratch1()) {
+        return true;
+    }
+    return false;
+}
+
 fn first_reader(var mem_r: mem::Region, func: MFunction, b: i64, reg: i64, var buf: array::Array<i64>) -> i64 {
     if func.blocks.at(b) |block| {
         var index = 0;
@@ -2389,6 +2402,11 @@ fn first_reader(var mem_r: mem::Region, func: MFunction, b: i64, reg: i64, var b
             while buf.get(read_index) |read| {
                 read_index = read_index + 1;
                 if read == reg {
+                    if is_phys_arg_setup(inst) {
+                        while index > 0 and is_phys_arg_setup(block.insts.get_or_panic(index - 1)) {
+                            index = index - 1;
+                        }
+                    }
                     return index;
                 }
             }
@@ -2397,7 +2415,7 @@ fn first_reader(var mem_r: mem::Region, func: MFunction, b: i64, reg: i64, var b
         var end = block.insts.len();
         while end > 0 {
             let last = block.insts.get_or_panic(end - 1);
-            if last.op != MOp::ParCopy and !(block.term == Term::Flags and is_comparison(last.op)) {
+            if last.op != MOp::ParCopy and !is_phys_arg_setup(last) and !(block.term == Term::Flags and is_comparison(last.op)) {
                 break;
             }
             end = end - 1;
@@ -7906,12 +7924,34 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
     while order.get(order_index) |block_id| {
         order_index = order_index + 1;
         if func.blocks.at(block_id) |block| {
+            let start_k = index_marks.len();
             let is_cold = cold.get(block_id) orelse false;
+            let n_args = arg_regs(arch);
+            var written_in_block = 0;
+            var farg_live = false;
             var inst_index = 0;
             while block.insts.at(inst_index) |inst| {
                 inst_index = inst_index + 1;
                 let k = index_marks.len();
                 var bits = argument_marks(inst);
+                if farg_live {
+                    bits = bits | (3 << 18);
+                }
+                if inst.op == MOp::FArg {
+                    farg_live = true;
+                } else if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Aarch64Call {
+                    farg_live = false;
+                }
+                if inst.op == MOp::ParCopy {
+                    for 0..inst.imm |ci| {
+                        let copy = func.copies.get_or_panic(inst.slot + ci);
+                        if copy.dst >= 0 and copy.dst < n_args {
+                            written_in_block = written_in_block | (1 << copy.dst);
+                        }
+                    }
+                } else if writes_rd(inst.op) and inst.rd >= 0 and inst.rd < n_args {
+                    written_in_block = written_in_block | (1 << inst.rd);
+                }
                 if is_x86(arch) and (inst.op == MOp::SDiv or inst.op == MOp::UDiv) {
                     has_div = true;
                     bits = bits | (3 << 24);
@@ -7966,6 +8006,7 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
                 }
                 index_marks.push(var mem_r, bits);
             }
+            mark_live_physical_args(func, block_id, block, start_k, arch, written_in_block, var index_marks);
         }
         index_marks.push(var mem_r, 0);
     }
@@ -9389,6 +9430,118 @@ fn evict(var mem_r: mem::Region, var func: MFunction, ranges: Ranges, var phys: 
         keep = keep + 1;
     }
     if set.truncate(mem::page_allocator(), keep) {} else |_| {}
+    return;
+}
+
+fn mark_live_physical_args(
+    func: MFunction,
+    block_id: i64,
+    block: MBlock,
+    start_k: i64,
+    arch: Arch,
+    written_in_block: i64,
+    var index_marks: array::Array<i64>
+) -> void {
+    let n_args = arg_regs(arch);
+    let arg_mask = (1 << n_args) - 1;
+    let call_avail = if block_id == 0 or arch != Arch::Amd64Windows { arg_mask } else { written_in_block & arg_mask };
+    var live_arg = 0;
+    if block.treg >= 0 and block.treg < n_args {
+        live_arg = live_arg | (1 << block.treg);
+    }
+    if block.term == Term::Return {
+        let rw = min(func.ret_words, n_args);
+        for 0..rw |r| {
+            live_arg = live_arg | (1 << r);
+        }
+    }
+    var fret_live = false;
+    var i = block.insts.len() - 1;
+    while i >= 0 {
+        let inst = block.insts.get_or_panic(i);
+        let k = start_k + i;
+        let is_call = inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Aarch64Call;
+        var bits = index_marks.get_or_panic(k);
+        if fret_live {
+            bits = bits | (3 << 18);
+        }
+        if live_arg != 0 {
+            var written_here = 0;
+            if is_call {
+                written_here = arg_mask;
+            } else if inst.op == MOp::ParCopy {
+                for 0..inst.imm |ci| {
+                    let copy = func.copies.get_or_panic(inst.slot + ci);
+                    if copy.dst >= 0 and copy.dst < n_args {
+                        written_here = written_here | (1 << copy.dst);
+                    }
+                }
+            } else if writes_rd(inst.op) and inst.rd >= 0 and inst.rd < n_args {
+                written_here = 1 << inst.rd;
+            }
+            for 0..n_args |r| {
+                if (live_arg & (1 << r)) != 0 {
+                    if (written_here & (1 << r)) != 0 {
+                        bits = bits | (2 << (2 * (1 + r)));
+                        live_arg = live_arg & ~(1 << r);
+                    } else {
+                        bits = bits | (3 << (2 * (1 + r)));
+                    }
+                }
+            }
+        }
+        if is_call {
+            live_arg = 0;
+            fret_live = false;
+            let used_args = min(inst.imm, n_args);
+            for 0..used_args |r| {
+                if (call_avail & (1 << r)) != 0 {
+                    live_arg = live_arg | (1 << r);
+                    if block.ends_with_call_trap(i) {
+                        bits = bits | (1 << (2 * (1 + r)));
+                    }
+                }
+            }
+            if inst.op == MOp::CallReg and inst.rn >= 0 and inst.rn < n_args {
+                live_arg = live_arg | (1 << inst.rn);
+            }
+        } else if inst.op == MOp::ParCopy {
+            for 0..inst.imm |ci| {
+                let copy = func.copies.get_or_panic(inst.slot + ci);
+                if copy.dst >= 0 and copy.dst < n_args {
+                    live_arg = live_arg & ~(1 << copy.dst);
+                }
+            }
+            for 0..inst.imm |ci| {
+                let copy = func.copies.get_or_panic(inst.slot + ci);
+                if !copy.src_imm and copy.src >= 0 and copy.src < n_args {
+                    live_arg = live_arg | (1 << copy.src);
+                }
+            }
+        } else {
+            if inst.op == MOp::FRet {
+                fret_live = true;
+            }
+            if writes_rd(inst.op) and inst.rd >= 0 and inst.rd < n_args {
+                live_arg = live_arg & ~(1 << inst.rd);
+            }
+            let stores = inst.op == MOp::Store or inst.op == MOp::StoreIdx or inst.op == MOp::PackedStore;
+            if inst.rn >= 0 and inst.rn < n_args {
+                live_arg = live_arg | (1 << inst.rn);
+            }
+            if inst.rm >= 0 and inst.rm < n_args {
+                live_arg = live_arg | (1 << inst.rm);
+            }
+            if inst.ra >= 0 and inst.ra < n_args {
+                live_arg = live_arg | (1 << inst.ra);
+            }
+            if stores and inst.rd >= 0 and inst.rd < n_args {
+                live_arg = live_arg | (1 << inst.rd);
+            }
+        }
+        index_marks[k] = bits;
+        i = i - 1;
+    }
     return;
 }
 

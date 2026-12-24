@@ -176,6 +176,8 @@ check_direct_bootstrap() {
   "$direct_stage2" test lib/kizu/std
   "$harness" behavior "$direct_stage2"
   if [ "$variant" = opt ]; then
+    KIZU="$direct_stage2" "$direct_stage2" test --opt tests/behavior
+    KIZU="$direct_stage2" "$direct_stage2" test --opt=size tests/behavior
     node scripts/check-wasm-compiler.mjs "$direct_stage2" --opt
   fi
 }
