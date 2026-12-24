@@ -33,6 +33,7 @@ struct CgScratch {
     r_sstart: array::Array<i64>,
     r_slen: array::Array<i64>,
     r_local: array::Array<i64>,
+    lit_map: array::Array<i64>,
 }
 
 fn new_cg_scratch(var r: mem::Region, name_limit: i64) -> CgScratch {
@@ -57,7 +58,8 @@ fn new_cg_scratch(var r: mem::Region, name_limit: i64) -> CgScratch {
         r_tag: array::new<i64>(var r),
         r_sstart: array::new<i64>(var r),
         r_slen: array::new<i64>(var r),
-        r_local: array::new<i64>(var r)
+        r_local: array::new<i64>(var r),
+        lit_map: array::new<i64>(var r)
     };
 }
 
@@ -120,9 +122,7 @@ pub struct CgCache {
     pub loaded_fn_count: i64,
     pub hits: i64,
     pub misses: i64,
-    lit_owners: array::Array<CgOwnerRef>,
     table_owners: array::Array<CgOwnerRef>,
-    current_lit_base: map::Map<[]u8, i64>,
     current_table_base: map::Map<[]u8, i64>,
     current_inline_digest: map::Map<[]u8, string::String>,
     lazy_inlinable_fn_idx: map::Map<[]u8, i64>,
@@ -148,9 +148,7 @@ pub fn new_cg_cache(var r: mem::Region) -> CgCache {
         loaded_fn_count: 0,
         hits: 0,
         misses: 0,
-        lit_owners: array::new<CgOwnerRef>(var r),
         table_owners: array::new<CgOwnerRef>(var r),
-        current_lit_base: map::new<[]u8, i64>(var r),
         current_table_base: map::new<[]u8, i64>(var r),
         current_inline_digest: map::new<[]u8, string::String>(var r),
         lazy_inlinable_fn_idx: map::new<[]u8, i64>(var r),
@@ -171,7 +169,7 @@ pub fn (var self: CgCache) install_raw_shard(var r: mem::Region, bytes: []u8) ->
 }
 
 fn cg_shard_header() -> []u8 {
-    return "kizu-cg-shard-v3";
+    return "kizu-cg-shard-v4";
 }
 
 fn cg_is_hex_64(bytes: []u8) -> bool {
@@ -710,25 +708,10 @@ fn (var self: CgCache) ensure_out_module(var r: mem::Region, mod_name: []u8) -> 
 fn (var self: CgCache) record_fn_owners(
     var r: mem::Region,
     sym_name: []u8,
-    lit_base: i64,
-    lit_count: i64,
     table_base: i64,
     table_count: i64
 ) -> void {
-    let _ = self.current_lit_base.put(var r, sym_name, lit_base);
     let _ = self.current_table_base.put(var r, sym_name, table_base);
-    for 0..lit_count |i| {
-        let idx = lit_base + i;
-        while self.lit_owners.len() <= idx {
-            let blank = CgOwnerRef { sym_name: string::new(var r), local_idx: 0 };
-            self.lit_owners.push(var r, move blank);
-        }
-        if self.lit_owners.at_mut(idx) |slot| {
-            slot.sym_name.clear();
-            slot.sym_name.append_bytes(var r, sym_name);
-            slot.local_idx = i;
-        }
-    }
     for 0..table_count |i| {
         let idx = table_base + i;
         while self.table_owners.len() <= idx {
@@ -747,16 +730,12 @@ fn (var self: CgCache) record_fn_owners(
 fn cg_remap_hydrated_mfunc(
     var mem_r: mem::Region,
     var func: MFunction in _,
-    saved_lit_base: i64,
-    lit_count: i64,
-    target_lit_base: i64,
     saved_table_base: i64,
     table_count: i64,
     target_table_base: i64,
     var syms: SymTable in mem_r
 ) -> void {
-    if (lit_count == 0 or saved_lit_base == target_lit_base) and
-        (table_count == 0 or saved_table_base == target_table_base) {
+    if table_count == 0 or saved_table_base == target_table_base {
         return;
     }
     var bi = 0;
@@ -770,14 +749,7 @@ fn cg_remap_hydrated_mfunc(
                 var remap_id = 0;
                 with sym_text(syms, inst.sym) |text| {
                     let length = mem::len(text);
-                    if lit_count > 0 and mem::starts_with(text, "Lkz_str.") {
-                        if cg_parse_decimal(text[8..length]) |id| {
-                            if id >= saved_lit_base and id < saved_lit_base + lit_count {
-                                remap_kind = 1;
-                                remap_id = target_lit_base + (id - saved_lit_base);
-                            }
-                        }
-                    } else if table_count > 0 and mem::starts_with(text, "Lkz_table.") {
+                    if table_count > 0 and mem::starts_with(text, "Lkz_table.") {
                         if cg_parse_decimal(text[10..length]) |id| {
                             if id >= saved_table_base and id < saved_table_base + table_count {
                                 remap_kind = 2;
@@ -786,9 +758,7 @@ fn cg_remap_hydrated_mfunc(
                         }
                     }
                 }
-                if remap_kind == 1 {
-                    inst.sym = local_label(var mem_r, var syms, "Lkz_str.", remap_id);
-                } else if remap_kind == 2 {
+                if remap_kind == 2 {
                     inst.sym = local_label(var mem_r, var syms, "Lkz_table.", remap_id);
                 }
             }
@@ -820,7 +790,6 @@ fn cg_hydrate_lazy_inlinable(
     let fn_index = cg.lazy_inlinable_fn_idx.get(sb) orelse return;
     let fn_cpu = cg.lazy_inlinable_cpu.get(sb) orelse stdtarget::Cpu::Baseline;
     let _ = cg.lazy_hydrated.put(var cg_r, sb, true);
-    let target_lit_base = cg.current_lit_base.get(sb) orelse 0;
     let target_table_base = cg.current_table_base.get(sb) orelse 0;
     let saved_lit_len = selector.literals.len();
     let saved_tbl_starts = selector.table_starts.len();
@@ -841,7 +810,6 @@ fn cg_hydrate_lazy_inlinable(
     if selector.select_function(var mem_r, module, function) |_| {
         failed = true;
     }
-    let lit_count = selector.literals.len() - saved_lit_len;
     let table_count = selector.table_starts.len() - saved_tbl_starts;
     region hyd_r(mem_r) {
         var callee_func = new_function(var hyd_r);
@@ -849,12 +817,20 @@ fn cg_hydrate_lazy_inlinable(
             selector.mark_cold_blocks();
             callee_func = clone_function(var hyd_r, selector.func);
             cg_remap_hydrated_mfunc(
-                var mem_r, var callee_func, saved_lit_len, lit_count, target_lit_base,
+                var mem_r, var callee_func,
                 saved_tbl_starts, table_count, target_table_base, var selector.syms
             );
         }
         let page = mem::page_allocator();
-        if selector.literals.truncate(page, saved_lit_len) {} else |_| {}
+        if failed {
+            for saved_lit_len..selector.literals.len() |li| {
+                let sid = sym_id(selector.literals.get_or_panic(li));
+                if sid < selector.literal_index_by_sym.len() {
+                    selector.literal_index_by_sym[sid] = 0;
+                }
+            }
+            if selector.literals.truncate(page, saved_lit_len) {} else |_| {}
+        }
         if selector.table_starts.truncate(page, saved_tbl_starts) {} else |_| {}
         if selector.table_words.truncate(page, saved_tbl_words) {} else |_| {}
         if selector.task_invokes.truncate(page, saved_tasks) {} else |_| {}
@@ -886,7 +862,6 @@ fn cg_stitch_pre_relaxed_fast(
     var ok: bool,
     symbol: Sym,
     exported: Sym,
-    own_lit_base: i64,
     own_table_base: i64,
     cg: CgCache,
     var sc: CgScratch in sc_r,
@@ -1041,16 +1016,15 @@ fn cg_stitch_pre_relaxed_fast(
             } else if tag == 2 {
                 real_sym = sc.jt_syms.get_or_panic(sc.r_local.get_or_panic(idx));
             } else if tag == 3 {
-                real_sym = local_label(var mem_r, var syms, "Lkz_str.", own_lit_base + sc.r_local.get_or_panic(idx));
-            } else if tag == 4 {
-                let st = sc.r_sstart.get_or_panic(idx);
-                let sl = sc.r_slen.get_or_panic(idx);
-                let obase = cg.current_lit_base.get(raw[st..st + sl]) orelse -1;
-                if obase < 0 {
+                let local_i = sc.r_local.get_or_panic(idx);
+                if local_i < 0 or local_i >= sc.lit_map.len() {
                     ok = false;
                     return;
                 }
-                real_sym = local_label(var mem_r, var syms, "Lkz_str.", obase + sc.r_local.get_or_panic(idx));
+                real_sym = local_label(var mem_r, var syms, "Lkz_str.", sc.lit_map.get_or_panic(local_i));
+            } else if tag == 4 {
+                ok = false;
+                return;
             } else if tag == 5 {
                 real_sym = local_label(var mem_r, var syms, "Lkz_table.", own_table_base + sc.r_local.get_or_panic(idx));
             } else if tag == 6 {
@@ -1115,37 +1089,37 @@ fn cg_stitch_loaded_entry_fast(
     } else {
         return false;
     }
-    let lit_base = selector.literals.len();
     let table_base = selector.table_starts.len();
-    var lit_count = 0;
     var table_count = 0;
     var at = 0;
     var ok = true;
     let raw = payload_buf.as_bytes();
     let total = mem::len(raw);
-    cg_stitch_pre_relaxed_fast(var mem_r, var sc_r, raw, var at, var ok, symbol, exported, lit_base, table_base, cg, var sc, var selector.syms, var out);
-    if !ok {
-        return false;
-    }
-    let has_thunk = cg_take_int(raw, var at, var ok) != 0;
-    if has_thunk {
-        cg_stitch_pre_relaxed_fast(var mem_r, var sc_r, raw, var at, var ok, thunk_symbol, c_symbol, lit_base, table_base, cg, var sc, var selector.syms, var out);
-        if !ok {
-            return false;
-        }
-    }
-    lit_count = cg_take_int(raw, var at, var ok);
+    let lit_count = cg_take_int(raw, var at, var ok);
     if !ok or lit_count < 0 {
         return false;
     }
+    let page = mem::page_allocator();
+    sc.lit_map.clear(page);
     for 0..lit_count |_li| {
         let llen = cg_take_int(raw, var at, var ok);
         if !ok or llen < 0 or at + llen > total {
             return false;
         }
-        let lit_sym = selector.syms.intern(var mem_r, raw[at..at + llen]);
-        selector.literals.push(var mem_r, lit_sym);
+        let global_id = selector.intern_literal(var mem_r, raw[at..at + llen]);
+        sc.lit_map.push(var sc_r, global_id);
         at = at + llen;
+    }
+    cg_stitch_pre_relaxed_fast(var mem_r, var sc_r, raw, var at, var ok, symbol, exported, table_base, cg, var sc, var selector.syms, var out);
+    if !ok {
+        return false;
+    }
+    let has_thunk = cg_take_int(raw, var at, var ok) != 0;
+    if has_thunk {
+        cg_stitch_pre_relaxed_fast(var mem_r, var sc_r, raw, var at, var ok, thunk_symbol, c_symbol, table_base, cg, var sc, var selector.syms, var out);
+        if !ok {
+            return false;
+        }
     }
     table_count = cg_take_int(raw, var at, var ok);
     if !ok or table_count < 0 {
@@ -1211,7 +1185,7 @@ fn cg_stitch_loaded_entry_fast(
         return false;
     }
     let sym_bytes = sym_text(selector.syms, symbol);
-    cg.record_fn_owners(var cg_r, sym_bytes, lit_base, lit_count, table_base, table_count);
+    cg.record_fn_owners(var cg_r, sym_bytes, table_base, table_count);
     let _ = cg.current_inline_digest.put(var cg_r, sym_bytes, move inline_dig);
     if inlinable_kind != 0 {
         let _ = cg.lazy_inlinable_fn_idx.put(var cg_r, sym_bytes, fn_index);
@@ -1240,7 +1214,8 @@ fn cg_capture_pre_relaxed(
     jt_syms: array::Array<Sym>,
     state: WorkerDirectState,
     rec: FnRecord,
-    own_lit_base: i64,
+    var ref_lits: array::Array<i64> in r,
+    var ref_lit_index: map::Map<i64, i64> in r,
     own_table_base: i64,
     syms: SymTable,
     obj: Obj,
@@ -1309,17 +1284,15 @@ fn cg_capture_pre_relaxed(
                 let length = mem::len(text);
                 if mem::starts_with(text, "Lkz_str.") {
                     if cg_parse_decimal(text[8..length]) |id| {
-                        if id >= own_lit_base {
-                            tag = 3;
-                            local_i = id - own_lit_base;
-                            matched = true;
-                        } else if cg.lit_owners.at(id) |owner| {
-                            tag = 4;
-                            let ob = owner.sym_name.as_bytes();
-                            sym_str.append_bytes(var r, ob);
-                            local_i = owner.local_idx;
-                            matched = true;
+                        tag = 3;
+                        if ref_lit_index.get(id) |pos| {
+                            local_i = pos;
+                        } else {
+                            local_i = ref_lits.len();
+                            ref_lits.push(var r, id);
+                            let _ = ref_lit_index.put(var r, id, local_i);
                         }
+                        matched = true;
                     }
                 } else if mem::starts_with(text, "Lkz_table.") {
                     if cg_parse_decimal(text[10..length]) |id| {
@@ -1443,8 +1416,7 @@ fn (var self: CgCache) store_captured_fn(
     primary: CgPreRelaxedCapture,
     has_thunk: bool,
     thunk_caps: array::Array<CgPreRelaxedCapture>,
-    lit_base: i64,
-    lit_count: i64,
+    ref_lits: array::Array<i64>,
     table_base: i64,
     table_count: i64,
     fn_invokes: bool,
@@ -1467,18 +1439,19 @@ fn (var self: CgCache) store_captured_fn(
     cg_put_int(var cg_r, var entry, inlinable_kind);
     cg_put_int(var cg_r, var entry, cg_cpu_to_code(fn_cpu));
     cg_put_bytes(var cg_r, var entry, inline_state_digest);
+    cg_put_int(var cg_r, var entry, ref_lits.len());
+    for 0..ref_lits.len() |li| {
+        let lit_id = ref_lits.get_or_panic(li);
+        let lsym = selector.literals.get_or_panic(lit_id);
+        let lbytes = sym_text(selector.syms, lsym);
+        cg_put_bytes(var cg_r, var entry, lbytes);
+    }
     cg_encode_pre_relaxed(var cg_r, primary, var entry);
     cg_put_int(var cg_r, var entry, if has_thunk { 1 } else { 0 });
     if has_thunk {
         if thunk_caps.at(0) |tcap| {
             cg_encode_pre_relaxed(var cg_r, tcap, var entry);
         }
-    }
-    cg_put_int(var cg_r, var entry, lit_count);
-    for 0..lit_count |li| {
-        let lsym = selector.literals.get_or_panic(lit_base + li);
-        let lbytes = sym_text(selector.syms, lsym);
-        cg_put_bytes(var cg_r, var entry, lbytes);
     }
     cg_put_int(var cg_r, var entry, table_count);
     for 0..table_count |ti| {
