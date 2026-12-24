@@ -1375,7 +1375,7 @@ fn (var self: Checker) check_thread_pool_each(var r: mem::Region, tree: ast::Ast
     shape.push(var r, stdprim::ArgKind::I64);
     shape.push(var r, stdprim::ArgKind::I64);
     shape.push(var r, stdprim::ArgKind::I64);
-    if self.check_thread_round_args(var r, tree, scope, label, parts, shape, 1, args) |problem| {
+    if self.check_thread_round_args(var r, tree, scope, label, parts, type_arg, true, shape, 1, args) |problem| {
         return move problem;
     }
     let set = parts.set.as_bytes();
@@ -1414,7 +1414,7 @@ fn (var self: Checker) check_thread_pool_each_lane(var r: mem::Region, tree: ast
     shape.push(var r, stdprim::ArgKind::I64);
     shape.push(var r, stdprim::ArgKind::I64);
     shape.push(var r, stdprim::ArgKind::I64);
-    if self.check_thread_round_args(var r, tree, scope, label, parts, shape, 2, args) |problem| {
+    if self.check_thread_round_args(var r, tree, scope, label, parts, type_arg, false, shape, 2, args) |problem| {
         return move problem;
     }
     out = self.thread_round_result(var r, set);
@@ -1501,7 +1501,7 @@ fn (var self: Checker) thread_round_result(var r: mem::Region, set: []u8) -> Typ
     return self.types.intern(var r, bytes);
 }
 
-fn (var self: Checker) check_thread_round_args(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, label: []u8, parts: ThreadRoundTypeArgs, shape: array::Array<stdprim::ArgKind>, data_index: i64, args: ast::ExpressionList) -> ?diagnostic::Diagnostic {
+fn (var self: Checker) check_thread_round_args(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, label: []u8, parts: ThreadRoundTypeArgs, type_arg: []u8, allow_readonly: bool, shape: array::Array<stdprim::ArgKind>, data_index: i64, args: ast::ExpressionList) -> ?diagnostic::Diagnostic {
     let has_context = parts.context.len() > 0;
     let has_state = parts.state.len() > 0;
     var want = shape.len() + 1;
@@ -1562,7 +1562,7 @@ fn (var self: Checker) check_thread_round_args(var r: mem::Region, tree: ast::As
         }
     }
     let worker_arg = args.get_or_panic(tree, want - 1);
-    return self.check_thread_worker_arg(var r, tree, scope, label, parts, worker_arg);
+    return self.check_thread_worker_arg(var r, tree, scope, label, parts, type_arg, allow_readonly, worker_arg);
 }
 
 fn (var self: Checker) check_thread_borrowed_arg(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, label: []u8, role: []u8, want_bytes: []u8, arg: ast::Expression) -> ?diagnostic::Diagnostic {
@@ -1591,7 +1591,7 @@ fn (var self: Checker) check_thread_shared_arg(var r: mem::Region, tree: ast::As
     return null;
 }
 
-fn (var self: Checker) check_thread_worker_arg(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, label: []u8, parts: ThreadRoundTypeArgs, worker_arg: ast::Expression) -> ?diagnostic::Diagnostic {
+fn (var self: Checker) build_thread_worker_type(var r: mem::Region, parts: ThreadRoundTypeArgs, readonly: bool) -> Type {
     var worker_want = string::from_bytes(var r, "fn(");
     if parts.context.len() > 0 {
         let ctx = parts.context.as_bytes();
@@ -1607,21 +1607,144 @@ fn (var self: Checker) check_thread_worker_arg(var r: mem::Region, tree: ast::As
     }
     let elem = parts.elem.as_bytes();
     let set = parts.set.as_bytes();
-    worker_want.append_bytes(var r, "&var []");
+    if readonly {
+        worker_want.append_bytes(var r, "[]");
+    } else {
+        worker_want.append_bytes(var r, "&var []");
+    }
     worker_want.append_bytes(var r, elem);
     worker_want.append_bytes(var r, ", i64) -> ");
     worker_want.append_bytes(var r, set);
     worker_want.append_bytes(var r, "!void");
     let worker_bytes = worker_want.as_bytes();
-    let worker_type = self.types.intern(var r, worker_bytes);
-    var got_worker = empty_type();
-    if self.check_contextual_expr(var r, tree, scope, worker_arg, worker_type, var got_worker) |problem| {
+    return self.types.intern(var r, worker_bytes);
+}
+
+fn (var self: Checker) instantiated_function_pointer_type(var r: mem::Region, tree: ast::Ast, handle: FunctionHandle, checked: CheckedStaticArgs, var out: Type) -> ?diagnostic::Diagnostic {
+    var params = array::new<string::String>(var r);
+    var unsafe_call = false;
+    var c_abi = false;
+    var param_count = 0;
+    if self.metadata.functions.at(handle.index) |function| {
+        unsafe_call = function.signature.requires_unsafe;
+        let extern_abi = function.signature.extern_abi.as_bytes();
+        let export_abi = function.signature.export_abi.as_bytes();
+        c_abi = mem::equal_bytes(extern_abi, "c") or mem::equal_bytes(export_abi, "c");
+        param_count = function.params.len();
+    }
+    for 0..param_count |index| {
+        var declared_param = empty_type();
+        var mode = ast::ParamMode::Default;
+        if self.metadata.functions.at(handle.index) |function| {
+            declared_param = function.params.get_or_panic(index);
+            if function.signature.params.at(index) |sig_param| {
+                mode = sig_param.mode;
+            }
+        }
+        let substituted = self.instance_type(var r, declared_param, checked.substitutions, checked.bindings.values);
+        var resolved = empty_type();
+        if self.resolve_instance_type(var r, tree, substituted, var resolved) |problem| {
+            return move problem;
+        }
+        var spelled = string::new(var r);
+        if mode == ast::ParamMode::Var {
+            spelled.append_bytes(var r, "var ");
+        } else if mode == ast::ParamMode::Move {
+            spelled.append_bytes(var r, "move ");
+        }
+        var param_text = self.types.copy_text(var r, resolved);
+        spelled.append_string(var r, param_text);
+        params.push(var r, move spelled);
+    }
+    let declared_return = self.function_return_type(handle);
+    let substituted_return = self.instance_type(var r, declared_return, checked.substitutions, checked.bindings.values);
+    var resolved_return = empty_type();
+    if self.resolve_instance_type(var r, tree, substituted_return, var resolved_return) |problem| {
         return move problem;
     }
-    if !self.types.compatible_function_pointer(got_worker, worker_type) {
-        return self.task_arg_error(var r, label, "worker", worker_type, got_worker);
+    var text = string::new(var r);
+    if c_abi {
+        text.append_bytes(var r, typ::c_func_head());
+    } else if unsafe_call {
+        text.append_bytes(var r, "unsafe fn(");
+    } else {
+        text.append_bytes(var r, "fn(");
     }
+    var index = 0;
+    while params.at(index) |param| {
+        if index > 0 {
+            text.append_bytes(var r, ", ");
+        }
+        text.append_string(var r, param);
+        index = index + 1;
+    }
+    text.append_bytes(var r, ") -> ");
+    var return_text = self.types.copy_text(var r, resolved_return);
+    text.append_string(var r, return_text);
+    let bytes = text.as_bytes();
+    out = self.types.intern(var r, bytes);
     return null;
+}
+
+fn (var self: Checker) check_thread_generic_worker(var r: mem::Region, tree: ast::Ast, type_arg: []u8, worker_arg: ast::Expression, var handled: bool, var out: Type) -> ?diagnostic::Diagnostic {
+    handled = false;
+    let name = qualified_name(var r, tree, worker_arg) orelse return null;
+    let name_bytes = name.as_bytes();
+    let handle = self.function_by_value_name(var r, name_bytes) orelse return null;
+    let static_count = self.function_static_param_count(handle);
+    if static_count == 0 {
+        return null;
+    }
+    handled = true;
+    var full_name = string::new(var r);
+    if self.metadata.functions.at(handle.index) |function| {
+        full_name.append_string(var r, function.name);
+    }
+    let full_bytes = full_name.as_bytes();
+    let static_args = split_generic_args(var r, type_arg) orelse
+        return self.static_arity_error(var r, full_bytes, static_count);
+    if static_args.len() != static_count {
+        return self.static_arity_error(var r, full_bytes, static_count);
+    }
+    let span = expression_span(tree, worker_arg);
+    let result = self.check_static_args(var r, tree, handle, full_bytes, static_args, true);
+    match result {
+        Problem(problem) => return move problem,
+        Value(checked) => {
+            if self.check_generic_instantiation(var r, tree, handle, checked.substitutions, checked.bindings) |problem| {
+                return self.annotate_instantiation(var r, move problem, span, full_bytes, checked.type_args);
+            }
+            let previous_meta = self.meta_bindings.current;
+            self.bind_static_meta_fields(var r, checked.bindings.fields);
+            let problem = self.instantiated_function_pointer_type(var r, tree, handle, checked, var out);
+            self.meta_bindings.restore(previous_meta);
+            return move problem;
+        },
+    }
+}
+
+fn (var self: Checker) check_thread_worker_arg(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, label: []u8, parts: ThreadRoundTypeArgs, type_arg: []u8, allow_readonly: bool, worker_arg: ast::Expression) -> ?diagnostic::Diagnostic {
+    let worker_type = self.build_thread_worker_type(var r, parts, false);
+    var got_worker = empty_type();
+    var handled = false;
+    if self.check_thread_generic_worker(var r, tree, type_arg, worker_arg, var handled, var got_worker) |problem| {
+        return move problem;
+    }
+    if !handled {
+        if self.check_contextual_expr(var r, tree, scope, worker_arg, worker_type, var got_worker) |problem| {
+            return move problem;
+        }
+    }
+    if self.types.compatible_function_pointer(got_worker, worker_type) {
+        return null;
+    }
+    if allow_readonly {
+        let readonly_type = self.build_thread_worker_type(var r, parts, true);
+        if self.types.compatible_function_pointer(got_worker, readonly_type) {
+            return null;
+        }
+    }
+    return self.task_arg_error(var r, label, "worker", worker_type, got_worker);
 }
 
 fn (self: Checker) task_arg_error(var r: mem::Region, api: []u8, label: []u8, want: Type, got: Type) -> diagnostic::Diagnostic {

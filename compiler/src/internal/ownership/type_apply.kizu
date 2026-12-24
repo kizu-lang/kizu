@@ -291,9 +291,42 @@ fn (var self: Engine) check_task_set_spawn(var r: mem::Region, tree: ast::Ast, e
     return false;
 }
 
+fn (var self: Engine) check_thread_pool_generic_worker(var r: mem::Region, tree: ast::Ast, argument: ast::Expression, type_arg: Name, var handled: bool) -> bool {
+    handled = false;
+    let name = self.qualified_name(var r, tree, argument) orelse return false;
+    let function = self.function_by_value_name(var r, name) orelse return false;
+    if self.static_param_count(function) == 0 {
+        return false;
+    }
+    handled = true;
+    let full_name = self.functions.at(function.index).name;
+    var subst = self.empty_subst(var r);
+    if self.generic_call_subst(var r, tree, full_name, function, type_arg, var subst) {
+        return true;
+    }
+    let values = self.generic_call_values(var r, function, type_arg);
+    let restore = self.bind_generic_call_fields(var r, tree, function, type_arg, true);
+    let restore_functions = self.bind_generic_call_functions(var r, function, type_arg);
+    let failed = self.check_generic_instantiation(var r, tree, function, move subst, values);
+    self.function_bindings.restore(restore_functions);
+    self.meta_fields.restore(restore);
+    return failed;
+}
+
 fn (var self: Engine) check_thread_pool_round(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, args: ast::ExpressionList, type_arg: Name, shared: bool, var out: Name) -> bool {
+    let last = arg_count(tree, args) - 1;
     var index = 0;
     while arg_at(tree, args, index) |argument| {
+        if index == last {
+            var handled = false;
+            if self.check_thread_pool_generic_worker(var r, tree, argument, type_arg, var handled) {
+                return true;
+            }
+            if handled {
+                index = index + 1;
+                continue;
+            }
+        }
         var ignored = empty_name();
         if self.read_expr(var r, tree, env, argument, var ignored) {
             return true;
@@ -1314,17 +1347,69 @@ fn (var self: Engine) check_generic_wrapper_type_args(var r: mem::Region, tree: 
         }
         return self.check_thread_round_type_arg(var r, tree, name, "state", type_args.get_or_panic(2));
     }
+    if self.names.is(name, "std::thread::each_read_with") {
+        if self.check_thread_shared_type_arg(var r, tree, name, "element", type_args.get_or_panic(0)) {
+            return true;
+        }
+        return self.check_thread_round_type_arg(var r, tree, name, "state", type_args.get_or_panic(1));
+    }
+    if self.names.is(name, "std::thread::each_read_with_shared") {
+        if self.check_thread_shared_type_arg(var r, tree, name, "element", type_args.get_or_panic(0)) {
+            return true;
+        }
+        if self.check_thread_shared_context_type_arg(var r, tree, name, type_args.get_or_panic(1)) {
+            return true;
+        }
+        return self.check_thread_round_type_arg(var r, tree, name, "state", type_args.get_or_panic(2));
+    }
+    if self.names.is(name, "std::thread::reduce") or self.names.is(name, "std::thread::reduce_alloc") {
+        if self.check_thread_shared_type_arg(var r, tree, name, "element", type_args.get_or_panic(0)) {
+            return true;
+        }
+        return self.check_thread_reduce_result_type_arg(var r, tree, name, type_args.get_or_panic(1));
+    }
+    if self.names.is(name, "std::thread::reduce_shared") or self.names.is(name, "std::thread::reduce_shared_alloc") {
+        if self.check_thread_shared_type_arg(var r, tree, name, "element", type_args.get_or_panic(0)) {
+            return true;
+        }
+        if self.check_thread_shared_context_type_arg(var r, tree, name, type_args.get_or_panic(1)) {
+            return true;
+        }
+        return self.check_thread_reduce_result_type_arg(var r, tree, name, type_args.get_or_panic(2));
+    }
+    return false;
+}
+
+fn (var self: Engine) check_thread_shared_type_arg(var r: mem::Region, tree: ast::Ast, name: Name, role: []u8, type_arg: Name) -> bool {
+    if self.capability_carrying_type(var r, type_arg) {
+        var message = string::from_bytes(var r, "borrow error: `%s` ");
+        message.append_bytes(var r, role);
+        message.append_bytes(var r, " `%s` must contain no borrow, Io or Allocator");
+        let format = message.as_bytes();
+        return self.fail2(var r, tree, ast::zero_span(), format, Arg::Str(name), Arg::Str(type_arg));
+    }
+    if !self.is_shareable(var r, type_arg) {
+        var message = string::from_bytes(var r, "borrow error: `%s` ");
+        message.append_bytes(var r, role);
+        message.append_bytes(var r, " `%s` is not Shareable");
+        let format = message.as_bytes();
+        return self.fail2(var r, tree, ast::zero_span(), format, Arg::Str(name), Arg::Str(type_arg));
+    }
+    return false;
+}
+
+fn (var self: Engine) check_thread_reduce_result_type_arg(var r: mem::Region, tree: ast::Ast, name: Name, type_arg: Name) -> bool {
+    if self.check_thread_round_type_arg(var r, tree, name, "result", type_arg) {
+        return true;
+    }
+    if !self.is_shareable(var r, type_arg) {
+        return self.fail2(var r, tree, ast::zero_span(), "borrow error: `%s` result `%s` is not Shareable", Arg::Str(name), Arg::Str(type_arg));
+    }
     return false;
 }
 
 fn (var self: Engine) check_thread_shared_context_type_arg(var r: mem::Region, tree: ast::Ast, name: Name, type_arg: Name) -> bool {
-    if self.capability_carrying_type(var r, type_arg) {
-        return self.fail2(var r, tree, ast::zero_span(), "borrow error: `%s` context `%s` must contain no borrow, Io or Allocator", Arg::Str(name), Arg::Str(type_arg));
-    }
-    if !self.is_shareable(var r, type_arg) {
-        return self.fail2(var r, tree, ast::zero_span(), "borrow error: `%s` context `%s` is not Shareable", Arg::Str(name), Arg::Str(type_arg));
-    }
-    return false;
+    return self.check_thread_shared_type_arg(var r, tree, name, "context", type_arg);
 }
 
 fn (var self: Engine) check_thread_round_type_arg(var r: mem::Region, tree: ast::Ast, name: Name, role: []u8, type_arg: Name) -> bool {

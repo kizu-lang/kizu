@@ -1,0 +1,613 @@
+import std::array;
+import std::float;
+import std::io;
+import std::mem;
+import std::sync;
+import std::testing;
+import std::thread;
+
+error ReduceFailure = thread::Error or mem::Error;
+
+error DomainError {
+    BadChunk,
+}
+
+struct ReduceHistDot {
+    dot: f64,
+    bins: [4]i64,
+}
+
+struct ReduceWeightCtx {
+    weights: []f64,
+    chunk: i64,
+}
+
+struct ReduceOwnedCtx {
+    weights: array::Array<f64>,
+    chunk: i64,
+}
+
+pub fn (move self: ReduceOwnedCtx) deinit(allocator: Allocator) -> void {
+    self.weights.deinit(allocator);
+    return;
+}
+
+fn reduce_add_f64(a: f64, b: f64) -> f64 {
+    return a + b;
+}
+
+fn reduce_add_f32(a: f32, b: f32) -> f32 {
+    return a + b;
+}
+
+fn reduce_fold_f64(acc: f64, part: []f64, index: i64) -> ReduceFailure!f64 {
+    var sum = acc;
+    let scale = 1.0 + cast<f64>(index % 7) * 0.125;
+    for 0..mem::count<f64>(part) |i| {
+        sum = sum + part[i] * scale;
+    }
+    return sum;
+}
+
+fn reduce_fold_f32(acc: f32, part: []f32, index: i64) -> ReduceFailure!f32 {
+    var sum = acc;
+    let scale = cast<f32>(1.0) + cast<f32>(index % 5) * cast<f32>(0.125);
+    for 0..mem::count<f32>(part) |i| {
+        sum = sum + part[i] * scale;
+    }
+    return sum;
+}
+
+fn reduce_fold_dot_shared(
+    ctx: ReduceWeightCtx,
+    acc: f64,
+    part: []f64,
+    index: i64
+) -> ReduceFailure!f64 {
+    var sum = acc;
+    let base = index * ctx.chunk;
+    for 0..mem::count<f64>(part) |i| {
+        sum = sum + part[i] * ctx.weights[base + i];
+    }
+    return sum;
+}
+
+fn reduce_fold_dot_owned(
+    ctx: ReduceOwnedCtx,
+    acc: f64,
+    part: []f64,
+    index: i64
+) -> ReduceFailure!f64 {
+    let weights = ctx.weights.as_slice();
+    var sum = acc;
+    let base = index * ctx.chunk;
+    for 0..mem::count<f64>(part) |i| {
+        sum = sum + part[i] * weights[base + i];
+    }
+    return sum;
+}
+
+fn reduce_fold_hist_dot(
+    ctx: ReduceWeightCtx,
+    acc: ReduceHistDot,
+    part: []f64,
+    index: i64
+) -> ReduceFailure!ReduceHistDot {
+    var out = acc;
+    let base = index * ctx.chunk;
+    for 0..mem::count<f64>(part) |i| {
+        let v = part[i];
+        out.dot = out.dot + v * ctx.weights[base + i];
+        let bucket = if v < -0.5 {
+            0
+        } else if v < 0.0 {
+            1
+        } else if v < 0.5 {
+            2
+        } else {
+            3
+        };
+        out.bins[bucket] = out.bins[bucket] + 1;
+    }
+    return out;
+}
+
+fn reduce_combine_hist_dot(a: ReduceHistDot, b: ReduceHistDot) -> ReduceHistDot {
+    var out = ReduceHistDot { dot: a.dot + b.dot, bins: [4]i64{} };
+    for 0..4 |k| {
+        out.bins[k] = a.bins[k] + b.bins[k];
+    }
+    return out;
+}
+
+fn read_with_shared_hist_dot(
+    ctx: ReduceWeightCtx,
+    var state: ReduceHistDot,
+    part: []f64,
+    index: i64
+) -> ReduceFailure!void {
+    let base = index * ctx.chunk;
+    for 0..mem::count<f64>(part) |i| {
+        let v = part[i];
+        state.dot = state.dot + v * ctx.weights[base + i];
+        let bucket = if v < -0.5 {
+            0
+        } else if v < 0.0 {
+            1
+        } else if v < 0.5 {
+            2
+        } else {
+            3
+        };
+        state.bins[bucket] = state.bins[bucket] + 1;
+    }
+    return;
+}
+
+fn read_with_sum_count(var state: ReduceHistDot, part: []f64, _index: i64) -> ReduceFailure!void {
+    for 0..mem::count<f64>(part) |i| {
+        state.dot = state.dot + part[i];
+        state.bins[0] = state.bins[0] + 1;
+    }
+    return;
+}
+
+fn reduce_fold_atomic_ctx(
+    counter: sync::AtomicU64,
+    acc: f64,
+    part: []f64,
+    _index: i64
+) -> ReduceFailure!f64 {
+    let _ = counter.fetch_add(1, sync::Ordering::Relaxed);
+    var sum = acc;
+    for 0..mem::count<f64>(part) |i| {
+        sum = sum + part[i];
+    }
+    return sum;
+}
+
+fn reduce_fold_scalar_ctx(scale: f64, acc: f64, part: []f64, _index: i64) -> ReduceFailure!f64 {
+    var sum = acc;
+    for 0..mem::count<f64>(part) |i| {
+        sum = sum + part[i] * scale;
+    }
+    return sum;
+}
+
+fn reduce_fold_domain_err(acc: f64, part: []f64, index: i64) -> DomainError!f64 {
+    if index == 2 {
+        return DomainError::BadChunk;
+    }
+    var sum = acc;
+    for 0..mem::count<f64>(part) |i| {
+        sum = sum + part[i];
+    }
+    return sum;
+}
+
+fn reduce_fold_fail_chunk(acc: f64, part: []f64, index: i64) -> ReduceFailure!f64 {
+    if index == 3 {
+        return mem::Error::OutOfMemory;
+    }
+    var sum = acc;
+    for 0..mem::count<f64>(part) |i| {
+        sum = sum + part[i];
+    }
+    return sum;
+}
+
+fn reduce_shared_fail_chunk(
+    bad: i64,
+    acc: f64,
+    part: []f64,
+    index: i64
+) -> ReduceFailure!f64 {
+    if index == bad {
+        return mem::Error::OutOfMemory;
+    }
+    var sum = acc;
+    for 0..mem::count<f64>(part) |i| {
+        sum = sum + part[i];
+    }
+    return sum;
+}
+
+fn read_with_fail_chunk(var state: i64, part: []f64, index: i64) -> ReduceFailure!void {
+    state = state + mem::count<f64>(part);
+    if index == 3 {
+        return thread::Error::SpawnFailed;
+    }
+    return;
+}
+
+fn read_with_shared_fail_chunk(
+    bad: i64,
+    var state: i64,
+    part: []f64,
+    index: i64
+) -> ReduceFailure!void {
+    state = state + mem::count<f64>(part);
+    if index == bad {
+        return thread::Error::SpawnFailed;
+    }
+    return;
+}
+
+fn reduce_never_called(_acc: f64, _part: []f64, _index: i64) -> ReduceFailure!f64 {
+    return thread::Error::SpawnFailed;
+}
+
+fn reduce_shared_never_called(
+    _ctx: i64,
+    _acc: f64,
+    _part: []f64,
+    _index: i64
+) -> ReduceFailure!f64 {
+    return thread::Error::SpawnFailed;
+}
+
+fn make_nonassoc_f64(allocator: Allocator, n: i64) -> mem::Error!array::Array<f64> {
+    var out = array::new_alloc<f64>(allocator);
+    errdefer out.deinit(allocator);
+    for 0..n |i| {
+        let mod = i % 5;
+        let val = if mod == 0 {
+            10000000000000000.0 + cast<f64>(i) * 0.3
+        } else if mod == 1 {
+            -10000000000000000.0 + 0.1 / cast<f64>(i + 3)
+        } else if mod == 2 {
+            1.0 / cast<f64>(i * 7 + 11)
+        } else if mod == 3 {
+            -0.375 / cast<f64>(i + 5)
+        } else {
+            cast<f64>((i % 13) - 6) * 0.14285714285714285
+        };
+        try out.push_alloc(allocator, val);
+    }
+    return move out;
+}
+
+fn make_weights_f64(allocator: Allocator, n: i64) -> mem::Error!array::Array<f64> {
+    var out = array::new_alloc<f64>(allocator);
+    errdefer out.deinit(allocator);
+    for 0..n |i| {
+        let sign = if (i % 2) == 0 { 1.0 } else { -1.0 };
+        try out.push_alloc(allocator, sign / cast<f64>((i % 19) + 3));
+    }
+    return move out;
+}
+
+test "reduce and reduce_shared are bit-exact across 1, 2, and 4 threads" {
+    let allocator = mem::page_allocator();
+    var values = try make_nonassoc_f64(allocator, 257);
+    defer values.deinit(allocator);
+    var weights = try make_weights_f64(allocator, 257);
+    defer weights.deinit(allocator);
+    let data = values.as_slice();
+    let w_view = weights.as_slice();
+    let ctx = ReduceWeightCtx { weights: w_view, chunk: 17 };
+
+    var p1 = try thread::init(io::blocking(), allocator, 1);
+    defer p1.deinit(allocator);
+    var p2 = try thread::init(io::blocking(), allocator, 2);
+    defer p2.deinit(allocator);
+    var p4 = try thread::init(io::blocking(), allocator, 4);
+    defer p4.deinit(allocator);
+
+    region r(mem::page_backing()) {
+        let r1 = try thread::reduce<f64, f64, ReduceFailure>(
+            var p1, var r, data, 17, 0.0, reduce_fold_f64, reduce_add_f64);
+        let r2 = try thread::reduce<f64, f64, ReduceFailure>(
+            var p2, var r, data, 17, 0.0, reduce_fold_f64, reduce_add_f64);
+        let r4 = try thread::reduce<f64, f64, ReduceFailure>(
+            var p4, var r, data, 17, 0.0, reduce_fold_f64, reduce_add_f64);
+        let ra4 = try thread::reduce_alloc<f64, f64, ReduceFailure>(
+            var p4, allocator, data, 17, 0.0, reduce_fold_f64, reduce_add_f64);
+        testing::expect_equal<u64>(float::bits(r1), float::bits(r2));
+        testing::expect_equal<u64>(float::bits(r2), float::bits(r4));
+        testing::expect_equal<u64>(float::bits(r4), float::bits(ra4));
+
+        let s1 = try thread::reduce_shared<f64, ReduceWeightCtx, f64, ReduceFailure>(
+            var p1, var r, data, 17, ctx, 0.0, reduce_fold_dot_shared, reduce_add_f64);
+        let s2 = try thread::reduce_shared<f64, ReduceWeightCtx, f64, ReduceFailure>(
+            var p2, var r, data, 17, ctx, 0.0, reduce_fold_dot_shared, reduce_add_f64);
+        let s4 = try thread::reduce_shared<f64, ReduceWeightCtx, f64, ReduceFailure>(
+            var p4, var r, data, 17, ctx, 0.0, reduce_fold_dot_shared, reduce_add_f64);
+        let sa4 = try thread::reduce_shared_alloc<f64, ReduceWeightCtx, f64, ReduceFailure>(
+            var p4, allocator, data, 17, ctx, 0.0, reduce_fold_dot_shared, reduce_add_f64);
+        testing::expect_equal<u64>(float::bits(s1), float::bits(s2));
+        testing::expect_equal<u64>(float::bits(s2), float::bits(s4));
+        testing::expect_equal<u64>(float::bits(s4), float::bits(sa4));
+
+        var ref_acc = 0.0;
+        let chunks = (257 - 1) / 17 + 1;
+        for 0..chunks |c| {
+            let start = c * 17;
+            let end = if start + 17 > 257 { 257 } else { start + 17 };
+            let partial = try reduce_fold_dot_shared(ctx, 0.0, data[start..end], c);
+            ref_acc = reduce_add_f64(ref_acc, partial);
+        }
+        testing::expect_equal<u64>(float::bits(ref_acc), float::bits(s4));
+    }
+
+    var values32 = array::new_alloc<f32>(allocator);
+    defer values32.deinit(allocator);
+    for 0..193 |i| {
+        let v = if (i % 3) == 0 {
+            cast<f32>(1000000.0)
+        } else if (i % 3) == 1 {
+            cast<f32>(-1000000.0)
+        } else {
+            cast<f32>(1.0) / cast<f32>(i + 3)
+        };
+        try values32.push_alloc(allocator, v);
+    }
+    let data32 = values32.as_slice();
+    region r32(mem::page_backing()) {
+        let f1 = try thread::reduce<f32, f32, ReduceFailure>(
+            var p1, var r32, data32, 13, cast<f32>(0.0), reduce_fold_f32, reduce_add_f32);
+        let f4 = try thread::reduce<f32, f32, ReduceFailure>(
+            var p4, var r32, data32, 13, cast<f32>(0.0), reduce_fold_f32, reduce_add_f32);
+        testing::expect_equal<u32>(float::bits_f32(f1), float::bits_f32(f4));
+    }
+}
+
+test "read-only histogram and dot-product across reduce_shared, reduce_shared_alloc, and each_read_with_shared" {
+    let allocator = mem::page_allocator();
+    var pool = try thread::init(io::blocking(), allocator, 4);
+    defer pool.deinit(allocator);
+
+    var grid = array::new_alloc<f64>(allocator);
+    defer grid.deinit(allocator);
+    var weights = array::new_alloc<f64>(allocator);
+    defer weights.deinit(allocator);
+    for 0..200 |i| {
+        let v = cast<f64>((i % 20) - 10) * 0.1;
+        try grid.push_alloc(allocator, v);
+        try weights.push_alloc(allocator, cast<f64>((i % 7) + 1) * 0.5);
+    }
+    let grid_view = grid.as_slice();
+    let w_view = weights.as_slice();
+    let ctx = ReduceWeightCtx { weights: w_view, chunk: 16 };
+    let zero = ReduceHistDot { dot: 0.0, bins: [4]i64{} };
+
+    var res_region = zero;
+    region r(mem::page_backing()) {
+        res_region = try thread::reduce_shared<f64, ReduceWeightCtx, ReduceHistDot, ReduceFailure>(
+            var pool, var r, grid_view, 16, ctx, zero, reduce_fold_hist_dot, reduce_combine_hist_dot);
+    }
+    let res_alloc = try thread::reduce_shared_alloc<f64, ReduceWeightCtx, ReduceHistDot, ReduceFailure>(
+        var pool, allocator, grid_view, 16, ctx, zero, reduce_fold_hist_dot, reduce_combine_hist_dot);
+
+    testing::expect_equal<u64>(float::bits(res_region.dot), float::bits(res_alloc.dot));
+    for 0..4 |k| {
+        testing::expect_equal<i64>(res_region.bins[k], res_alloc.bins[k]);
+    }
+    testing::expect_equal<i64>(
+        200, res_region.bins[0] + res_region.bins[1] + res_region.bins[2] + res_region.bins[3]);
+
+    var states = array::new_alloc<ReduceHistDot>(allocator);
+    defer states.deinit(allocator);
+    for 0..pool.threads() |_| {
+        try states.push_alloc(allocator, zero);
+    }
+    try thread::each_read_with_shared<f64, ReduceWeightCtx, ReduceHistDot, ReduceFailure>(
+        var pool, grid_view, 16, ctx, var states, read_with_shared_hist_dot);
+    var combined = zero;
+    for 0..states.len() |t| {
+        combined = reduce_combine_hist_dot(combined, states.get_or_panic(t));
+    }
+    for 0..4 |k| {
+        testing::expect_equal<i64>(res_region.bins[k], combined.bins[k]);
+    }
+    let diff = if res_region.dot > combined.dot {
+        res_region.dot - combined.dot
+    } else {
+        combined.dot - res_region.dot
+    };
+    testing::expect(diff < 0.000000001);
+
+    var rw_states = array::new_alloc<ReduceHistDot>(allocator);
+    defer rw_states.deinit(allocator);
+    for 0..pool.threads() |_| {
+        try rw_states.push_alloc(allocator, zero);
+    }
+    try thread::each_read_with<f64, ReduceHistDot, ReduceFailure>(
+        var pool, grid_view, 16, var rw_states, read_with_sum_count);
+    var total_count: i64 = 0;
+    for 0..rw_states.len() |t| {
+        total_count = total_count + rw_states.get_or_panic(t).bins[0];
+    }
+    testing::expect_equal<i64>(200, total_count);
+}
+
+test "reduce_shared supports owning, atomic, and scalar contexts without copying" {
+    let allocator = mem::page_allocator();
+    var pool = try thread::init(io::blocking(), allocator, 4);
+    defer pool.deinit(allocator);
+
+    var values = array::new_alloc<f64>(allocator);
+    defer values.deinit(allocator);
+    var owned_weights = array::new_alloc<f64>(allocator);
+    errdefer owned_weights.deinit(allocator);
+    for 0..40 |i| {
+        try values.push_alloc(allocator, cast<f64>(i + 1));
+        try owned_weights.push_alloc(allocator, 2.0);
+    }
+    let owned_ctx = ReduceOwnedCtx { weights: move owned_weights, chunk: 9 };
+    defer owned_ctx.deinit(allocator);
+    let data = values.as_slice();
+    let counter = sync::atomic_u64(0);
+    let scale = 3.0;
+
+    region r(mem::page_backing()) {
+        let dot = try thread::reduce_shared<f64, ReduceOwnedCtx, f64, ReduceFailure>(
+            var pool, var r, data, 9, owned_ctx, 0.0, reduce_fold_dot_owned, reduce_add_f64);
+        testing::expect(dot == 1640.0);
+
+        let sum_atomic = try thread::reduce_shared<f64, sync::AtomicU64, f64, ReduceFailure>(
+            var pool, var r, data, 9, counter, 0.0, reduce_fold_atomic_ctx, reduce_add_f64);
+        testing::expect(sum_atomic == 820.0);
+        testing::expect_equal<u64>(5, counter.load(sync::Ordering::Acquire));
+
+        let sum_scaled = try thread::reduce_shared<f64, f64, f64, ReduceFailure>(
+            var pool, var r, data, 9, scale, 0.0, reduce_fold_scalar_ctx, reduce_add_f64);
+        testing::expect(sum_scaled == 2460.0);
+    }
+}
+
+test "reduce and each_read_with handle empty, single-chunk, non-divisible, error, and OOM edge cases" {
+    let allocator = mem::page_allocator();
+    var pool = try thread::init(io::blocking(), allocator, 4);
+    defer pool.deinit(allocator);
+
+    var empty_arr = array::new_alloc<f64>(allocator);
+    defer empty_arr.deinit(allocator);
+    let empty_data = empty_arr.as_slice();
+    var zero_buf = [1]u8{};
+    let zero_view = zero_buf.as_mut_bytes();
+    let zero_alloc = mem::fixed_buffer(var zero_view);
+
+    region r(mem::page_backing()) {
+        let e1 = try thread::reduce<f64, f64, ReduceFailure>(
+            var pool, var r, empty_data, 8, 42.5, reduce_never_called, reduce_add_f64);
+        testing::expect(e1 == 42.5);
+        let e2 = try thread::reduce_alloc<f64, f64, ReduceFailure>(
+            var pool, zero_alloc, empty_data, 8, 42.5, reduce_never_called, reduce_add_f64);
+        testing::expect(e2 == 42.5);
+        let e3 = try thread::reduce_shared<f64, i64, f64, ReduceFailure>(
+            var pool, var r, empty_data, 8, 7, 42.5, reduce_shared_never_called, reduce_add_f64);
+        testing::expect(e3 == 42.5);
+        let e4 = try thread::reduce_shared_alloc<f64, i64, f64, ReduceFailure>(
+            var pool, zero_alloc, empty_data, 8, 7, 42.5, reduce_shared_never_called, reduce_add_f64);
+        testing::expect(e4 == 42.5);
+    }
+
+    var empty_states = array::new_alloc<i64>(allocator);
+    defer empty_states.deinit(allocator);
+    for 0..pool.threads() |_| {
+        try empty_states.push_alloc(allocator, 99);
+    }
+    try thread::each_read_with<f64, i64, ReduceFailure>(
+        var pool, empty_data, 4, var empty_states, read_with_fail_chunk);
+    try thread::each_read_with_shared<f64, i64, i64, ReduceFailure>(
+        var pool, empty_data, 4, 0, var empty_states, read_with_shared_fail_chunk);
+    for 0..empty_states.len() |t| {
+        testing::expect_equal<i64>(99, empty_states.get_or_panic(t));
+    }
+
+    var small = array::new_alloc<f64>(allocator);
+    defer small.deinit(allocator);
+    for 0..5 |i| {
+        try small.push_alloc(allocator, cast<f64>(i + 1));
+    }
+    let small_view = small.as_slice();
+    region r_small(mem::page_backing()) {
+        let single = try thread::reduce<f64, f64, ReduceFailure>(
+            var pool, var r_small, small_view, 64, 0.0, reduce_fold_f64, reduce_add_f64);
+        testing::expect(single == 15.0);
+    }
+
+    var values = array::new_alloc<f64>(allocator);
+    defer values.deinit(allocator);
+    for 0..37 |i| {
+        try values.push_alloc(allocator, cast<f64>(i + 1));
+    }
+    let view = values.as_slice();
+
+    region r_err(mem::page_backing()) {
+        var failed = false;
+        if thread::reduce<f64, f64, DomainError>(
+            var pool, var r_err, view, 7, 0.0, reduce_fold_domain_err, reduce_add_f64
+        ) |_| {
+            testing::fail("expected DomainError::BadChunk");
+        } else |err| {
+            testing::expect(err == DomainError::BadChunk);
+            failed = true;
+        }
+        testing::expect(failed);
+
+        var failed_alloc = false;
+        if thread::reduce_alloc<f64, f64, ReduceFailure>(
+            var pool, allocator, view, 7, 0.0, reduce_fold_fail_chunk, reduce_add_f64
+        ) |_| {
+            testing::fail("expected mem::Error::OutOfMemory");
+        } else |err| {
+            testing::expect(err == mem::Error::OutOfMemory);
+            failed_alloc = true;
+        }
+        testing::expect(failed_alloc);
+
+        var failed_shared = false;
+        if thread::reduce_shared<f64, i64, f64, ReduceFailure>(
+            var pool, var r_err, view, 7, 4, 0.0, reduce_shared_fail_chunk, reduce_add_f64
+        ) |_| {
+            testing::fail("expected shared chunk failure");
+        } else |err| {
+            testing::expect(err == mem::Error::OutOfMemory);
+            failed_shared = true;
+        }
+        testing::expect(failed_shared);
+
+        var failed_shared_alloc = false;
+        if thread::reduce_shared_alloc<f64, i64, f64, ReduceFailure>(
+            var pool, allocator, view, 7, 4, 0.0, reduce_shared_fail_chunk, reduce_add_f64
+        ) |_| {
+            testing::fail("expected shared alloc chunk failure");
+        } else |err| {
+            testing::expect(err == mem::Error::OutOfMemory);
+            failed_shared_alloc = true;
+        }
+        testing::expect(failed_shared_alloc);
+
+        var tiny_buf = [16]u8{};
+        let tiny_view = tiny_buf.as_mut_bytes();
+        let tiny_alloc = mem::fixed_buffer(var tiny_view);
+        var oom_hit = false;
+        if thread::reduce_alloc<f64, f64, ReduceFailure>(
+            var pool, tiny_alloc, view, 1, 0.0, reduce_fold_f64, reduce_add_f64
+        ) |_| {
+            testing::fail("expected OutOfMemory from tiny fixed_buffer");
+        } else |err| {
+            testing::expect(err == thread::Error::OutOfMemory);
+            oom_hit = true;
+        }
+        testing::expect(oom_hit);
+    }
+
+    var err_states = array::new_alloc<i64>(allocator);
+    defer err_states.deinit(allocator);
+    for 0..pool.threads() |_| {
+        try err_states.push_alloc(allocator, 0);
+    }
+    var rw_failed = false;
+    if thread::each_read_with<f64, i64, ReduceFailure>(
+        var pool, view, 7, var err_states, read_with_fail_chunk
+    ) {
+        testing::fail("expected each_read_with failure");
+    } else |err| {
+        testing::expect(err == thread::Error::SpawnFailed);
+        rw_failed = true;
+    }
+    testing::expect(rw_failed);
+
+    var rws_failed = false;
+    if thread::each_read_with_shared<f64, i64, i64, ReduceFailure>(
+        var pool, view, 7, 2, var err_states, read_with_shared_fail_chunk
+    ) {
+        testing::fail("expected each_read_with_shared failure");
+    } else |err| {
+        testing::expect(err == thread::Error::SpawnFailed);
+        rws_failed = true;
+    }
+    testing::expect(rws_failed);
+
+    region r_reuse(mem::page_backing()) {
+        let reused = try thread::reduce<f64, f64, ReduceFailure>(
+            var pool, var r_reuse, view, 7, 0.0, reduce_fold_f64, reduce_add_f64);
+        testing::expect(reused > 0.0);
+    }
+}
+
+// test
+// features: std-thread
