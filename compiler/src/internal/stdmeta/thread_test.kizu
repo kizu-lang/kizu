@@ -1,7 +1,451 @@
+import compiler::internal::fsutil;
+import compiler::internal::lexer;
+import compiler::internal::manifest;
+import compiler::internal::token;
 import std::array;
+import std::fs;
+import std::io;
+import std::map;
 import std::mem;
+import std::path;
 import std::string;
 import std::testing;
+
+struct StdTypeDecl {
+    qualified: string::String,
+    module_path: string::String,
+    is_resource: bool,
+    type_params: array::Array<string::String>,
+    field_refs: array::Array<string::String>,
+}
+
+fn std_decl_is_test_file(file: []u8) -> bool {
+    return fsutil::has_suffix(file, "_test.kizu");
+}
+
+fn std_decl_module_path(
+    var r: mem::Region,
+    package_name: []u8,
+    source_root: []u8,
+    file: []u8
+) -> string::String {
+    let dir = path::dirname(file);
+    var out = string::new(var r);
+    out.append_bytes(var r, package_name);
+    let root_len = mem::len(source_root);
+    if mem::len(dir) <= root_len {
+        return move out;
+    }
+    let rel = dir[root_len + 1..mem::len(dir)];
+    if mem::len(rel) == 0 {
+        return move out;
+    }
+    out.append_bytes(var r, "::");
+    var index = 0;
+    while mem::byte_at(rel, index) |byte| {
+        if byte == '/' {
+            out.append_bytes(var r, "::");
+        } else {
+            out.append_byte(var r, byte);
+        }
+        index = index + 1;
+    }
+    return move out;
+}
+
+fn std_decl_collect_files(
+    io: Io,
+    var r: mem::Region,
+    dir: []u8,
+    var files: array::Array<string::String>
+) -> fs::Error!void {
+    region dir_r(r) {
+        let entries = try fs::read_dir(io, var dir_r, dir);
+        var index = 0;
+        while entries.at(index) |entry| {
+            index = index + 1;
+            let entry_path = entry.path.as_bytes();
+            if entry.is_dir {
+                try std_decl_collect_files(io, var r, entry_path, var files);
+            } else if mem::equal_bytes(path::extension(entry_path), ".kizu") and !std_decl_is_test_file(entry_path) {
+                let normalized = fsutil::windows_slashes(var r, entry_path);
+                files.push(var r, move normalized);
+            }
+        }
+    }
+    return;
+}
+
+fn std_decl_last_segment(path_bytes: []u8) -> []u8 {
+    var start = 0;
+    var index = 0;
+    while index + 1 < mem::len(path_bytes) {
+        if path_bytes[index] == ':' and path_bytes[index + 1] == ':' {
+            start = index + 2;
+        }
+        index = index + 1;
+    }
+    return path_bytes[start..mem::len(path_bytes)];
+}
+
+fn std_decl_first_segment_end(path_bytes: []u8) -> ?i64 {
+    var index = 0;
+    while index + 1 < mem::len(path_bytes) {
+        if path_bytes[index] == ':' and path_bytes[index + 1] == ':' {
+            return index;
+        }
+        index = index + 1;
+    }
+    return null;
+}
+
+fn std_decl_is_type_param(type_params: array::Array<string::String>, name: []u8) -> bool {
+    var index = 0;
+    while type_params.at(index) |param| {
+        index = index + 1;
+        if mem::equal_bytes(param.as_bytes(), name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn std_decl_resolve_ref(
+    var r: mem::Region,
+    module_path: []u8,
+    imports: map::Map<[]u8, string::String>,
+    type_params: array::Array<string::String>,
+    raw: []u8
+) -> string::String {
+    if std_decl_first_segment_end(raw) |sep| {
+        let head = raw[0..sep];
+        if imports.at(head) |target| {
+            var expanded = string::from_bytes(var r, target.as_bytes());
+            expanded.append_bytes(var r, raw[sep..mem::len(raw)]);
+            return move expanded;
+        }
+        return string::from_bytes(var r, raw);
+    }
+    if std_decl_is_type_param(type_params, raw) or
+        mem::equal_bytes(raw, "Allocator") or
+        mem::equal_bytes(raw, "Io") {
+        return string::from_bytes(var r, raw);
+    }
+    var local = string::from_bytes(var r, module_path);
+    local.append_bytes(var r, "::");
+    local.append_bytes(var r, raw);
+    return move local;
+}
+
+fn std_decl_read_path(
+    var r: mem::Region,
+    var scanner: lexer::Lexer,
+    first: lexer::Lexeme,
+    var next: lexer::Lexeme
+) -> string::String {
+    var out = string::from_bytes(var r, scanner.slice(first.start, first.end));
+    var cur = scanner.next_lexeme_in(var r);
+    while cur.kind == token::Kind::DoubleColon {
+        let seg = scanner.next_lexeme_in(var r);
+        if seg.kind != token::Kind::Ident {
+            cur = seg;
+            break;
+        }
+        out.append_bytes(var r, "::");
+        out.append_bytes(var r, scanner.slice(seg.start, seg.end));
+        cur = scanner.next_lexeme_in(var r);
+    }
+    next = cur;
+    return move out;
+}
+
+fn std_decl_parse_struct_body(
+    var r: mem::Region,
+    var scanner: lexer::Lexer,
+    module_path: []u8,
+    imports: map::Map<[]u8, string::String>,
+    type_params: array::Array<string::String>,
+    var field_refs: array::Array<string::String>
+) -> void {
+    var cur = scanner.next_lexeme_in(var r);
+    while cur.kind != token::Kind::RBrace and cur.kind != token::Kind::Eof {
+        if cur.kind == token::Kind::Public {
+            cur = scanner.next_lexeme_in(var r);
+            continue;
+        }
+        if cur.kind != token::Kind::Ident {
+            cur = scanner.next_lexeme_in(var r);
+            continue;
+        }
+        cur = scanner.next_lexeme_in(var r);
+        if cur.kind != token::Kind::Colon {
+            continue;
+        }
+        cur = scanner.next_lexeme_in(var r);
+        var paren_depth = 0;
+        var bracket_depth = 0;
+        var angle_depth = 0;
+        while cur.kind != token::Kind::Eof {
+            if paren_depth == 0 and bracket_depth == 0 and angle_depth == 0 {
+                if cur.kind == token::Kind::Comma {
+                    cur = scanner.next_lexeme_in(var r);
+                    break;
+                }
+                if cur.kind == token::Kind::RBrace {
+                    break;
+                }
+            }
+            if cur.kind == token::Kind::LParen {
+                paren_depth = paren_depth + 1;
+                cur = scanner.next_lexeme_in(var r);
+            } else if cur.kind == token::Kind::RParen {
+                if paren_depth > 0 {
+                    paren_depth = paren_depth - 1;
+                }
+                cur = scanner.next_lexeme_in(var r);
+            } else if cur.kind == token::Kind::LBracket {
+                bracket_depth = bracket_depth + 1;
+                cur = scanner.next_lexeme_in(var r);
+            } else if cur.kind == token::Kind::RBracket {
+                if bracket_depth > 0 {
+                    bracket_depth = bracket_depth - 1;
+                }
+                cur = scanner.next_lexeme_in(var r);
+            } else if cur.kind == token::Kind::Lt {
+                angle_depth = angle_depth + 1;
+                cur = scanner.next_lexeme_in(var r);
+            } else if cur.kind == token::Kind::Gt {
+                if angle_depth > 0 {
+                    angle_depth = angle_depth - 1;
+                }
+                cur = scanner.next_lexeme_in(var r);
+            } else if cur.kind == token::Kind::Ident {
+                var after = cur;
+                let raw = std_decl_read_path(var r, var scanner, cur, var after);
+                let resolved = std_decl_resolve_ref(var r, module_path, imports, type_params, raw.as_bytes());
+                field_refs.push(var r, move resolved);
+                cur = after;
+            } else {
+                cur = scanner.next_lexeme_in(var r);
+            }
+        }
+    }
+    return;
+}
+
+fn std_decl_parse_union_body(
+    var r: mem::Region,
+    var scanner: lexer::Lexer,
+    module_path: []u8,
+    imports: map::Map<[]u8, string::String>,
+    type_params: array::Array<string::String>,
+    var field_refs: array::Array<string::String>
+) -> void {
+    var cur = scanner.next_lexeme_in(var r);
+    while cur.kind != token::Kind::RBrace and cur.kind != token::Kind::Eof {
+        if cur.kind != token::Kind::Ident {
+            cur = scanner.next_lexeme_in(var r);
+            continue;
+        }
+        cur = scanner.next_lexeme_in(var r);
+        if cur.kind == token::Kind::LParen {
+            cur = scanner.next_lexeme_in(var r);
+            var paren_depth = 1;
+            while cur.kind != token::Kind::Eof and paren_depth > 0 {
+                if cur.kind == token::Kind::LParen {
+                    paren_depth = paren_depth + 1;
+                    cur = scanner.next_lexeme_in(var r);
+                } else if cur.kind == token::Kind::RParen {
+                    paren_depth = paren_depth - 1;
+                    cur = scanner.next_lexeme_in(var r);
+                } else if cur.kind == token::Kind::Ident {
+                    var after = cur;
+                    let raw = std_decl_read_path(var r, var scanner, cur, var after);
+                    let resolved = std_decl_resolve_ref(var r, module_path, imports, type_params, raw.as_bytes());
+                    field_refs.push(var r, move resolved);
+                    cur = after;
+                } else {
+                    cur = scanner.next_lexeme_in(var r);
+                }
+            }
+        }
+        if cur.kind == token::Kind::Comma {
+            cur = scanner.next_lexeme_in(var r);
+        }
+    }
+    return;
+}
+
+fn std_decl_scan_file(
+    var r: mem::Region,
+    module_path: []u8,
+    source: []u8,
+    var decls: array::Array<StdTypeDecl>,
+    var resources: map::Map<[]u8, bool>
+) -> void {
+    var scanner = lexer::new(var r, source);
+    var imports = map::new<[]u8, string::String>(var r);
+    var pending_resource = false;
+    var cur = scanner.next_lexeme_in(var r);
+    while cur.kind != token::Kind::Eof {
+        if cur.kind == token::Kind::Import {
+            pending_resource = false;
+            let first = scanner.next_lexeme_in(var r);
+            if first.kind == token::Kind::Ident {
+                var after = first;
+                let full = std_decl_read_path(var r, var scanner, first, var after);
+                let full_bytes = full.as_bytes();
+                let alias = std_decl_last_segment(full_bytes);
+                let alias_copy = string::from_bytes(var r, alias);
+                let full_copy = string::from_bytes(var r, full_bytes);
+                if imports.put(var r, alias_copy.as_bytes(), move full_copy) |_| {}
+                cur = after;
+                continue;
+            }
+            cur = first;
+            continue;
+        }
+        if cur.kind == token::Kind::Ident and mem::equal_bytes(scanner.slice(cur.start, cur.end), "resource") {
+            let peek = scanner.next_lexeme_in(var r);
+            pending_resource = peek.kind == token::Kind::Struct or peek.kind == token::Kind::Union;
+            cur = peek;
+            continue;
+        }
+        if cur.kind == token::Kind::Struct or cur.kind == token::Kind::Union {
+            let is_struct = cur.kind == token::Kind::Struct;
+            let is_resource = pending_resource;
+            pending_resource = false;
+            let name_tok = scanner.next_lexeme_in(var r);
+            if name_tok.kind != token::Kind::Ident {
+                cur = name_tok;
+                continue;
+            }
+            var qualified = string::from_bytes(var r, module_path);
+            qualified.append_bytes(var r, "::");
+            qualified.append_bytes(var r, scanner.slice(name_tok.start, name_tok.end));
+            var type_params = array::new<string::String>(var r);
+            cur = scanner.next_lexeme_in(var r);
+            if cur.kind == token::Kind::Lt {
+                cur = scanner.next_lexeme_in(var r);
+                while cur.kind != token::Kind::Gt and cur.kind != token::Kind::Eof {
+                    if cur.kind == token::Kind::Ident {
+                        let param = string::from_bytes(var r, scanner.slice(cur.start, cur.end));
+                        type_params.push(var r, move param);
+                    }
+                    cur = scanner.next_lexeme_in(var r);
+                }
+                if cur.kind == token::Kind::Gt {
+                    cur = scanner.next_lexeme_in(var r);
+                }
+            }
+            if cur.kind == token::Kind::LBrace {
+                var field_refs = array::new<string::String>(var r);
+                if is_struct {
+                    std_decl_parse_struct_body(var r, var scanner, module_path, imports, type_params, var field_refs);
+                } else {
+                    std_decl_parse_union_body(var r, var scanner, module_path, imports, type_params, var field_refs);
+                }
+                if is_resource {
+                    let key = string::from_bytes(var r, qualified.as_bytes());
+                    if resources.put(var r, key.as_bytes(), true) |_| {}
+                }
+                let mod_copy = string::from_bytes(var r, module_path);
+                let decl = StdTypeDecl {
+                    qualified: move qualified,
+                    module_path: move mod_copy,
+                    is_resource: is_resource,
+                    type_params: move type_params,
+                    field_refs: move field_refs,
+                };
+                decls.push(var r, move decl);
+                cur = scanner.next_lexeme_in(var r);
+                continue;
+            }
+            continue;
+        }
+        pending_resource = false;
+        if cur.kind == token::Kind::LBrace {
+            let _ = scanner.skip_balanced_block(1);
+            cur = scanner.next_lexeme_in(var r);
+            continue;
+        }
+        cur = scanner.next_lexeme_in(var r);
+    }
+    return;
+}
+
+fn std_decl_is_container_or_capability(name: []u8) -> bool {
+    return mem::equal_bytes(name, "std::array::Array") or
+        mem::equal_bytes(name, "std::array::ResourceArray") or
+        mem::equal_bytes(name, "std::map::Map") or
+        mem::equal_bytes(name, "std::string::String") or
+        mem::equal_bytes(name, "std::mem::Box") or
+        mem::equal_bytes(name, "std::arena::Arena") or
+        mem::equal_bytes(name, "std::mem::Region") or
+        mem::equal_bytes(name, "std::mem::BoundedRegion") or
+        mem::equal_bytes(name, "std::mem::Backing") or
+        mem::equal_bytes(name, "std::mem::Heap") or
+        mem::equal_bytes(name, "Allocator") or
+        mem::equal_bytes(name, "Io");
+}
+
+fn std_decl_concrete_spelling(var r: mem::Region, decl: StdTypeDecl) -> string::String {
+    var out = string::from_bytes(var r, decl.qualified.as_bytes());
+    let param_count = decl.type_params.len();
+    if param_count > 0 {
+        out.append_byte(var r, '<');
+        for 0..param_count |index| {
+            if index > 0 {
+                out.append_bytes(var r, ", ");
+            }
+            out.append_bytes(var r, "i64");
+        }
+        out.append_byte(var r, '>');
+    }
+    return move out;
+}
+
+fn std_decl_has_phantom_param(decl: StdTypeDecl) -> bool {
+    var p_index = 0;
+    while decl.type_params.at(p_index) |param| {
+        p_index = p_index + 1;
+        let p_bytes = param.as_bytes();
+        var found = false;
+        var r_index = 0;
+        while decl.field_refs.at(r_index) |ref_name| {
+            r_index = r_index + 1;
+            if mem::equal_bytes(ref_name.as_bytes(), p_bytes) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn std_decl_is_leaf_resource(decl: StdTypeDecl, resources: map::Map<[]u8, bool>) -> bool {
+    if !decl.is_resource {
+        return false;
+    }
+    var r_index = 0;
+    while decl.field_refs.at(r_index) |ref_name| {
+        r_index = r_index + 1;
+        let ref_bytes = ref_name.as_bytes();
+        if std_decl_is_type_param(decl.type_params, ref_bytes) {
+            return false;
+        }
+        if resources.contains(ref_bytes) {
+            return false;
+        }
+        if std_decl_is_container_or_capability(ref_bytes) {
+            return false;
+        }
+    }
+    return true;
+}
 
 test "thread predicates reject second-class borrows and raw pointers" {
     testing::expect(thread_type("&i64") == ThreadType::Neither);
@@ -14,8 +458,22 @@ test "thread predicates reject second-class borrows and raw pointers" {
 
 test "thread predicates recognize nominal atomic and handle types" {
     testing::expect(thread_type("std::sync::AtomicU64") == ThreadType::Both);
+    testing::expect(thread_type("std::sync::Barrier") == ThreadType::Both);
+    testing::expect(thread_type("std::sync::Cancel") == ThreadType::Both);
     testing::expect(thread_type("std::fs::File") == ThreadType::Both);
     testing::expect(thread_type("std::net::PollerWaker") == ThreadType::Both);
+    testing::expect(thread_type("std::net::UdpSocket") == ThreadType::Transfer);
+    testing::expect(thread_type("std::fs::ReadDir") == ThreadType::Transfer);
+    testing::expect(thread_type("std::fs::MappedFile") == ThreadType::Transfer);
+    testing::expect(thread_type("std::tls::Entropy") == ThreadType::Transfer);
+    testing::expect(thread_type("std::http::StreamTicket") == ThreadType::Transfer);
+    testing::expect(thread_type("std::gpu::Device") == ThreadType::Neither);
+    testing::expect(thread_type("std::gpu::Library") == ThreadType::Neither);
+    testing::expect(thread_type("std::gpu::Pipeline") == ThreadType::Neither);
+    testing::expect(thread_type("std::gpu::Buffer<u32>") == ThreadType::Neither);
+    testing::expect(thread_type("std::gpu::CommandEncoder") == ThreadType::Neither);
+    testing::expect(thread_type("std::sync::LockPair<i64>") == ThreadType::Neither);
+    testing::expect(thread_type("std::sync::LockPair2<i64, bool>") == ThreadType::Neither);
     testing::expect(thread_type("std::thread::JoinHandle<i64>") == ThreadType::TransferContainer);
     testing::expect(thread_type("std::thread::Scope<i64>") == ThreadType::Neither);
 }
@@ -33,6 +491,72 @@ test "thread predicates classify ResourceArray as Container" {
             testing::expect(mem::equal_bytes(elem.as_bytes(), "std::sync::Mutex<i64>"));
         } else {
             testing::expect(false);
+        }
+    }
+}
+
+test "std leaf resources and phantom type params do not fall through to Aggregate" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let std_dir = "lib/kizu/std";
+        let manifest_path = fsutil::path_join(var r, std_dir, "kizu.toml");
+        let manifest_text = try fsutil::read_file(io, var r, manifest_path.as_bytes(), mem::Limit::Unlimited);
+        let parsed = manifest::parse_std_manifest_in(var r, manifest_text.as_bytes());
+        match parsed {
+            Error(_) => {
+                testing::fail("failed to parse std manifest");
+            },
+            Manifest(pkg) => {
+                let package_name = pkg.package_name.as_bytes();
+                var decls = array::new<StdTypeDecl>(var r);
+                var resources = map::new<[]u8, bool>(var r);
+                var root_index = 0;
+                while pkg.paths.at(root_index) |rel_root| {
+                    root_index = root_index + 1;
+                    let joined = fsutil::path_join(var r, std_dir, rel_root.as_bytes());
+                    let root_clean = fsutil::windows_slashes(var r, joined.as_bytes());
+                    let root_bytes = root_clean.as_bytes();
+                    var files = array::new<string::String>(var r);
+                    try std_decl_collect_files(io, var r, root_bytes, var files);
+                    var file_index = 0;
+                    while files.at(file_index) |file| {
+                        file_index = file_index + 1;
+                        let file_bytes = file.as_bytes();
+                        let mod_path = std_decl_module_path(var r, package_name, root_bytes, file_bytes);
+                        let source = try fsutil::read_file(io, var r, file_bytes, mem::Limit::Unlimited);
+                        std_decl_scan_file(var r, mod_path.as_bytes(), source.as_bytes(), var decls, var resources);
+                    }
+                }
+                testing::expect(decls.len() >= 100);
+                var phantom_count = 0;
+                var leaf_resource_count = 0;
+                var decl_index = 0;
+                while decls.at(decl_index) |decl| {
+                    decl_index = decl_index + 1;
+                    let phantom = std_decl_has_phantom_param(decl);
+                    let leaf = std_decl_is_leaf_resource(decl, resources);
+                    if phantom {
+                        phantom_count = phantom_count + 1;
+                        let spelling = std_decl_concrete_spelling(var r, decl);
+                        if thread_type(spelling.as_bytes()) == ThreadType::Aggregate {
+                            var msg = string::from_bytes(var r, "phantom type-param std type fell through to Aggregate: ");
+                            msg.append_bytes(var r, spelling.as_bytes());
+                            testing::fail(msg.as_bytes());
+                        }
+                    }
+                    if leaf {
+                        leaf_resource_count = leaf_resource_count + 1;
+                        let spelling = std_decl_concrete_spelling(var r, decl);
+                        if thread_type(spelling.as_bytes()) == ThreadType::Aggregate {
+                            var msg = string::from_bytes(var r, "leaf resource std type fell through to Aggregate: ");
+                            msg.append_bytes(var r, spelling.as_bytes());
+                            testing::fail(msg.as_bytes());
+                        }
+                    }
+                }
+                testing::expect(phantom_count >= 9);
+                testing::expect(leaf_resource_count >= 25);
+            },
         }
     }
 }
