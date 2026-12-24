@@ -161,11 +161,12 @@ struct NetPoller {
     watched_capacity: i64,
     count: i64,
     capacity: i64,
+    waker: usize,
 }
 
 extern "c" fn Sleep(timeout: u32) -> void
 fn poller_new(capacity: i64) -> NetResult {
-    let address = unsafe calloc(1, 56);
+    let address = unsafe calloc(1, 64);
     if address == 0 {
         return net_error(KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY);
     }
@@ -261,6 +262,100 @@ fn poller_remove(poller: ptr<NetPoller>, fd: i64) -> i64 {
     return 0;
 }
 
+fn poller_waker_bind_loopback(fd: i64, bound_address: usize) -> i64 {
+    var addr = [16]u8{};
+    addr[0] = 2;
+    addr[4] = 127;
+    addr[7] = 1;
+    let view = addr.as_bytes();
+    let raw = unsafe int_from_ptr<usize>(ptr_of(view));
+    if net_bind(fd, raw, 16) != 0 {
+        return net_failure();
+    }
+    if net_local_address(fd, bound_address) != 0 {
+        return net_failure();
+    }
+    return 0;
+}
+
+fn poller_waker_setup_os(poller: ptr<NetPoller>, waker: ptr<NetPollerWaker>, token: i64) -> i64 {
+    let read_fd = net_socket(2, 2, 0);
+    if read_fd < 0 {
+        return net_failure();
+    }
+    let write_fd = net_socket(2, 2, 0);
+    if write_fd < 0 {
+        let failure = net_failure();
+        net_close(read_fd);
+        return failure;
+    }
+    var read_addr = [16]u64{};
+    var write_addr = [16]u64{};
+    let read_view = read_addr.as_mut_slice();
+    let write_view = write_addr.as_mut_slice();
+    let read_ptr = unsafe int_from_ptr<usize>(mut_ptr_of(read_view));
+    let write_ptr = unsafe int_from_ptr<usize>(mut_ptr_of(write_view));
+    var failure = poller_waker_bind_loopback(read_fd, read_ptr);
+    if failure == 0 {
+        failure = poller_waker_bind_loopback(write_fd, write_ptr);
+    }
+    if failure == 0 and net_connect(write_fd, read_ptr, 16) != 0 {
+        failure = net_failure();
+    }
+    if failure == 0 and net_connect(read_fd, write_ptr, 16) != 0 {
+        failure = net_failure();
+    }
+    if failure == 0 {
+        failure = net_udp_configure(read_fd);
+    }
+    if failure == 0 {
+        failure = net_udp_configure(write_fd);
+    }
+    if failure == 0 {
+        failure = poller_add(poller, read_fd, token, poll_readable);
+    }
+    if failure != 0 {
+        net_close(read_fd);
+        net_close(write_fd);
+        return failure;
+    }
+    unsafe waker.*.os_fd = write_fd;
+    unsafe waker.*.os_read_fd = read_fd;
+    return 0;
+}
+
+fn poller_waker_signal_os(waker: ptr<NetPollerWaker>) -> i64 {
+    let byte = [1]u8{ 1 };
+    let view = byte.as_bytes();
+    let buffer = unsafe int_from_ptr<usize>(ptr_of(view));
+    let wrote = net_send(unsafe waker.*.os_fd, buffer, 1);
+    if wrote >= 0 {
+        return 0;
+    }
+    let code = errno_value();
+    if code == net_again {
+        return 0;
+    }
+    return kizu_net_errno_failure(code);
+}
+
+fn poller_waker_drain_os(waker: ptr<NetPollerWaker>) -> void {
+    var buffer = [64]u8{};
+    let view = buffer.as_mut_bytes();
+    let address = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    let read_fd = unsafe waker.*.os_read_fd;
+    while net_recv(read_fd, address, 64) > 0 {}
+}
+
+fn poller_waker_close_os(fd: i64, read_fd: i64) -> void {
+    if fd >= 0 {
+        net_close(fd);
+    }
+    if read_fd >= 0 {
+        net_close(read_fd);
+    }
+}
+
 fn poller_wait(poller: ptr<NetPoller>, remaining: i64) -> i64 {
     let watched = unsafe poller.*.watched_count;
     let budget = net_budget(remaining);
@@ -272,14 +367,24 @@ fn poller_wait(poller: ptr<NetPoller>, remaining: i64) -> i64 {
     if ready <= 0 {
         return cast<i64>(ready);
     }
+    let waker_addr = unsafe poller.*.waker;
+    let waker_read_fd = if waker_addr != 0 { unsafe poller_waker_pointer(waker_addr).*.os_read_fd } else { 0 - 1 };
+    var waker_seen = false;
     var index = 0;
     var count = 0;
     while index < watched and count < unsafe poller.*.capacity {
-        if unsafe poller_slot(poller, index).*.returned != 0 {
+        let slot = unsafe poller_slot(poller, index).*;
+        if slot.returned != 0 {
             unsafe poller_ready_index(poller, count).* = index;
+            if waker_read_fd >= 0 and slot.fd == cast<usize>(waker_read_fd) {
+                waker_seen = true;
+            }
             count = count + 1;
         }
         index = index + 1;
+    }
+    if waker_seen {
+        poller_waker_ack(waker_addr);
     }
     return count;
 }
@@ -294,6 +399,7 @@ fn poller_event_flags(poller: ptr<NetPoller>, index: i64) -> i64 {
 }
 
 fn poller_close(poller: ptr<NetPoller>) -> void {
+    poller_waker_detach_on_close(poller);
     free_address(unsafe poller.*.watched);
     free_address(unsafe poller.*.tokens);
     free_address(unsafe poller.*.ready);

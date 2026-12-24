@@ -47,6 +47,7 @@ fn child_pipe(var fds: PipeFds) -> i64 {
 extern "c" fn epoll_create1(flags: i32) -> i32
 extern "c" fn epoll_ctl(epoll: i32, operation: i32, fd: i32, event: usize) -> i32
 extern "c" fn epoll_wait(epoll: i32, events: usize, capacity: i32, timeout: i32) -> i32
+extern "c" fn eventfd(initval: u32, flags: i32) -> i32
 const epoll_token_offset = poller_event_size - 8;
 
 fn poller_open() -> NetResult {
@@ -80,8 +81,79 @@ fn poller_remove(poller: ptr<NetPoller>, fd: i64) -> i64 {
     return 0;
 }
 
+fn poller_waker_setup_os(poller: ptr<NetPoller>, waker: ptr<NetPollerWaker>, token: i64) -> i64 {
+    let efd = unsafe eventfd(0, net_nonblock_flag | net_cloexec_flag);
+    if efd < 0 {
+        return net_failure();
+    }
+    let added = poller_add(poller, cast<i64>(efd), token, poll_readable);
+    if added != 0 {
+        let _ = unsafe close(efd);
+        return added;
+    }
+    unsafe waker.*.os_fd = cast<i64>(efd);
+    return 0;
+}
+
+fn poller_waker_signal_os(waker: ptr<NetPollerWaker>) -> i64 {
+    let one = [1]u64{ 1 };
+    let view = one.as_slice();
+    let buffer = unsafe int_from_ptr<usize>(ptr_of(view));
+    let fd = cast<i32>(unsafe waker.*.os_fd);
+    while true {
+        let wrote = unsafe write(fd, buffer, 8);
+        if wrote == 8 {
+            return 0;
+        }
+        let code = errno_value();
+        if code == 4 {
+            continue;
+        }
+        if code == net_again {
+            return 0;
+        }
+        return kizu_net_errno_failure(code);
+    }
+    return KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED;
+}
+
+fn poller_waker_drain_os(waker: ptr<NetPollerWaker>) -> void {
+    var value = [1]u64{};
+    let view = value.as_mut_slice();
+    let buffer = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    let fd = cast<i32>(unsafe waker.*.os_fd);
+    while true {
+        let got = unsafe read(fd, buffer, 8);
+        if got >= 0 {
+            return;
+        }
+        if errno_value() != 4 {
+            return;
+        }
+    }
+}
+
+fn poller_waker_close_os(fd: i64, _read_fd: i64) -> void {
+    if fd >= 0 {
+        let _ = unsafe close(cast<i32>(fd));
+    }
+}
+
 fn poller_wait(poller: ptr<NetPoller>, remaining: i64) -> i64 {
-    return cast<i64>(unsafe epoll_wait(unsafe poller.*.fd, unsafe poller.*.events, unsafe poller.*.capacity, net_budget(remaining)));
+    let ready = cast<i64>(unsafe epoll_wait(unsafe poller.*.fd, unsafe poller.*.events, unsafe poller.*.capacity, net_budget(remaining)));
+    if ready > 0 {
+        let waker_addr = unsafe poller.*.waker;
+        if waker_addr != 0 {
+            let waker_token = unsafe poller_waker_pointer(waker_addr).*.token;
+            for 0..ready |index| {
+                if (poller_event_flags(poller, index) & poll_readable) != 0 and poller_token(poller, index) == waker_token {
+                    poller_waker_ack(waker_addr);
+                    break;
+                }
+            }
+        }
+    }
+    return ready;
 }
 
 fn epoll_event_at(poller: ptr<NetPoller>, index: i64) -> usize {

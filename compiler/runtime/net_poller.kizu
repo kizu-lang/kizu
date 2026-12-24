@@ -109,3 +109,191 @@ export "c" fn std__internal__builtin__net_poller_close(handle: i64) -> void {
         free_address(cast<usize>(handle));
     }
 }
+
+const poller_waker_tag = 0x4b495a5557414b45;
+const poller_waker_bytes = 128;
+const poller_waker_lock_offset = cast<usize>(64);
+
+struct NetPollerWaker {
+    refs: i64,
+    pending: i64,
+    closed: i64,
+    allocator: usize,
+    token: i64,
+    os_fd: i64,
+    os_read_fd: i64,
+    tag: i64,
+    lock: [8]u64,
+}
+
+fn poller_waker_pointer(address: usize) -> ptr<NetPollerWaker> {
+    return unsafe ptr_from_int<ptr<NetPollerWaker>>(address);
+}
+
+fn poller_waker_lock(address: usize) -> usize {
+    return address + poller_waker_lock_offset;
+}
+
+fn poller_waker_status(code: i64) -> i64 {
+    if code == 0 {
+        return 0;
+    }
+    if KIZU_ERR_STD_NET_ERROR_IO_FAILING == code {
+        return 1;
+    }
+    if KIZU_ERR_STD_NET_ERROR_CLOSED == code {
+        return 2;
+    }
+    if KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY == code {
+        return 3;
+    }
+    if KIZU_ERR_STD_NET_ERROR_LIMIT_EXCEEDED == code {
+        return 4;
+    }
+    if KIZU_ERR_STD_NET_ERROR_TOO_MANY_OPEN_FILES == code {
+        return 5;
+    }
+    if KIZU_ERR_STD_NET_ERROR_PERMISSION_DENIED == code {
+        return 6;
+    }
+    return 7;
+}
+
+fn poller_waker_release(address: usize) -> void {
+    if unsafe kizu_rt_machine_atomic_add(address, 0 - 1) == 0 {
+        let origin = unsafe poller_waker_pointer(address).*.allocator;
+        mutex_release(poller_waker_lock(address));
+        kizu_rt_free(origin, address, poller_waker_bytes);
+    }
+}
+
+fn poller_waker_ack(address: usize) -> void {
+    let lock = poller_waker_lock(address);
+    mutex_lock(lock);
+    let waker = poller_waker_pointer(address);
+    if unsafe waker.*.pending != 0 and unsafe waker.*.closed == 0 {
+        poller_waker_drain_os(waker);
+        unsafe waker.*.pending = 0;
+    }
+    mutex_unlock(lock);
+}
+
+fn poller_waker_detach_on_close(poller: ptr<NetPoller>) -> void {
+    let address = unsafe poller.*.waker;
+    if address == 0 {
+        return;
+    }
+    unsafe poller.*.waker = 0;
+    let lock = poller_waker_lock(address);
+    let waker = poller_waker_pointer(address);
+    mutex_lock(lock);
+    unsafe waker.*.closed = 1;
+    let fd = unsafe waker.*.os_fd;
+    let read_fd = unsafe waker.*.os_read_fd;
+    unsafe waker.*.os_fd = 0 - 1;
+    unsafe waker.*.os_read_fd = 0 - 1;
+    mutex_unlock(lock);
+    poller_waker_close_os(fd, read_fd);
+    poller_waker_release(address);
+}
+
+export "c" fn kizu_net_poller_waker_alloc(
+    out_error: ptr<i64>,
+    io: usize,
+    handle: i64,
+    allocator: usize,
+    token: i64
+) -> usize {
+    if io == io_failing {
+        unsafe out_error.* = poller_waker_status(KIZU_ERR_STD_NET_ERROR_IO_FAILING);
+        return 0;
+    }
+    if handle == 0 {
+        unsafe out_error.* = poller_waker_status(KIZU_ERR_STD_NET_ERROR_CLOSED);
+        return 0;
+    }
+    let poller = poller_pointer(handle);
+    if unsafe poller.*.waker != 0 {
+        unsafe out_error.* = poller_waker_status(KIZU_ERR_STD_NET_ERROR_LIMIT_EXCEEDED);
+        return 0;
+    }
+    let address = zero_alloc(allocator, poller_waker_bytes);
+    if address == 0 {
+        unsafe out_error.* = poller_waker_status(KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY);
+        return 0;
+    }
+    let lock = poller_waker_lock(address);
+    if !mutex_init(lock) {
+        kizu_rt_free(allocator, address, poller_waker_bytes);
+        unsafe out_error.* = poller_waker_status(KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED);
+        return 0;
+    }
+    let waker = poller_waker_pointer(address);
+    unsafe waker.*.refs = 2;
+    unsafe waker.*.pending = 0;
+    unsafe waker.*.closed = 0;
+    unsafe waker.*.allocator = allocator;
+    unsafe waker.*.token = token;
+    unsafe waker.*.os_fd = 0 - 1;
+    unsafe waker.*.os_read_fd = 0 - 1;
+    unsafe waker.*.tag = poller_waker_tag;
+    let setup = poller_waker_setup_os(poller, waker, token);
+    if setup != 0 {
+        mutex_release(lock);
+        kizu_rt_free(allocator, address, poller_waker_bytes);
+        unsafe out_error.* = poller_waker_status(setup);
+        return 0;
+    }
+    unsafe poller.*.waker = address;
+    unsafe out_error.* = 0;
+    return address;
+}
+
+export "c" fn kizu_net_poller_waker_clone(address: usize) -> bool {
+    if address == 0 or unsafe poller_waker_pointer(address).*.tag != poller_waker_tag {
+        return false;
+    }
+    while true {
+        let current = unsafe kizu_rt_machine_atomic_load(address);
+        if current <= 0 or current >= max_size - 1 {
+            return false;
+        }
+        if unsafe kizu_rt_machine_atomic_compare(address, current, current + 1) == current {
+            return true;
+        }
+    }
+    return false;
+}
+
+export "c" fn kizu_net_poller_waker_wake(io: usize, address: usize) -> i64 {
+    if io == io_failing {
+        return poller_waker_status(KIZU_ERR_STD_NET_ERROR_IO_FAILING);
+    }
+    if address == 0 or unsafe poller_waker_pointer(address).*.tag != poller_waker_tag {
+        return poller_waker_status(KIZU_ERR_STD_NET_ERROR_CLOSED);
+    }
+    let lock = poller_waker_lock(address);
+    let waker = poller_waker_pointer(address);
+    mutex_lock(lock);
+    var failure: i64 = 0;
+    if unsafe waker.*.closed == 0 and unsafe waker.*.pending == 0 {
+        unsafe waker.*.pending = 1;
+        failure = poller_waker_signal_os(waker);
+        if failure != 0 {
+            unsafe waker.*.pending = 0;
+        }
+    }
+    mutex_unlock(lock);
+    return poller_waker_status(failure);
+}
+
+export "c" fn kizu_net_poller_waker_deinit(address: usize, allocator: usize) -> bool {
+    if address == 0 or unsafe poller_waker_pointer(address).*.tag != poller_waker_tag {
+        return false;
+    }
+    if unsafe poller_waker_pointer(address).*.allocator != allocator {
+        return false;
+    }
+    poller_waker_release(address);
+    return true;
+}

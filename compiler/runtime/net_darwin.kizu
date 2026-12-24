@@ -63,6 +63,10 @@ extern "c" struct NetKevent {
 const poller_event_size = cast<usize>(32);
 const kevent_read = cast<i16>(0 - 1);
 const kevent_write = cast<i16>(0 - 2);
+const kevent_user = cast<i16>(0 - 10);
+const kevent_user_ident = cast<usize>(1);
+const kevent_user_add_flags = cast<u16>(0x0025);
+const kevent_note_trigger = cast<u32>(0x01000000);
 
 extern "c" fn kqueue() -> i32
 extern "c" fn kevent(queue: i32, changes: usize, changes_count: i32, events: usize, event_count: i32, timeout: usize) -> i32
@@ -109,11 +113,70 @@ fn poller_remove(poller: ptr<NetPoller>, fd: i64) -> i64 {
     return 0;
 }
 
+fn poller_waker_setup_os(poller: ptr<NetPoller>, waker: ptr<NetPollerWaker>, token: i64) -> i64 {
+    let change = [1]NetKevent{
+        NetKevent {
+            ident: kevent_user_ident,
+            filter: kevent_user,
+            flags: kevent_user_add_flags,
+            filter_flags: 0,
+            data: 0,
+            token: token,
+        }
+    };
+    let view = change.as_slice();
+    let address = unsafe int_from_ptr<usize>(ptr_of(view));
+    let kq = unsafe poller.*.fd;
+    if unsafe kevent(kq, address, 1, 0, 0, 0) < 0 {
+        return net_failure();
+    }
+    unsafe waker.*.os_fd = cast<i64>(kq);
+    return 0;
+}
+
+fn poller_waker_signal_os(waker: ptr<NetPollerWaker>) -> i64 {
+    let change = [1]NetKevent{
+        NetKevent {
+            ident: kevent_user_ident,
+            filter: kevent_user,
+            flags: 0,
+            filter_flags: kevent_note_trigger,
+            data: 0,
+            token: unsafe waker.*.token,
+        }
+    };
+    let view = change.as_slice();
+    let address = unsafe int_from_ptr<usize>(ptr_of(view));
+    let kq = cast<i32>(unsafe waker.*.os_fd);
+    while unsafe kevent(kq, address, 1, 0, 0, 0) < 0 {
+        if errno_value() != 4 {
+            return net_failure();
+        }
+    }
+    return 0;
+}
+
+fn poller_waker_drain_os(_waker: ptr<NetPollerWaker>) -> void {}
+
+fn poller_waker_close_os(_fd: i64, _read_fd: i64) -> void {}
+
 fn poller_wait(poller: ptr<NetPoller>, remaining: i64) -> i64 {
     let time = [1]Timespec{ Timespec { seconds: remaining / 1000, nanos: (remaining % 1000) * 1000000 } };
     let time_view = time.as_slice();
     let address = if remaining >= 0 { unsafe int_from_ptr<usize>(ptr_of(time_view)) } else { cast<usize>(0) };
-    return cast<i64>(unsafe kevent(unsafe poller.*.fd, 0, 0, unsafe poller.*.events, unsafe poller.*.capacity, address));
+    let ready = cast<i64>(unsafe kevent(unsafe poller.*.fd, 0, 0, unsafe poller.*.events, unsafe poller.*.capacity, address));
+    if ready > 0 {
+        let waker = unsafe poller.*.waker;
+        if waker != 0 {
+            for 0..ready |index| {
+                if kevent_at(poller, index).filter == kevent_user {
+                    poller_waker_ack(waker);
+                    break;
+                }
+            }
+        }
+    }
+    return ready;
 }
 
 fn kevent_at(poller: ptr<NetPoller>, index: i64) -> NetKevent {
@@ -127,7 +190,7 @@ fn poller_token(poller: ptr<NetPoller>, index: i64) -> i64 {
 
 fn poller_event_flags(poller: ptr<NetPoller>, index: i64) -> i64 {
     let event = kevent_at(poller, index);
-    return poller_flags(event.filter == kevent_read, event.filter == kevent_write, (event.flags & 0x8000) != 0);
+    return poller_flags(event.filter == kevent_read or event.filter == kevent_user, event.filter == kevent_write, (event.flags & 0x8000) != 0);
 }
 
 extern "c" fn poll(fds: usize, count: u32, timeout: i32) -> i32

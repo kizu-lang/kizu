@@ -172,6 +172,142 @@ pub fn (self: Poller) ready(index: i64) -> ?std::net::Ready {
     };
 }
 
+extern "c" fn kizu_net_poller_waker_alloc(
+    out_error: ptr<i64>,
+    io: usize,
+    poller: i64,
+    allocator: usize,
+    token: i64
+) -> usize
+extern "c" fn kizu_net_poller_waker_clone(handle: usize) -> bool
+extern "c" fn kizu_net_poller_waker_wake(io: usize, handle: usize) -> i64
+extern "c" fn kizu_net_poller_waker_deinit(handle: usize, allocator: usize) -> bool
+struct PollerRawIo {
+    value: Io,
+    pin: std::sync::AtomicU32,
+}
+
+struct PollerRawAllocator {
+    value: Allocator,
+    pin: std::sync::AtomicU32,
+}
+
+fn poller_io_address(io: Io) -> usize {
+    let wrapped = PollerRawIo { value: io, pin: std::sync::atomic_u32(0) };
+    let address = std::internal::builtin::sync_address<PollerRawIo>(wrapped);
+    return unsafe ptr_read(unsafe ptr_from_int<ptr<usize>>(address));
+}
+
+fn poller_allocator_address(allocator: Allocator) -> usize {
+    let wrapped = PollerRawAllocator { value: allocator, pin: std::sync::atomic_u32(0) };
+    let address = std::internal::builtin::sync_address<PollerRawAllocator>(wrapped);
+    return unsafe ptr_read(unsafe ptr_from_int<ptr<usize>>(address));
+}
+
+fn poller_waker_error(status: i64) -> std::net::Error {
+    if status == 1 {
+        return std::net::Error::IoFailing;
+    }
+    if status == 2 {
+        return std::net::Error::Closed;
+    }
+    if status == 3 {
+        return std::net::Error::OutOfMemory;
+    }
+    if status == 4 {
+        return std::net::Error::LimitExceeded;
+    }
+    if status == 5 {
+        return std::net::Error::TooManyOpenFiles;
+    }
+    if status == 6 {
+        return std::net::Error::PermissionDenied;
+    }
+    return std::net::Error::OperationFailed;
+}
+
+/// A thread-safe handle that wakes a `Poller` waiting on another thread.
+///
+/// Multiple `wake` calls before the poller returns coalesce into a single
+/// readiness event carrying the token registered with `waker_alloc`. Calling
+/// `wake` after the poller has been closed is a safe no-op that never touches
+/// a closed OS descriptor.
+pub resource struct PollerWaker {
+    handle: usize,
+}
+
+/// Allocates the thread-safe waker for this poller, delivering `token` when
+/// woken. Use `PollerWaker.clone` to share it across threads.
+pub fn (var self: Poller) waker_alloc(
+    io: Io,
+    allocator: Allocator,
+    token: i64
+) -> std::net::Error!PollerWaker {
+    comptime if std::target::is_native() {
+        var status = [1]i64{};
+        var handle: usize = 0;
+        {
+            let view = status.as_mut_slice();
+            handle = unsafe kizu_net_poller_waker_alloc(
+                mut_ptr_of(view),
+                poller_io_address(io),
+                self.handle,
+                poller_allocator_address(allocator),
+                token
+            );
+        }
+        if status[0] != 0 {
+            return poller_waker_error(status[0]);
+        }
+        return PollerWaker { handle: handle };
+    } else {
+        std::internal::builtin::net_poller_close(0);
+        return std::net::Error::OperationFailed;
+    }
+}
+
+/// Creates another handle referencing the same poller waker.
+pub fn (self: PollerWaker) clone() -> PollerWaker {
+    comptime if std::target::is_native() {
+        if !unsafe kizu_net_poller_waker_clone(self.handle) {
+            std::internal::builtin::panic("poller waker: too many handles");
+        }
+        return PollerWaker { handle: self.handle };
+    } else {
+        std::internal::builtin::net_poller_close(0);
+        return PollerWaker { handle: self.handle };
+    }
+}
+
+/// Wakes the associated poller so its current or next `wait` returns with the
+/// registered token. Calling `wake` after the poller has closed is a no-op.
+pub fn (self: PollerWaker) wake(io: Io) -> std::net::Error!void {
+    comptime if std::target::is_native() {
+        let status = unsafe kizu_net_poller_waker_wake(poller_io_address(io), self.handle);
+        if status != 0 {
+            return poller_waker_error(status);
+        }
+        return;
+    } else {
+        std::internal::builtin::net_poller_close(0);
+        return std::net::Error::OperationFailed;
+    }
+}
+
+/// Consumes this waker handle. The final holder (poller or last waker) frees
+/// the control block using the construction allocator.
+pub fn (move self: PollerWaker) deinit(allocator: Allocator) -> void {
+    comptime if std::target::is_native() {
+        if !unsafe kizu_net_poller_waker_deinit(self.handle, poller_allocator_address(allocator)) {
+            std::internal::builtin::panic("poller waker: deinit requires the construction allocator");
+        }
+        return;
+    } else {
+        std::internal::builtin::net_poller_close(0);
+        return;
+    }
+}
+
 pub fn (move self: Poller) deinit() -> void {
     std::internal::builtin::net_poller_close(self.handle);
     return;
