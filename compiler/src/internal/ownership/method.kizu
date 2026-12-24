@@ -125,7 +125,7 @@ fn (var self: Engine) check_temporary_receiver_method(var r: mem::Region, tree: 
     let consumes = self.function_consumes_receiver(function);
     if !consumes and self.value_type_needs_consume(var r, receiver_type) {
         let region_info = self.compute_expr_region(var r, tree, env, field.receiver, receiver_type);
-        if !region_info.is_region_data or self.is_resource_type(receiver_type) {
+        if !(region_info.is_region_data and !region_info.may_be_alloc) or self.is_resource_type(receiver_type) {
             return self.fail1(var r, tree, field.span, "move error: temporary receiver `%s` needs explicit cleanup; bind it before borrowing", Arg::Str(receiver_type));
         }
     }
@@ -135,9 +135,26 @@ fn (var self: Engine) check_temporary_receiver_method(var r: mem::Region, tree: 
     let receiver_name = self.names.intern_expression(var r, tree, field.receiver);
     let value = self.store.new_binding(receiver_name, receiver_type);
     let receiver = self.store.retain(var r, value);
-    if self.check_non_arena_method(var r, tree, env, receiver, method, args, var out) {
+    if self.func_uses_regions {
+        self.attach_region_provenance(var r, tree, env, receiver, field.receiver);
+    } else if self.is_resource_type(receiver_type) {
+        self.store.set_may_be_alloc(var r, receiver, true);
+    } else if self.value_type_needs_consume(var r, receiver_type) {
+        let has_alloc = self.expr_has_allocator_owner(var r, tree, env, field.receiver, receiver_type);
+        self.store.set_may_be_alloc(var r, receiver, has_alloc);
+    }
+    if self.attach_alloc_provenance(var r, tree, receiver) {
         return true;
     }
+    if self.check_method_region_escape(var r, tree, env, receiver, method, args) {
+        self.release_consumed_borrows(var r, receiver);
+        return true;
+    }
+    if self.check_non_arena_method(var r, tree, env, receiver, method, args, var out) {
+        self.release_consumed_borrows(var r, receiver);
+        return true;
+    }
+    self.release_consumed_borrows(var r, receiver);
     if !consumes and self.view_carrying_type(var r, out) {
         return self.fail0(var r, field.span, "borrow error: a method on a temporary receiver cannot return a borrowed view");
     }
@@ -162,6 +179,14 @@ fn (var self: Engine) check_arena_at_receiver_method(var r: mem::Region, tree: a
     var value = self.store.new_binding(receiver_name, source.elem);
     value.borrowed_param = true;
     value.local_borrow = true;
+    value.decl_region_depth = self.store.binding_decl_region_depth(target);
+    value.val_region_depth = self.store.binding_val_region_depth(target);
+    value.region_root = self.store.binding_region_root(target);
+    value.may_be_region = self.store.binding_may_be_region(target) and
+        !self.names.is_view_type(source.elem);
+    value.may_be_alloc = self.is_resource_type(source.elem) or
+        (self.store.binding_may_be_alloc(target) and self.field_type_needs_consume(var r, source.elem));
+    value.param_origin = self.store.binding_param_origin(target);
     let receiver = self.store.retain(var r, value);
     let method = self.names.intern_text(var r, tree, field.name);
     if self.check_non_arena_method(var r, tree, env, receiver, method, args, var out) {
@@ -319,7 +344,16 @@ fn (var self: Engine) binding_for_direct_field_receiver(var r: mem::Region, rece
     var value = self.store.blank_binding(0, receiver.path, receiver.type_name);
     value.mutable = self.mutable_place(receiver.owner);
     value.borrowed_param = self.store.binding_borrowed_param(receiver.owner);
+    value.local_borrow = self.store.binding_local_borrow(receiver.owner);
     value.mut_borrow = self.store.binding_mut_borrow(receiver.owner);
+    value.decl_region_depth = self.store.binding_decl_region_depth(receiver.owner);
+    value.val_region_depth = self.store.binding_val_region_depth(receiver.owner);
+    value.region_root = self.store.binding_region_root(receiver.owner);
+    value.may_be_region = self.store.binding_may_be_region(receiver.owner) and
+        !self.names.is_view_type(receiver.type_name);
+    value.may_be_alloc = self.is_resource_type(receiver.type_name) or
+        (self.store.binding_may_be_alloc(receiver.owner) and self.field_type_needs_consume(var r, receiver.type_name));
+    value.param_origin = self.store.binding_param_origin(receiver.owner);
     value.active_borrows = self.store.binding_active_borrows(receiver.owner) +
         self.overlapping_field_borrows(receiver.owner, receiver.field, false);
     value.active_mut_borrows = self.store.binding_active_mut_borrows(receiver.owner) +

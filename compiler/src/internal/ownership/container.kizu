@@ -39,6 +39,9 @@ fn (var self: Engine) read_release_allocator(var r: mem::Region, tree: ast::Ast,
 fn (var self: Engine) check_release_tie(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, label: Name, receiver: ?BindingHandle, arg: ast::Expression) -> bool {
     let value = receiver orelse return false;
     let tied = self.tied_allocator_arg(tree, env, arg);
+    let owner_binding = self.region_binding_owner(value);
+    let mixed = (self.store.binding_may_be_region(value) and self.store.binding_may_be_alloc(value)) or
+        (self.store.binding_may_be_region(owner_binding) and self.store.binding_may_be_alloc(owner_binding));
     var sources = 0;
     var index = 0;
     while self.borrow_target_at(value, index) |source| {
@@ -47,14 +50,27 @@ fn (var self: Engine) check_release_tie(var r: mem::Region, tree: ast::Ast, env:
             continue;
         }
         sources = sources + 1;
-        if tied |named| {
-            if self.store.binding_id(named) == self.store.binding_id(source.target) {
-                return false;
+        if !mixed {
+            if tied |named| {
+                if self.store.binding_id(named) == self.store.binding_id(source.target) {
+                    return false;
+                }
             }
         }
     }
     let owner_name = self.store.binding_name(value);
-    if self.store.binding_region_data(value) and !self.store.binding_mut_borrow(value) {
+    let is_alloc_mutation = self.names.ends_with(label, "_alloc");
+    if (self.store.binding_may_be_region(value) or self.store.binding_may_be_region(owner_binding)) and
+        !self.is_var_param_rooted(value) {
+        if is_alloc_mutation {
+            let dst_depth = self.binding_storage_region_depth(owner_binding);
+            let dst_root = self.binding_storage_region_root(owner_binding);
+            if !mixed and self.store.binding_pure_region_data(owner_binding) and
+                self.allocator_arg_matches_region(var r, tree, env, arg, dst_depth, dst_root) {
+                return false;
+            }
+            return self.fail2(var r, tree, ast::zero_span(), "move error: `%s` cannot mutate region-allocated `%s` with a different allocator", Arg::Str(label), Arg::Str(owner_name));
+        }
         var safe_plain_clear = false;
         if self.names.is(label, "Array.clear") or self.names.is(label, "Array.truncate") {
             let elem = self.container_elem_type(var r, self.store.binding_type(value));
@@ -67,7 +83,7 @@ fn (var self: Engine) check_release_tie(var r: mem::Region, tree: ast::Ast, env:
         }
     }
     if sources == 0 {
-        if tied |named| {
+        if self.may_be_tied_allocator_arg(tree, env, arg) |named| {
             return self.fail3(var r, tree, ast::zero_span(), "move error: `%s` names allocator `%s`, which is tied to state `%s` was not built from", Arg::Str(label), Arg::Str(self.store.binding_name(named)), Arg::Str(owner_name));
         }
         return false;
@@ -109,7 +125,14 @@ fn (var self: Engine) check_plain_method_args(var r: mem::Region, tree: ast::Ast
 fn (var self: Engine) check_impl_method_call(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, value: BindingHandle, method: Name, args: ast::ExpressionList, var handled: bool, var out: Name) -> bool {
     handled = false;
     let type_name = self.store.binding_type(value);
-    let method_fn = self.impl_method(type_name, method) orelse return false;
+    let raw_method_fn = self.impl_method(type_name, method) orelse return false;
+    var method_fn = raw_method_fn;
+    if self.static_param_count(raw_method_fn) > 0 {
+        let base = self.names.generic_base_or_self(var r, type_name);
+        if self.std_method_info(var r, base, type_name, method) |inst_fn| {
+            method_fn = inst_fn;
+        }
+    }
     handled = true;
     return self.check_bound_impl_method(var r, tree, env, value, method, method_fn, args, var out);
 }
@@ -169,6 +192,9 @@ fn (var self: Engine) check_bound_impl_method(var r: mem::Region, tree: ast::Ast
         return true;
     }
     if self.check_call_region_compatibility(var r, tree, env, method_fn, value, args) {
+        return true;
+    }
+    if self.check_call_alloc_effects(var r, tree, env, method_fn, value, args) {
         return true;
     }
     if self.func_has_tied_allocator {

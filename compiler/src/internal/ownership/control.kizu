@@ -11,6 +11,15 @@ fn (var self: Engine) check_assign_stmt(var r: mem::Region, tree: ast::Ast, env:
     var ignored = empty_name();
     if self.direct_assignment_root(tree, env, statement.target) |target| {
         let target_type = self.store.binding_type(target);
+        if same_name(target_type, self.common.allocator_name) {
+            var handled_alloc = false;
+            if self.check_tied_allocator_assign(var r, tree, env, target, statement.value, var handled_alloc) {
+                return true;
+            }
+            if handled_alloc {
+                return false;
+            }
+        }
         if self.move_contextual_expr(var r, tree, env, statement.value, target_type, var ignored) {
             return true;
         }
@@ -18,7 +27,7 @@ fn (var self: Engine) check_assign_stmt(var r: mem::Region, tree: ast::Ast, env:
             let _ = self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be assigned while borrowed", Arg::Str(self.store.binding_name(target)));
             return self.attach_borrower(var r, env, target);
         }
-        let target_is_region_data = self.store.binding_region_data(target) and
+        let target_is_region_data = self.store.binding_pure_region_data(target) and
             !self.is_resource_type(target_type);
         if self.binding_needs_consume(var r, target) or
             (self.store.binding_mut_borrow(target) and !target_is_region_data and
@@ -31,8 +40,25 @@ fn (var self: Engine) check_assign_stmt(var r: mem::Region, tree: ast::Ast, env:
         if self.check_assign_region_escape(var r, tree, env, target, statement.value, true) {
             return true;
         }
+        if !self.func_uses_regions {
+            let is_param = self.expr_is_param_origin(tree, env, statement.value);
+            self.store.set_param_origin(var r, target, is_param);
+            if self.is_resource_type(target_type) {
+                self.store.set_may_be_alloc(var r, target, true);
+            } else if self.value_type_needs_consume(var r, target_type) {
+                let has_alloc = self.expr_has_allocator_owner(var r, tree, env, statement.value, target_type) or is_param;
+                self.store.set_may_be_alloc(var r, target, has_alloc);
+            } else {
+                self.store.set_may_be_alloc(var r, target, false);
+            }
+        }
         self.note_thread_storage(var r, tree, env, target, statement.value);
+        self.release_consumed_borrows(var r, target);
         self.store.reset_assigned_binding(var r, target);
+        if same_name(target_type, self.common.allocator_name) {
+            self.store.bump_alloc_assign_gen(var r, target);
+            self.store.set_local_borrow_flags(var r, target, false, false, false);
+        }
         self.set_arena_provenance(var r, tree, env, target, statement.value);
         return false;
     }
@@ -46,6 +72,18 @@ fn (var self: Engine) check_assign_stmt(var r: mem::Region, tree: ast::Ast, env:
         if self.check_assign_region_escape(var r, tree, env, root.root, statement.value, false) {
             return true;
         }
+        if !self.func_uses_regions and (!self.store.binding_may_be_alloc(root.root) or self.store.binding_param_origin(root.root)) {
+            var field_t = empty_name();
+            if !is_empty(root.path) {
+                if self.instantiated_field_path_type(var r, self.store.binding_type(root.root), root.path) |ft| {
+                    field_t = ft;
+                }
+            }
+            if self.expr_has_allocator_owner(var r, tree, env, statement.value, field_t) {
+                self.store.set_may_be_alloc(var r, root.root, true);
+                self.store.set_param_origin(var r, root.root, false);
+            }
+        }
         self.note_thread_storage(var r, tree, env, root.root, statement.value);
         if !is_empty(root.path) {
             if self.check_owner_field_overwrite(var r, tree, root.root, root.path, statement) {
@@ -58,6 +96,112 @@ fn (var self: Engine) check_assign_stmt(var r: mem::Region, tree: ast::Ast, env:
         return false;
     }
     return self.read_expr(var r, tree, env, statement.target, var ignored);
+}
+
+fn (self: Engine) binding_owner_scope(env: ScopeHandle, target: BindingHandle) -> ?ScopeHandle {
+    let target_name = self.store.binding_name(target);
+    var cur: ?ScopeHandle = env;
+    while cur |scope| {
+        if self.store.lookup_local_name(scope, target_name, self.names) |found| {
+            if same_binding(found, target) {
+                return scope;
+            }
+        }
+        cur = self.store.scope_parent(scope);
+    }
+    return null;
+}
+
+fn (self: Engine) binding_visible_in_scope(scope: ScopeHandle, candidate: BindingHandle) -> bool {
+    let cand_name = self.store.binding_name(candidate);
+    if self.store.resolve_name(scope, cand_name, self.names) |found| {
+        return same_binding(found, candidate);
+    }
+    return false;
+}
+
+fn (var self: Engine) check_tied_allocator_assign(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, target: BindingHandle, value: ast::Expression, var handled: bool) -> bool {
+    handled = false;
+    let unwrapped = unwrap_expression_markers(tree, value);
+    let call = call_expr(tree, unwrapped) orelse return false;
+    var receiver: ?ast::Expression = null;
+    var ret_name = empty_name();
+    let called = self.resolve_borrow_call(var r, tree, env, call, var receiver, var ret_name) orelse return false;
+    if !same_name(ret_name, self.common.allocator_name) {
+        return false;
+    }
+    let mutable = !self.names.is(called.name, "std::mem::Heap.allocator");
+    let base = self.borrow_sources_buf.len();
+    if self.call_borrow_return_sources(var r, tree, env, called.name, called.function, call, mutable, true, false, receiver) {
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        return true;
+    }
+    let end = self.borrow_sources_buf.len();
+    if end == base {
+        return false;
+    }
+    if self.store.has_any_borrow(target) {
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        let _ = self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be assigned while borrowed", Arg::Str(self.store.binding_name(target)));
+        return self.attach_borrower(var r, env, target);
+    }
+    let owner_scope = self.binding_owner_scope(env, target);
+    var idx = base;
+    while idx < end {
+        let src = self.borrow_sources_buf.get_or_panic(idx);
+        idx = idx + 1;
+        if same_binding(src.target, target) {
+            while self.borrow_sources_buf.len() > base {
+                let _ = self.borrow_sources_buf.pop();
+            }
+            return false;
+        }
+        if owner_scope |scope| {
+            if !self.binding_visible_in_scope(scope, src.target) {
+                while self.borrow_sources_buf.len() > base {
+                    let _ = self.borrow_sources_buf.pop();
+                }
+                return self.fail2(var r, tree, expression_span(tree, value), "borrow error: allocator borrowed from `%s` cannot escape into outer `%s`", Arg::Str(self.store.binding_name(src.target)), Arg::Str(self.store.binding_name(target)));
+            }
+        }
+    }
+    self.release_consumed_borrows(var r, target);
+    self.store.reset_assigned_binding(var r, target);
+    self.store.bump_alloc_assign_gen(var r, target);
+    self.store.set_local_borrow_flags(var r, target, false, false, false);
+    var ignored = empty_name();
+    var call_failed = false;
+    if receiver |_| {
+        call_failed = self.read_expr(var r, tree, env, value, var ignored);
+    } else {
+        call_failed = self.check_tied_factory_call(var r, tree, env, called.name, call, var ignored);
+    }
+    if call_failed {
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        return true;
+    }
+    if self.bind_borrow_sources_range(var r, tree, target, base, end, mutable) {
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        return true;
+    }
+    while self.borrow_sources_buf.len() > base {
+        let _ = self.borrow_sources_buf.pop();
+    }
+    self.store.set_local_borrow_flags(var r, target, true, true, mutable);
+    if owner_scope |scope| {
+        self.store.register_scope_borrower(var r, scope, target);
+    }
+    self.note_thread_storage(var r, tree, env, target, value);
+    handled = true;
+    return false;
 }
 
 fn element_write_target(tree: ast::Ast, target: ast::Expression) -> ast::Expression {
@@ -155,7 +299,7 @@ fn (var self: Engine) check_owner_field_overwrite(var r: mem::Region, tree: ast:
         return self.fail3(var r, tree, expression_span(tree, statement.value), "move error: field `%s.%s` cannot be assigned while overlapping field `%s` is consumed", Arg::Str(self.store.binding_name(root)), Arg::Str(field), Arg::Str(consumed));
     }
     let field_type = self.instantiated_field_path_type(var r, self.store.binding_type(root), field) orelse return false;
-    if self.store.binding_region_data(root) and !self.is_resource_type(field_type) {
+    if self.store.binding_pure_region_data(root) and !self.is_resource_type(field_type) {
         return false;
     }
     if !self.field_type_needs_consume(var r, field_type) {
@@ -173,7 +317,7 @@ fn (var self: Engine) check_expr_stmt(var r: mem::Region, tree: ast::Ast, env: S
         let unwrapped = self.unwrap_result_type_for_region(var r, produced);
         if !self.is_resource_type(unwrapped) {
             let reg = self.compute_expr_region(var r, tree, env, expression, unwrapped);
-            if reg.is_region_data {
+            if reg.is_region_data and !reg.may_be_alloc {
                 return false;
             }
         }
@@ -489,32 +633,55 @@ fn (var self: Engine) check_while_stmt(var r: mem::Region, tree: ast::Ast, env: 
 }
 
 fn (var self: Engine) check_loop_region(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, label: ast::Text, body: ast::Block, turn: LoopTurn) -> bool {
-    let cp = self.store.begin_checkpoint(var r);
-    self.enter_loop(var r, tree, label);
-    let child = self.store.child(var r, env);
-    if self.check_loop_turn(var r, tree, env, child, body, turn) {
+    let ret_err_mark = self.result.return_retired_err_defers.len();
+    let try_err_mark = self.result.try_retired_err_defers.len();
+    let missing_mark = self.missing_markers.len();
+    var pass = 0;
+    while pass < 4 {
+        pass = pass + 1;
+        if pass > 1 {
+            while self.result.return_retired_err_defers.len() > ret_err_mark {
+                let _ = self.result.return_retired_err_defers.pop();
+            }
+            while self.result.try_retired_err_defers.len() > try_err_mark {
+                let _ = self.result.try_retired_err_defers.pop();
+            }
+            while self.missing_markers.len() > missing_mark {
+                let _ = self.missing_markers.pop();
+            }
+        }
+        let cp = self.store.begin_checkpoint(var r);
+        self.enter_loop(var r, tree, label);
+        let child = self.store.child(var r, env);
+        if self.check_loop_turn(var r, tree, env, child, body, turn) {
+            self.leave_loop();
+            self.store.undo_checkpoint(var r, cp);
+            return true;
+        }
         self.leave_loop();
+        if !self.store.checkpoint_has_mutations(cp) {
+            self.store.undo_checkpoint(var r, cp);
+            return false;
+        }
+        let delta_base = self.delta_buf.len();
+        let fields_base = self.delta_fields_buf.len();
+        self.store.extract_branch_delta(var r, cp, var self.delta_buf, var self.delta_fields_buf);
+        let delta_end = self.delta_buf.len();
         self.store.undo_checkpoint(var r, cp);
-        return true;
-    }
-    self.leave_loop();
-    if !self.store.checkpoint_has_mutations(cp) {
-        self.store.undo_checkpoint(var r, cp);
-        return false;
-    }
-    let delta_base = self.delta_buf.len();
-    let fields_base = self.delta_fields_buf.len();
-    self.store.extract_branch_delta(var r, cp, var self.delta_buf, var self.delta_fields_buf);
-    let delta_end = self.delta_buf.len();
-    self.store.undo_checkpoint(var r, cp);
-    if delta_end > delta_base {
+        if delta_end <= delta_base {
+            self.truncate_deltas(delta_base, fields_base);
+            return false;
+        }
         if self.check_loop_consumes_nothing_outside_deltas(var r, tree, delta_base, delta_end) {
             self.truncate_deltas(delta_base, fields_base);
             return true;
         }
-        self.store.apply_branch_delta(var r, self.delta_buf, delta_base, delta_end - delta_base, self.delta_fields_buf);
+        let widened = self.store.apply_branch_delta_track(var r, self.delta_buf, delta_base, delta_end - delta_base, self.delta_fields_buf);
+        self.truncate_deltas(delta_base, fields_base);
+        if !widened {
+            return false;
+        }
     }
-    self.truncate_deltas(delta_base, fields_base);
     return false;
 }
 
@@ -733,12 +900,13 @@ fn (var self: Engine) define_capture(var r: mem::Region, tree: ast::Ast, name: a
                         self.store.binding_owned_region_root(target_h) > 0 {
                         let o_depth = self.store.binding_owned_region_depth(target_h);
                         let o_root = self.store.binding_owned_region_root(target_h);
-                        self.store.set_region_info(var r, handle, t_decl, o_depth, o_root, false);
+                        self.store.set_region_info(var r, handle, t_decl, o_depth, o_root, false, false);
                     } else {
                         let t_val = self.store.binding_val_region_depth(target_h);
                         let t_root = self.store.binding_region_root(target_h);
-                        let t_rdata = self.store.binding_region_data(target_h);
-                        self.store.set_region_info(var r, handle, t_decl, t_val, t_root, t_rdata);
+                        let t_may_reg = self.store.binding_may_be_region(target_h);
+                        let t_may_alloc = self.store.binding_may_be_alloc(target_h);
+                        self.store.set_region_info(var r, handle, t_decl, t_val, t_root, t_may_reg, t_may_alloc);
                     }
                 }
             }
@@ -759,6 +927,19 @@ fn (var self: Engine) define_capture(var r: mem::Region, tree: ast::Ast, name: a
         if self.func_uses_regions {
             self.attach_region_provenance(var r, tree, env, handle, condition);
         }
+        if self.expr_is_param_origin(tree, env, condition) {
+            self.store.set_param_origin(var r, handle, true);
+        }
+        let cap_t = self.store.binding_type(handle);
+        if !self.func_uses_regions {
+            if self.is_resource_type(cap_t) {
+                self.store.set_may_be_alloc(var r, handle, true);
+            } else if self.value_type_needs_consume(var r, cap_t) {
+                let has_alloc = self.expr_has_allocator_owner(var r, tree, env, condition, cap_t) or
+                    self.store.binding_param_origin(handle);
+                self.store.set_may_be_alloc(var r, handle, has_alloc);
+            }
+        }
         let _ = self.define_retained(var r, body, handle);
         return false;
     }
@@ -766,6 +947,19 @@ fn (var self: Engine) define_capture(var r: mem::Region, tree: ast::Ast, name: a
     self.note_thread_storage(var r, tree, env, handle, condition);
     if self.func_uses_regions {
         self.attach_region_provenance(var r, tree, env, handle, condition);
+    }
+    if self.expr_is_param_origin(tree, env, condition) {
+        self.store.set_param_origin(var r, handle, true);
+    }
+    let cap_t = self.store.binding_type(handle);
+    if !self.func_uses_regions {
+        if self.is_resource_type(cap_t) {
+            self.store.set_may_be_alloc(var r, handle, true);
+        } else if self.value_type_needs_consume(var r, cap_t) {
+            let has_alloc = self.expr_has_allocator_owner(var r, tree, env, condition, cap_t) or
+                self.store.binding_param_origin(handle);
+            self.store.set_may_be_alloc(var r, handle, has_alloc);
+        }
     }
     if self.attach_alloc_provenance(var r, tree, handle) {
         return true;
@@ -819,6 +1013,10 @@ fn (var self: Engine) check_with_stmt(var r: mem::Region, tree: ast::Ast, env: S
         }
         self.activate_borrow(var r, holder, target.field, true);
         let value_type = self.names.borrowed_value(var r, elem_type);
+        if same_name(value_type, self.common.allocator_name) {
+            self.store.set_alloc_mixed(var r, holder, true);
+            self.store.bump_alloc_assign_gen(var r, holder);
+        }
         let name = self.names.intern_text(var r, tree, statement.binding);
         var bound = self.store.new_binding(name, value_type);
         bound.mutable = true;
@@ -834,12 +1032,13 @@ fn (var self: Engine) check_with_stmt(var r: mem::Region, tree: ast::Ast, env: S
                 self.store.binding_owned_region_root(holder) > 0 {
                 let o_depth = self.store.binding_owned_region_depth(holder);
                 let o_root = self.store.binding_owned_region_root(holder);
-                self.store.set_region_info(var r, handle, h_decl, o_depth, o_root, false);
+                self.store.set_region_info(var r, handle, h_decl, o_depth, o_root, false, false);
             } else {
                 let h_val = self.store.binding_val_region_depth(holder);
                 let h_root = self.store.binding_region_root(holder);
-                let h_rdata = self.store.binding_region_data(holder);
-                self.store.set_region_info(var r, handle, h_decl, h_val, h_root, h_rdata);
+                let h_may_reg = self.store.binding_may_be_region(holder);
+                let h_may_alloc = self.store.binding_may_be_alloc(holder);
+                self.store.set_region_info(var r, handle, h_decl, h_val, h_root, h_may_reg, h_may_alloc);
             }
         }
         self.append_borrow_target(var r, handle, BorrowSource { target: holder, field: target.field });
@@ -892,8 +1091,9 @@ fn (var self: Engine) check_with_stmt(var r: mem::Region, tree: ast::Ast, env: S
                 let h_decl = self.store.binding_decl_region_depth(holder);
                 let h_val = self.store.binding_val_region_depth(holder);
                 let h_root = self.store.binding_region_root(holder);
-                let h_rdata = self.store.binding_region_data(holder);
-                self.store.set_region_info(var r, handle, h_decl, h_val, h_root, h_rdata);
+                let h_may_reg = self.store.binding_may_be_region(holder);
+                let h_may_alloc = self.store.binding_may_be_alloc(holder);
+                self.store.set_region_info(var r, handle, h_decl, h_val, h_root, h_may_reg, h_may_alloc);
             }
             self.append_borrow_target(var r, handle, BorrowSource { target: holder, field: target.field });
             if self.define_retained(var r, with_scope, handle) {
@@ -1298,7 +1498,7 @@ fn (var self: Engine) consume_moved_from_comptime_scrutinee(
         resource or self.matches_owner_union_deinit(tree, value, tags.type_name));
     if consuming_union and !resource {
         let provenance = self.compute_expr_region(var r, tree, env, value, tags.type_name);
-        consuming_union = !provenance.is_region_data;
+        consuming_union = !(provenance.is_region_data and !provenance.may_be_alloc);
     }
     if consuming_union and !has_binding {
         var index = 0;
@@ -1344,6 +1544,18 @@ fn (var self: Engine) define_payload_binding(var r: mem::Region, tree: ast::Ast,
     self.note_thread_storage(var r, tree, child, handle, scrutinee);
     if self.func_uses_regions {
         self.attach_region_provenance(var r, tree, child, handle, scrutinee);
+    }
+    if self.expr_is_param_origin(tree, child, scrutinee) {
+        self.store.set_param_origin(var r, handle, true);
+    }
+    if !self.func_uses_regions {
+        if self.is_resource_type(payload) {
+            self.store.set_may_be_alloc(var r, handle, true);
+        } else if self.value_type_needs_consume(var r, payload) {
+            let has_alloc = self.expr_has_allocator_owner(var r, tree, child, scrutinee, payload) or
+                self.store.binding_param_origin(handle);
+            self.store.set_may_be_alloc(var r, handle, has_alloc);
+        }
     }
     var tied = false;
     if !consuming_union {
@@ -1659,7 +1871,7 @@ fn (var self: Engine) consume_moved_from_scrutinee(var r: mem::Region, tree: ast
         resource or self.matches_owner_union_deinit(tree, value, tags.type_name));
     if consuming_union and !resource {
         let provenance = self.compute_expr_region(var r, tree, env, value, tags.type_name);
-        consuming_union = !provenance.is_region_data;
+        consuming_union = !(provenance.is_region_data and !provenance.may_be_alloc);
     }
     if consuming_union and self.check_consuming_union_arms(var r, tree, arms, tags) {
         return true;
@@ -1725,6 +1937,18 @@ fn (var self: Engine) define_match_arm_payload(var r: mem::Region, tree: ast::As
     self.note_thread_storage(var r, tree, child, handle, scrutinee);
     if self.func_uses_regions {
         self.attach_region_provenance(var r, tree, child, handle, scrutinee);
+    }
+    if self.expr_is_param_origin(tree, child, scrutinee) {
+        self.store.set_param_origin(var r, handle, true);
+    }
+    if !self.func_uses_regions {
+        if self.is_resource_type(payload) {
+            self.store.set_may_be_alloc(var r, handle, true);
+        } else if self.value_type_needs_consume(var r, payload) {
+            let has_alloc = self.expr_has_allocator_owner(var r, tree, child, scrutinee, payload) or
+                self.store.binding_param_origin(handle);
+            self.store.set_may_be_alloc(var r, handle, has_alloc);
+        }
     }
     var tied = false;
     if !consuming_union {

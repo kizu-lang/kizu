@@ -1,0 +1,3577 @@
+import compiler::internal::ast;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::types;
+import std::io;
+import std::mem;
+import std::testing;
+
+fn provenance_contains(haystack: []u8, needle: []u8) -> bool {
+    let needle_len = mem::len(needle);
+    let hay_len = mem::len(haystack);
+    if needle_len == 0 {
+        return true;
+    }
+    if needle_len > hay_len {
+        return false;
+    }
+    let last = hay_len - needle_len;
+    var index = 0;
+    while index <= last {
+        if mem::equal_bytes(haystack[index..index + needle_len], needle) {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn check_provenance_case(
+    io: Io,
+    var r: mem::Region,
+    std_cache: project::StdCache,
+    label: []u8,
+    source: []u8,
+    expect_err: []u8
+) -> TestError!bool {
+    region work(r) {
+        var tree = ast::new(var work);
+        var loader = project::new_loader(io, var work, "lib/kizu");
+        loader.std_signatures_only = true;
+        let loaded = try loader.load_source_cached(var work, var tree, "provenance_case.kizu", source, std_cache);
+        match loaded {
+            Error(failed) => {
+                let text = failed.error_in(var work, loader.sources);
+                let mut_msg = text.as_bytes();
+                try io::write_stderr(io, "FAIL [load] ");
+                try io::write_stderr_line(io, label);
+                try io::write_stderr_line(io, mut_msg);
+                return false;
+            },
+            Program(program) => {
+                let type_diags = types::check_all_in_region(var work, var tree, program);
+                if type_diags.len() > 0 {
+                    try io::write_stderr(io, "FAIL [types] ");
+                    try io::write_stderr_line(io, label);
+                    if type_diags.at(0) |first| {
+                        let rendered = first.error_in(var work, loader.sources);
+                        let bytes = rendered.as_bytes();
+                        try io::write_stderr_line(io, bytes);
+                    }
+                    return false;
+                }
+                let moves = ownership::check_all_in_region(var work, var tree, program);
+                if mem::len(expect_err) == 0 {
+                    if moves.len() == 0 {
+                        return true;
+                    }
+                    try io::write_stderr(io, "FAIL [unexpected ownership error] ");
+                    try io::write_stderr_line(io, label);
+                    if moves.at(0) |first| {
+                        let bytes = first.message.as_bytes();
+                        try io::write_stderr_line(io, bytes);
+                    }
+                    return false;
+                }
+                var idx = 0;
+                while moves.at(idx) |entry| {
+                    idx = idx + 1;
+                    let bytes = entry.message.as_bytes();
+                    if provenance_contains(bytes, expect_err) {
+                        return true;
+                    }
+                }
+                try io::write_stderr(io, "FAIL [missing expected error] ");
+                try io::write_stderr(io, label);
+                try io::write_stderr(io, " want=");
+                try io::write_stderr_line(io, expect_err);
+                if moves.at(0) |first| {
+                    let bytes = first.message.as_bytes();
+                    try io::write_stderr(io, "  got=");
+                    try io::write_stderr_line(io, bytes);
+                } else {
+                    try io::write_stderr_line(io, "  got=(ok)");
+                }
+                return false;
+            },
+        }
+    }
+}
+
+fn run_bug1_cases(io: Io, var r: mem::Region, std_cache: project::StdCache) -> TestError!i64 {
+    var failures = 0;
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug1/direct-move-deinit-string",
+        \\import std::mem;
+        \\import std::string;
+        \\fn free_it(a: Allocator, move s: string::String) -> void { s.deinit(a); }
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "region_origin");
+        \\        free_it(a, move s);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug1/transitive-wrap-deinit-string",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "region_origin");
+        \\        wrap(a, move s);
+        \\    }
+        \\}
+        \\fn wrap(a: Allocator, move s: string::String) -> void { free_it(a, move s); }
+        \\fn free_it(a: Allocator, move s: string::String) -> void { s.deinit(a); }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug1/struct-field-deinit-helper",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Holder { s: string::String }
+        \\fn drop_holder(a: Allocator, move h: Holder) -> void { h.s.deinit(a); }
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "region_origin");
+        \\        let h = Holder { s: move s };
+        \\        drop_holder(a, move h);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug1/direct-struct-field-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Holder { s: string::String }
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "region_origin");
+        \\        let h = Holder { s: move s };
+        \\        h.s.deinit(a);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug1/method-move-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Holder { s: string::String }
+        \\fn (move self: Holder) drop_it(a: Allocator) -> void { self.s.deinit(a); }
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "region_origin");
+        \\        let h = Holder { s: move s };
+        \\        h.drop_it(a);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug1/generic-helper-deinit-array",
+        \\import std::array;
+        \\import std::mem;
+        \\fn free_any<T>(a: Allocator, move arr: array::Array<T>) -> void { arr.deinit(a); }
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<i64>(var r);
+        \\        arr.push(var r, 1);
+        \\        free_any<i64>(a, move arr);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug1/forwarded-region-string-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\fn id(move s: string::String) -> string::String { return move s; }
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "region_origin");
+        \\        let s2 = id(move s);
+        \\        s2.deinit(a);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug1/errdefer-helper-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\fn free_it(a: Allocator, move s: string::String) -> void { s.deinit(a); }
+        \\fn work() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "region_origin");
+        \\        errdefer free_it(a, move s);
+        \\        let _ = s.len();
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if work() {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug1/move-helper-deinit-map-and-arena",
+        \\import std::arena;
+        \\import std::map;
+        \\import std::mem;
+        \\fn free_map(a: Allocator, move m: map::Map<i64, i64>) -> void { m.deinit(a); }
+        \\fn free_arena(a: Allocator, move ar: arena::Arena<i64>) -> void { ar.deinit(a); }
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var m = map::new<i64, i64>(var r);
+        \\        let _ = m.put(var r, 1, 2);
+        \\        free_map(a, move m);
+        \\        var ar = arena::new<i64>(var r);
+        \\        let _ = ar.add(var r, 3);
+        \\        free_arena(a, move ar);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    return failures;
+}
+
+fn run_bug2_cases(io: Io, var r: mem::Region, std_cache: project::StdCache) -> TestError!i64 {
+    var failures = 0;
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug2/direct-var-append-bytes-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\fn mutate_with_alloc(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "region_origin");
+        \\        try mutate_with_alloc(var s, a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug2/transitive-var-append-bytes-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\fn wrap_mutate(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    return mutate_with_alloc(var s, a);
+        \\}
+        \\fn mutate_with_alloc(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "region_origin");
+        \\        try wrap_mutate(var s, a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug2/method-var-self-append-bytes-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Holder { s: string::String }
+        \\fn (var self: Holder) grow(a: Allocator) -> mem::Error!void {
+        \\    try self.s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var h = Holder { s: string::from_bytes(var r, "region_origin") };
+        \\        try h.grow(a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug2/var-helper-push-alloc",
+        \\import std::array;
+        \\import std::mem;
+        \\fn add_one(var arr: array::Array<i64>, a: Allocator) -> mem::Error!void {
+        \\    try arr.push_alloc(a, 42);
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<i64>(var r);
+        \\        try add_one(var arr, a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug2/var-helper-put-alloc-and-remove-alloc",
+        \\import std::map;
+        \\import std::mem;
+        \\fn put_one(var mp: map::Map<i64, i64>, a: Allocator) -> mem::Error!void {
+        \\    let _ = try mp.put_alloc(a, 1, 2);
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var mp = map::new<i64, i64>(var r);
+        \\        try put_one(var mp, a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug2/var-helper-remove-alloc",
+        \\import std::map;
+        \\import std::mem;
+        \\fn drop_one(var mp: map::Map<i64, i64>, a: Allocator) -> void {
+        \\    let _ = mp.remove_alloc(a, 1);
+        \\    return;
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var mp = map::new<i64, i64>(var r);
+        \\        let _ = mp.put(var r, 1, 2);
+        \\        drop_one(var mp, a);
+        \\    }
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug2/var-helper-add-alloc",
+        \\import std::arena;
+        \\import std::mem;
+        \\fn add_item(var ar: arena::Arena<i64>, a: Allocator) -> mem::Error!void {
+        \\    let _ = try ar.add_alloc(a, 7);
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var ar = arena::new<i64>(var r);
+        \\        try add_item(var ar, a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug2/var-helper-reserve-alloc-and-append-byte-alloc",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn grow_byte(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    try s.append_byte_alloc(a, 'x');
+        \\    return;
+        \\}
+        \\fn grow_cap(var arr: array::Array<i64>, a: Allocator) -> mem::Error!void {
+        \\    try arr.reserve_alloc(a, 64);
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "abc");
+        \\        try grow_byte(var s, a);
+        \\        var arr = array::new<i64>(var r);
+        \\        try grow_cap(var arr, a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug2/mismatched-region-allocator",
+        \\import std::mem;
+        \\import std::string;
+        \\fn mutate_with_alloc(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn cross(var r1: mem::Region, var r2: mem::Region) -> mem::Error!void {
+        \\    var s = string::from_bytes(var r1, "region1");
+        \\    let a2 = mem::region_allocator(var r2);
+        \\    try mutate_with_alloc(var s, a2);
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    region r1(mem::page_backing()) {
+        \\        region r2(mem::page_backing()) {
+        \\            try cross(var r1, var r2);
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate"
+    ) {
+        failures = failures + 1;
+    }
+    return failures;
+}
+
+fn run_bug3_cases(io: Io, var r: mem::Region, std_cache: project::StdCache) -> TestError!i64 {
+    var failures = 0;
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug3/array-at-mut-append-bytes-alloc",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = string::from_bytes(var r, "region_bump");
+        \\        arr.push(var r, move s);
+        \\        if arr.at_mut(0) |var got| {
+        \\            try got.append_bytes_alloc(a, "0123456789abcdef");
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug3/array-at-mut-push-alloc",
+        \\import std::array;
+        \\import std::mem;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var outer = array::new<array::Array<i64>>(var r);
+        \\        var inner = array::new<i64>(var r);
+        \\        inner.push(var r, 1);
+        \\        outer.push(var r, move inner);
+        \\        if outer.at_mut(0) |var got| {
+        \\            try got.push_alloc(a, 2);
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug3/combined-at-mut-with-var-helper",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn mutate_with_alloc(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = string::from_bytes(var r, "region_bump");
+        \\        arr.push(var r, move s);
+        \\        if arr.at_mut(0) |var got| {
+        \\            try mutate_with_alloc(var got, a);
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug3/map-at-mut-append-bytes-alloc",
+        \\import std::map;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var mp = map::new<[]u8, string::String>(var r);
+        \\        let s = string::from_bytes(var r, "region_bump");
+        \\        let _ = mp.put(var r, "k", move s);
+        \\        if mp.at_mut("k") |var got| {
+        \\            try got.append_bytes_alloc(a, "0123456789abcdef");
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug3/arena-at-mut-append-bytes-alloc",
+        \\import std::arena;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var ar = arena::new<string::String>(var r);
+        \\        let s = string::from_bytes(var r, "region_bump");
+        \\        let h = ar.add(var r, move s);
+        \\        if ar.at_mut(h) |var got| {
+        \\            try got.append_bytes_alloc(a, "0123456789abcdef");
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug3/at-mut-struct-field-append-bytes-alloc",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\struct Holder { s: string::String }
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<Holder>(var r);
+        \\        let h = Holder { s: string::from_bytes(var r, "region_bump") };
+        \\        arr.push(var r, move h);
+        \\        if arr.at_mut(0) |var got| {
+        \\            try got.s.append_bytes_alloc(a, "0123456789abcdef");
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug3/at-mut-clear-owner-array",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var outer = array::new<array::Array<string::String>>(var r);
+        \\        var inner = array::new<string::String>(var r);
+        \\        let hi = string::from_bytes(var r, "hi");
+        \\        inner.push(var r, move hi);
+        \\        outer.push(var r, move inner);
+        \\        if outer.at_mut(0) |var got| {
+        \\            got.clear(a);
+        \\        }
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    return failures;
+}
+
+fn run_bug4_cases(io: Io, var r: mem::Region, std_cache: project::StdCache) -> TestError!i64 {
+    var failures = 0;
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug4/array-push-alloc-string",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = try string::from_bytes_alloc(a, "leaked_page_alloc");
+        \\        arr.push(var r, move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug4/map-put-alloc-string",
+        \\import std::map;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var mp = map::new<[]u8, string::String>(var r);
+        \\        let s = try string::from_bytes_alloc(a, "leaked_page_alloc");
+        \\        let _ = mp.put(var r, "k", move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug4/arena-add-alloc-string",
+        \\import std::arena;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var ar = arena::new<string::String>(var r);
+        \\        let s = try string::from_bytes_alloc(a, "leaked_page_alloc");
+        \\        let _ = ar.add(var r, move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug4/struct-holding-alloc-string-in-region-array",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\struct Res { s: string::String }
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<Res>(var r);
+        \\        let s = try string::from_bytes_alloc(a, "leaked_page_alloc");
+        \\        arr.push(var r, Res { s: move s });
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug4/nested-alloc-array-in-region-array",
+        \\import std::array;
+        \\import std::mem;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var outer = array::new<array::Array<i64>>(var r);
+        \\        var inner = array::new_alloc<i64>(a);
+        \\        errdefer inner.deinit(a);
+        \\        try inner.push_alloc(a, 1);
+        \\        outer.push(var r, move inner);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug4/pre-region-alloc-string-into-region-array",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    let s = try string::from_bytes_alloc(a, "before_region");
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        arr.push(var r, move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug4/array-replace-alloc-string",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let ok = string::from_bytes(var r, "ok");
+        \\        arr.push(var r, move ok);
+        \\        let s = try string::from_bytes_alloc(a, "leaked");
+        \\        let _ = arr.replace(0, move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug4/at-mut-assign-alloc-string",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let ok = string::from_bytes(var r, "ok");
+        \\        arr.push(var r, move ok);
+        \\        let s = try string::from_bytes_alloc(a, "leaked");
+        \\        if arr.at_mut(0) |var got| {
+        \\            got = move s;
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug4/generic-helper-push-alloc-string",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn stash<T>(var r: mem::Region, var items: array::Array<T>, move val: T) -> void {
+        \\    items.push(var r, move val);
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = try string::from_bytes_alloc(a, "leaked");
+        \\        stash<string::String>(var r, var arr, move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug4/forwarded-alloc-string-into-region-array",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn id(move s: string::String) -> string::String { return move s; }
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = try string::from_bytes_alloc(a, "leaked");
+        \\        let s2 = id(move s);
+        \\        arr.push(var r, move s2);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "bug4/inner-region-allocator-string-into-outer-array",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    region outer(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var outer);
+        \\        region inner(mem::page_backing()) {
+        \\            let a = mem::region_allocator(var inner);
+        \\            let s = try string::from_bytes_alloc(a, "inner_escape");
+        \\            arr.push(var outer, move s);
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "region escape"
+    ) {
+        failures = failures + 1;
+    }
+    return failures;
+}
+
+fn run_critical_1_to_4_cases(io: Io, var r: mem::Region, std_cache: project::StdCache) -> TestError!i64 {
+    var failures = 0;
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/one-sided-if-region-to-alloc-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\fn run(cond: bool) -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        if cond {
+        \\            s = try string::from_bytes_alloc(a, "alloc");
+        \\        }
+        \\        s.deinit(a);
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if run(true) {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/one-sided-if-region-to-alloc-push",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn run(cond: bool) -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        if cond {
+        \\            s = try string::from_bytes_alloc(a, "alloc");
+        \\        }
+        \\        arr.push(var r, move s);
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if run(true) {} else |_| {} }
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/one-sided-if-region-to-alloc-leak",
+        \\import std::mem;
+        \\import std::string;
+        \\fn run(cond: bool) -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        if cond {
+        \\            s = try string::from_bytes_alloc(a, "alloc");
+        \\        }
+        \\        let _ = s.len();
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if run(true) {} else |_| {} }
+    ,
+        "never deinitialized"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/one-sided-if-alloc-to-region-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\fn run(cond: bool) -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var s = try string::from_bytes_alloc(a, "alloc");
+        \\        if cond {
+        \\            s.deinit(a);
+        \\            s = string::from_bytes(var r, "reg");
+        \\        }
+        \\        s.deinit(a);
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if run(true) {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/if-expr-mixed-push",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn run(cond: bool) -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = if cond {
+        \\            string::from_bytes(var r, "reg")
+        \\        } else {
+        \\            try string::from_bytes_alloc(a, "alloc")
+        \\        };
+        \\        arr.push(var r, move s);
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if run(true) {} else |_| {} }
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/if-expr-mixed-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\fn run(cond: bool) -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = if cond {
+        \\            string::from_bytes(var r, "reg")
+        \\        } else {
+        \\            try string::from_bytes_alloc(a, "alloc")
+        \\        };
+        \\        s.deinit(a);
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if run(true) {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/match-expr-mixed-push",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\enum Side { Left, Right }
+        \\fn run(side: Side) -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = match side {
+        \\            Left => string::from_bytes(var r, "reg"),
+        \\            Right => try string::from_bytes_alloc(a, "alloc"),
+        \\        };
+        \\        arr.push(var r, move s);
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if run(Side::Left) {} else |_| {} }
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/match-expr-mixed-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\enum Side { Left, Right }
+        \\fn run(side: Side) -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = match side {
+        \\            Left => try string::from_bytes_alloc(a, "alloc"),
+        \\            Right => string::from_bytes(var r, "reg"),
+        \\        };
+        \\        s.deinit(a);
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if run(Side::Left) {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/orelse-mixed-push",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn maybe_alloc(a: Allocator, cond: bool) -> mem::Error!?string::String {
+        \\    if cond {
+        \\        return try string::from_bytes_alloc(a, "alloc");
+        \\    }
+        \\    return null;
+        \\}
+        \\fn run(cond: bool) -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = (try maybe_alloc(a, cond)) orelse string::from_bytes(var r, "reg");
+        \\        arr.push(var r, move s);
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if run(true) {} else |_| {} }
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/orelse-mixed-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\fn maybe_alloc(a: Allocator, cond: bool) -> mem::Error!?string::String {
+        \\    if cond {
+        \\        return try string::from_bytes_alloc(a, "alloc");
+        \\    }
+        \\    return null;
+        \\}
+        \\fn run(cond: bool) -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = (try maybe_alloc(a, cond)) orelse string::from_bytes(var r, "reg");
+        \\        s.deinit(a);
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if run(true) {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/while-loop-widening-alloc-to-region-mutate",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        if string::from_bytes_alloc(a, "alloc") |var s| {
+        \\            var i = 0;
+        \\            while i < 2 {
+        \\                if s.append_bytes_alloc(a, "!") {} else |_| {}
+        \\                if i == 0 {
+        \\                    s.deinit(a);
+        \\                    s = string::from_bytes(var r, "reg");
+        \\                }
+        \\                i = i + 1;
+        \\            }
+        \\            s.deinit(a);
+        \\        } else |_| {}
+        \\    }
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/while-loop-widening-region-to-alloc-push",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        var i = 0;
+        \\        while i < 2 {
+        \\            if i == 1 {
+        \\                let tmp = move s;
+        \\                s = string::from_bytes(var r, "reg2");
+        \\                arr.push(var r, move tmp);
+        \\            }
+        \\            if i == 0 {
+        \\                if string::from_bytes_alloc(a, "alloc") |ns| {
+        \\                    s = move ns;
+        \\                } else |_| {}
+        \\            }
+        \\            i = i + 1;
+        \\        }
+        \\        let _ = arr.len();
+        \\    }
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit1/while-loop-widening-region-to-alloc-overwrite",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        var i = 0;
+        \\        while i < 2 {
+        \\            if i == 0 {
+        \\                if string::from_bytes_alloc(a, "alloc") |ns| {
+        \\                    s = move ns;
+        \\                } else |_| {}
+        \\            }
+        \\            i = i + 1;
+        \\        }
+        \\        let _ = s.len();
+        \\    }
+        \\}
+    ,
+        "overwritten before cleanup"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit2/child-region-allocator-direct-append-outer",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    region outer(mem::page_backing()) {
+        \\        var s = string::from_bytes(var outer, "outer");
+        \\        region inner(outer) {
+        \\            let ira = mem::region_allocator(var inner);
+        \\            try s.append_bytes_alloc(ira, "0123456789abcdef");
+        \\        }
+        \\        let _ = s.len();
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit2/child-region-allocator-helper-mutate-outer",
+        \\import std::mem;
+        \\import std::string;
+        \\fn mutate_with_alloc(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    region outer(mem::page_backing()) {
+        \\        var s = string::from_bytes(var outer, "outer");
+        \\        region inner(outer) {
+        \\            let ira = mem::region_allocator(var inner);
+        \\            try mutate_with_alloc(var s, ira);
+        \\        }
+        \\        let _ = s.len();
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit2/sibling-region-allocator-direct-append",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    region r1(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r1, "first");
+        \\        region r2(mem::page_backing()) {
+        \\            let ra2 = mem::region_allocator(var r2);
+        \\            try s.append_bytes_alloc(ra2, "0123456789abcdef");
+        \\        }
+        \\        let _ = s.len();
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit3/mixed-struct-field-append-bytes-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Pair { reg_s: string::String, alloc_s: string::String }
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let rs = string::from_bytes(var r, "reg");
+        \\        let as1 = try string::from_bytes_alloc(a, "alloc");
+        \\        var p = Pair { reg_s: move rs, alloc_s: move as1 };
+        \\        try p.reg_s.append_bytes_alloc(a, "0123456789abcdef");
+        \\        p.alloc_s.deinit(a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit3/mixed-struct-helper-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Pair { reg_s: string::String, alloc_s: string::String }
+        \\fn drop_pair(a: Allocator, move p: Pair) -> void {
+        \\    p.reg_s.deinit(a);
+        \\    p.alloc_s.deinit(a);
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let rs = string::from_bytes(var r, "reg");
+        \\        let as1 = try string::from_bytes_alloc(a, "alloc");
+        \\        let p = Pair { reg_s: move rs, alloc_s: move as1 };
+        \\        drop_pair(a, move p);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit3/mixed-struct-push-into-region",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\struct Pair { reg_s: string::String, alloc_s: string::String }
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<Pair>(var r);
+        \\        let rs = string::from_bytes(var r, "reg");
+        \\        let as1 = try string::from_bytes_alloc(a, "alloc");
+        \\        let p = Pair { reg_s: move rs, alloc_s: move as1 };
+        \\        arr.push(var r, move p);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit3/mixed-struct-silent-leak",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Pair { reg_s: string::String, alloc_s: string::String }
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let rs = string::from_bytes(var r, "reg");
+        \\        let as1 = try string::from_bytes_alloc(a, "alloc");
+        \\        let p = Pair { reg_s: move rs, alloc_s: move as1 };
+        \\        let _ = p.reg_s.len();
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "never deinitialized"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit3/mixed-struct-with-page-allocator-field",
+        \\import std::mem;
+        \\import std::string;
+        \\struct BadEnc { a: Allocator, s: string::String }
+        \\fn (var self: BadEnc) grow() -> mem::Error!void {
+        \\    try self.s.append_bytes_alloc(self.a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        let rs = string::from_bytes(var r, "reg");
+        \\        var enc = BadEnc { a: mem::page_allocator(), s: move rs };
+        \\        try enc.grow();
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit4/top-down-pop-and-free",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        arr.push(var r, move s);
+        \\        pop_and_free(a, var arr);
+        \\    }
+        \\}
+        \\fn pop_and_free(a: Allocator, var arr: array::Array<string::String>) -> void {
+        \\    if take_last(var arr) |s| {
+        \\        s.deinit(a);
+        \\    }
+        \\}
+        \\fn take_last(var arr: array::Array<string::String>) -> ?string::String {
+        \\    return arr.pop();
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit4/chained-mid-make-owned-wrap-id",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = try mid(a);
+        \\        arr.push(var r, move s);
+        \\    }
+        \\    return;
+        \\}
+        \\fn mid(a: Allocator) -> mem::Error!string::String {
+        \\    return make_owned(a);
+        \\}
+        \\fn make_owned(a: Allocator) -> mem::Error!string::String {
+        \\    let raw = try string::from_bytes_alloc(a, "leaked");
+        \\    return wrap_id(move raw);
+        \\}
+        \\fn wrap_id(move s: string::String) -> string::String {
+        \\    return move s;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit4/match-if-orelse-callee-return",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\enum Pick { A, B }
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = try choose(a, Pick::A);
+        \\        arr.push(var r, move s);
+        \\    }
+        \\    return;
+        \\}
+        \\fn choose(a: Allocator, p: Pick) -> mem::Error!string::String {
+        \\    return match p {
+        \\        A => try make_one(a),
+        \\        B => try make_one(a),
+        \\    };
+        \\}
+        \\fn make_one(a: Allocator) -> mem::Error!string::String {
+        \\    return string::from_bytes_alloc(a, "alloc");
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit4/mutual-recursion-release",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        even_drop(a, move s, 2);
+        \\    }
+        \\}
+        \\fn even_drop(a: Allocator, move s: string::String, n: i64) -> void {
+        \\    if n <= 0 {
+        \\        odd_drop(a, move s, 0);
+        \\        return;
+        \\    }
+        \\    odd_drop(a, move s, n - 1);
+        \\}
+        \\fn odd_drop(a: Allocator, move s: string::String, n: i64) -> void {
+        \\    if n <= 0 {
+        \\        s.deinit(a);
+        \\        return;
+        \\    }
+        \\    even_drop(a, move s, n - 1);
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    return failures;
+}
+
+fn run_critical_5_to_8_cases(io: Io, var r: mem::Region, std_cache: project::StdCache) -> TestError!i64 {
+    var failures = 0;
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit5/region-alloc-string-freed-by-page-allocator",
+        \\import std::mem;
+        \\import std::string;
+        \\fn free_it(a: Allocator, move s: string::String) -> void { s.deinit(a); }
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        let ra = mem::region_allocator(var r);
+        \\        let s = try string::from_bytes_alloc(ra, "hi");
+        \\        free_it(mem::page_allocator(), move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "tied allocator"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit5/region-alloc-string-mutated-by-page-allocator",
+        \\import std::mem;
+        \\import std::string;
+        \\fn mutate_with_alloc(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        let ra = mem::region_allocator(var r);
+        \\        var s = try string::from_bytes_alloc(ra, "hi");
+        \\        try mutate_with_alloc(var s, mem::page_allocator());
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "tied allocator"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit5/fixed-buffer-var-mutated-by-page-allocator",
+        \\import std::mem;
+        \\import std::string;
+        \\fn mutate_with_alloc(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    var buf = [1024]u8{};
+        \\    var slice = buf.as_mut_bytes();
+        \\    let fba = mem::fixed_buffer(var slice);
+        \\    var s = try string::from_bytes_alloc(fba, "hi");
+        \\    defer s.deinit(fba);
+        \\    try mutate_with_alloc(var s, mem::page_allocator());
+        \\    return;
+        \\}
+    ,
+        "tied allocator"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit5/fixed-buffer-move-freed-by-page-allocator",
+        \\import std::mem;
+        \\import std::string;
+        \\fn free_it(a: Allocator, move s: string::String) -> void { s.deinit(a); }
+        \\fn main() -> mem::Error!void {
+        \\    var buf = [1024]u8{};
+        \\    var slice = buf.as_mut_bytes();
+        \\    let fba = mem::fixed_buffer(var slice);
+        \\    let s = try string::from_bytes_alloc(fba, "hi");
+        \\    free_it(mem::page_allocator(), move s);
+        \\    return;
+        \\}
+    ,
+        "tied allocator"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit6/errdefer-std-array-push-alloc",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn work() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = try string::from_bytes_alloc(a, "leaked");
+        \\        errdefer arr.push(var r, move s);
+        \\        s.deinit(a);
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if work() {} else |_| {} }
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit6/errdefer-std-array-clear-alloc",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn work() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        arr.push(var r, move s);
+        \\        errdefer arr.clear(a);
+        \\        let _ = arr.len();
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if work() {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit6/errdefer-generic-fn-deinit",
+        \\import std::array;
+        \\import std::mem;
+        \\fn free_any<T>(a: Allocator, move arr: array::Array<T>) -> void { arr.deinit(a); }
+        \\fn work() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<i64>(var r);
+        \\        arr.push(var r, 1);
+        \\        errdefer free_any<i64>(a, move arr);
+        \\        let _ = arr.len();
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if work() {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit6/errdefer-generic-method-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Dropper { tag: i64 }
+        \\fn (self: Dropper) drop_any<T>(a: Allocator, move val: T) -> void {
+        \\    let _ = self.tag;
+        \\    val.deinit(a);
+        \\}
+        \\fn work() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    let d = Dropper { tag: 1 };
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        errdefer d.drop_any<string::String>(a, move s);
+        \\        let _ = s.len();
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if work() {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit6/errdefer-local-fn-ptr-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\fn free_it(a: Allocator, move s: string::String) -> void { s.deinit(a); }
+        \\fn work() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    let fp: fn(Allocator, move string::String) -> void = free_it;
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        errdefer fp(a, move s);
+        \\        let _ = s.len();
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if work() {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit7/fn-ptr-region-param-release",
+        \\import std::mem;
+        \\import std::string;
+        \\fn bad(var _r: mem::Region, a: Allocator, move s: string::String) -> void {
+        \\    s.deinit(a);
+        \\}
+        \\fn main() -> void {
+        \\    let fp: fn(var mem::Region, Allocator, move string::String) -> void = bad;
+        \\    let _ = fp;
+        \\}
+    ,
+        "cannot be used as a function pointer"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit7/fn-ptr-decoy-alloc-ambient-mutate",
+        \\import std::mem;
+        \\import std::string;
+        \\fn bad(_a: Allocator, var s: string::String) -> void {
+        \\    let _ = s.append_bytes_alloc(mem::page_allocator(), "0123456789abcdef");
+        \\}
+        \\fn main() -> void {
+        \\    let fp: fn(Allocator, var string::String) -> void = bad;
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        let ra = mem::region_allocator(var r);
+        \\        fp(ra, var s);
+        \\    }
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit7/fn-ptr-opaque-param-decoy-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\fn bad(_a: Allocator, var s: string::String) -> void {
+        \\    let _ = s.append_bytes_alloc(mem::page_allocator(), "0123456789abcdef");
+        \\}
+        \\fn call_fp(fp: fn(Allocator, var string::String) -> void, a: Allocator, var s: string::String) -> void {
+        \\    fp(a, var s);
+        \\}
+        \\fn main() -> void {
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        let ra = mem::region_allocator(var r);
+        \\        call_fp(bad, ra, var s);
+        \\    }
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit7/fn-ptr-no-alloc-ambient-mutate",
+        \\import std::mem;
+        \\import std::string;
+        \\fn bad(var s: string::String) -> void {
+        \\    let _ = s.append_bytes_alloc(mem::page_allocator(), "0123456789abcdef");
+        \\}
+        \\fn main() -> void {
+        \\    let fp: fn(var string::String) -> void = bad;
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        fp(var s);
+        \\    }
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit7/fn-ptr-store-into-region",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn bad(move s: string::String) -> void {
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        arr.push(var r, move s);
+        \\    }
+        \\}
+        \\fn main() -> void {
+        \\    let fp: fn(move string::String) -> void = bad;
+        \\    let _ = fp;
+        \\}
+    ,
+        "cannot be used as a function pointer"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit7/fn-ptr-region-returns-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\fn bad(var _r: mem::Region) -> mem::Error!string::String {
+        \\    return string::from_bytes_alloc(mem::page_allocator(), "leaked");
+        \\}
+        \\fn main() -> void {
+        \\    let fp: fn(var mem::Region) -> mem::Error!string::String = bad;
+        \\    let _ = fp;
+        \\}
+    ,
+        "cannot be used as a function pointer"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit8/typed-generic-method-release",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Ops { tag: i64 }
+        \\fn (self: Ops) free_t<T>(a: Allocator, move x: T) -> void {
+        \\    let _ = self.tag;
+        \\    x.deinit(a);
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    let ops = Ops { tag: 1 };
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        ops.free_t<string::String>(a, move s);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit8/typed-generic-method-make-alloc-into-region",
+        \\import std::array;
+        \\import std::mem;
+        \\struct Ops { tag: i64 }
+        \\fn (self: Ops) make_t<T>(a: Allocator) -> array::Array<T> {
+        \\    let _ = self.tag;
+        \\    return array::new_alloc<T>(a);
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    let ops = Ops { tag: 1 };
+        \\    region r(mem::page_backing()) {
+        \\        var outer = array::new<array::Array<i64>>(var r);
+        \\        let inner = ops.make_t<i64>(a);
+        \\        outer.push(var r, move inner);
+        \\    }
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "crit8/typed-generic-method-id-region-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Ops { tag: i64 }
+        \\fn (self: Ops) id_t<T>(move x: T) -> T {
+        \\    let _ = self.tag;
+        \\    return move x;
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    let ops = Ops { tag: 1 };
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        let s2 = ops.id_t<string::String>(move s);
+        \\        s2.deinit(a);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    return failures;
+}
+
+fn run_high_medium_low_cases(io: Io, var r: mem::Region, std_cache: project::StdCache) -> TestError!i64 {
+    var failures = 0;
+    if !try check_provenance_case(
+        io, var r, std_cache, "high1/no-region-caller-calls-internal-region-stash",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn stash_internal(move s: string::String) -> void {
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        arr.push(var r, move s);
+        \\    }
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    let s = try string::from_bytes_alloc(a, "leaked");
+        \\    stash_internal(move s);
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "high2/generic-fn-local-typed-var-stash",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn stash_local<T>(var r: mem::Region, move x: T) -> void {
+        \\    var arr = array::new<T>(var r);
+        \\    let y = move x;
+        \\    arr.push(var r, move y);
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = try string::from_bytes_alloc(a, "leaked");
+        \\        stash_local<string::String>(var r, move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "high2/generic-fn-wrapper-and-release",
+        \\import std::mem;
+        \\import std::string;
+        \\struct BoxWrap<T> { val: T }
+        \\fn drop_wrap<T>(a: Allocator, move w: BoxWrap<T>) -> void {
+        \\    w.val.deinit(a);
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        let w = BoxWrap<string::String> { val: move s };
+        \\        drop_wrap<string::String>(a, move w);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "high3/deep-nested-expr-over-16-levels",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let deep =
+        \\            if true { if true { if true { if true { if true {
+        \\            if true { if true { if true { if true { if true {
+        \\            if true { if true { if true { if true { if true {
+        \\            if true { if true { if true { if true { if true {
+        \\                string::from_bytes_alloc(a, "deep_leaked") catch string::from_bytes(var r, "r")
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") }
+        \\            } else { string::from_bytes(var r, "r") };
+        \\        arr.push(var r, move deep);
+        \\    }
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "medium1/box-region-string-page-allocator-rejected",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        let b = try mem::box<string::String>(a, move s);
+        \\        defer b.deinit(a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "medium1/box-page-string-region-allocator-rejected",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let ra = mem::region_allocator(var r);
+        \\        let s = try string::from_bytes_alloc(a, "alloc");
+        \\        let b = try mem::box<string::String>(ra, move s);
+        \\        defer b.deinit(ra);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "low1/explicit-in-r-param-append-page-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\fn bad_in_r(var _r: mem::Region, var s: string::String in _r) -> mem::Error!void {
+        \\    try s.append_bytes_alloc(mem::page_allocator(), "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> void {}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "low1/tied-alloc-param-not-var-rooted",
+        \\import std::mem;
+        \\import std::string;
+        \\fn bad_ra(var r: mem::Region) -> mem::Error!void {
+        \\    let ra = mem::region_allocator(var r);
+        \\    let s = try string::from_bytes_alloc(ra, "hi");
+        \\    s.deinit(mem::page_allocator());
+        \\    return;
+        \\}
+        \\fn main() -> void {}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    return failures;
+}
+
+fn run_positive_cases(io: Io, var r: mem::Region, std_cache: project::StdCache) -> TestError!i64 {
+    var failures = 0;
+    if !try check_provenance_case(
+        io, var r, std_cache, "pos/region-values-in-region-containers",
+        \\import std::arena;
+        \\import std::array;
+        \\import std::map;
+        \\import std::mem;
+        \\import std::string;
+        \\struct Res { s: string::String }
+        \\fn id(move s: string::String) -> string::String { return move s; }
+        \\fn hold<T>(var r: mem::Region, var items: array::Array<T>, move val: T) -> void {
+        \\    items.push(var r, move val);
+        \\}
+        \\fn main() -> void {
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<string::String>(var r);
+        \\        let s1 = string::from_bytes(var r, "a");
+        \\        arr.push(var r, move s1);
+        \\        let s2 = id(string::from_bytes(var r, "b"));
+        \\        hold<string::String>(var r, var arr, move s2);
+        \\        var mp = map::new<[]u8, string::String>(var r);
+        \\        let mv = string::from_bytes(var r, "v");
+        \\        let _ = mp.put(var r, "k", move mv);
+        \\        var ar = arena::new<string::String>(var r);
+        \\        let av = string::from_bytes(var r, "x");
+        \\        let _ = ar.add(var r, move av);
+        \\        var outer = array::new<array::Array<i64>>(var r);
+        \\        var inner = array::new<i64>(var r);
+        \\        inner.push(var r, 1);
+        \\        outer.push(var r, move inner);
+        \\        var structs = array::new<Res>(var r);
+        \\        let rv = string::from_bytes(var r, "ok");
+        \\        structs.push(var r, Res { s: move rv });
+        \\    }
+        \\}
+    ,
+        ""
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "pos/allocator-values-with-helpers-and-at-mut",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn free_it(a: Allocator, move s: string::String) -> void { s.deinit(a); }
+        \\fn wrap(a: Allocator, move s: string::String) -> void { free_it(a, move s); }
+        \\fn mutate_with_alloc(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    try s.append_bytes_alloc(a, "world");
+        \\    return;
+        \\}
+        \\fn wrap_mutate(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    return mutate_with_alloc(var s, a);
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    var s = try string::from_bytes_alloc(a, "hello ");
+        \\    errdefer s.deinit(a);
+        \\    try wrap_mutate(var s, a);
+        \\    wrap(a, move s);
+        \\    var arr = array::new_alloc<string::String>(a);
+        \\    defer arr.deinit(a);
+        \\    let elem = try string::from_bytes_alloc(a, "item ");
+        \\    errdefer elem.deinit(a);
+        \\    try arr.push_alloc(a, move elem);
+        \\    if arr.at_mut(0) |var got| {
+        \\        try got.append_bytes_alloc(a, "1");
+        \\        try mutate_with_alloc(var got, a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        ""
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "pos/region-string-with-same-region-allocator",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn mutate_with_alloc(var s: string::String, a: Allocator) -> mem::Error!void {
+        \\    try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "region_origin");
+        \\        {
+        \\            let ra = mem::region_allocator(var r);
+        \\            try mutate_with_alloc(var s, ra);
+        \\        }
+        \\        var arr = array::new<string::String>(var r);
+        \\        arr.push(var r, move s);
+        \\        if arr.at_mut(0) |var got| {
+        \\            let ra2 = mem::region_allocator(var r);
+        \\            try mutate_with_alloc(var got, ra2);
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        ""
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "pos/non-alloc-optionals-unions-and-resource-array",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\union MaybeStr {
+        \\    Empty,
+        \\    Text(string::String),
+        \\}
+        \\struct OptHolder {
+        \\    id: i64,
+        \\    label: ?string::String,
+        \\}
+        \\resource struct Boxed {
+        \\    s: string::String,
+        \\}
+        \\fn (move self: Boxed) deinit(a: Allocator) -> void { self.s.deinit(a); }
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var opts = array::new<?string::String>(var r);
+        \\        opts.push(var r, null);
+        \\        var unions = array::new<MaybeStr>(var r);
+        \\        unions.push(var r, MaybeStr::Empty);
+        \\        let reg_s = string::from_bytes(var r, "reg");
+        \\        unions.push(var r, MaybeStr::Text(move reg_s));
+        \\        var holders = array::new<OptHolder>(var r);
+        \\        holders.push(var r, OptHolder { id: 1, label: null });
+        \\    }
+        \\    var heap = mem::system_heap();
+        \\    let a = heap.allocator();
+        \\    let s = try string::from_bytes_alloc(a, "owned");
+        \\    var res = array::new_resources<Boxed>(var heap);
+        \\    if res.push(var heap, Boxed { s: move s }) {} else |_| {}
+        \\    while res.pop() |b| {
+        \\        b.deinit(a);
+        \\    }
+        \\    res.close(var heap);
+        \\    return;
+        \\}
+    ,
+        ""
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "pos/medium1-direct-append-and-box-same-region",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "region_origin");
+        \\        let ra = mem::region_allocator(var r);
+        \\        try s.append_bytes_alloc(ra, "0123456789abcdef");
+        \\        let b = try mem::box<string::String>(ra, move s);
+        \\        defer b.deinit(ra);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        ""
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "pos/medium2-fn-ptr-trim-space-in-place-and-alloc-free",
+        \\import std::mem;
+        \\import std::string;
+        \\fn free_it(a: Allocator, move s: string::String) -> void { s.deinit(a); }
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "  hi  ");
+        \\        string::trim_space_in_place(var s);
+        \\        let fp: fn(var string::String) -> void = string::trim_space_in_place;
+        \\        fp(var s);
+        \\    }
+        \\    let a = mem::page_allocator();
+        \\    let alloc_s = try string::from_bytes_alloc(a, "owned");
+        \\    let free_fp: fn(Allocator, move string::String) -> void = free_it;
+        \\    free_fp(a, move alloc_s);
+        \\    return;
+        \\}
+    ,
+        ""
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "pos/newcrit-same-region-push-alloc-and-reassigned-region-alloc",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    region r1(mem::page_backing()) {
+        \\        let s1 = string::from_bytes(var r1, "reg");
+        \\        let ra1 = mem::region_allocator(var r1);
+        \\        var arr = array::new_alloc<string::String>(ra1);
+        \\        try arr.push_alloc(ra1, move s1);
+        \\    }
+        \\    region r1(mem::page_backing()) {
+        \\        region r2(mem::page_backing()) {
+        \\            var s2 = string::from_bytes(var r2, "r2");
+        \\            var a = mem::region_allocator(var r1);
+        \\            a = mem::region_allocator(var r2);
+        \\            try s2.append_bytes_alloc(a, "0123456789abcdef");
+        \\            a = mem::page_allocator();
+        \\            let after = string::from_bytes(var r2, "released");
+        \\            let _ = after.len();
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        ""
+    ) {
+        failures = failures + 1;
+    }
+    return failures;
+}
+
+fn run_new_critical_1_to_6_cases(io: Io, var r: mem::Region, std_cache: project::StdCache) -> TestError!i64 {
+    var failures = 0;
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1a/array-push-alloc-region-string",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new_alloc<string::String>(a);
+        \\        defer arr.deinit(a);
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        try arr.push_alloc(a, move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1a/array-replace-region-string",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new_alloc<string::String>(a);
+        \\        defer arr.deinit(a);
+        \\        let s0 = try string::from_bytes_alloc(a, "alloc");
+        \\        errdefer s0.deinit(a);
+        \\        try arr.push_alloc(a, move s0);
+        \\        let s1 = string::from_bytes(var r, "reg");
+        \\        let old = arr.replace(0, move s1);
+        \\        old.deinit(a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1a/resource-array-restore-swap-region-resource",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\resource struct Boxed { s: string::String }
+        \\fn (move self: Boxed) deinit(a: Allocator) -> void { self.s.deinit(a); }
+        \\fn main() -> mem::Error!void {
+        \\    var heap = mem::system_heap();
+        \\    let a = heap.allocator();
+        \\    let owned = try string::from_bytes_alloc(a, "owned");
+        \\    var res = array::new_resources<Boxed>(var heap);
+        \\    if res.push(var heap, Boxed { s: move owned }) {} else |_| {}
+        \\    region r(mem::page_backing()) {
+        \\        if res.take_swap(0) |taken| {
+        \\            taken.deinit(a);
+        \\            let reg = string::from_bytes(var r, "reg");
+        \\            res.restore_swap(0, Boxed { s: move reg });
+        \\        } else |_| {}
+        \\    }
+        \\    while res.pop() |b| {
+        \\        b.deinit(a);
+        \\    }
+        \\    res.close(var heap);
+        \\    return;
+        \\}
+    ,
+        "region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1a/map-put-alloc-region-string",
+        \\import std::map;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var mp = map::new_alloc<[]u8, string::String>(a);
+        \\        defer mp.deinit(a);
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        if try mp.put_alloc(a, "k", move s) |old| {
+        \\            old.deinit(a);
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1a/arena-add-alloc-region-string",
+        \\import std::arena;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var ar = arena::new_alloc<string::String>(a);
+        \\        defer ar.deinit(a);
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        let _ = try ar.add_alloc(a, move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1a/helper-local-array-push-alloc-defer-deinit",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn hide_and_free(a: Allocator, move s: string::String) -> mem::Error!void {
+        \\    var arr = array::new_alloc<string::String>(a);
+        \\    defer arr.deinit(a);
+        \\    try arr.push_alloc(a, move s);
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        try hide_and_free(a, move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1a/helper-var-array-push-alloc-region-string",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn push_into(var arr: array::Array<string::String>, a: Allocator, move s: string::String) -> mem::Error!void {
+        \\    try arr.push_alloc(a, move s);
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new_alloc<string::String>(a);
+        \\        defer arr.deinit(a);
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        try push_into(var arr, a, move s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1a/mismatched-region-allocator-push-alloc",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    region r1(mem::page_backing()) {
+        \\        region r2(mem::page_backing()) {
+        \\            let ra2 = mem::region_allocator(var r2);
+        \\            var arr = array::new_alloc<string::String>(ra2);
+        \\            let s1 = string::from_bytes(var r1, "r1");
+        \\            try arr.push_alloc(ra2, move s1);
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1a/at-mut-field-assign-region-into-alloc-array",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\struct OptHolder { s: ?string::String }
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new_alloc<OptHolder>(a);
+        \\        defer arr.deinit(a);
+        \\        try arr.push_alloc(a, OptHolder { s: null });
+        \\        if arr.at_mut(0) |var got| {
+        \\            got.s = string::from_bytes(var r, "reg");
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1b/string-append-bytes-region",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var s = try string::from_bytes_alloc(a, "alloc");
+        \\        defer s.deinit(a);
+        \\        s.append_bytes(var r, "0123456789abcdef0123456789abcdef");
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1b/array-push-region",
+        \\import std::array;
+        \\import std::mem;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new_alloc<i64>(a);
+        \\        defer arr.deinit(a);
+        \\        arr.push(var r, 42);
+        \\    }
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1b/map-put-region",
+        \\import std::map;
+        \\import std::mem;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var mp = map::new_alloc<i64, i64>(a);
+        \\        defer mp.deinit(a);
+        \\        let _ = mp.put(var r, 1, 2);
+        \\    }
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1b/arena-add-region",
+        \\import std::arena;
+        \\import std::mem;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var ar = arena::new_alloc<i64>(a);
+        \\        defer ar.deinit(a);
+        \\        let _ = ar.add(var r, 7);
+        \\    }
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit1b/helper-grow-alloc-string-with-region",
+        \\import std::mem;
+        \\import std::string;
+        \\fn grow_in_region(var r: mem::Region, var s: string::String) -> void {
+        \\    s.append_bytes(var r, "0123456789abcdef0123456789abcdef");
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var s = try string::from_bytes_alloc(a, "alloc");
+        \\        defer s.deinit(a);
+        \\        grow_in_region(var r, var s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit2a/branch-reassign-var-param-loses-param-origin",
+        \\import std::mem;
+        \\import std::string;
+        \\fn bad(var r: mem::Region, var s: string::String, a: Allocator, cond: bool) -> mem::Error!void {
+        \\    if cond {
+        \\        s = string::from_bytes(var r, "reg");
+        \\    }
+        \\    try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> void {}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit2b/field-overwrite-var-param-clears-param-origin",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Pair { s1: string::String, s2: string::String }
+        \\fn bad(var r: mem::Region, var h: Pair, a: Allocator) -> mem::Error!void {
+        \\    h.s1 = string::from_bytes(var r, "reg");
+        \\    try h.s1.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> void {}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit2b/branch-field-overwrite-var-param",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Pair { s1: string::String, s2: string::String }
+        \\fn bad(var r: mem::Region, var h: Pair, a: Allocator, cond: bool) -> mem::Error!void {
+        \\    if cond {
+        \\        h.s1 = string::from_bytes(var r, "reg");
+        \\    }
+        \\    try h.s1.append_bytes_alloc(a, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> void {}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit3/helper-field-assign-move-param-then-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Holder { s: string::String }
+        \\fn drop_via_field(a: Allocator, move s: string::String) -> void {
+        \\    var h = Holder { s: string::new_alloc(a) };
+        \\    h.s.deinit(a);
+        \\    h.s = move s;
+        \\    h.s.deinit(a);
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        drop_via_field(a, move s);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit3/helper-nested-field-assign-with-defer-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Inner { s: string::String }
+        \\struct Outer { inner: Inner }
+        \\fn drop_via_nested(a: Allocator, move s: string::String) -> void {
+        \\    var o = Outer { inner: Inner { s: string::new_alloc(a) } };
+        \\    defer o.inner.s.deinit(a);
+        \\    o.inner.s.deinit(a);
+        \\    o.inner.s = move s;
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        drop_via_nested(a, move s);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit3/if-expr-tail-field-assign-alloc-into-region",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\struct OptHolder { s: ?string::String }
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<OptHolder>(var r);
+        \\        let h = if true {
+        \\            var tmp = OptHolder { s: null };
+        \\            if tmp.s |old| {
+        \\                old.deinit(a);
+        \\            }
+        \\            tmp.s = string::new_alloc(a);
+        \\            move tmp
+        \\        } else {
+        \\            OptHolder { s: null }
+        \\        };
+        \\        arr.push(var r, move h);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit4/reassign-region-alloc-to-page-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        var a = mem::region_allocator(var r);
+        \\        a = mem::page_allocator();
+        \\        try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit4/reassign-region-alloc-to-other-region-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> mem::Error!void {
+        \\    region r1(mem::page_backing()) {
+        \\        region r2(mem::page_backing()) {
+        \\            var s1 = string::from_bytes(var r1, "r1");
+        \\            var a = mem::region_allocator(var r1);
+        \\            a = mem::region_allocator(var r2);
+        \\            try s1.append_bytes_alloc(a, "0123456789abcdef");
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit4/branch-reassign-region-alloc-to-page-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\fn test_branch(cond: bool) -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        var a = mem::region_allocator(var r);
+        \\        if cond {
+        \\            a = mem::page_allocator();
+        \\        }
+        \\        try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if test_branch(true) {} else |_| {} }
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit5/temp-region-string-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        string::from_bytes(var r, "reg").deinit(a);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit5/temp-holder-destroy-method",
+        \\import std::mem;
+        \\import std::string;
+        \\struct Holder { s: string::String }
+        \\fn (move self: Holder) destroy(a: Allocator) -> void {
+        \\    self.s.deinit(a);
+        \\}
+        \\fn make_holder(var r: mem::Region) -> Holder {
+        \\    return Holder { s: string::from_bytes(var r, "reg") };
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        make_holder(var r).destroy(a);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit6/resource-struct-destroy-region-field",
+        \\import std::mem;
+        \\import std::string;
+        \\resource struct Res { s: string::String }
+        \\fn (move self: Res) destroy(a: Allocator) -> void {
+        \\    self.s.deinit(a);
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let res = Res { s: string::from_bytes(var r, "reg") };
+        \\        res.destroy(a);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit6/resource-struct-direct-field-append-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\resource struct Res { s: string::String }
+        \\fn (move self: Res) close(var _r: mem::Region) -> void {
+        \\    let _ = self.s.len();
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var res = Res { s: string::from_bytes(var r, "reg") };
+        \\        defer res.close(var r);
+        \\        try res.s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit6/resource-struct-nested-field-destroy",
+        \\import std::mem;
+        \\import std::string;
+        \\resource struct Res { s: string::String }
+        \\fn (move self: Res) destroy(a: Allocator) -> void {
+        \\    self.s.deinit(a);
+        \\}
+        \\resource struct Wrap { inner: Res }
+        \\fn (move self: Wrap) deinit(a: Allocator) -> void {
+        \\    self.inner.destroy(a);
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let w = Wrap { inner: Res { s: string::from_bytes(var r, "reg") } };
+        \\        w.deinit(a);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "newcrit6/resource-struct-helper-and-temp-destroy",
+        \\import std::mem;
+        \\import std::string;
+        \\resource struct Res { s: string::String }
+        \\fn (move self: Res) destroy(a: Allocator) -> void {
+        \\    self.s.deinit(a);
+        \\}
+        \\fn make_res(var r: mem::Region) -> Res {
+        \\    return Res { s: string::from_bytes(var r, "reg") };
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        make_res(var r).destroy(a);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    return failures;
+}
+
+fn run_final_5_critical_cases(io: Io, var r: mem::Region, std_cache: project::StdCache) -> TestError!i64 {
+    var failures = 0;
+    if !try check_provenance_case(
+        io, var r, std_cache, "final1/grow-and-free-internal-region-same-fn",
+        \\import std::mem;
+        \\import std::string;
+        \\fn grow_and_free(a: Allocator, move s: string::String) -> void {
+        \\    region r(mem::page_backing()) {
+        \\        var x = move s;
+        \\        x.append_bytes(var r, "0123456789abcdef");
+        \\        x.deinit(a);
+        \\    }
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    let s = string::new_alloc(a);
+        \\    grow_and_free(a, move s);
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final1/grow-and-free-region-param-same-fn",
+        \\import std::mem;
+        \\import std::string;
+        \\fn grow_and_free(a: Allocator, var r: mem::Region, move s: string::String) -> void {
+        \\    var x = move s;
+        \\    x.append_bytes(var r, "0123456789abcdef");
+        \\    x.deinit(a);
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::from_bytes(var r, "reg");
+        \\        grow_and_free(a, var r, move s);
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final1/grow-internal-region-move-arg-no-caller-regions",
+        \\import std::mem;
+        \\import std::string;
+        \\fn grow_internal(move s: string::String) -> void {
+        \\    region r(mem::page_backing()) {
+        \\        var x = move s;
+        \\        x.append_bytes(var r, "0123456789abcdef");
+        \\        mem::leak<string::String>(move x);
+        \\    }
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    let s = string::new_alloc(a);
+        \\    grow_internal(move s);
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final1/grow-internal-region-temp-arg-no-caller-regions",
+        \\import std::mem;
+        \\import std::string;
+        \\fn grow_internal(move s: string::String) -> void {
+        \\    region r(mem::page_backing()) {
+        \\        var x = move s;
+        \\        x.append_bytes(var r, "0123456789abcdef");
+        \\        mem::leak<string::String>(move x);
+        \\    }
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    grow_internal(string::new_alloc(a));
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final1/grow-region-param-move-arg",
+        \\import std::mem;
+        \\import std::string;
+        \\fn grow_move(var r: mem::Region, move s: string::String) -> void {
+        \\    var x = move s;
+        \\    x.append_bytes(var r, "0123456789abcdef");
+        \\    let _ = x.len();
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        let s = string::new_alloc(a);
+        \\        grow_move(var r, move s);
+        \\    }
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final1/grow-region-param-temp-arg",
+        \\import std::mem;
+        \\import std::string;
+        \\fn grow_move(var r: mem::Region, move s: string::String) -> void {
+        \\    var x = move s;
+        \\    x.append_bytes(var r, "0123456789abcdef");
+        \\    let _ = x.len();
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        grow_move(var r, string::new_alloc(a));
+        \\    }
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final2/poison-var-array-at-mut",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn poison_var_array(var r: mem::Region, var arr: array::Array<string::String>) -> void {
+        \\    if arr.at_mut(0) |var got| {
+        \\        got = string::from_bytes(var r, "reg");
+        \\    }
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new_alloc<string::String>(a);
+        \\        errdefer arr.deinit(a);
+        \\        try arr.push_alloc(a, string::new_alloc(a));
+        \\        poison_var_array(var r, var arr);
+        \\        arr.deinit(a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final2/poison-var-array-replace",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn poison_replace(var r: mem::Region, var arr: array::Array<string::String>) -> void {
+        \\    let old = arr.replace(0, string::from_bytes(var r, "reg"));
+        \\    let _ = old.len();
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new_alloc<string::String>(a);
+        \\        errdefer arr.deinit(a);
+        \\        try arr.push_alloc(a, string::new_alloc(a));
+        \\        poison_replace(var r, var arr);
+        \\        arr.deinit(a);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final2/poison-holder-alloc",
+        \\import std::mem;
+        \\import std::string;
+        \\struct OptHolder { s: ?string::String }
+        \\fn poison_holder(var r: mem::Region, var h: OptHolder) -> void {
+        \\    h.s = string::from_bytes(var r, "reg");
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var h = OptHolder { s: string::new_alloc(a) };
+        \\        poison_holder(var r, var h);
+        \\        if move h.s |s| { s.deinit(a); }
+        \\    }
+        \\}
+    ,
+        "cannot grow allocator-owned"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final2/poison-empty-holder-then-deinit",
+        \\import std::mem;
+        \\import std::string;
+        \\struct OptHolder { s: ?string::String }
+        \\fn poison_holder(var r: mem::Region, var h: OptHolder) -> void {
+        \\    h.s = string::from_bytes(var r, "reg");
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var h = OptHolder { s: null };
+        \\        poison_holder(var r, var h);
+        \\        if move h.s |s| { s.deinit(a); }
+        \\    }
+        \\}
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final2/stash-replace-alloc-into-region-array",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn stash_replace_alloc(var r: mem::Region, a: Allocator, var arr: array::Array<string::String>) -> mem::Error!void {
+        \\    let _ = r.chunk_count();
+        \\    let s = try string::from_bytes_alloc(a, "heap");
+        \\    let old = arr.replace(0, move s);
+        \\    let _ = old.len();
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var region_arr = array::new<string::String>(var r);
+        \\        let s0 = string::from_bytes(var r, "reg");
+        \\        region_arr.push(var r, move s0);
+        \\        try stash_replace_alloc(var r, a, var region_arr);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final2/stash-at-mut-alloc-into-region-array",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn stash_at_mut_alloc(var r: mem::Region, a: Allocator, var arr: array::Array<string::String>) -> mem::Error!void {
+        \\    let _ = r.chunk_count();
+        \\    if arr.at_mut(0) |var got| {
+        \\        let s = try string::from_bytes_alloc(a, "heap");
+        \\        got = move s;
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var region_arr = array::new<string::String>(var r);
+        \\        let s0 = string::from_bytes(var r, "reg");
+        \\        region_arr.push(var r, move s0);
+        \\        try stash_at_mut_alloc(var r, a, var region_arr);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final2/stash-replace-alloc-positive-matching-region-alloc",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\fn stash_replace_alloc(a: Allocator, var arr: array::Array<string::String>) -> mem::Error!string::String {
+        \\    let s = try string::from_bytes_alloc(a, "ok");
+        \\    return arr.replace(0, move s);
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var region_arr = array::new<string::String>(var r);
+        \\        let s0 = string::from_bytes(var r, "reg");
+        \\        region_arr.push(var r, move s0);
+        \\        let ra = mem::region_allocator(var r);
+        \\        let old = try stash_replace_alloc(ra, var region_arr);
+        \\        let _ = old.len();
+        \\    }
+        \\    return;
+        \\}
+    ,
+        ""
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final3/errdefer-repro-3a-try",
+        \\import std::mem;
+        \\import std::string;
+        \\struct OptHolder { s: ?string::String }
+        \\fn drop_opt(a: Allocator, move h: OptHolder) -> void {
+        \\    if move h.s |s| { s.deinit(a); }
+        \\}
+        \\fn may_fail() -> mem::Error!void {
+        \\    return mem::Error::OutOfMemory;
+        \\}
+        \\fn work() -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var h = OptHolder { s: null };
+        \\        errdefer drop_opt(a, move h);
+        \\        h.s = string::from_bytes(var r, "reg");
+        \\        try may_fail();
+        \\        if move h.s |s| { let _ = s.len(); }
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if work() {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final3/errdefer-repro-3a-error-return",
+        \\import std::mem;
+        \\import std::string;
+        \\struct OptHolder { s: ?string::String }
+        \\fn drop_opt(a: Allocator, move h: OptHolder) -> void {
+        \\    if move h.s |s| { s.deinit(a); }
+        \\}
+        \\fn work(flag: bool) -> mem::Error!void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var h = OptHolder { s: null };
+        \\        errdefer drop_opt(a, move h);
+        \\        h.s = string::from_bytes(var r, "reg");
+        \\        if flag {
+        \\            return mem::Error::OutOfMemory;
+        \\        }
+        \\        if move h.s |s| { let _ = s.len(); }
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if work(true) {} else |_| {} }
+    ,
+        "cannot release region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final3/errdefer-repro-3b-try",
+        \\import std::mem;
+        \\import std::string;
+        \\fn mutate_it(a: Allocator, var s: string::String) -> void {
+        \\    if s.append_bytes_alloc(a, "0123456789abcdef") {} else |_| {}
+        \\}
+        \\fn may_fail() -> mem::Error!void {
+        \\    return mem::Error::OutOfMemory;
+        \\}
+        \\fn work() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        var a = mem::region_allocator(var r);
+        \\        errdefer mutate_it(a, var s);
+        \\        a = mem::page_allocator();
+        \\        try may_fail();
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if work() {} else |_| {} }
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final3/errdefer-repro-3b-error-return",
+        \\import std::mem;
+        \\import std::string;
+        \\fn mutate_it(a: Allocator, var s: string::String) -> void {
+        \\    if s.append_bytes_alloc(a, "0123456789abcdef") {} else |_| {}
+        \\}
+        \\fn work(flag: bool) -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        var a = mem::region_allocator(var r);
+        \\        errdefer mutate_it(a, var s);
+        \\        a = mem::page_allocator();
+        \\        if flag {
+        \\            return mem::Error::OutOfMemory;
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if work(true) {} else |_| {} }
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final4/swap-to-page-var-allocator",
+        \\import std::mem;
+        \\import std::string;
+        \\fn swap_to_page(var a: Allocator) -> void {
+        \\    a = mem::page_allocator();
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        var a = mem::region_allocator(var r);
+        \\        swap_to_page(var a);
+        \\        try s.append_bytes_alloc(a, "0123456789abcdef");
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final4/swap-to-page-helper-copy",
+        \\import std::mem;
+        \\import std::string;
+        \\fn swap_to_page(var a: Allocator) -> void {
+        \\    a = mem::page_allocator();
+        \\}
+        \\fn sneak(a: Allocator, var s: string::String) -> mem::Error!void {
+        \\    var b = a;
+        \\    swap_to_page(var b);
+        \\    try s.append_bytes_alloc(b, "0123456789abcdef");
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        let a = mem::region_allocator(var r);
+        \\        try sneak(a, var s);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final4/swap-to-page-errdefer",
+        \\import std::mem;
+        \\import std::string;
+        \\fn swap_to_page(var a: Allocator) -> void {
+        \\    a = mem::page_allocator();
+        \\}
+        \\fn mutate_it(a: Allocator, var s: string::String) -> void {
+        \\    if s.append_bytes_alloc(a, "0123456789abcdef") {} else |_| {}
+        \\}
+        \\fn may_fail() -> mem::Error!void {
+        \\    return mem::Error::OutOfMemory;
+        \\}
+        \\fn work() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var s = string::from_bytes(var r, "reg");
+        \\        var a = mem::region_allocator(var r);
+        \\        errdefer mutate_it(a, var s);
+        \\        swap_to_page(var a);
+        \\        try may_fail();
+        \\    }
+        \\    return;
+        \\}
+        \\fn main() -> void { if work() {} else |_| {} }
+    ,
+        "cannot mutate region-allocated"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final5/nested-if-block-tail-region-uaf",
+        \\import std::mem;
+        \\import std::string;
+        \\struct OptHolder { s: ?string::String }
+        \\fn drop_opt(a: Allocator, move h: OptHolder) -> void {
+        \\    if move h.s |s| { s.deinit(a); }
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    var escaped = OptHolder { s: null };
+        \\    drop_opt(a, move escaped);
+        \\    region r(mem::page_backing()) {
+        \\        escaped = if true {
+        \\            var tmp = OptHolder { s: null };
+        \\            if true {
+        \\                tmp.s = string::from_bytes(var r, "reg");
+        \\            }
+        \\            move tmp
+        \\        } else {
+        \\            OptHolder { s: null }
+        \\        };
+        \\    }
+        \\    drop_opt(a, move escaped);
+        \\}
+    ,
+        "region escape"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final5/nested-if-block-tail-alloc-leak",
+        \\import std::array;
+        \\import std::mem;
+        \\import std::string;
+        \\struct OptHolder { s: ?string::String }
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    region r(mem::page_backing()) {
+        \\        var arr = array::new<OptHolder>(var r);
+        \\        arr.push(var r, if true {
+        \\            var tmp = OptHolder { s: null };
+        \\            if true {
+        \\                tmp.s = string::new_alloc(a);
+        \\            }
+        \\            move tmp
+        \\        } else {
+        \\            OptHolder { s: null }
+        \\        });
+        \\    }
+        \\}
+    ,
+        "allocator-owned value"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final5/nested-if-block-tail-mutating-helper-region",
+        \\import std::mem;
+        \\import std::string;
+        \\struct OptHolder { s: ?string::String }
+        \\fn drop_opt(a: Allocator, move h: OptHolder) -> void {
+        \\    if move h.s |s| { s.deinit(a); }
+        \\}
+        \\fn poison_holder(var r: mem::Region, var h: OptHolder) -> void {
+        \\    h.s = string::from_bytes(var r, "reg");
+        \\}
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    var escaped = OptHolder { s: null };
+        \\    drop_opt(a, move escaped);
+        \\    region r(mem::page_backing()) {
+        \\        escaped = if true {
+        \\            var tmp = OptHolder { s: null };
+        \\            if true {
+        \\                poison_holder(var r, var tmp);
+        \\            }
+        \\            move tmp
+        \\        } else {
+        \\            OptHolder { s: null }
+        \\        };
+        \\    }
+        \\    drop_opt(a, move escaped);
+        \\}
+    ,
+        "region escape"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final5/nested-if-block-tail-method-grow-region",
+        \\import std::mem;
+        \\import std::string;
+        \\fn main() -> void {
+        \\    let a = mem::page_allocator();
+        \\    var escaped = string::new_alloc(a);
+        \\    escaped.deinit(a);
+        \\    region r(mem::page_backing()) {
+        \\        escaped = if true {
+        \\            var tmp = string::new(var r);
+        \\            if true {
+        \\                tmp.append_bytes(var r, "reg");
+        \\            }
+        \\            move tmp
+        \\        } else {
+        \\            string::new_alloc(a)
+        \\        };
+        \\    }
+        \\    escaped.deinit(a);
+        \\}
+    ,
+        "region escape"
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final5/tied-alloc-untouched-var-resource-receiver-ok",
+        \\import std::mem;
+        \\import std::string;
+        \\resource struct Handle {
+        \\    id: i64,
+        \\}
+        \\fn (move self: Handle) deinit() -> void {
+        \\    let _ = self.id;
+        \\}
+        \\fn (var self: Handle) read_into(a: Allocator, var out: string::String) -> mem::Error!void {
+        \\    self.id = self.id + 1;
+        \\    try out.append_bytes_alloc(a, "ok");
+        \\    return;
+        \\}
+        \\fn (var self: Handle) wait_out(var r: mem::Region) -> mem::Error!string::String {
+        \\    var out = string::new(var r);
+        \\    let ra = mem::region_allocator(var r);
+        \\    try self.read_into(ra, var out);
+        \\    return move out;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    region r(mem::page_backing()) {
+        \\        var h = Handle { id: 1 };
+        \\        defer h.deinit();
+        \\        let s = try h.wait_out(var r);
+        \\        let _ = s.len();
+        \\    }
+        \\    return;
+        \\}
+    ,
+        ""
+    ) {
+        failures = failures + 1;
+    }
+    if !try check_provenance_case(
+        io, var r, std_cache, "final5/tied-alloc-mutated-var-resource-receiver-rejected",
+        \\import std::mem;
+        \\import std::string;
+        \\resource struct BufHandle {
+        \\    buf: string::String,
+        \\}
+        \\fn (move self: BufHandle) deinit(a: Allocator) -> void {
+        \\    self.buf.deinit(a);
+        \\}
+        \\fn (var self: BufHandle) bad_mutate(a: Allocator, var out: string::String) -> mem::Error!void {
+        \\    try self.buf.append_bytes_alloc(a, "bad");
+        \\    try out.append_bytes_alloc(a, "ok");
+        \\    return;
+        \\}
+        \\fn main() -> mem::Error!void {
+        \\    let pa = mem::page_allocator();
+        \\    var h = BufHandle { buf: string::new_alloc(pa) };
+        \\    defer h.deinit(pa);
+        \\    region r(mem::page_backing()) {
+        \\        var out = string::new(var r);
+        \\        let ra = mem::region_allocator(var r);
+        \\        try h.bad_mutate(ra, var out);
+        \\    }
+        \\    return;
+        \\}
+    ,
+        "tied allocator"
+    ) {
+        failures = failures + 1;
+    }
+    return failures;
+}
+
+fn run_ownership_provenance_tests(io: Io, var r: mem::Region) -> TestError!void {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => {
+            try io::write_stderr_line(io, "std cache could not be read");
+            testing::expect(false);
+        },
+        Cache(std_cache) => {
+            var failures = 0;
+            failures = failures + try run_bug1_cases(io, var r, std_cache);
+            failures = failures + try run_bug2_cases(io, var r, std_cache);
+            failures = failures + try run_bug3_cases(io, var r, std_cache);
+            failures = failures + try run_bug4_cases(io, var r, std_cache);
+            failures = failures + try run_critical_1_to_4_cases(io, var r, std_cache);
+            failures = failures + try run_critical_5_to_8_cases(io, var r, std_cache);
+            failures = failures + try run_high_medium_low_cases(io, var r, std_cache);
+            failures = failures + try run_new_critical_1_to_6_cases(io, var r, std_cache);
+            failures = failures + try run_final_5_critical_cases(io, var r, std_cache);
+            failures = failures + try run_positive_cases(io, var r, std_cache);
+            testing::expect_equal<i64>(0, failures);
+        },
+    }
+    return;
+}
+
+test "ownership region vs allocator provenance enforcement" {
+    region r(mem::page_backing()) {
+        return run_ownership_provenance_tests(io::blocking(), var r);
+    }
+}
