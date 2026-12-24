@@ -1,0 +1,190 @@
+import std::array;
+import std::io;
+import std::mem;
+import std::sync;
+import std::testing;
+import std::thread;
+
+struct IndexedAtomicContext {
+    fixed: [4]sync::AtomicU64,
+    slice: []sync::AtomicU64,
+}
+
+fn hammer_indexed_atomics(ctx: IndexedAtomicContext, move worker_id: i64) -> void {
+    var iter = 0;
+    while iter < 400 {
+        let slot = (worker_id + iter) % 4;
+        let _ = ctx.fixed[slot].fetch_add(1, sync::Ordering::Relaxed);
+        var current = ctx.slice[slot].load(sync::Ordering::Acquire);
+        while true {
+            let cas = ctx.slice[slot].compare_exchange_weak(
+                current,
+                current + 2,
+                sync::Ordering::AcqRel,
+                sync::Ordering::Acquire
+            );
+            if cas.exchanged {
+                break;
+            }
+            current = cas.actual;
+            sync::spin_loop_hint();
+        }
+        iter = iter + 1;
+    }
+    return;
+}
+
+fn run_indexed_atomic_scope() -> thread::Error!void {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    let slice_backing = [4]sync::AtomicU64 {
+        sync::atomic_u64(0),
+        sync::atomic_u64(0),
+        sync::atomic_u64(0),
+        sync::atomic_u64(0)
+    };
+    let slice_view = slice_backing.as_slice();
+    let ctx = IndexedAtomicContext {
+        fixed: [4]sync::AtomicU64 {
+            sync::atomic_u64(0),
+            sync::atomic_u64(0),
+            sync::atomic_u64(0),
+            sync::atomic_u64(0)
+        },
+        slice: slice_view
+    };
+    {
+        var group = try thread::scope<IndexedAtomicContext>(io, allocator, ctx);
+        defer group.deinit(allocator);
+        var worker = 0;
+        while worker < 4 {
+            match group.spawn<i64>(hammer_indexed_atomics, worker) {
+                Started => {},
+                Failed(failure) => {
+                    let err = failure.err;
+                    let _ = failure.take_state();
+                    return err;
+                },
+            }
+            worker = worker + 1;
+        }
+        testing::expect_equal<i64>(4, group.count());
+    }
+    var fixed_total = cast<u64>(0);
+    var slice_total = cast<u64>(0);
+    for 0..4 |slot| {
+        let f = ctx.fixed[slot].load(sync::Ordering::SeqCst);
+        let s = slice_backing[slot].load(sync::Ordering::SeqCst);
+        testing::expect_equal<u64>(400, f);
+        testing::expect_equal<u64>(800, s);
+        fixed_total = fixed_total + f;
+        slice_total = slice_total + s;
+    }
+    testing::expect_equal<u64>(1600, fixed_total);
+    testing::expect_equal<u64>(3200, slice_total);
+    return;
+}
+
+test "thread scope updates indexed fixed and slice AtomicU64 receivers concurrently" {
+    try run_indexed_atomic_scope();
+}
+
+resource struct ShardedMutexTable {
+    shards: array::ResourceArray<sync::Mutex<i64>>,
+    hits: [4]sync::AtomicU64,
+}
+
+fn (move self: ShardedMutexTable) close(var heap: mem::Heap) -> void {
+    var owned = move self.shards;
+    while owned.pop() |mu| {
+        mu.deinit();
+    }
+    owned.close(var heap);
+    return;
+}
+
+fn hammer_sharded_mutexes(table: ShardedMutexTable, move worker_id: i64) -> void {
+    var iter = 0;
+    while iter < 252 {
+        let shard_idx = (worker_id + iter) % 4;
+        if table.shards.at(shard_idx) |mu| {
+            var guard = mu.lock();
+            {
+                let value = guard.borrow_mut();
+                value = value + (worker_id + 1);
+            }
+            guard.unlock();
+        }
+        let _ = table.hits[shard_idx].fetch_add(1, sync::Ordering::Relaxed);
+        iter = iter + 1;
+    }
+    return;
+}
+
+fn run_sharded_resource_array_scope() -> thread::Error!void {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    var heap = mem::system_heap();
+    var shards = array::new_resources<sync::Mutex<i64>>(var heap);
+    for 0..4 |_i| {
+        if shards.push(var heap, sync::mutex<i64>(0)) {} else |_| {
+            while shards.pop() |mu| {
+                mu.deinit();
+            }
+            shards.close(var heap);
+            return thread::Error::SpawnFailed;
+        }
+    }
+    let table = ShardedMutexTable {
+        shards: move shards,
+        hits: [4]sync::AtomicU64 {
+            sync::atomic_u64(0),
+            sync::atomic_u64(0),
+            sync::atomic_u64(0),
+            sync::atomic_u64(0)
+        }
+    };
+    defer table.close(var heap);
+    {
+        var group = try thread::scope<ShardedMutexTable>(io, allocator, table);
+        defer group.deinit(allocator);
+        var worker = 0;
+        while worker < 4 {
+            match group.spawn<i64>(hammer_sharded_mutexes, worker) {
+                Started => {},
+                Failed(failure) => {
+                    let err = failure.err;
+                    let _ = failure.take_state();
+                    return err;
+                },
+            }
+            worker = worker + 1;
+        }
+        testing::expect_equal<i64>(4, group.count());
+    }
+    var grand_sum = 0;
+    var total_hits = cast<u64>(0);
+    for 0..4 |shard_idx| {
+        if table.shards.at(shard_idx) |mu| {
+            var guard = mu.lock();
+            {
+                let v = guard.borrow();
+                testing::expect_equal<i64>(630, v);
+                grand_sum = grand_sum + v;
+            }
+            guard.unlock();
+        } else {
+            testing::expect(false);
+        }
+        let shard_hits = table.hits[shard_idx].load(sync::Ordering::SeqCst);
+        testing::expect_equal<u64>(252, shard_hits);
+        total_hits = total_hits + shard_hits;
+    }
+    testing::expect_equal<i64>(2520, grand_sum);
+    testing::expect_equal<u64>(1008, total_hits);
+    return;
+}
+
+test "thread scope shares ResourceArray of Mutex across concurrent workers" {
+    try run_sharded_resource_array_scope();
+}
