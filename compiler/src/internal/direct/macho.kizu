@@ -42,52 +42,116 @@ fn section_flags(kind: SectionKind) -> i64 {
     };
 }
 
+fn macho_addend_fits(addend: i64) -> bool {
+    return addend >= -8388608 and addend <= 8388607;
+}
+
+fn macho_supports_addend(kind: i64) -> bool {
+    return kind == reloc_branch26() or kind == reloc_page21() or kind == reloc_pageoff12();
+}
+
 pub fn (var self: Obj) write_macho(var mem_r: mem::Region, syms: SymTable, minos: i64, var out: string::String) -> void {
     self.place_runtime_storage(var mem_r, syms);
     var kinds = array::new<SectionKind>(var mem_r);
     var starts = array::new<i64>(var mem_r);
+    var fold_limits = array::new<i64>(var mem_r);
     var section_index = 0;
     while self.sections.at(section_index) |section| {
         section_index = section_index + 1;
         kinds.push(var mem_r, section.kind);
         starts.push(var mem_r, section.start);
+        fold_limits.push(var mem_r, 8388608);
+    }
+    var symbol_scan = 0;
+    while self.symbols.at(symbol_scan) |symbol| {
+        if symbol.section >= 0 and symbol_scan != starts.get_or_panic(symbol.section) and
+            (symbol.global or !symbol.temp or symbol.named) {
+            if symbol.value < fold_limits.get_or_panic(symbol.section) {
+                fold_limits[symbol.section] = symbol.value;
+            }
+        }
+        symbol_scan = symbol_scan + 1;
     }
     var unplaced = 0 - 1;
-    section_index = 0;
-    while self.sections.at_mut(section_index) |section| {
-        section_index = section_index + 1;
-        var reloc_index = 0;
-        while section.relocs.at_mut(reloc_index) |reloc| {
-            reloc_index = reloc_index + 1;
-            let symbol = self.symbols.get_or_panic(reloc.symbol);
-            if !symbol.temp or self.x86 {
-                continue;
+    if !self.x86 {
+        section_index = 0;
+        while self.sections.at(section_index) |section| {
+            section_index = section_index + 1;
+            var reloc_index = 0;
+            while section.relocs.get(reloc_index) |reloc| {
+                reloc_index = reloc_index + 1;
+                let symbol = self.symbols.get_or_panic(reloc.symbol);
+                if !symbol.temp {
+                    continue;
+                }
+                let kind = kinds.get(symbol.section) orelse SectionKind::Text;
+                if symbol.section < 0 or kind == SectionKind::Text {
+                    unplaced = reloc.symbol;
+                    continue;
+                }
+                if kind == SectionKind::Cstring {
+                    continue;
+                }
+                let start_sym = starts.get_or_panic(symbol.section);
+                let combined = reloc.addend + symbol.value;
+                if start_sym < 0 or !macho_supports_addend(reloc.kind) or !macho_addend_fits(combined) or combined < 0 {
+                    if symbol.value < fold_limits.get_or_panic(symbol.section) {
+                        fold_limits[symbol.section] = symbol.value;
+                    }
+                }
             }
-            let kind = kinds.get(symbol.section) orelse SectionKind::Text;
-            if symbol.section < 0 or kind == SectionKind::Text {
-                unplaced = reloc.symbol;
-                continue;
+        }
+        section_index = 0;
+        while self.sections.at_mut(section_index) |section| {
+            section_index = section_index + 1;
+            var reloc_index = 0;
+            while section.relocs.at_mut(reloc_index) |reloc| {
+                reloc_index = reloc_index + 1;
+                let symbol = self.symbols.get_or_panic(reloc.symbol);
+                if !symbol.temp {
+                    continue;
+                }
+                let kind = kinds.get(symbol.section) orelse SectionKind::Text;
+                if symbol.section < 0 or kind == SectionKind::Text or kind == SectionKind::Cstring {
+                    continue;
+                }
+                let start_sym = starts.get_or_panic(symbol.section);
+                let combined = reloc.addend + symbol.value;
+                let limit = fold_limits.get_or_panic(symbol.section);
+                if start_sym < 0 or !macho_supports_addend(reloc.kind) or !macho_addend_fits(combined) or
+                    combined < 0 or symbol.value >= limit or combined >= limit {
+                    continue;
+                }
+                reloc.symbol = start_sym;
+                reloc.addend = combined;
             }
-            if kind == SectionKind::Cstring {
-                continue;
-            }
-            reloc.symbol = starts.get_or_panic(symbol.section);
-            reloc.addend = symbol.value;
         }
     }
     if unplaced >= 0 {
         self.fail(var mem_r, "a relocation names an undefined or code label, symbol", unplaced);
     }
+    var has_bad_addend = false;
+    var bad_addend = 0;
     section_index = 0;
     while self.sections.at(section_index) |section| {
         section_index = section_index + 1;
         var reloc_index = 0;
         while section.relocs.get(reloc_index) |reloc| {
             reloc_index = reloc_index + 1;
+            if reloc.addend != 0 and (self.x86 or !macho_supports_addend(reloc.kind) or !macho_addend_fits(reloc.addend)) {
+                if !has_bad_addend {
+                    has_bad_addend = true;
+                    bad_addend = reloc.addend;
+                }
+            }
             if self.symbols.at_mut(reloc.symbol) |symbol| {
                 symbol.named = true;
             }
         }
+    }
+    if has_bad_addend {
+        self.fail(var mem_r, "Mach-O relocation addend out of range", bad_addend);
+        return;
     }
     var addresses = array::new<i64>(var mem_r);
     var address = 0;
@@ -228,6 +292,11 @@ pub fn (var self: Obj) write_macho(var mem_r: mem::Region, syms: SymTable, minos
             let reloc = section.relocs.get_or_panic(reloc_index);
             reloc_index = reloc_index - 1;
             if reloc.addend != 0 {
+                if self.x86 or !macho_supports_addend(reloc.kind) or !macho_addend_fits(reloc.addend) {
+                    has_bad_addend = true;
+                    bad_addend = reloc.addend;
+                    continue;
+                }
                 put(var mem_r, var out, reloc.address, 4);
                 put(var mem_r, var out, (reloc.addend & 0xFFFFFF) | (2 << 25) | (reloc_addend() << 28), 4);
             }
