@@ -2,7 +2,7 @@
 # Builds the compiler from the pinned seed release and runs the gate on it:
 # the only path that builds compiler/.
 #
-#   scripts/bootstrap.sh [--check-only | --stage1-only [--opt]]
+#   scripts/bootstrap.sh [--check-only | --stage1-only [--opt] | --stage2-opt-only]
 #
 # The full form, which CI runs on every platform:
 #   1. the seed checks and tests compiler/, which keeps compiler/ inside what
@@ -36,8 +36,9 @@
 #
 # --check-only runs the seed and stage1 compiler/ checks, lint, and the parallel
 # native build smoke test. --stage1-only builds stage1 and nothing else (pass
-# --opt for an optimized direct build). Either way stage1 is left at
-# target/seed/stage1/bin/kizu.
+# --opt for an optimized direct build). --stage2-opt-only builds an optimized
+# stage1 from the seed, then builds target/seed/stage2-opt/bin/kizu with stage1
+# using --opt. Either way stage1 is left at target/seed/stage1/bin/kizu.
 #
 # The seed reads the std it was released with (lib/kizu in its archive), so
 # KIZU_LIB_DIR is cleared for it. Stage1 and stage2 are the current compiler
@@ -49,18 +50,23 @@ stage1_opt="${KIZU_STAGE1_OPT:-}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --check-only)
-      if [ "$mode" != full ]; then echo "usage: $0 [--check-only | --stage1-only [--opt]]" >&2; exit 2; fi
+      if [ "$mode" != full ]; then echo "usage: $0 [--check-only | --stage1-only [--opt] | --stage2-opt-only]" >&2; exit 2; fi
       mode=check
       ;;
     --stage1-only)
-      if [ "$mode" != full ]; then echo "usage: $0 [--check-only | --stage1-only [--opt]]" >&2; exit 2; fi
+      if [ "$mode" != full ]; then echo "usage: $0 [--check-only | --stage1-only [--opt] | --stage2-opt-only]" >&2; exit 2; fi
       mode=stage1
+      ;;
+    --stage2-opt-only)
+      if [ "$mode" != full ]; then echo "usage: $0 [--check-only | --stage1-only [--opt] | --stage2-opt-only]" >&2; exit 2; fi
+      mode=stage2-opt
+      stage1_opt=1
       ;;
     --opt)
       stage1_opt=1
       ;;
     *)
-      echo "usage: $0 [--check-only | --stage1-only [--opt]]" >&2
+      echo "usage: $0 [--check-only | --stage1-only [--opt] | --stage2-opt-only]" >&2
       exit 2
       ;;
   esac
@@ -76,9 +82,10 @@ echo "seed: $(KIZU_LIB_DIR='' "$seed" version)"
 # The version module compiler/ imports is generated, not checked in.
 scripts/gen-selfhost-version.sh
 
-if [ "$mode" != stage1 ]; then KIZU_LIB_DIR='' "$seed" check compiler; fi
+if [ "$mode" != stage1 ] && [ "$mode" != stage2-opt ]; then KIZU_LIB_DIR='' "$seed" check compiler; fi
 
 stage1="$root/target/seed/stage1/bin/kizu"
+stage2_opt="$root/target/seed/stage2-opt/bin/kizu"
 harness="$root/target/seed/harness/bin/harness"
 
 build_stage1() {
@@ -96,6 +103,12 @@ build_stage1() {
 if [ "$mode" != full ]; then
   build_stage1
   if [ "$mode" = stage1 ]; then exit 0; fi
+  if [ "$mode" = stage2-opt ]; then
+    mkdir -p "$(dirname "$stage2_opt")"
+    "$stage1" build --target native --opt -o "$stage2_opt" compiler
+    echo "stage2-opt: $("$stage2_opt" version)"
+    exit 0
+  fi
   "$stage1" check compiler
   scripts/check-lint.sh "$stage1"
   scripts/check-parallel-native.sh "$stage1"
@@ -162,6 +175,9 @@ check_direct_bootstrap() {
   "$direct_stage2" test compiler
   "$direct_stage2" test lib/kizu/std
   "$harness" behavior "$direct_stage2"
+  if [ "$variant" = opt ]; then
+    node scripts/check-wasm-compiler.mjs "$direct_stage2" --opt
+  fi
 }
 
 lanes="$root/target/seed/lanes"

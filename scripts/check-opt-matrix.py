@@ -310,6 +310,7 @@ def main():
     parser.add_argument("kizu", type=Path)
     parser.add_argument("--jobs", default=1, type=int)
     parser.add_argument("--max-examples", default=0, type=int)
+    parser.add_argument("--only-feature", default=None, type=str)
     parser.add_argument("--skip-behavior", action="store_true")
     parser.add_argument("--skip-compiler-browser", action="store_true")
     args = parser.parse_args()
@@ -325,9 +326,13 @@ def main():
     os.chdir(ROOT)
 
     cases = discover_examples()
+    if args.only_feature:
+        cases = [case for case in cases if args.only_feature in case[4]]
     if args.max_examples > 0:
         cases = cases[:args.max_examples]
     if not cases:
+        if args.only_feature:
+            parser.error(f"no runnable example cases discovered for feature {args.only_feature!r}")
         parser.error("no runnable example cases discovered")
 
     started = time.monotonic()
