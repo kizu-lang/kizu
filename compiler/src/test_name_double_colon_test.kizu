@@ -1,0 +1,235 @@
+import compiler::internal::ast;
+import compiler::internal::fsutil;
+import compiler::internal::ir;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::types;
+import std::array;
+import std::fs;
+import std::io;
+import std::mem;
+import std::path;
+import std::process;
+import std::string;
+import std::testing;
+
+fn double_colon_lib_dir(var r: mem::Region) -> string::String {
+    if process::env("KIZU_LIB_DIR") |from_env| {
+        if mem::len(from_env) > 0 {
+            return string::from_bytes(var r, from_env);
+        }
+    }
+    return string::from_bytes(var r, "lib/kizu");
+}
+
+fn double_colon_write(io: Io, var r: mem::Region, root: []u8, rel: []u8, body: []u8) -> CliError!void {
+    let full = fsutil::path_join(var r, root, rel);
+    let full_bytes = full.as_bytes();
+    let dir = path::dirname(full_bytes);
+    try fsutil::create_dir_all(io, dir);
+    try fs::write_file(io, full_bytes, body);
+    return;
+}
+
+fn double_colon_remove_tree(io: Io, var r: mem::Region, dir: []u8) -> fs::Error!void {
+    region dir_r(r) {
+        let entries = try fs::read_dir(io, var dir_r, dir);
+        var index = 0;
+        while entries.at(index) |entry| {
+            index = index + 1;
+            let entry_path = entry.path.as_bytes();
+            if entry.is_dir {
+                try double_colon_remove_tree(io, var r, entry_path);
+            } else {
+                try fs::remove_file(io, entry_path);
+            }
+        }
+    }
+    return fs::remove_dir(io, dir);
+}
+
+fn double_colon_cleanup(io: Io, var r: mem::Region, dir: []u8) -> void {
+    if double_colon_remove_tree(io, var r, dir) {} else |_| {}
+    return;
+}
+
+test "double colon test names resolve module prefixes across types, ownership, IR, and filtering" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let root = try fsutil::create_temp_dir(io, var r, "kizu-test-double-colon");
+        let root_bytes = root.as_bytes();
+        defer double_colon_cleanup(io, var r, root_bytes);
+
+        let manifest =
+            \\[package]
+            \\name = "dc_demo"
+            \\version = "0.1.0"
+            \\
+            \\[modules]
+            \\paths = ["src"]
+            \\
+        ;
+        let main_src =
+            \\fn root_helper(x: i64) -> i64 {
+            \\    return x + 100;
+            \\}
+            \\
+            \\fn main() -> void {
+            \\    let _ = root_helper(1);
+            \\}
+            \\
+        ;
+        let main_test_src =
+            \\import std::testing;
+            \\
+            \\test "root::case" {
+            \\    let f: fn(i64) -> i64 = root_helper;
+            \\    testing::expect_equal<i64>(105, f(5));
+            \\}
+            \\
+        ;
+        let sub_src =
+            \\fn helper(x: i64) -> i64 {
+            \\    return x + 1;
+            \\}
+            \\
+            \\fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+            \\    return f(x);
+            \\}
+            \\
+            \\pub fn run(x: i64) -> i64 {
+            \\    return apply(helper, x);
+            \\}
+            \\
+        ;
+        let sub_test_src =
+            \\import std::testing;
+            \\
+            \\test "foo::bar" {
+            \\    let f: fn(i64) -> i64 = helper;
+            \\    testing::expect_equal<i64>(2, f(1));
+            \\}
+            \\
+            \\test "a::b::c" {
+            \\    testing::expect_equal<i64>(3, apply(helper, 2));
+            \\}
+            \\
+            \\test "::leading" {
+            \\    let f: fn(i64) -> i64 = helper;
+            \\    testing::expect_equal<i64>(4, f(3));
+            \\}
+            \\
+            \\test "trailing::" {
+            \\    let f: fn(i64) -> i64 = helper;
+            \\    testing::expect_equal<i64>(5, f(4));
+            \\}
+            \\
+            \\test "a::::b" {
+            \\    let f: fn(i64) -> i64 = helper;
+            \\    testing::expect_equal<i64>(6, f(5));
+            \\}
+            \\
+            \\test "a::b" {
+            \\    let f: fn(i64) -> i64 = helper;
+            \\    testing::expect_equal<i64>(7, f(6));
+            \\}
+            \\
+            \\test "a__b" {
+            \\    let f: fn(i64) -> i64 = helper;
+            \\    testing::expect_equal<i64>(8, f(7));
+            \\}
+            \\
+        ;
+        let other_src =
+            \\fn helper(x: i64) -> i64 {
+            \\    return x + 1000;
+            \\}
+            \\
+            \\pub fn run(x: i64) -> i64 {
+            \\    return helper(x);
+            \\}
+            \\
+        ;
+        let other_test_src =
+            \\import std::testing;
+            \\
+            \\test "foo::bar" {
+            \\    let f: fn(i64) -> i64 = helper;
+            \\    testing::expect_equal<i64>(1005, f(5));
+            \\}
+            \\
+        ;
+
+        try double_colon_write(io, var r, root_bytes, "kizu.toml", manifest);
+        try double_colon_write(io, var r, root_bytes, "src/main.kizu", main_src);
+        try double_colon_write(io, var r, root_bytes, "src/main_test.kizu", main_test_src);
+        try double_colon_write(io, var r, root_bytes, "src/sub/mod.kizu", sub_src);
+        try double_colon_write(io, var r, root_bytes, "src/sub/mod_test.kizu", sub_test_src);
+        try double_colon_write(io, var r, root_bytes, "src/other/mod.kizu", other_src);
+        try double_colon_write(io, var r, root_bytes, "src/other/mod_test.kizu", other_test_src);
+
+        let lib_dir = double_colon_lib_dir(var r);
+        let lib_dir_bytes = lib_dir.as_bytes();
+        let libraries = project::Libraries {
+            dir: lib_dir_bytes,
+            packages: array::new<[]u8>(var r)
+        };
+        var loader = project::loader_with_libraries(io, var r, libraries);
+        var tree = ast::new(var r);
+        var package_name = string::new(var r);
+        let loaded = try load_target(io, var r, var loader, var tree, root_bytes, var package_name, true);
+        match loaded {
+            Error(failed) => {
+                let message = failed.message.as_bytes();
+                testing::fail(message);
+            },
+            Program(program) => {
+                if types::check_in_region(var r, var tree, program) |failed| {
+                    let message = failed.message.as_bytes();
+                    testing::fail(message);
+                }
+                var checker = ownership::new_checker(var r, tree, program);
+                if checker.check_program(var r, var tree, program) |failed| {
+                    let message = failed.message.as_bytes();
+                    testing::fail(message);
+                }
+                var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                let codes = try loader.std_error_codes(var r);
+                match codes {
+                    Error(failed) => {
+                        let message = failed.message.as_bytes();
+                        testing::fail(message);
+                    },
+                    Codes(std_errors) => {
+                        if lowerer.lower(var r, var tree, program, std_errors, loader.sources) |failed| {
+                            let message = failed.message.as_bytes();
+                            testing::fail(message);
+                        }
+                        if ir::verify_in_region(var r, lowerer.module) |failed| {
+                            let message = failed.message.as_bytes();
+                            testing::fail(message);
+                        }
+                        var all_tests = array::new<ir::Name>(var r);
+                        ir::test_function_names(var r, lowerer.module, var all_tests);
+                        testing::expect_equal<i64>(9, all_tests.len());
+
+                        var filtered_foo = array::new<ir::Name>(var r);
+                        let total_foo = collect_filtered_test_names(var r, tree, program, lowerer.module, "foo::bar", var filtered_foo);
+                        testing::expect_equal<i64>(9, total_foo);
+                        testing::expect_equal<i64>(2, filtered_foo.len());
+                        testing::expect(!ir::same_name(filtered_foo.get_or_panic(0), filtered_foo.get_or_panic(1)));
+
+                        var filtered_ab = array::new<ir::Name>(var r);
+                        let _ = collect_filtered_test_names(var r, tree, program, lowerer.module, "a::b", var filtered_ab);
+                        testing::expect_equal<i64>(2, filtered_ab.len());
+
+                        var filtered_us = array::new<ir::Name>(var r);
+                        let _ = collect_filtered_test_names(var r, tree, program, lowerer.module, "a__b", var filtered_us);
+                        testing::expect_equal<i64>(1, filtered_us.len());
+                    },
+                }
+            },
+        }
+    }
+    return;
+}
