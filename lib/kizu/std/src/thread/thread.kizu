@@ -226,6 +226,278 @@ pub fn each_lane_with_shared<T, C, S, E>(
     return;
 }
 
+struct ReduceState<T, R, E> {
+    partials_addr: usize,
+    identity: R,
+    fold: fn(R, []T, i64) -> E!R,
+}
+
+fn (var self: ReduceState<T, R, E>) run(part: []T, index: i64) -> E!void {
+    let fold = self.fold;
+    let value = try fold(self.identity, part, index);
+    let slot = unsafe ptr_from_int<ptr<R>>(
+        self.partials_addr + cast<usize>(index) * std::mem::size_of<R>());
+    unsafe ptr_write(slot, value);
+    return;
+}
+
+struct ReduceSharedState<T, C, R, E> {
+    partials_addr: usize,
+    identity: R,
+    fold: fn(C, R, []T, i64) -> E!R,
+}
+
+fn (var self: ReduceSharedState<T, C, R, E>) run(context: C, part: []T, index: i64) -> E!void {
+    let fold = self.fold;
+    let value = try fold(context, self.identity, part, index);
+    let slot = unsafe ptr_from_int<ptr<R>>(
+        self.partials_addr + cast<usize>(index) * std::mem::size_of<R>());
+    unsafe ptr_write(slot, value);
+    return;
+}
+
+fn reduce_worker<T, S, E>(var state: S, part: []T, index: i64) -> E!void {
+    return state.run(part, index);
+}
+
+fn reduce_shared_worker<T, C, S, E>(context: C, var state: S, part: []T, index: i64) -> E!void {
+    return state.run(context, part, index);
+}
+
+/// each_read_with cuts read-only `data` into chunks of `chunk` elements and
+/// calls `body(var state, part, index)` once per chunk on the pool's threads
+/// without allocating. Each thread keeps its own `var S` from `states` across
+/// chunks. `states` whose len is not `pool.threads()` is a panic.
+pub fn each_read_with<T, S, E>(
+    var pool: std::thread::Pool,
+    data: []T,
+    chunk: PositiveCount,
+    var states: std::array::Array<S>,
+    body: fn(var S, []T, i64) -> E!void
+) -> E!void {
+    if states.len() != pool.count.get() {
+        std::internal::builtin::panic("thread each_read_with: states must be one per thread");
+    }
+    if std::mem::count<T>(data) == 0 {
+        return;
+    }
+    try std::internal::builtin::thread_pool_each<T, S, E>(pool.handle, data, chunk.get(), states, body);
+    return;
+}
+
+/// each_read_with_shared combines read-only `data` partitioning with an
+/// immutable shared context `C` and per-thread mutable state `var S` from
+/// `states` without allocating. `states` whose len is not `pool.threads()` is a
+/// panic.
+pub fn each_read_with_shared<T, C, S, E>(
+    var pool: std::thread::Pool,
+    data: []T,
+    chunk: PositiveCount,
+    context: C,
+    var states: std::array::Array<S>,
+    body: fn(C, var S, []T, i64) -> E!void
+) -> E!void {
+    if states.len() != pool.count.get() {
+        std::internal::builtin::panic("thread each_read_with_shared: states must be one per thread");
+    }
+    if std::mem::count<T>(data) == 0 {
+        return;
+    }
+    try std::internal::builtin::thread_pool_each_shared<T, C, S, E>(
+        pool.handle, data, chunk.get(), context, states, body);
+    return;
+}
+
+/// reduce cuts read-only `data` into chunks of `chunk` elements, runs
+/// `fold(identity, part, index)` across chunks on the pool's threads, and
+/// combines partial results strictly in chunk index order `0..chunks` via
+/// `combine`, guaranteeing deterministic results independent of thread count.
+/// Empty `data` returns `identity` without allocating or dispatching to the
+/// pool. Temporary buffers live in a child region of `r`.
+pub fn reduce<T, R, E>(
+    var pool: std::thread::Pool,
+    var r: std::mem::Region,
+    data: []T,
+    chunk: PositiveCount,
+    identity: R,
+    fold: fn(R, []T, i64) -> E!R,
+    combine: fn(R, R) -> R
+) -> E!R {
+    let total = std::mem::count<T>(data);
+    if total == 0 {
+        return identity;
+    }
+    let step = chunk.get();
+    let chunks = (total - 1) / step + 1;
+    region scratch(r) {
+        var partials = std::array::with_capacity<R>(var scratch, chunks);
+        for 0..chunks |_i| {
+            partials.push(var scratch, identity);
+        }
+        {
+            let partials_view = partials.as_mut_slice();
+            let partials_addr = unsafe int_from_ptr<usize>(mut_ptr_of(partials_view));
+            var states = std::array::with_capacity<ReduceState<T, R, E>>(var scratch, pool.threads());
+            for 0..pool.threads() |_t| {
+                states.push(var scratch, ReduceState<T, R, E> {
+                    partials_addr: partials_addr,
+                    identity: identity,
+                    fold: fold,
+                });
+            }
+            try std::internal::builtin::thread_pool_each<T, ReduceState<T, R, E>, E>(
+                pool.handle, data, step, states, reduce_worker);
+        }
+        var acc = identity;
+        for 0..chunks |index| {
+            acc = combine(acc, partials.get_or_panic(index));
+        }
+        return acc;
+    }
+}
+
+/// reduce_alloc is `reduce` whose temporary partial-result and per-thread state
+/// buffers come from `allocator` and are released before it returns; failing to
+/// allocate them returns `std::thread::Error::OutOfMemory`, so `E` must include
+/// `std::thread::Error`.
+pub fn reduce_alloc<T, R, E>(
+    var pool: std::thread::Pool,
+    allocator: Allocator,
+    data: []T,
+    chunk: PositiveCount,
+    identity: R,
+    fold: fn(R, []T, i64) -> E!R,
+    combine: fn(R, R) -> R
+) -> E!R {
+    let total = std::mem::count<T>(data);
+    if total == 0 {
+        return identity;
+    }
+    let step = chunk.get();
+    let chunks = (total - 1) / step + 1;
+    var partials = std::array::new_alloc<R>(allocator);
+    defer partials.deinit(allocator);
+    partials.reserve_alloc(allocator, chunks) catch return std::thread::Error::OutOfMemory;
+    for 0..chunks |_i| {
+        partials.push_alloc(allocator, identity) catch return std::thread::Error::OutOfMemory;
+    }
+    {
+        let partials_view = partials.as_mut_slice();
+        let partials_addr = unsafe int_from_ptr<usize>(mut_ptr_of(partials_view));
+        var states = std::array::new_alloc<ReduceState<T, R, E>>(allocator);
+        defer states.deinit(allocator);
+        states.reserve_alloc(allocator, pool.threads()) catch return std::thread::Error::OutOfMemory;
+        for 0..pool.threads() |_t| {
+            states.push_alloc(allocator, ReduceState<T, R, E> {
+                partials_addr: partials_addr,
+                identity: identity,
+                fold: fold,
+            }) catch return std::thread::Error::OutOfMemory;
+        }
+        try std::internal::builtin::thread_pool_each<T, ReduceState<T, R, E>, E>(
+            pool.handle, data, step, states, std::thread::reduce_worker);
+    }
+    var acc = identity;
+    for 0..chunks |index| {
+        acc = combine(acc, partials.get_or_panic(index));
+    }
+    return acc;
+}
+
+/// reduce_shared is `reduce` whose `fold` also receives an immutable shared
+/// context `C` read concurrently by all threads without copying.
+pub fn reduce_shared<T, C, R, E>(
+    var pool: std::thread::Pool,
+    var r: std::mem::Region,
+    data: []T,
+    chunk: PositiveCount,
+    context: C,
+    identity: R,
+    fold: fn(C, R, []T, i64) -> E!R,
+    combine: fn(R, R) -> R
+) -> E!R {
+    let total = std::mem::count<T>(data);
+    if total == 0 {
+        return identity;
+    }
+    let step = chunk.get();
+    let chunks = (total - 1) / step + 1;
+    region scratch(r) {
+        var partials = std::array::with_capacity<R>(var scratch, chunks);
+        for 0..chunks |_i| {
+            partials.push(var scratch, identity);
+        }
+        {
+            let partials_view = partials.as_mut_slice();
+            let partials_addr = unsafe int_from_ptr<usize>(mut_ptr_of(partials_view));
+            var states = std::array::with_capacity<ReduceSharedState<T, C, R, E>>(var scratch, pool.threads());
+            for 0..pool.threads() |_t| {
+                states.push(var scratch, ReduceSharedState<T, C, R, E> {
+                    partials_addr: partials_addr,
+                    identity: identity,
+                    fold: fold,
+                });
+            }
+            try std::internal::builtin::thread_pool_each_shared<T, C, ReduceSharedState<T, C, R, E>, E>(
+                pool.handle, data, step, context, states, reduce_shared_worker);
+        }
+        var acc = identity;
+        for 0..chunks |index| {
+            acc = combine(acc, partials.get_or_panic(index));
+        }
+        return acc;
+    }
+}
+
+/// reduce_shared_alloc is `reduce_shared` whose temporary buffers come from
+/// `allocator` and are released before it returns; failing to allocate them
+/// returns `std::thread::Error::OutOfMemory`, so `E` must include
+/// `std::thread::Error`.
+pub fn reduce_shared_alloc<T, C, R, E>(
+    var pool: std::thread::Pool,
+    allocator: Allocator,
+    data: []T,
+    chunk: PositiveCount,
+    context: C,
+    identity: R,
+    fold: fn(C, R, []T, i64) -> E!R,
+    combine: fn(R, R) -> R
+) -> E!R {
+    let total = std::mem::count<T>(data);
+    if total == 0 {
+        return identity;
+    }
+    let step = chunk.get();
+    let chunks = (total - 1) / step + 1;
+    var partials = std::array::new_alloc<R>(allocator);
+    defer partials.deinit(allocator);
+    partials.reserve_alloc(allocator, chunks) catch return std::thread::Error::OutOfMemory;
+    for 0..chunks |_i| {
+        partials.push_alloc(allocator, identity) catch return std::thread::Error::OutOfMemory;
+    }
+    {
+        let partials_view = partials.as_mut_slice();
+        let partials_addr = unsafe int_from_ptr<usize>(mut_ptr_of(partials_view));
+        var states = std::array::new_alloc<ReduceSharedState<T, C, R, E>>(allocator);
+        defer states.deinit(allocator);
+        states.reserve_alloc(allocator, pool.threads()) catch return std::thread::Error::OutOfMemory;
+        for 0..pool.threads() |_t| {
+            states.push_alloc(allocator, ReduceSharedState<T, C, R, E> {
+                partials_addr: partials_addr,
+                identity: identity,
+                fold: fold,
+            }) catch return std::thread::Error::OutOfMemory;
+        }
+        try std::internal::builtin::thread_pool_each_shared<T, C, ReduceSharedState<T, C, R, E>, E>(
+            pool.handle, data, step, context, states, std::thread::reduce_shared_worker);
+    }
+    var acc = identity;
+    for 0..chunks |index| {
+        acc = combine(acc, partials.get_or_panic(index));
+    }
+    return acc;
+}
+
 /// A running or completed OS thread. Consume it by joining or deinitializing it.
 pub resource struct JoinHandle<R> {
     handle: i64,
