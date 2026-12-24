@@ -81,6 +81,10 @@ fn (var self: Engine) classify_thread_type(var r: mem::Region, subject: Name, va
             let props = self.thread_container_props(var r, subject, both, var active, var cycles, depth);
             return if (props & tp_transferable()) != 0 { props } else { 0 };
         },
+        Shared => {
+            let props = self.thread_container_props(var r, subject, both, var active, var cycles, depth);
+            return if props == both { both } else { 0 };
+        },
         Container => return self.thread_container_props(var r, subject, both, var active, var cycles, depth),
         TransferContainer => return self.thread_container_props(var r, subject, tp_transferable(), var active, var cycles, depth),
         Aggregate => {},
@@ -217,14 +221,31 @@ fn (var self: Engine) check_thread_function_boundary(var r: mem::Region, tree: a
     }
     if self.names.is(name, "std::sync::mutex") or self.names.is(name, "std::sync::rwlock") {
         let value = arg_at(tree, args, 0) orelse return false;
+        if self.type_contains_shared(var r, type_args) {
+            return self.fail1(var r, tree, expression_span(tree, value), "move error: interior-mutable lock payload `%s` cannot contain `std::sync::Shared` (would permit reference cycles)", Arg::Str(type_args));
+        }
         return self.check_thread_transfer(var r, tree, env, value, type_args);
     }
     if self.names.is(name, "std::sync::channel") {
         let allocator = arg_at(tree, args, 0) orelse return false;
+        if self.type_contains_shared(var r, type_args) {
+            return self.fail1(var r, tree, expression_span(tree, allocator), "move error: channel payload `%s` cannot contain `std::sync::Shared` (would permit reference cycles)", Arg::Str(type_args));
+        }
         if !self.is_transferable(var r, type_args) {
             return self.fail1(var r, tree, expression_span(tree, allocator), "move error: channel payload %s is not Transferable", Arg::Str(type_args));
         }
         return self.check_thread_allocator(var r, tree, env, allocator);
+    }
+    if self.names.is(name, "std::sync::shared") {
+        let allocator = arg_at(tree, args, 0) orelse return false;
+        let value = arg_at(tree, args, 1) orelse return false;
+        if self.type_contains_interior_mut_with_shared(var r, type_args) {
+            return self.fail1(var r, tree, expression_span(tree, value), "move error: shared payload `%s` cannot contain `std::sync::Shared` inside interior-mutable cells", Arg::Str(type_args));
+        }
+        if self.check_thread_allocator(var r, tree, env, allocator) {
+            return true;
+        }
+        return self.check_thread_transfer(var r, tree, env, value, type_args);
     }
     var state_index = 3;
     if self.names.is(name, "std::thread::spawn_with_stack") {
@@ -310,6 +331,13 @@ fn (var self: Engine) check_thread_handle_deinit(var r: mem::Region, tree: ast::
         }
         return false;
     }
+    if self.names.generic_base_is(receiver, "std::sync::Shared") {
+        let parts = self.names.split_generic(var r, receiver) orelse return false;
+        if self.value_type_needs_consume(var r, parts.args) and !self.owner_type(parts.args) {
+            return self.fail1(var r, tree, ast::zero_span(), "move error: shared payload `%s` needs cleanup; define `deinit` or use `try_unwrap`", Arg::Str(parts.args));
+        }
+        return false;
+    }
     if !self.names.generic_base_is(receiver, "std::thread::JoinHandle") {
         return false;
     }
@@ -332,6 +360,7 @@ fn (var self: Engine) thread_storage_needs_origin(var r: mem::Region, type_name:
         self.names.generic_base_is(type_name, "std::sync::Sender") or
         self.names.generic_base_is(type_name, "std::sync::Receiver") or
         self.names.generic_base_is(type_name, "std::sync::Channel") or
+        self.names.generic_base_is(type_name, "std::sync::Shared") or
         self.names.is(type_name, "std::fs::File") {
         return false;
     }
@@ -559,4 +588,202 @@ fn (var self: Engine) thread_storage_statement(var r: mem::Region, tree: ast::As
         Expr(value) => return self.thread_storage_unknown(var r, tree, env, value.expr),
         Recovered(_) => return false,
     }
+}
+
+fn (self: Engine) is_shared_type(subject: Name) -> bool {
+    return self.names.generic_base_is(subject, "std::sync::Shared") or
+        self.names.generic_base_is(subject, "std::sync::SharedUnwrap");
+}
+
+fn (self: Engine) is_interior_mut_type(subject: Name) -> bool {
+    return self.names.generic_base_is(subject, "std::sync::Mutex") or
+        self.names.generic_base_is(subject, "std::sync::RwLock") or
+        self.names.generic_base_is(subject, "std::sync::Channel") or
+        self.names.generic_base_is(subject, "std::sync::Sender") or
+        self.names.generic_base_is(subject, "std::sync::Receiver");
+}
+
+fn (var self: Engine) type_contains_shared(var r: mem::Region, subject: Name) -> bool {
+    var seen = map::new<i64, bool>(var r);
+    return self.walk_contains_shared(var r, subject, var seen, 0);
+}
+
+fn (var self: Engine) walk_contains_shared(var r: mem::Region, subject: Name, var seen: map::Map<i64, bool>, depth: i64) -> bool {
+    if is_empty(subject) or depth >= 128 {
+        return false;
+    }
+    if self.is_shared_type(subject) {
+        return true;
+    }
+    if self.names.is_function_pointer(subject) or self.is_enum(subject) or self.is_error_set(subject) {
+        return false;
+    }
+    let id = name_id(subject);
+    if seen.get(id) orelse false {
+        return false;
+    }
+    let _ = seen.put(var r, id, true);
+    if self.names.optional_elem(var r, subject) |elem| {
+        return self.walk_contains_shared(var r, elem, var seen, depth + 1);
+    }
+    if self.names.error_union_parts(var r, subject) |parts| {
+        return self.walk_contains_shared(var r, parts.success, var seen, depth + 1);
+    }
+    if self.names.is_buffer_type(subject) {
+        let elem = self.names.buffer_elem(var r, subject);
+        return self.walk_contains_shared(var r, elem, var seen, depth + 1);
+    }
+    if self.names.explicit_borrow(var r, subject) |parts| {
+        return self.walk_contains_shared(var r, parts.inner, var seen, depth + 1);
+    }
+    let retained = self.names.copy(var r, subject);
+    if mem::starts_with(retained.as_bytes(), "[]") {
+        let elem = self.names.intern_slice(var r, subject, 2, self.names.len(subject));
+        return self.walk_contains_shared(var r, elem, var seen, depth + 1);
+    }
+    if self.names.split_generic(var r, subject) |parts| {
+        if self.names.split_generic_args(var r, parts.args) |args| {
+            var index = 0;
+            while args.get(index) |arg| {
+                index = index + 1;
+                if self.walk_contains_shared(var r, arg, var seen, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    let structure = self.struct_index(subject);
+    if structure >= 0 {
+        var count = 0;
+        if self.struct_list.at(structure) |info| {
+            count = info.entries.len();
+        }
+        for 0..count |index| {
+            var member = empty_name();
+            if self.struct_list.at(structure) |entry| {
+                member = entry.entries.get_or_panic(index).typ;
+            }
+            let field = self.substitute_struct_field(var r, subject, member);
+            if self.walk_contains_shared(var r, field, var seen, depth + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    self.ensure_union_instance(var r, subject);
+    let variant_set = self.union_index(subject);
+    if variant_set >= 0 {
+        var count = 0;
+        if self.union_list.at(variant_set) |info| {
+            count = info.entries.len();
+        }
+        for 0..count |index| {
+            var member = empty_name();
+            if self.union_list.at(variant_set) |entry| {
+                member = entry.entries.get_or_panic(index).typ;
+            }
+            if !is_empty(member) and self.walk_contains_shared(var r, member, var seen, depth + 1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn (var self: Engine) type_contains_interior_mut_with_shared(var r: mem::Region, subject: Name) -> bool {
+    var seen = map::new<i64, bool>(var r);
+    return self.walk_interior_mut_with_shared(var r, subject, var seen, 0);
+}
+
+fn (var self: Engine) walk_interior_mut_with_shared(var r: mem::Region, subject: Name, var seen: map::Map<i64, bool>, depth: i64) -> bool {
+    if is_empty(subject) or depth >= 128 {
+        return false;
+    }
+    if self.names.is_function_pointer(subject) or self.is_enum(subject) or self.is_error_set(subject) {
+        return false;
+    }
+    let id = name_id(subject);
+    if seen.get(id) orelse false {
+        return false;
+    }
+    let _ = seen.put(var r, id, true);
+    if self.is_interior_mut_type(subject) {
+        if self.names.split_generic(var r, subject) |parts| {
+            if self.names.split_generic_args(var r, parts.args) |args| {
+                var index = 0;
+                while args.get(index) |arg| {
+                    index = index + 1;
+                    if self.type_contains_shared(var r, arg) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if self.names.optional_elem(var r, subject) |elem| {
+        return self.walk_interior_mut_with_shared(var r, elem, var seen, depth + 1);
+    }
+    if self.names.error_union_parts(var r, subject) |parts| {
+        return self.walk_interior_mut_with_shared(var r, parts.success, var seen, depth + 1);
+    }
+    if self.names.is_buffer_type(subject) {
+        let elem = self.names.buffer_elem(var r, subject);
+        return self.walk_interior_mut_with_shared(var r, elem, var seen, depth + 1);
+    }
+    if self.names.explicit_borrow(var r, subject) |parts| {
+        return self.walk_interior_mut_with_shared(var r, parts.inner, var seen, depth + 1);
+    }
+    let retained = self.names.copy(var r, subject);
+    if mem::starts_with(retained.as_bytes(), "[]") {
+        let elem = self.names.intern_slice(var r, subject, 2, self.names.len(subject));
+        return self.walk_interior_mut_with_shared(var r, elem, var seen, depth + 1);
+    }
+    if self.names.split_generic(var r, subject) |parts| {
+        if self.names.split_generic_args(var r, parts.args) |args| {
+            var index = 0;
+            while args.get(index) |arg| {
+                index = index + 1;
+                if self.walk_interior_mut_with_shared(var r, arg, var seen, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    let structure = self.struct_index(subject);
+    if structure >= 0 {
+        var count = 0;
+        if self.struct_list.at(structure) |info| {
+            count = info.entries.len();
+        }
+        for 0..count |index| {
+            var member = empty_name();
+            if self.struct_list.at(structure) |entry| {
+                member = entry.entries.get_or_panic(index).typ;
+            }
+            let field = self.substitute_struct_field(var r, subject, member);
+            if self.walk_interior_mut_with_shared(var r, field, var seen, depth + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    self.ensure_union_instance(var r, subject);
+    let variant_set = self.union_index(subject);
+    if variant_set >= 0 {
+        var count = 0;
+        if self.union_list.at(variant_set) |info| {
+            count = info.entries.len();
+        }
+        for 0..count |index| {
+            var member = empty_name();
+            if self.union_list.at(variant_set) |entry| {
+                member = entry.entries.get_or_panic(index).typ;
+            }
+            if !is_empty(member) and self.walk_interior_mut_with_shared(var r, member, var seen, depth + 1) {
+                return true;
+            }
+        }
+    }
+    return false;
 }

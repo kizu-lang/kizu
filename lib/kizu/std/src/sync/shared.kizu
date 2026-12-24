@@ -1,0 +1,147 @@
+import std::array;
+import std::mem;
+
+/// Acyclic linear reference-counted shared handle to a heap-allocated payload.
+/// Handles must be explicitly cloned and released with `deinit` or `try_unwrap`.
+pub resource struct Shared<T> {
+    handle: usize,
+}
+
+/// Outcome of attempting to unwrap exclusive ownership from a `Shared<T>`.
+pub resource union SharedUnwrap<T> {
+    /// This was the sole remaining handle; returns the owned payload after freeing control storage.
+    Unique(T),
+    /// Other handles still reference the payload; returns this handle unchanged.
+    Shared(Shared<T>),
+}
+
+struct SharedControl {
+    refs: AtomicUsize,
+    payload: usize,
+    allocator: Allocator,
+    storage: array::Array<u64>,
+}
+
+fn shared_control(handle: usize) -> ptr<SharedControl> {
+    return unsafe ptr_from_int<ptr<SharedControl>>(handle);
+}
+
+fn shared_max_refs() -> usize {
+    return if mem::size_of<usize>() == 4 {
+        cast<usize>(2147483647)
+    } else {
+        cast<usize>(4611686018427387903)
+    };
+}
+
+fn shared_release_value<T>(allocator: Allocator, move value: T) -> void {
+    comptime if std::meta::is_owner<T>() {
+        comptime if std::meta::is_optional<T>() or std::meta::is_buffer<T>() {
+            mem::release_owned<T>(allocator, move value);
+        } else comptime if std::meta::release_names_allocator<T>() {
+            value.deinit(allocator);
+        } else {
+            value.deinit();
+        }
+    } else {
+        mem::leak<T>(move value);
+    }
+    return;
+}
+
+/// Allocates a shared reference-counted handle owning `value` using an independent allocator.
+pub fn shared<T>(allocator: Allocator, move value: T) -> mem::Error!Shared<T> {
+    errdefer shared_release_value<T>(allocator, move value);
+    let header_bytes = (cast<i64>(mem::size_of<SharedControl>()) + 63) & (0 - 64);
+    let overhead = header_bytes + 63;
+    let payload_size = cast<i64>(mem::size_of<T>());
+    let payload_bytes = if payload_size == 0 { 1 } else { payload_size };
+    let max_bytes = if mem::size_of<usize>() == 4 { 1073741823 } else { 4611686018427387903 };
+    if payload_bytes > max_bytes - overhead - 7 {
+        return mem::Error::OutOfMemory;
+    }
+    var storage = array::new_alloc<u64>(allocator);
+    errdefer storage.deinit(allocator);
+    try storage.reserve_alloc(allocator, (overhead + payload_bytes + 7) / 8);
+    let base = channel_storage_address(storage);
+    let handle = (base + 63) & ~cast<usize>(63);
+    let payload_addr = handle + cast<usize>(header_bytes);
+    let control = shared_control(handle);
+    let payload_ptr = unsafe ptr_from_int<ptr<T>>(payload_addr);
+    unsafe ptr_write(control, SharedControl {
+        refs: atomic_usize(1),
+        payload: payload_addr,
+        allocator: allocator,
+        storage: move storage,
+    });
+    unsafe ptr_write(payload_ptr, move value);
+    return Shared<T> { handle: handle };
+}
+
+/// Increments the atomic strong reference count and returns another handle to the same payload.
+pub fn (self: Shared<T>) clone() -> Shared<T> {
+    let control = shared_control(self.handle);
+    let previous = (unsafe control.*.refs).fetch_add(1, Ordering::Relaxed);
+    if previous >= shared_max_refs() {
+        std::internal::builtin::panic("shared: reference count overflow");
+    }
+    return Shared<T> { handle: self.handle };
+}
+
+/// Borrows the shared payload read-only for the lexical scope of the binding.
+pub fn (self: Shared<T>) borrow() -> &T {
+    let control = shared_control(self.handle);
+    let payload = unsafe ptr_from_int<ptr<const T>>(unsafe control.*.payload);
+    return std::internal::builtin::sync_borrow<T>(unsafe payload.*);
+}
+
+/// Moves the payload out and frees control storage if this is the sole remaining handle;
+/// otherwise returns the handle unchanged without modifying the reference count.
+pub fn (move self: Shared<T>) try_unwrap(allocator: Allocator) -> SharedUnwrap<T> {
+    let control = shared_control(self.handle);
+    let origin = unsafe control.*.allocator;
+    if channel_allocator_address(origin) != channel_allocator_address(allocator) {
+        std::internal::builtin::panic("shared: try_unwrap requires the construction allocator");
+    }
+    if !(unsafe control.*.refs).compare_exchange(1, 0, Ordering::Acquire, Ordering::Relaxed).exchanged {
+        return SharedUnwrap::Shared(move self);
+    }
+    let payload_ptr = unsafe ptr_from_int<ptr<T>>(unsafe control.*.payload);
+    let value = unsafe ptr_read(payload_ptr);
+    let state = unsafe ptr_read(control);
+    let buffer = move state.storage;
+    buffer.deinit(origin);
+    return SharedUnwrap::Unique(move value);
+}
+
+/// Releases this handle. The final handle frees control storage and releases owned payloads.
+pub fn (move self: Shared<T>) deinit(allocator: Allocator) -> void {
+    let control = shared_control(self.handle);
+    let origin = unsafe control.*.allocator;
+    if channel_allocator_address(origin) != channel_allocator_address(allocator) {
+        std::internal::builtin::panic("shared: deinit requires the construction allocator");
+    }
+    if (unsafe control.*.refs).fetch_sub(1, Ordering::Release) != 1 {
+        return;
+    }
+    fence(Ordering::Acquire);
+    comptime if std::meta::is_owner<T>() {
+        let payload_ptr = unsafe ptr_from_int<ptr<T>>(unsafe control.*.payload);
+        let value = unsafe ptr_read(payload_ptr);
+        let state = unsafe ptr_read(control);
+        let buffer = move state.storage;
+        buffer.deinit(origin);
+        comptime if std::meta::is_optional<T>() or std::meta::is_buffer<T>() {
+            mem::release_owned<T>(origin, move value);
+        } else comptime if std::meta::release_names_allocator<T>() {
+            value.deinit(origin);
+        } else {
+            value.deinit();
+        }
+    } else {
+        let state = unsafe ptr_read(control);
+        let buffer = move state.storage;
+        buffer.deinit(origin);
+    }
+    return;
+}
