@@ -495,10 +495,54 @@ fn (var self: Engine) check_tied_allocator_var_args(var r: mem::Region, tree: as
     return self.check_tied_allocator_var_args_at(var r, tree, env, function, receiver_opt, args, 0);
 }
 
+fn (var self: Engine) owner_matches_tied_allocator(var r: mem::Region, owner: BindingHandle, alloc: BindingHandle, allow_same_region: bool) -> bool {
+    let alloc_mixed = self.store.binding_alloc_mixed(alloc);
+    let mixed = self.store.binding_may_be_region(owner) and self.store.binding_may_be_alloc(owner);
+    if mixed or alloc_mixed {
+        return false;
+    }
+    var ti = 0;
+    while self.borrow_target_at(owner, ti) |tsrc| {
+        ti = ti + 1;
+        if self.store.binding_id(tsrc.target) == self.store.binding_id(alloc) {
+            return true;
+        }
+    }
+    if allow_same_region and self.store.binding_pure_region_data(owner) {
+        var alloc_region_root = 0;
+        var alloc_region_depth = 0;
+        var bi = 0;
+        while self.borrow_target_at(alloc, bi) |src| {
+            bi = bi + 1;
+            if self.is_region_param_type(var r, self.store.binding_type(src.target)) {
+                alloc_region_root = self.store.binding_region_root(src.target);
+                alloc_region_depth = self.store.binding_val_region_depth(src.target);
+            }
+        }
+        if alloc_region_root > 0 and alloc_region_depth > 0 and
+            self.binding_storage_region_root(owner) == alloc_region_root and
+            self.binding_storage_region_depth(owner) == alloc_region_depth {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn (var self: Engine) check_tied_allocator_var_args_at(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, function: FunctionHandle, receiver_opt: ?BindingHandle, args: ast::ExpressionList, arg_offset: i64) -> bool {
     var param_offset = 0;
     if receiver_opt |_| {
         param_offset = 1;
+    }
+    let summary_idx = self.ensure_alloc_summary(var r, tree, function);
+    var eff_start = 0;
+    var eff_len = 0;
+    if self.alloc_summaries.at(summary_idx) |summary| {
+        eff_start = summary.effects_start;
+        eff_len = summary.effects_len;
+    }
+    var has_body = false;
+    with self.functions |functions| {
+        has_body = functions.at(function.index).body != null;
     }
     var tied_alloc = none_binding();
     var idx = arg_offset;
@@ -510,33 +554,45 @@ fn (var self: Engine) check_tied_allocator_var_args_at(var r: mem::Region, tree:
         }
     }
     if tied_alloc |alloc| {
-        let alloc_mixed = self.store.binding_alloc_mixed(alloc);
-        var alloc_region_root = 0;
-        var alloc_region_depth = 0;
-        if !alloc_mixed {
-            var bi = 0;
-            while self.borrow_target_at(alloc, bi) |src| {
-                bi = bi + 1;
-                if self.is_region_param_type(var r, self.store.binding_type(src.target)) {
-                    alloc_region_root = self.store.binding_region_root(src.target);
-                    alloc_region_depth = self.store.binding_val_region_depth(src.target);
+        if has_body {
+            var fi = 0;
+            while fi < eff_len {
+                let eff = self.alloc_summary_effects.get_or_panic(eff_start + fi);
+                fi = fi + 1;
+                if eff.kind != ParamAllocEffectKind::MutateWithAlloc and eff.kind != ParamAllocEffectKind::Release {
+                    continue;
                 }
-            }
-        }
-        var p_idx = 0;
-        while self.param_at(function, p_idx) |param| {
-            if param.mut_borrow and !self.is_plain_non_slice_type(var r, param.type_name) and
-                !self.names.is_view_type(param.type_name) and
-                !self.is_region_param_type(var r, param.type_name) {
+                var is_mut_param = false;
+                if self.param_at(function, eff.param_idx) |eparam| {
+                    is_mut_param = eparam.mut_borrow;
+                }
+                if !is_mut_param {
+                    continue;
+                }
+                var eff_alloc_opt: ?BindingHandle = null;
+                if eff.alloc_param_idx >= 0 {
+                    if eff.alloc_param_idx == eff.param_idx {
+                        continue;
+                    }
+                    let alloc_a_idx = eff.alloc_param_idx - param_offset;
+                    if alloc_a_idx >= 0 {
+                        if arg_at(tree, args, alloc_a_idx + arg_offset) |alloc_arg| {
+                            eff_alloc_opt = self.may_be_tied_allocator_arg(tree, env, alloc_arg);
+                        }
+                    }
+                } else {
+                    eff_alloc_opt = alloc;
+                }
+                let eff_alloc = eff_alloc_opt orelse continue;
                 var owner_opt: ?BindingHandle = null;
                 var err_span = ast::zero_span();
-                if p_idx == 0 and param_offset == 1 {
+                if eff.param_idx == 0 and param_offset == 1 {
                     if receiver_opt |recv| {
                         owner_opt = self.region_binding_owner(recv);
                         err_span = self.store.binding_decl_span(recv);
                     }
                 } else {
-                    let a_idx = p_idx - param_offset;
+                    let a_idx = eff.param_idx - param_offset;
                     if a_idx >= 0 {
                         if arg_at(tree, args, a_idx + arg_offset) |v_arg| {
                             owner_opt = self.region_arg_owner(tree, env, v_arg);
@@ -545,38 +601,43 @@ fn (var self: Engine) check_tied_allocator_var_args_at(var r: mem::Region, tree:
                     }
                 }
                 if owner_opt |owner| {
-                    let mixed = self.store.binding_may_be_region(owner) and self.store.binding_may_be_alloc(owner);
-                    var matches = false;
-                    if !mixed and !alloc_mixed {
-                        var ti = 0;
-                        while self.borrow_target_at(owner, ti) |tsrc| {
-                            ti = ti + 1;
-                            if self.store.binding_id(tsrc.target) == self.store.binding_id(alloc) {
-                                matches = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !matches and !mixed and !alloc_mixed and alloc_region_root > 0 and alloc_region_depth > 0 and
-                        self.store.binding_pure_region_data(owner) and
-                        self.binding_storage_region_root(owner) == alloc_region_root and
-                        self.binding_storage_region_depth(owner) == alloc_region_depth {
-                        matches = true;
-                    }
-                    if !matches {
-                        return self.fail2(var r, tree, err_span, "borrow error: tied allocator `%s` cannot mutate `%s` built from another allocator", Arg::Str(self.store.binding_name(alloc)), Arg::Str(self.store.binding_name(owner)));
+                    let allow_same_region = eff.kind == ParamAllocEffectKind::MutateWithAlloc;
+                    if !self.owner_matches_tied_allocator(var r, owner, eff_alloc, allow_same_region) {
+                        return self.fail2(var r, tree, err_span, "borrow error: tied allocator `%s` cannot mutate `%s` built from another allocator", Arg::Str(self.store.binding_name(eff_alloc)), Arg::Str(self.store.binding_name(owner)));
                     }
                 }
             }
-            p_idx = p_idx + 1;
+        } else {
+            var p_idx = 0;
+            while self.param_at(function, p_idx) |param| {
+                if param.mut_borrow and !self.is_plain_non_slice_type(var r, param.type_name) and
+                    !self.names.is_view_type(param.type_name) and
+                    !self.is_region_param_type(var r, param.type_name) {
+                    var owner_opt: ?BindingHandle = null;
+                    var err_span = ast::zero_span();
+                    if p_idx == 0 and param_offset == 1 {
+                        if receiver_opt |recv| {
+                            owner_opt = self.region_binding_owner(recv);
+                            err_span = self.store.binding_decl_span(recv);
+                        }
+                    } else {
+                        let a_idx = p_idx - param_offset;
+                        if a_idx >= 0 {
+                            if arg_at(tree, args, a_idx + arg_offset) |v_arg| {
+                                owner_opt = self.region_arg_owner(tree, env, v_arg);
+                                err_span = expression_span(tree, v_arg);
+                            }
+                        }
+                    }
+                    if owner_opt |owner| {
+                        if !self.owner_matches_tied_allocator(var r, owner, alloc, true) {
+                            return self.fail2(var r, tree, err_span, "borrow error: tied allocator `%s` cannot mutate `%s` built from another allocator", Arg::Str(self.store.binding_name(alloc)), Arg::Str(self.store.binding_name(owner)));
+                        }
+                    }
+                }
+                p_idx = p_idx + 1;
+            }
         }
-    }
-    let summary_idx = self.ensure_alloc_summary(var r, tree, function);
-    var eff_start = 0;
-    var eff_len = 0;
-    if self.alloc_summaries.at(summary_idx) |summary| {
-        eff_start = summary.effects_start;
-        eff_len = summary.effects_len;
     }
     var fi = 0;
     while fi < eff_len {
