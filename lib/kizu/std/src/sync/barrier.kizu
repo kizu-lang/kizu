@@ -1,0 +1,74 @@
+const barrier_count_mask = cast<u32>(0xffff);
+
+/// Number of threads required to release a barrier phase.
+pub type PartyCount = i64 where 1..=1024;
+
+/// Result returned to each thread when a barrier phase completes.
+pub struct BarrierArrival {
+    leader: bool,
+}
+
+/// Returns true for the single thread elected as leader for this barrier phase.
+pub fn (self: BarrierArrival) is_leader() -> bool {
+    return self.leader;
+}
+
+/// Reusable generation-based synchronization barrier with zero heap allocation.
+pub resource struct Barrier {
+    state: AtomicU32,
+    generation: AtomicU32,
+    parties: u32,
+}
+
+/// Creates a barrier that releases once `parties` threads have called `wait`.
+pub fn barrier(parties: PartyCount) -> Barrier {
+    return Barrier {
+        state: atomic_u32(0),
+        generation: atomic_u32(0),
+        parties: cast<u32>(parties),
+    };
+}
+
+/// Blocks until all parties arrive for the current generation, electing one leader.
+pub fn (self: Barrier) wait() -> BarrierArrival {
+    if self.parties == 1 {
+        return BarrierArrival { leader: true };
+    }
+    var my_gen = cast<u32>(0);
+    var is_leader = false;
+    while true {
+        my_gen = self.generation.load(Ordering::Acquire);
+        let cur = self.state.load(Ordering::Acquire);
+        let state_gen = cur >> 16;
+        if state_gen != (my_gen & barrier_count_mask) {
+            spin_loop_hint();
+            continue;
+        }
+        let arrived = (cur & barrier_count_mask) + 1;
+        let next = if arrived == self.parties {
+            ((state_gen + 1) & barrier_count_mask) << 16
+        } else {
+            (state_gen << 16) | arrived
+        };
+        if self.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed).exchanged {
+            is_leader = arrived == self.parties;
+            break;
+        }
+    }
+    if is_leader {
+        let _ = self.generation.fetch_add(1, Ordering::AcqRel);
+        futex_wake_all(self.generation);
+        return BarrierArrival { leader: true };
+    }
+    while self.generation.load(Ordering::Acquire) == my_gen {
+        let _ = futex_wait(self.generation, my_gen, 0 - 1);
+    }
+    return BarrierArrival { leader: false };
+}
+
+/// Consumes the barrier after all waiting parties have returned.
+pub fn (move self: Barrier) deinit() -> void {
+    if (self.state.load(Ordering::Relaxed) & barrier_count_mask) != 0 {
+        std::internal::builtin::panic("barrier: parties still waiting");
+    }
+}

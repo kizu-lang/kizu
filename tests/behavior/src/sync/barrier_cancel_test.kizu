@@ -1,0 +1,198 @@
+import std::io;
+import std::mem;
+import std::sync;
+import std::testing;
+import std::thread;
+import std::time;
+
+fn barrier_store_i64(cell: sync::AtomicI64, value: i64) -> void {
+    cell.store(value, sync::Ordering::Relaxed);
+}
+
+fn barrier_load_i64(cell: sync::AtomicI64) -> i64 {
+    return cell.load(sync::Ordering::Relaxed);
+}
+
+fn barrier_inc_i64(cell: sync::AtomicI64) -> void {
+    let _ = cell.fetch_add(1, sync::Ordering::Relaxed);
+}
+
+resource struct BarrierPhaseCtx {
+    barrier: sync::Barrier,
+    slots: [8]sync::AtomicI64,
+    leaders: [20]sync::AtomicI64,
+}
+
+fn barrier_phase_worker(ctx: BarrierPhaseCtx, move id: i64) -> void {
+    for 0..20 |gen| {
+        let base = (gen % 2) * 4;
+        barrier_store_i64(ctx.slots[base + id], (gen + 1) * 100 + id);
+        let arrival = ctx.barrier.wait();
+        if arrival.is_leader() {
+            barrier_inc_i64(ctx.leaders[gen]);
+        }
+        for 0..4 |other| {
+            let observed = barrier_load_i64(ctx.slots[base + other]);
+            testing::expect_equal<i64>((gen + 1) * 100 + other, observed);
+        }
+    }
+}
+
+test "barrier single party returns immediate leader across reuse" {
+    let b = sync::barrier(1);
+    defer b.deinit();
+    for 0..5 |_| {
+        let arrival = b.wait();
+        testing::expect(arrival.is_leader());
+    }
+}
+
+test "barrier enforces phase visibility and unique leader across 20 generations" {
+    let allocator = mem::page_allocator();
+    let ctx = BarrierPhaseCtx {
+        barrier: sync::barrier(4),
+        slots: [8]sync::AtomicI64 {
+            sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0),
+            sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0),
+        },
+        leaders: [20]sync::AtomicI64 {
+            sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0),
+            sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0),
+            sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0),
+            sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0),
+            sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0), sync::atomic_i64(0),
+        },
+    };
+    {
+        var scope = try thread::scope<BarrierPhaseCtx>(io::blocking(), allocator, ctx);
+        defer scope.deinit(allocator);
+        for 0..4 |id| {
+            match scope.spawn<i64>(barrier_phase_worker, id) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("barrier worker failed to start");
+                },
+            }
+        }
+    }
+    for 0..20 |gen| {
+        testing::expect_equal<i64>(1, barrier_load_i64(ctx.leaders[gen]));
+    }
+    ctx.barrier.deinit();
+}
+
+test "cancel state transitions and idempotent double cancel" {
+    let token = sync::cancel_new();
+    defer token.deinit();
+    testing::expect(!token.is_canceled());
+    let short_deadline = time::after(io::blocking(), time::millis(5));
+    testing::expect(!token.wait_until(short_deadline));
+    testing::expect(!token.is_canceled());
+    token.cancel();
+    testing::expect(token.is_canceled());
+    token.cancel();
+    testing::expect(token.is_canceled());
+    token.wait();
+    testing::expect(token.wait_until(short_deadline));
+}
+
+resource struct CancelUntilCtx {
+    token: sync::Cancel,
+    started: sync::AtomicU32,
+    woken: sync::AtomicU32,
+}
+
+fn cancel_until_waiter(ctx: CancelUntilCtx, move _id: i64) -> void {
+    let deadline = time::after(io::blocking(), time::millis(5000));
+    let _ = ctx.started.fetch_add(1, sync::Ordering::Release);
+    testing::expect(ctx.token.wait_until(deadline));
+    testing::expect(ctx.token.is_canceled());
+    let _ = ctx.woken.fetch_add(1, sync::Ordering::Release);
+}
+
+fn cancel_until_trigger(ctx: CancelUntilCtx, move _id: i64) -> void {
+    while ctx.started.load(sync::Ordering::Acquire) == 0 {
+        sync::spin_loop_hint();
+    }
+    ctx.token.cancel();
+}
+
+test "cancel wait_until wakes on concurrent cancel" {
+    let allocator = mem::page_allocator();
+    let ctx = CancelUntilCtx {
+        token: sync::cancel_new(),
+        started: sync::atomic_u32(0),
+        woken: sync::atomic_u32(0),
+    };
+    {
+        var scope = try thread::scope<CancelUntilCtx>(io::blocking(), allocator, ctx);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(cancel_until_waiter, 0) {
+            Started => {},
+            Failed(failure) => {
+                let _ = failure.take_state();
+                testing::fail("cancel wait_until waiter failed to start");
+            },
+        }
+        match scope.spawn<i64>(cancel_until_trigger, 1) {
+            Started => {},
+            Failed(failure) => {
+                let _ = failure.take_state();
+                testing::fail("cancel wait_until trigger failed to start");
+            },
+        }
+    }
+    testing::expect_equal<u32>(1, ctx.woken.load(sync::Ordering::Acquire));
+    testing::expect(ctx.token.is_canceled());
+    ctx.token.deinit();
+}
+
+resource struct CancelMultiCtx {
+    token: sync::Cancel,
+    ready: sync::AtomicU32,
+    woken: sync::AtomicU32,
+}
+
+fn cancel_multi_waiter(ctx: CancelMultiCtx, move _id: i64) -> void {
+    let _ = ctx.ready.fetch_add(1, sync::Ordering::Release);
+    ctx.token.wait();
+    testing::expect(ctx.token.is_canceled());
+    let _ = ctx.woken.fetch_add(1, sync::Ordering::Release);
+}
+
+fn cancel_multi_trigger(ctx: CancelMultiCtx, move _id: i64) -> void {
+    while ctx.ready.load(sync::Ordering::Acquire) != 3 {
+        sync::spin_loop_hint();
+    }
+    ctx.token.cancel();
+}
+
+test "cancel wakes all parked waiters with a single cancel call" {
+    let allocator = mem::page_allocator();
+    let ctx = CancelMultiCtx {
+        token: sync::cancel_new(),
+        ready: sync::atomic_u32(0),
+        woken: sync::atomic_u32(0),
+    };
+    {
+        var scope = try thread::scope<CancelMultiCtx>(io::blocking(), allocator, ctx);
+        defer scope.deinit(allocator);
+        for 0..4 |id| {
+            let worker = if id == 3 { cancel_multi_trigger } else { cancel_multi_waiter };
+            match scope.spawn<i64>(worker, id) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("cancel multi waiter worker failed to start");
+                },
+            }
+        }
+    }
+    testing::expect_equal<u32>(3, ctx.woken.load(sync::Ordering::Acquire));
+    testing::expect(ctx.token.is_canceled());
+    ctx.token.deinit();
+}
+
+// test
+// features: std-sync std-thread ownership
