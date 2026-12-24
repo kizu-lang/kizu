@@ -1,0 +1,354 @@
+import std::io;
+import std::mem;
+import std::meta;
+import std::net;
+import std::string;
+import std::sync;
+import std::testing;
+import std::thread;
+
+struct SharedConfig {
+    version: i64,
+    weight: i64,
+}
+
+struct EmptyShared {}
+
+pub resource struct ServiceState {
+    cfg: sync::RwLock<SharedConfig>,
+    hits: sync::AtomicU64,
+    done: sync::Cancel,
+    label: string::String,
+}
+
+pub fn (move self: ServiceState) deinit(allocator: Allocator) -> void {
+    self.cfg.deinit();
+    self.done.deinit();
+    self.label.deinit(allocator);
+}
+
+resource struct SharedService {
+    state: sync::Shared<ServiceState>,
+    w1: thread::JoinHandle<i64>,
+    w2: thread::JoinHandle<i64>,
+}
+
+fn shared_service_worker(move state: sync::Shared<ServiceState>) -> i64 {
+    let allocator = mem::page_allocator();
+    defer state.deinit(allocator);
+    var total = 0;
+    {
+        let view = state.borrow();
+        let _ = view.hits.fetch_add(1, sync::Ordering::AcqRel);
+        for 0..5 |_| {
+            let guard = view.cfg.read_lock();
+            defer guard.unlock();
+            let cfg = guard.borrow();
+            total = total + cfg.weight;
+        }
+        view.done.wait();
+        let guard = view.cfg.read_lock();
+        defer guard.unlock();
+        let cfg = guard.borrow();
+        total = total + cfg.version * 100;
+    }
+    return total;
+}
+
+fn spawn_service_worker(
+    io: Io,
+    move state: sync::Shared<ServiceState>
+) -> thread::Error!thread::JoinHandle<i64> {
+    let allocator = mem::page_allocator();
+    match thread::spawn<sync::Shared<ServiceState>, i64>(io, allocator, shared_service_worker, move state) {
+        Started(handle) => return move handle,
+        Failed(failure) => {
+            let err = failure.err;
+            let st = failure.take_state();
+            st.deinit(allocator);
+            return err;
+        },
+    }
+}
+
+fn start_shared_service(io: Io) -> thread::Error!SharedService {
+    let allocator = mem::page_allocator();
+    var label = string::new_alloc(allocator);
+    errdefer label.deinit(allocator);
+    label.append_bytes_alloc(allocator, "svc") catch return thread::Error::OutOfMemory;
+    let initial = ServiceState {
+        cfg: sync::rwlock<SharedConfig>(SharedConfig { version: 1, weight: 3 }),
+        hits: sync::atomic_u64(0),
+        done: sync::cancel_new(),
+        label: move label,
+    };
+    errdefer initial.deinit(allocator);
+    let state = sync::shared<ServiceState>(allocator, move initial) catch return thread::Error::OutOfMemory;
+    errdefer state.deinit(allocator);
+    let w1 = try spawn_service_worker(io, state.clone());
+    errdefer w1.deinit(allocator);
+    if spawn_service_worker(io, state.clone()) |w2| {
+        return SharedService {
+            state: move state,
+            w1: move w1,
+            w2: move w2,
+        };
+    } else |err| {
+        {
+            let view = state.borrow();
+            view.done.cancel();
+        }
+        return err;
+    }
+}
+
+fn contention_worker(move state: sync::Shared<sync::AtomicU64>) -> i64 {
+    let allocator = mem::page_allocator();
+    defer state.deinit(allocator);
+    var retries = 0;
+    for 0..25 |_| {
+        let copy = state.clone();
+        {
+            let v1 = state.borrow();
+            let v2 = copy.borrow();
+            let _ = v1.fetch_add(1, sync::Ordering::Relaxed);
+            let _ = v2.fetch_add(1, sync::Ordering::Relaxed);
+        }
+        let outcome = copy.try_unwrap(allocator);
+        match outcome {
+            Unique(cell) => {
+                let _ = cell.fetch_add(1000, sync::Ordering::Relaxed);
+                return 0 - 1;
+            },
+            Shared(back) => {
+                back.deinit(allocator);
+                retries = retries + 1;
+            },
+        }
+    }
+    return retries;
+}
+
+fn shared_classified<T>(transfer: bool, share: bool) -> void {
+    comptime if meta::is_transferable<T>() {
+        testing::expect(transfer);
+    } else {
+        testing::expect(!transfer);
+    }
+    comptime if meta::is_shareable<T>() {
+        testing::expect(share);
+    } else {
+        testing::expect(!share);
+    }
+}
+
+test "shared basic borrow clone try_unwrap and zero sized payload" {
+    let allocator = mem::page_allocator();
+    let s1 = try sync::shared<i64>(allocator, 42);
+    let s2 = s1.clone();
+    {
+        let a = s1.borrow();
+        let b = s2.borrow();
+        testing::expect_equal<i64>(42, a);
+        testing::expect_equal<i64>(42, b);
+    }
+    let first_unwrap = s1.try_unwrap(allocator);
+    match first_unwrap {
+        Unique(_) => {
+            s2.deinit(allocator);
+            testing::fail("try_unwrap must return Shared when refcount > 1");
+            return;
+        },
+        Shared(s1_kept) => {
+            s2.deinit(allocator);
+            let second_unwrap = s1_kept.try_unwrap(allocator);
+            match second_unwrap {
+                Unique(value) => testing::expect_equal<i64>(42, value),
+                Shared(back) => {
+                    back.deinit(allocator);
+                    testing::fail("try_unwrap must return Unique when sole handle");
+                },
+            }
+        },
+    }
+    let z1 = try sync::shared<EmptyShared>(allocator, EmptyShared {});
+    let z2 = z1.clone();
+    {
+        let _ = z1.borrow();
+    }
+    z2.deinit(allocator);
+    let z_unwrap = z1.try_unwrap(allocator);
+    match z_unwrap {
+        Unique(_) => {},
+        Shared(back) => {
+            back.deinit(allocator);
+            testing::fail("zero-sized try_unwrap failed");
+        },
+    }
+}
+
+test "shared releases linear payloads on final deinit including nested Shared DAG" {
+    let allocator = mem::page_allocator();
+    let lock_shared = try sync::shared<sync::RwLock<SharedConfig>>(
+        allocator,
+        sync::rwlock<SharedConfig>(SharedConfig { version: 2, weight: 7 })
+    );
+    let lock_copy = lock_shared.clone();
+    {
+        let rw = lock_shared.borrow();
+        var wg = rw.write_lock();
+        defer wg.unlock();
+        let mut_cfg = wg.borrow_mut();
+        mut_cfg.version = 9;
+    }
+    {
+        let rw = lock_copy.borrow();
+        let rg = rw.read_lock();
+        defer rg.unlock();
+        let cfg = rg.borrow();
+        testing::expect_equal<i64>(9, cfg.version);
+        testing::expect_equal<i64>(7, cfg.weight);
+    }
+    lock_shared.deinit(allocator);
+    lock_copy.deinit(allocator);
+
+    let mu_shared = try sync::shared<sync::Mutex<i64>>(allocator, sync::mutex<i64>(10));
+    {
+        let mu = mu_shared.borrow();
+        var g = mu.lock();
+        defer g.unlock();
+        let v = g.borrow_mut();
+        v = v + 5;
+    }
+    {
+        let mu = mu_shared.borrow();
+        let g = mu.lock();
+        defer g.unlock();
+        testing::expect_equal<i64>(15, g.borrow());
+    }
+    mu_shared.deinit(allocator);
+
+    var text = string::new_alloc(allocator);
+    errdefer text.deinit(allocator);
+    try text.append_bytes_alloc(allocator, "hello-shared");
+    let str_shared = try sync::shared<string::String>(allocator, move text);
+    let str_copy = str_shared.clone();
+    {
+        let s = str_copy.borrow();
+        testing::expect_equal<[]u8>("hello-shared", s.as_bytes());
+    }
+    str_shared.deinit(allocator);
+    str_copy.deinit(allocator);
+
+    let inner = try sync::shared<i64>(allocator, 77);
+    errdefer inner.deinit(allocator);
+    let outer = try sync::shared<sync::Shared<i64>>(allocator, move inner);
+    let outer_copy = outer.clone();
+    {
+        let mid = outer_copy.borrow();
+        let leaf = mid.borrow();
+        testing::expect_equal<i64>(77, leaf);
+    }
+    outer.deinit(allocator);
+    outer_copy.deinit(allocator);
+}
+
+test "shared service start escaping scope with spawned workers hot reload and unique unwrap" {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let svc = try start_shared_service(io);
+    let state = move svc.state;
+    let w1 = move svc.w1;
+    let w2 = move svc.w2;
+    {
+        let view = state.borrow();
+        while view.hits.load(sync::Ordering::Acquire) < 2 {
+            sync::spin_loop_hint();
+        }
+        {
+            var wg = view.cfg.write_lock();
+            defer wg.unlock();
+            let cfg = wg.borrow_mut();
+            cfg.version = 5;
+        }
+        view.done.cancel();
+    }
+    let r1 = w1.join(allocator);
+    let r2 = w2.join(allocator);
+    testing::expect_equal<i64>(515, r1);
+    testing::expect_equal<i64>(515, r2);
+    let svc_unwrap = state.try_unwrap(allocator);
+    match svc_unwrap {
+        Unique(inner) => {
+            testing::expect_equal<u64>(2, inner.hits.load(sync::Ordering::Relaxed));
+            testing::expect_equal<[]u8>("svc", inner.label.as_bytes());
+            inner.deinit(allocator);
+        },
+        Shared(back) => {
+            back.deinit(allocator);
+            testing::fail("expected Unique after all spawned workers joined");
+        },
+    }
+}
+
+fn spawn_contention_worker(
+    io: Io,
+    move state: sync::Shared<sync::AtomicU64>
+) -> thread::Error!thread::JoinHandle<i64> {
+    let allocator = mem::page_allocator();
+    match thread::spawn<sync::Shared<sync::AtomicU64>, i64>(io, allocator, contention_worker, move state) {
+        Started(h) => return move h,
+        Failed(f) => {
+            let err = f.err;
+            let st = f.take_state();
+            st.deinit(allocator);
+            return err;
+        },
+    }
+}
+
+test "shared concurrent clone borrow try_unwrap and deinit across four spawned threads" {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let counter = try sync::shared<sync::AtomicU64>(allocator, sync::atomic_u64(0));
+    errdefer counter.deinit(allocator);
+    let h1 = try spawn_contention_worker(io, counter.clone());
+    errdefer h1.deinit(allocator);
+    let h2 = try spawn_contention_worker(io, counter.clone());
+    errdefer h2.deinit(allocator);
+    let h3 = try spawn_contention_worker(io, counter.clone());
+    errdefer h3.deinit(allocator);
+    let h4 = try spawn_contention_worker(io, counter.clone());
+    let r1 = h1.join(allocator);
+    let r2 = h2.join(allocator);
+    let r3 = h3.join(allocator);
+    let r4 = h4.join(allocator);
+    testing::expect_equal<i64>(25, r1);
+    testing::expect_equal<i64>(25, r2);
+    testing::expect_equal<i64>(25, r3);
+    testing::expect_equal<i64>(25, r4);
+    let counter_unwrap = counter.try_unwrap(allocator);
+    match counter_unwrap {
+        Unique(cell) => {
+            testing::expect_equal<u64>(200, cell.into_inner());
+        },
+        Shared(back) => {
+            back.deinit(allocator);
+            testing::fail("expected Unique after all 4 threads finished");
+        },
+    }
+}
+
+test "shared thread predicates require payload both Transferable and Shareable" {
+    shared_classified<sync::Shared<i64>>(true, true);
+    shared_classified<sync::Shared<sync::AtomicU64>>(true, true);
+    shared_classified<sync::Shared<sync::RwLock<i64>>>(true, true);
+    shared_classified<sync::Shared<sync::Mutex<i64>>>(true, true);
+    shared_classified<sync::Shared<sync::Shared<i64>>>(true, true);
+    shared_classified<sync::Shared<string::String>>(true, true);
+    shared_classified<sync::Shared<net::TcpStream>>(false, false);
+    shared_classified<sync::Shared<[]u8>>(false, false);
+    shared_classified<sync::Shared<ptr<i64>>>(false, false);
+    shared_classified<sync::SharedUnwrap<i64>>(true, true);
+    shared_classified<sync::SharedUnwrap<net::TcpStream>>(false, false);
+}
