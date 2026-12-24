@@ -1,0 +1,601 @@
+import std::io;
+import std::mem;
+import std::string;
+import std::sync;
+import std::testing;
+import std::thread;
+import std::time;
+
+fn expect_select_ready(wait: sync::SelectWait, expected: i64) -> void {
+    match wait {
+        Ready(token) => testing::expect_equal<i64>(expected, token),
+        TimedOut => testing::fail("expected SelectWait::Ready"),
+    }
+}
+
+fn expect_select_timed_out(wait: sync::SelectWait) -> void {
+    match wait {
+        Ready(_) => testing::fail("expected SelectWait::TimedOut"),
+        TimedOut => {},
+    }
+}
+
+test "select heterogeneous receivers and sender readiness" {
+    let allocator = mem::page_allocator();
+    let ch_i64 = try sync::channel<i64>(allocator, 2);
+    let tx_a = move ch_i64.tx;
+    let rx_a = move ch_i64.rx;
+    defer tx_a.deinit(allocator);
+    defer rx_a.deinit(allocator);
+
+    let ch_str = try sync::channel<string::String>(allocator, 2);
+    let tx_b = move ch_str.tx;
+    let rx_b = move ch_str.rx;
+    defer tx_b.deinit(allocator);
+    defer rx_b.deinit(allocator);
+
+    let ch_u32 = try sync::channel<u32>(allocator, 1);
+    let tx_c = move ch_u32.tx;
+    let rx_c = move ch_u32.rx;
+    defer tx_c.deinit(allocator);
+    defer rx_c.deinit(allocator);
+    try tx_c.try_send(10);
+
+    var sel = try sync::select_new(allocator, 4);
+    defer sel.deinit(allocator);
+    sel.watch_recv<i64>(rx_a, 1);
+    sel.watch_recv<string::String>(rx_b, 2);
+    sel.watch_send<u32>(tx_c, 3);
+    testing::expect_equal<i64>(3, sel.len());
+    testing::expect_equal<i64>(4, sel.capacity());
+
+    expect_select_timed_out(sel.wait(time::instant(0)));
+
+    let msg = try string::from_bytes_alloc(allocator, "hello");
+    let outcome = tx_b.try_send_owned(move msg);
+    match move outcome {
+        Sent => {},
+        Full(v) => {
+            v.deinit(allocator);
+            testing::fail("unexpected full on string channel");
+        },
+        Closed(v) => {
+            v.deinit(allocator);
+            testing::fail("unexpected closed on string channel");
+        },
+    }
+    expect_select_ready(sel.wait(null), 2);
+    if rx_b.try_recv() |got| {
+        testing::expect(mem::equal_bytes(got.as_bytes(), "hello"));
+        got.deinit(allocator);
+    } else |_| {
+        testing::fail("expected string payload");
+    }
+
+    try tx_a.try_send(77);
+    expect_select_ready(sel.wait(null), 1);
+    if rx_a.try_recv() |got| {
+        testing::expect_equal<i64>(77, got);
+    } else |_| {
+        testing::fail("expected i64 payload");
+    }
+
+    if rx_c.try_recv() |got| {
+        testing::expect_equal<u32>(10, got);
+    } else |_| {
+        testing::fail("expected u32 payload");
+    }
+    expect_select_ready(sel.wait(null), 3);
+    try tx_c.try_send(99);
+    if rx_c.try_recv() |got| {
+        testing::expect_equal<u32>(99, got);
+    } else |_| {
+        testing::fail("expected second u32 payload");
+    }
+}
+
+test "select round-robin fairness rotates across simultaneously ready channels" {
+    let allocator = mem::page_allocator();
+    let ch1 = try sync::channel<i64>(allocator, 2);
+    let tx1 = move ch1.tx;
+    let rx1 = move ch1.rx;
+    defer tx1.deinit(allocator);
+    defer rx1.deinit(allocator);
+
+    let ch2 = try sync::channel<i64>(allocator, 2);
+    let tx2 = move ch2.tx;
+    let rx2 = move ch2.rx;
+    defer tx2.deinit(allocator);
+    defer rx2.deinit(allocator);
+
+    let ch3 = try sync::channel<i64>(allocator, 2);
+    let tx3 = move ch3.tx;
+    let rx3 = move ch3.rx;
+    defer tx3.deinit(allocator);
+    defer rx3.deinit(allocator);
+
+    try tx1.try_send(1);
+    try tx2.try_send(2);
+    try tx3.try_send(3);
+
+    var sel = try sync::select_new(allocator, 3);
+    defer sel.deinit(allocator);
+    sel.watch_recv<i64>(rx1, 10);
+    sel.watch_recv<i64>(rx2, 20);
+    sel.watch_recv<i64>(rx3, 30);
+
+    for 0..3 |_| {
+        expect_select_ready(sel.wait(null), 10);
+        expect_select_ready(sel.wait(null), 20);
+        expect_select_ready(sel.wait(null), 30);
+    }
+}
+
+fn select_close_sender_worker(move state: sync::Sender<i64>) -> void {
+    let allocator = mem::page_allocator();
+    let _ = time::sleep(io::blocking(), time::millis(10));
+    state.deinit(allocator);
+}
+
+test "select wakes immediately when last sender closes" {
+    let allocator = mem::page_allocator();
+    let ch1 = try sync::channel<i64>(allocator, 1);
+    let tx1 = move ch1.tx;
+    let rx1 = move ch1.rx;
+    errdefer tx1.deinit(allocator);
+    defer rx1.deinit(allocator);
+
+    let ch2 = try sync::channel<i64>(allocator, 1);
+    let tx2 = move ch2.tx;
+    let rx2 = move ch2.rx;
+    defer tx2.deinit(allocator);
+    defer rx2.deinit(allocator);
+
+    var sel = try sync::select_new(allocator, 2);
+    defer sel.deinit(allocator);
+    sel.watch_recv<i64>(rx1, 101);
+    sel.watch_recv<i64>(rx2, 102);
+
+    let spawned = thread::spawn<sync::Sender<i64>, void>(io::blocking(), allocator, select_close_sender_worker, move tx1);
+    match move spawned {
+        Started(h) => {
+            let deadline = time::after(io::blocking(), time::millis(5000));
+            expect_select_ready(sel.wait(deadline), 101);
+            if rx1.try_recv() |_| {
+                testing::fail("expected closed channel after sender drop");
+            } else |err| {
+                testing::expect(err == sync::TryRecvError::Closed);
+            }
+            h.join(allocator);
+        },
+        Failed(f) => {
+            let s = f.take_state();
+            s.deinit(allocator);
+            testing::fail("failed to spawn closer worker");
+        },
+    }
+}
+
+fn select_disconnect_receiver_worker(move state: sync::Receiver<i64>) -> void {
+    let allocator = mem::page_allocator();
+    let _ = time::sleep(io::blocking(), time::millis(10));
+    state.disconnect();
+    state.deinit(allocator);
+}
+
+test "select watch_send wakes immediately when receiver disconnects" {
+    let allocator = mem::page_allocator();
+    let ch = try sync::channel<i64>(allocator, 1);
+    let tx = move ch.tx;
+    let rx = move ch.rx;
+    defer tx.deinit(allocator);
+    errdefer rx.deinit(allocator);
+    try tx.try_send(1);
+
+    var sel = try sync::select_new(allocator, 2);
+    defer sel.deinit(allocator);
+    sel.watch_send<i64>(tx, 201);
+
+    let spawned = thread::spawn<sync::Receiver<i64>, void>(io::blocking(), allocator, select_disconnect_receiver_worker, move rx);
+    match move spawned {
+        Started(h) => {
+            let deadline = time::after(io::blocking(), time::millis(5000));
+            expect_select_ready(sel.wait(deadline), 201);
+            if tx.try_send(2) {} else |err| {
+                testing::expect(err == sync::TrySendError::Closed);
+            }
+            h.join(allocator);
+        },
+        Failed(f) => {
+            let r = f.take_state();
+            r.deinit(allocator);
+            testing::fail("failed to spawn disconnect worker");
+        },
+    }
+}
+
+test "select timeout detaches cleanly and follow-up wait succeeds" {
+    let allocator = mem::page_allocator();
+    let ch = try sync::channel<i64>(allocator, 2);
+    let tx = move ch.tx;
+    let rx = move ch.rx;
+    defer tx.deinit(allocator);
+    defer rx.deinit(allocator);
+
+    var sel = try sync::select_new(allocator, 2);
+    defer sel.deinit(allocator);
+    sel.watch_recv<i64>(rx, 55);
+
+    expect_select_timed_out(sel.wait(time::instant(0)));
+    let short_deadline = time::after(io::blocking(), time::millis(15));
+    expect_select_timed_out(sel.wait(short_deadline));
+
+    try tx.try_send(1234);
+    expect_select_ready(sel.wait(null), 55);
+    if rx.try_recv() |v| {
+        testing::expect_equal<i64>(1234, v);
+    } else |_| {
+        testing::fail("expected value after timeout");
+    }
+}
+
+resource struct SelectCancelCtx {
+    token: sync::Cancel,
+    rx: sync::Receiver<i64>,
+    tx: sync::Sender<i64>,
+    armed: sync::AtomicU32,
+}
+
+fn (move self: SelectCancelCtx) deinit(allocator: Allocator) -> void {
+    self.token.deinit();
+    self.tx.deinit(allocator);
+    self.rx.deinit(allocator);
+}
+
+fn select_cancel_trigger(ctx: SelectCancelCtx, move _id: i64) -> void {
+    while ctx.armed.load(sync::Ordering::Acquire) == 0 {
+        sync::spin_loop_hint();
+    }
+    let _ = time::sleep(io::blocking(), time::millis(10));
+    ctx.token.cancel();
+}
+
+test "select wait_or_cancel handles pre-canceled and concurrent cancel" {
+    let allocator = mem::page_allocator();
+    let pre = sync::cancel_new();
+    defer pre.deinit();
+    pre.cancel();
+
+    var sel = try sync::select_new(allocator, 2);
+    defer sel.deinit(allocator);
+
+    let ch = try sync::channel<i64>(allocator, 1);
+    let tx = move ch.tx;
+    let rx = move ch.rx;
+    sel.watch_recv<i64>(rx, 1);
+    expect_select_ready(sel.wait_or_cancel(pre, 99, null), 99);
+
+    let ctx = SelectCancelCtx {
+        token: sync::cancel_new(),
+        rx: move rx,
+        tx: move tx,
+        armed: sync::atomic_u32(0),
+    };
+    defer ctx.deinit(allocator);
+    {
+        var scope = try thread::scope<SelectCancelCtx>(io::blocking(), allocator, ctx);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(select_cancel_trigger, 0) {
+            Started => {},
+            Failed(f) => {
+                let _ = f.take_state();
+                testing::fail("failed to spawn cancel trigger");
+            },
+        }
+        ctx.armed.store(1, sync::Ordering::Release);
+        let deadline = time::after(io::blocking(), time::millis(5000));
+        expect_select_ready(sel.wait_or_cancel(ctx.token, 99, deadline), 99);
+    }
+}
+
+test "select unwatch clear and channel dropped before select deinit" {
+    let allocator = mem::page_allocator();
+    var sel = try sync::select_new(allocator, 2);
+    defer sel.deinit(allocator);
+
+    let ch2 = try sync::channel<i64>(allocator, 1);
+    let tx2 = move ch2.tx;
+    let rx2 = move ch2.rx;
+    defer tx2.deinit(allocator);
+    defer rx2.deinit(allocator);
+
+    {
+        let ch1 = try sync::channel<i64>(allocator, 1);
+        let tx1 = move ch1.tx;
+        let rx1 = move ch1.rx;
+        sel.watch_recv<i64>(rx1, 1);
+        sel.watch_recv<i64>(rx2, 2);
+        tx1.deinit(allocator);
+        rx1.deinit(allocator);
+    }
+
+    expect_select_ready(sel.wait(null), 1);
+    testing::expect(sel.unwatch(1));
+    testing::expect(!sel.unwatch(1));
+    testing::expect_equal<i64>(1, sel.len());
+    expect_select_timed_out(sel.wait(time::instant(0)));
+
+    try tx2.try_send(42);
+    expect_select_ready(sel.wait(null), 2);
+    if rx2.try_recv() |v| {
+        testing::expect_equal<i64>(42, v);
+    } else |_| {
+        testing::fail("expected value from ch2");
+    }
+
+    sel.clear();
+    testing::expect_equal<i64>(0, sel.len());
+    sel.watch_recv<i64>(rx2, 7);
+    sel.watch_send<i64>(tx2, 8);
+    testing::expect_equal<i64>(2, sel.len());
+    expect_select_ready(sel.wait(null), 8);
+}
+
+resource struct StressCtx {
+    tx_a: sync::Sender<i64>,
+    rx_a: sync::Receiver<i64>,
+    tx_b: sync::Sender<u64>,
+    rx_b: sync::Receiver<u64>,
+    cancel: sync::Cancel,
+    sum_a: sync::AtomicI64,
+    sum_b: sync::AtomicU64,
+    received_a: sync::AtomicI64,
+    received_b: sync::AtomicI64,
+}
+
+fn (move self: StressCtx) deinit(allocator: Allocator) -> void {
+    self.cancel.deinit();
+    self.tx_a.deinit(allocator);
+    self.rx_a.deinit(allocator);
+    self.tx_b.deinit(allocator);
+    self.rx_b.deinit(allocator);
+}
+
+fn stress_producer_a(ctx: StressCtx, move _id: i64) -> void {
+    for 1..101 |i| {
+        if ctx.tx_a.send(i) {} else |_| {
+            testing::fail("stress_producer_a unexpected close");
+        }
+    }
+}
+
+fn stress_producer_b(ctx: StressCtx, move _id: i64) -> void {
+    for 1..101 |i| {
+        if ctx.tx_b.send(cast<u64>(i * 2)) {} else |_| {
+            testing::fail("stress_producer_b unexpected close");
+        }
+    }
+}
+
+fn stress_consumer(ctx: StressCtx, move _id: i64) -> void {
+    let allocator = mem::page_allocator();
+    if sync::select_new(allocator, 4) |created| {
+        var sel = move created;
+        defer sel.deinit(allocator);
+        sel.watch_recv<i64>(ctx.rx_a, 1);
+        sel.watch_recv<u64>(ctx.rx_b, 2);
+
+        var count_a: i64 = 0;
+        var count_b: i64 = 0;
+        var acc_a: i64 = 0;
+        var acc_b: u64 = 0;
+        while count_a < 100 or count_b < 100 {
+            let deadline = time::after(io::blocking(), time::millis(5000));
+            match sel.wait_or_cancel(ctx.cancel, 99, deadline) {
+                Ready(tok) => {
+                    if tok == 1 {
+                        while true {
+                            if ctx.rx_a.try_recv() |v| {
+                                acc_a = acc_a + v;
+                                count_a = count_a + 1;
+                            } else |_| {
+                                break;
+                            }
+                        }
+                        if count_a == 100 {
+                            let _ = sel.unwatch(1);
+                        }
+                    } else if tok == 2 {
+                        while true {
+                            if ctx.rx_b.try_recv() |v| {
+                                acc_b = acc_b + v;
+                                count_b = count_b + 1;
+                            } else |_| {
+                                break;
+                            }
+                        }
+                        if count_b == 100 {
+                            let _ = sel.unwatch(2);
+                        }
+                    } else {
+                        testing::fail("unexpected cancel in stress test");
+                        break;
+                    }
+                },
+                TimedOut => {
+                    testing::fail("unexpected timeout in stress test");
+                    break;
+                },
+            }
+        }
+        ctx.sum_a.store(acc_a, sync::Ordering::Release);
+        ctx.sum_b.store(acc_b, sync::Ordering::Release);
+        ctx.received_a.store(count_a, sync::Ordering::Release);
+        ctx.received_b.store(count_b, sync::Ordering::Release);
+    } else |_| {
+        testing::fail("stress_consumer select_new failed");
+    }
+}
+
+test "select multi-threaded heterogeneous producer-consumer stress" {
+    let allocator = mem::page_allocator();
+    let ch_a = try sync::channel<i64>(allocator, 4);
+    let tx_a = move ch_a.tx;
+    let rx_a = move ch_a.rx;
+    errdefer tx_a.deinit(allocator);
+    errdefer rx_a.deinit(allocator);
+    let ch_b = try sync::channel<u64>(allocator, 3);
+    let ctx = StressCtx {
+        tx_a: move tx_a,
+        rx_a: move rx_a,
+        tx_b: move ch_b.tx,
+        rx_b: move ch_b.rx,
+        cancel: sync::cancel_new(),
+        sum_a: sync::atomic_i64(0),
+        sum_b: sync::atomic_u64(0),
+        received_a: sync::atomic_i64(0),
+        received_b: sync::atomic_i64(0),
+    };
+    defer ctx.deinit(allocator);
+    {
+        var scope = try thread::scope<StressCtx>(io::blocking(), allocator, ctx);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(stress_producer_a, 0) {
+            Started => {},
+            Failed(f) => {
+                let _ = f.take_state();
+                testing::fail("spawn producer a failed");
+            },
+        }
+        match scope.spawn<i64>(stress_producer_b, 1) {
+            Started => {},
+            Failed(f) => {
+                let _ = f.take_state();
+                testing::fail("spawn producer b failed");
+            },
+        }
+        match scope.spawn<i64>(stress_consumer, 2) {
+            Started => {},
+            Failed(f) => {
+                let _ = f.take_state();
+                testing::fail("spawn consumer failed");
+            },
+        }
+    }
+    testing::expect_equal<i64>(100, ctx.received_a.load(sync::Ordering::Acquire));
+    testing::expect_equal<i64>(100, ctx.received_b.load(sync::Ordering::Acquire));
+    testing::expect_equal<i64>(5050, ctx.sum_a.load(sync::Ordering::Acquire));
+    testing::expect_equal<u64>(10100, ctx.sum_b.load(sync::Ordering::Acquire));
+}
+
+resource struct MultiSelectCtx {
+    tx: sync::Sender<i64>,
+    rx: sync::Receiver<i64>,
+    total: sync::AtomicI64,
+    sum: sync::AtomicI64,
+}
+
+fn (move self: MultiSelectCtx) deinit(allocator: Allocator) -> void {
+    self.tx.deinit(allocator);
+    self.rx.deinit(allocator);
+}
+
+fn multi_select_worker(ctx: MultiSelectCtx, move _id: i64) -> void {
+    let allocator = mem::page_allocator();
+    if sync::select_new(allocator, 2) |created| {
+        var sel = move created;
+        defer sel.deinit(allocator);
+        sel.watch_recv<i64>(ctx.rx, 1);
+        while ctx.total.load(sync::Ordering::Acquire) < 60 {
+            let deadline = time::after(io::blocking(), time::millis(50));
+            match sel.wait(deadline) {
+                Ready(_) => {
+                    if ctx.rx.try_recv() |v| {
+                        let _ = ctx.sum.fetch_add(v, sync::Ordering::AcqRel);
+                        let _ = ctx.total.fetch_add(1, sync::Ordering::AcqRel);
+                    } else |err| {
+                        if err == sync::TryRecvError::Closed {
+                            break;
+                        }
+                    }
+                },
+                TimedOut => {},
+            }
+        }
+    } else |_| {
+        testing::fail("multi_select_worker select_new failed");
+    }
+}
+
+fn multi_select_producer(ctx: MultiSelectCtx, move _id: i64) -> void {
+    let allocator = mem::page_allocator();
+    if sync::select_new(allocator, 2) |created| {
+        var sel = move created;
+        defer sel.deinit(allocator);
+        sel.watch_send<i64>(ctx.tx, 1);
+        var next: i64 = 1;
+        while next <= 60 {
+            let deadline = time::after(io::blocking(), time::millis(5000));
+            match sel.wait(deadline) {
+                Ready(_) => {
+                    if ctx.tx.try_send(next) {
+                        next = next + 1;
+                    } else |err| {
+                        if err == sync::TrySendError::Closed {
+                            testing::fail("unexpected closed in multi_select_producer");
+                            break;
+                        }
+                    }
+                },
+                TimedOut => {
+                    testing::fail("unexpected timeout in multi_select_producer");
+                    break;
+                },
+            }
+        }
+    } else |_| {
+        testing::fail("multi_select_producer select_new failed");
+    }
+}
+
+test "select multiple concurrent selects on same channel with watch_send backpressure" {
+    let allocator = mem::page_allocator();
+    let ch = try sync::channel<i64>(allocator, 2);
+    let ctx = MultiSelectCtx {
+        tx: move ch.tx,
+        rx: move ch.rx,
+        total: sync::atomic_i64(0),
+        sum: sync::atomic_i64(0),
+    };
+    defer ctx.deinit(allocator);
+    {
+        var scope = try thread::scope<MultiSelectCtx>(io::blocking(), allocator, ctx);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(multi_select_worker, 0) {
+            Started => {},
+            Failed(f) => {
+                let _ = f.take_state();
+                testing::fail("spawn multi_select_worker 0 failed");
+            },
+        }
+        match scope.spawn<i64>(multi_select_worker, 1) {
+            Started => {},
+            Failed(f) => {
+                let _ = f.take_state();
+                testing::fail("spawn multi_select_worker 1 failed");
+            },
+        }
+        match scope.spawn<i64>(multi_select_producer, 2) {
+            Started => {},
+            Failed(f) => {
+                let _ = f.take_state();
+                testing::fail("spawn multi_select_producer failed");
+            },
+        }
+    }
+    testing::expect_equal<i64>(60, ctx.total.load(sync::Ordering::Acquire));
+    testing::expect_equal<i64>(1830, ctx.sum.load(sync::Ordering::Acquire));
+}
+
+// test
+// features: std-sync std-thread ownership

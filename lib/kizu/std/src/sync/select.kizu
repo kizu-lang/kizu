@@ -1,0 +1,395 @@
+import std::array;
+import std::mem;
+import std::time;
+
+/// Maximum number of channel endpoints a single Select can watch at once.
+pub type SelectCapacity = i64 where 1..=64;
+
+/// Result of waiting on a Select readiness set.
+pub union SelectWait {
+    /// A watched channel or cancel token became ready; carries its registered token.
+    Ready(i64),
+    /// The deadline expired before any watched endpoint became ready.
+    TimedOut,
+}
+
+/// Readiness multiplexer for waiting on heterogeneous channels and optional cancellation.
+/// Single-threaded linear resource: callers poll readiness with `wait` or `wait_or_cancel`,
+/// then perform nonblocking `try_recv` or `try_send_owned` on the ready endpoint.
+pub resource struct Select {
+    handle: usize,
+}
+
+struct SelectWaiter {
+    signal: AtomicU32,
+}
+
+struct SelectWaitNode {
+    waiter_addr: usize,
+    prev: usize,
+    next: usize,
+    linked: bool,
+}
+
+struct SelectEntry {
+    control: usize,
+    token: i64,
+    watch_send: bool,
+    node: SelectWaitNode,
+}
+
+struct SelectControl {
+    waiter: SelectWaiter,
+    cancel_node: SelectWaitNode,
+    entries: usize,
+    len: i64,
+    capacity: i64,
+    cursor: i64,
+    allocator: Allocator,
+    storage: array::Array<u64>,
+}
+
+fn select_control(handle: usize) -> ptr<SelectControl> {
+    return unsafe ptr_from_int<ptr<SelectControl>>(handle);
+}
+
+fn select_entry_at(control: ptr<SelectControl>, index: i64) -> ptr<SelectEntry> {
+    let base = unsafe control.*.entries;
+    let stride = mem::size_of<SelectEntry>();
+    return unsafe ptr_from_int<ptr<SelectEntry>>(base + cast<usize>(index) * stride);
+}
+
+fn select_signal_wake(signal: AtomicU32) -> void {
+    if signal.swap(1, Ordering::Release) == 0 {
+        futex_wake_one(signal);
+    }
+}
+
+fn select_signal_reset(signal: AtomicU32) -> void {
+    signal.store(0, Ordering::Release);
+}
+
+fn select_waiter_wake(waiter_addr: usize) -> void {
+    let waiter = unsafe ptr_from_int<ptr<SelectWaiter>>(waiter_addr);
+    select_signal_wake(unsafe waiter.*.signal);
+}
+
+fn select_list_push(head: usize, node_addr: usize) -> usize {
+    let node = unsafe ptr_from_int<ptr<SelectWaitNode>>(node_addr);
+    unsafe node.*.prev = 0;
+    unsafe node.*.next = head;
+    unsafe node.*.linked = true;
+    if head != 0 {
+        let old = unsafe ptr_from_int<ptr<SelectWaitNode>>(head);
+        unsafe old.*.prev = node_addr;
+    }
+    return node_addr;
+}
+
+fn select_list_remove(head: usize, node_addr: usize) -> usize {
+    let node = unsafe ptr_from_int<ptr<SelectWaitNode>>(node_addr);
+    if !(unsafe node.*.linked) {
+        return head;
+    }
+    let prev_addr = unsafe node.*.prev;
+    let next_addr = unsafe node.*.next;
+    var next_head = head;
+    if prev_addr != 0 {
+        let prev = unsafe ptr_from_int<ptr<SelectWaitNode>>(prev_addr);
+        unsafe prev.*.next = next_addr;
+    } else {
+        next_head = next_addr;
+    }
+    if next_addr != 0 {
+        let next = unsafe ptr_from_int<ptr<SelectWaitNode>>(next_addr);
+        unsafe next.*.prev = prev_addr;
+    }
+    unsafe node.*.prev = 0;
+    unsafe node.*.next = 0;
+    unsafe node.*.linked = false;
+    return next_head;
+}
+
+fn select_list_wake_all(head: usize) -> void {
+    var cur = head;
+    while cur != 0 {
+        let node = unsafe ptr_from_int<ptr<SelectWaitNode>>(cur);
+        let waiter_addr = unsafe node.*.waiter_addr;
+        cur = unsafe node.*.next;
+        select_waiter_wake(waiter_addr);
+    }
+}
+
+fn select_deadline_millis(deadline: ?time::Instant) -> i64 {
+    if deadline |at| {
+        let millis = at.as_millis();
+        return if millis < 0 { 0 } else { millis };
+    }
+    return 0 - 1;
+}
+
+fn select_watch_handle(control: ptr<SelectControl>, channel_handle: usize, watch_send: bool, token: i64) -> void {
+    let count = unsafe control.*.len;
+    if count >= unsafe control.*.capacity {
+        std::internal::builtin::panic("sync select: capacity exceeded");
+    }
+    channel_retain_control(channel_handle);
+    let waiter_addr = std::internal::builtin::sync_address<SelectWaiter>(unsafe control.*.waiter);
+    let slot = select_entry_at(control, count);
+    unsafe ptr_write(slot, SelectEntry {
+        control: channel_handle,
+        token: token,
+        watch_send: watch_send,
+        node: SelectWaitNode {
+            waiter_addr: waiter_addr,
+            prev: 0,
+            next: 0,
+            linked: false,
+        },
+    });
+    unsafe control.*.len = count + 1;
+}
+
+fn select_poll_channels(control: ptr<SelectControl>) -> ?i64 {
+    let count = unsafe control.*.len;
+    if count == 0 {
+        return null;
+    }
+    let start = unsafe control.*.cursor;
+    for 0..count |offset| {
+        let idx = (start + offset) % count;
+        let entry = select_entry_at(control, idx);
+        if channel_select_is_ready(unsafe entry.*.control, unsafe entry.*.watch_send) {
+            unsafe control.*.cursor = (idx + 1) % count;
+            return unsafe entry.*.token;
+        }
+    }
+    return null;
+}
+
+struct SelectAttachOutcome {
+    ready_token: ?i64,
+    next_cursor: i64,
+    attached_count: i64,
+}
+
+fn select_attach_channels(control: ptr<SelectControl>, start: i64) -> SelectAttachOutcome {
+    let count = unsafe control.*.len;
+    for 0..count |offset| {
+        let idx = (start + offset) % count;
+        let entry = select_entry_at(control, idx);
+        let node_addr = std::internal::builtin::sync_address<SelectWaitNode>(unsafe entry.*.node);
+        if !channel_select_attach(unsafe entry.*.control, unsafe entry.*.watch_send, node_addr) {
+            return SelectAttachOutcome {
+                ready_token: unsafe entry.*.token,
+                next_cursor: (idx + 1) % count,
+                attached_count: offset,
+            };
+        }
+    }
+    return SelectAttachOutcome {
+        ready_token: null,
+        next_cursor: start,
+        attached_count: count,
+    };
+}
+
+fn select_detach_channels(control: ptr<SelectControl>, start: i64, attached_count: i64) -> void {
+    let count = unsafe control.*.len;
+    for 0..attached_count |offset| {
+        let idx = (start + offset) % count;
+        let entry = select_entry_at(control, idx);
+        let node_addr = std::internal::builtin::sync_address<SelectWaitNode>(unsafe entry.*.node);
+        channel_select_detach(unsafe entry.*.control, unsafe entry.*.watch_send, node_addr);
+    }
+}
+
+/// Allocates a Select readiness set capable of watching up to `capacity` channel endpoints.
+pub fn select_new(allocator: Allocator, capacity: SelectCapacity) -> mem::Error!Select {
+    let slots = capacity.get();
+    let header_bytes = (cast<i64>(mem::size_of<SelectControl>()) + 63) & (0 - 64);
+    let entry_bytes = cast<i64>(mem::size_of<SelectEntry>());
+    let total_bytes = header_bytes + 63 + slots * entry_bytes;
+    var storage = array::new_alloc<u64>(allocator);
+    errdefer storage.deinit(allocator);
+    try storage.reserve_alloc(allocator, (total_bytes + 7) / 8);
+    let base = channel_storage_address(storage);
+    let handle = (base + 63) & ~cast<usize>(63);
+    let control = select_control(handle);
+    unsafe ptr_write(control, SelectControl {
+        waiter: SelectWaiter { signal: atomic_u32(0) },
+        cancel_node: SelectWaitNode { waiter_addr: 0, prev: 0, next: 0, linked: false },
+        entries: handle + cast<usize>(header_bytes),
+        len: 0,
+        capacity: slots,
+        cursor: 0,
+        allocator: allocator,
+        storage: move storage,
+    });
+    let waiter_addr = std::internal::builtin::sync_address<SelectWaiter>(unsafe control.*.waiter);
+    unsafe control.*.cancel_node.waiter_addr = waiter_addr;
+    return Select { handle: handle };
+}
+
+/// Registers a channel receiver to wake this Select with `token` when readable or closed.
+/// Retains the channel control block until unwatched, cleared, or deinitialized without
+/// extending the receiver endpoint count. Traps if capacity is exceeded.
+pub fn (var self: Select) watch_recv<T>(rx: Receiver<T>, token: i64) -> void {
+    select_watch_handle(select_control(self.handle), rx.handle, false, token);
+}
+
+/// Registers a channel sender to wake this Select with `token` when writable or closed.
+/// Retains the channel control block until unwatched, cleared, or deinitialized without
+/// extending the sender endpoint count. Traps if capacity is exceeded.
+pub fn (var self: Select) watch_send<T>(tx: Sender<T>, token: i64) -> void {
+    select_watch_handle(select_control(self.handle), tx.handle, true, token);
+}
+
+/// Removes all watched entries matching `token`, returning true if any entry was removed.
+pub fn (var self: Select) unwatch(token: i64) -> bool {
+    let control = select_control(self.handle);
+    let count = unsafe control.*.len;
+    var write = 0;
+    var removed = false;
+    for 0..count |read| {
+        let src = select_entry_at(control, read);
+        if unsafe src.*.token == token {
+            channel_release_control(unsafe src.*.control);
+            removed = true;
+        } else {
+            if write != read {
+                let dst = select_entry_at(control, write);
+                unsafe ptr_write(dst, unsafe ptr_read(src));
+            }
+            write = write + 1;
+        }
+    }
+    unsafe control.*.len = write;
+    if write == 0 {
+        unsafe control.*.cursor = 0;
+    } else if unsafe control.*.cursor >= write {
+        unsafe control.*.cursor = unsafe control.*.cursor % write;
+    }
+    return removed;
+}
+
+/// Removes all watched channel entries and resets the round-robin cursor.
+pub fn (var self: Select) clear() -> void {
+    let control = select_control(self.handle);
+    let count = unsafe control.*.len;
+    for 0..count |idx| {
+        let entry = select_entry_at(control, idx);
+        channel_release_control(unsafe entry.*.control);
+    }
+    unsafe control.*.len = 0;
+    unsafe control.*.cursor = 0;
+}
+
+/// Returns the number of currently watched channel endpoints.
+pub fn (self: Select) len() -> i64 {
+    let control = select_control(self.handle);
+    return unsafe control.*.len;
+}
+
+/// Returns the fixed maximum number of watched channel endpoints.
+pub fn (self: Select) capacity() -> i64 {
+    let control = select_control(self.handle);
+    return unsafe control.*.capacity;
+}
+
+/// Waits until any watched channel is ready or the optional monotonic deadline expires.
+/// Polls watched channels in rotating round-robin order to prevent starvation.
+pub fn (var self: Select) wait(deadline: ?time::Instant) -> SelectWait {
+    let control = select_control(self.handle);
+    let deadline_millis = select_deadline_millis(deadline);
+    while true {
+        if select_poll_channels(control) |token| {
+            return SelectWait::Ready(token);
+        }
+        if deadline_millis == 0 {
+            return SelectWait::TimedOut;
+        }
+        select_signal_reset(unsafe control.*.waiter.signal);
+        let start = unsafe control.*.cursor;
+        let attached = select_attach_channels(control, start);
+        if attached.ready_token |token| {
+            select_detach_channels(control, start, attached.attached_count);
+            unsafe control.*.cursor = attached.next_cursor;
+            return SelectWait::Ready(token);
+        }
+        let notified = futex_wait(unsafe control.*.waiter.signal, 0, deadline_millis);
+        select_detach_channels(control, start, attached.attached_count);
+        if !notified {
+            if select_poll_channels(control) |token| {
+                return SelectWait::Ready(token);
+            }
+            return SelectWait::TimedOut;
+        }
+    }
+    return SelectWait::TimedOut;
+}
+
+/// Waits until any watched channel is ready, `cancel` is triggered, or the optional
+/// monotonic deadline expires. Returns `SelectWait::Ready(cancel_token)` when canceled.
+pub fn (var self: Select) wait_or_cancel(
+    cancel: Cancel,
+    cancel_token: i64,
+    deadline: ?time::Instant
+) -> SelectWait {
+    let control = select_control(self.handle);
+    let deadline_millis = select_deadline_millis(deadline);
+    let cancel_node_addr = std::internal::builtin::sync_address<SelectWaitNode>(unsafe control.*.cancel_node);
+    while true {
+        if cancel.is_canceled() {
+            return SelectWait::Ready(cancel_token);
+        }
+        if select_poll_channels(control) |token| {
+            return SelectWait::Ready(token);
+        }
+        if deadline_millis == 0 {
+            return SelectWait::TimedOut;
+        }
+        select_signal_reset(unsafe control.*.waiter.signal);
+        if !cancel_select_attach(cancel, cancel_node_addr) {
+            return SelectWait::Ready(cancel_token);
+        }
+        let start = unsafe control.*.cursor;
+        let attached = select_attach_channels(control, start);
+        if attached.ready_token |token| {
+            select_detach_channels(control, start, attached.attached_count);
+            cancel_select_detach(cancel, cancel_node_addr);
+            unsafe control.*.cursor = attached.next_cursor;
+            return SelectWait::Ready(token);
+        }
+        let notified = futex_wait(unsafe control.*.waiter.signal, 0, deadline_millis);
+        select_detach_channels(control, start, attached.attached_count);
+        cancel_select_detach(cancel, cancel_node_addr);
+        if !notified {
+            if cancel.is_canceled() {
+                return SelectWait::Ready(cancel_token);
+            }
+            if select_poll_channels(control) |token| {
+                return SelectWait::Ready(token);
+            }
+            return SelectWait::TimedOut;
+        }
+    }
+    return SelectWait::TimedOut;
+}
+
+/// Releases all watched channel references and frees Select storage to `allocator`.
+pub fn (move self: Select) deinit(allocator: Allocator) -> void {
+    let control = select_control(self.handle);
+    let origin = unsafe control.*.allocator;
+    if channel_allocator_address(origin) != channel_allocator_address(allocator) {
+        std::internal::builtin::panic("sync select: deinit requires the construction allocator");
+    }
+    let count = unsafe control.*.len;
+    for 0..count |idx| {
+        let entry = select_entry_at(control, idx);
+        channel_release_control(unsafe entry.*.control);
+    }
+    let state = unsafe ptr_read(control);
+    let buffer = move state.storage;
+    buffer.deinit(origin);
+}

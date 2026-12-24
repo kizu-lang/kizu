@@ -4,11 +4,20 @@ import std::time;
 pub resource struct Cancel {
     state: AtomicU32,
     waiters: AtomicU32,
+    select_lock: AtomicU32,
+    select_waiters: AtomicU32,
+    select_head: AtomicUsize,
 }
 
 /// Creates an uncanceled token with no waiting threads.
 pub fn cancel_new() -> Cancel {
-    return Cancel { state: atomic_u32(0), waiters: atomic_u32(0) };
+    return Cancel {
+        state: atomic_u32(0),
+        waiters: atomic_u32(0),
+        select_lock: atomic_u32(0),
+        select_waiters: atomic_u32(0),
+        select_head: atomic_usize(0),
+    };
 }
 
 /// Marks the token canceled and wakes all waiting threads. Calling more than once is a no-op.
@@ -16,6 +25,14 @@ pub fn (self: Cancel) cancel() -> void {
     if self.state.swap(1, Ordering::SeqCst) == 0 {
         if self.waiters.load(Ordering::SeqCst) != 0 {
             futex_wake_all(self.state);
+        }
+        if self.select_waiters.load(Ordering::SeqCst) != 0 {
+            mutex_acquire(self.select_lock, false);
+            let head = self.select_head.load(Ordering::Relaxed);
+            if head != 0 {
+                select_list_wake_all(head);
+            }
+            mutex_release(self.select_lock);
         }
     }
 }
@@ -57,9 +74,31 @@ fn (self: Cancel) wait_millis(deadline: i64) -> bool {
     return canceled;
 }
 
+fn cancel_select_attach(cancel: Cancel, node_addr: usize) -> bool {
+    mutex_acquire(cancel.select_lock, false);
+    let _ = cancel.select_waiters.fetch_add(1, Ordering::SeqCst);
+    if cancel.state.load(Ordering::SeqCst) != 0 {
+        let _ = cancel.select_waiters.fetch_sub(1, Ordering::AcqRel);
+        mutex_release(cancel.select_lock);
+        return false;
+    }
+    let head = cancel.select_head.load(Ordering::Relaxed);
+    cancel.select_head.store(select_list_push(head, node_addr), Ordering::Relaxed);
+    mutex_release(cancel.select_lock);
+    return true;
+}
+
+fn cancel_select_detach(cancel: Cancel, node_addr: usize) -> void {
+    mutex_acquire(cancel.select_lock, false);
+    let head = cancel.select_head.load(Ordering::Relaxed);
+    cancel.select_head.store(select_list_remove(head, node_addr), Ordering::Relaxed);
+    let _ = cancel.select_waiters.fetch_sub(1, Ordering::AcqRel);
+    mutex_release(cancel.select_lock);
+}
+
 /// Consumes the cancellation token after all waiters have returned.
 pub fn (move self: Cancel) deinit() -> void {
-    if self.waiters.load(Ordering::Relaxed) != 0 {
+    if self.waiters.load(Ordering::Relaxed) != 0 or self.select_waiters.load(Ordering::Relaxed) != 0 {
         std::internal::builtin::panic("cancel: waiters still registered");
     }
 }

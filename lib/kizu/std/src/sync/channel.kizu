@@ -117,6 +117,8 @@ struct ChannelControl {
     ring: usize,
     allocator: Allocator,
     storage: array::Array<u64>,
+    select_recv_head: usize,
+    select_send_head: usize,
 }
 
 const tx_closed = cast<u32>(1);
@@ -170,7 +172,9 @@ pub fn channel<T>(allocator: Allocator, capacity: Capacity) -> mem::Error!Channe
         capacity: slots,
         ring: handle + cast<usize>(header_bytes),
         allocator: allocator,
-        storage: move storage
+        storage: move storage,
+        select_recv_head: 0,
+        select_send_head: 0
     });
     return Channel<T> { tx: Sender<T> { handle: handle }, rx: Receiver<T> { handle: handle } };
 }
@@ -252,6 +256,9 @@ fn channel_enqueue<T>(control: ptr<ChannelControl>, move value: T) -> void {
         channel_signal_blocked(unsafe control.*.not_full);
     }
     channel_signal_ready(unsafe control.*.not_empty, false);
+    if unsafe control.*.select_recv_head != 0 {
+        select_list_wake_all(unsafe control.*.select_recv_head);
+    }
     mutex_release(unsafe control.*.lock);
 }
 
@@ -272,6 +279,9 @@ fn channel_receive<T>(control: ptr<ChannelControl>, blocking: bool, deadline: i6
                 channel_signal_blocked(unsafe control.*.not_empty);
             }
             channel_signal_ready(unsafe control.*.not_full, false);
+            if unsafe control.*.select_send_head != 0 {
+                select_list_wake_all(unsafe control.*.select_send_head);
+            }
             mutex_release(unsafe control.*.lock);
             return move value;
         }
@@ -305,6 +315,9 @@ fn channel_close_receive(control: ptr<ChannelControl>) -> void {
     if (flags & rx_closed) == 0 {
         unsafe control.*.flags = flags | rx_closed;
         channel_signal_ready(unsafe control.*.not_full, true);
+        if unsafe control.*.select_send_head != 0 {
+            select_list_wake_all(unsafe control.*.select_send_head);
+        }
     }
 }
 
@@ -324,6 +337,82 @@ fn channel_release(control: ptr<ChannelControl>, allocator: Allocator) -> void {
         let buffer = move state.storage;
         buffer.deinit(origin);
     }
+}
+
+fn channel_live_retain(live: AtomicUsize) -> bool {
+    if live.load(Ordering::Relaxed) == ~cast<usize>(0) {
+        return false;
+    }
+    let _ = live.fetch_add(1, Ordering::Relaxed);
+    return true;
+}
+
+fn channel_live_release(live: AtomicUsize) -> bool {
+    return live.fetch_sub(1, Ordering::AcqRel) == 1;
+}
+
+fn channel_retain_control(handle: usize) -> void {
+    let control = channel_control(handle);
+    mutex_acquire(unsafe control.*.lock, false);
+    let ok = channel_live_retain(unsafe control.*.live);
+    mutex_release(unsafe control.*.lock);
+    if !ok {
+        std::internal::builtin::panic("channel: too many endpoints");
+    }
+}
+
+fn channel_release_control(handle: usize) -> void {
+    let control = channel_control(handle);
+    if channel_live_release(unsafe control.*.live) {
+        let origin = unsafe control.*.allocator;
+        let state = unsafe ptr_read(control);
+        let buffer = move state.storage;
+        buffer.deinit(origin);
+    }
+}
+
+fn channel_select_is_ready(handle: usize, watch_send: bool) -> bool {
+    let control = channel_control(handle);
+    mutex_acquire(unsafe control.*.lock, false);
+    let ready = if watch_send {
+        unsafe control.*.count < unsafe control.*.capacity or (unsafe control.*.flags & rx_closed) != 0
+    } else {
+        unsafe control.*.count > 0 or (unsafe control.*.flags & tx_closed) != 0
+    };
+    mutex_release(unsafe control.*.lock);
+    return ready;
+}
+
+fn channel_select_attach(handle: usize, watch_send: bool, node_addr: usize) -> bool {
+    let control = channel_control(handle);
+    mutex_acquire(unsafe control.*.lock, false);
+    let ready = if watch_send {
+        unsafe control.*.count < unsafe control.*.capacity or (unsafe control.*.flags & rx_closed) != 0
+    } else {
+        unsafe control.*.count > 0 or (unsafe control.*.flags & tx_closed) != 0
+    };
+    if ready {
+        mutex_release(unsafe control.*.lock);
+        return false;
+    }
+    if watch_send {
+        unsafe control.*.select_send_head = select_list_push(unsafe control.*.select_send_head, node_addr);
+    } else {
+        unsafe control.*.select_recv_head = select_list_push(unsafe control.*.select_recv_head, node_addr);
+    }
+    mutex_release(unsafe control.*.lock);
+    return true;
+}
+
+fn channel_select_detach(handle: usize, watch_send: bool, node_addr: usize) -> void {
+    let control = channel_control(handle);
+    mutex_acquire(unsafe control.*.lock, false);
+    if watch_send {
+        unsafe control.*.select_send_head = select_list_remove(unsafe control.*.select_send_head, node_addr);
+    } else {
+        unsafe control.*.select_recv_head = select_list_remove(unsafe control.*.select_recv_head, node_addr);
+    }
+    mutex_release(unsafe control.*.lock);
 }
 
 /// Creates another producer endpoint for this channel.
@@ -411,6 +500,9 @@ pub fn (move self: Sender<T>) deinit(allocator: Allocator) -> void {
     if (unsafe control.*.senders).fetch_sub(1, Ordering::AcqRel) == 1 {
         unsafe control.*.flags = unsafe control.*.flags | tx_closed;
         channel_signal_ready(unsafe control.*.not_empty, true);
+        if unsafe control.*.select_recv_head != 0 {
+            select_list_wake_all(unsafe control.*.select_recv_head);
+        }
     }
     mutex_release(unsafe control.*.lock);
     channel_release(control, allocator);
