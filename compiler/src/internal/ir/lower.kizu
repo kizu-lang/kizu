@@ -312,6 +312,7 @@ pub struct Lowerer {
     enum_decls: map::Map<[]u8, ast::Declaration>,
     union_decls: map::Map<[]u8, ast::Declaration>,
     has_generic_unions: bool,
+    has_generic_structs: bool,
     meta_bindings: arena::Arena<MetaBinding>,
     meta_current: ?arena::Handle<MetaBinding>,
     static_bindings: arena::Arena<StaticBinding>,
@@ -538,6 +539,7 @@ pub fn new_lowerer_for_target(
         enum_decls: map::new<[]u8, ast::Declaration>(var r),
         union_decls: map::new<[]u8, ast::Declaration>(var r),
         has_generic_unions: false,
+        has_generic_structs: false,
         meta_bindings: arena::new<MetaBinding>(var r),
         meta_current: null,
         static_bindings: arena::new<StaticBinding>(var r),
@@ -643,6 +645,7 @@ fn (var self: Lowerer) collect_facts(var r: mem::Region, tree: ast::Ast, program
                 });
             },
             Struct(declared) => {
+                self.has_generic_structs = self.has_generic_structs or declared.type_params.len() > 0;
                 let retained = tree.texts.at(declared.name.node);
                 let name_bytes = retained.as_bytes();
                 let _ = self.struct_decls.put(var r, name_bytes, declaration);
@@ -1605,10 +1608,21 @@ fn (var self: Lowerer) lower_struct(var r: mem::Region, tree: ast::Ast, declared
         self.struct_field_lens.push(var r, 0);
     }
     if self.struct_field_starts.set(id, flat_start) {} else |_| {}
-    if self.struct_field_lens.set(id, fields.len()) {} else |_| {}
-    let retained = name_text(self.module.names, name);
-    let name_bytes = retained.as_bytes();
-    if self.module.structs.put(var r, name_bytes, Struct { name: name, fields: move fields }) |_| {}
+    let field_count = fields.len();
+    if self.struct_field_lens.set(id, field_count) {} else |_| {}
+    {
+        let retained = name_text(self.module.names, name);
+        let name_bytes = retained.as_bytes();
+        if self.module.structs.put(var r, name_bytes, Struct { name: name, fields: move fields }) |_| {}
+    }
+    if self.has_generic_structs or self.has_generic_unions {
+        var pos = flat_start;
+        while pos < flat_start + field_count {
+            let field_type = self.struct_fields_flat.get_or_panic(pos).type_name;
+            self.ensure_struct_instance(var r, tree, field_type);
+            pos = pos + 1;
+        }
+    }
     return;
 }
 
@@ -1617,15 +1631,31 @@ fn (var self: Lowerer) ensure_struct_instance(var r: mem::Region, tree: ast::Ast
         return;
     }
     var cur = raw;
-    if self.module.names.has_bang(cur) {
-        if self.error_union_success_type(var r, cur) |succ| {
-            cur = succ;
+    while true {
+        if self.module.names.has_bang(cur) {
+            if self.error_union_success_type(var r, cur) |succ| {
+                cur = succ;
+                continue;
+            }
         }
+        if self.module.names.starts_with(cur, "?") {
+            cur = self.module.names.trim_prefix(var r, cur, "?");
+            continue;
+        }
+        if self.is_reference_type(cur) {
+            cur = self.deref_type(var r, cur);
+            continue;
+        }
+        if self.module.names.is_buffer_type(cur) {
+            cur = self.module.names.buffer_elem(var r, cur);
+            continue;
+        }
+        if self.module.names.is_slice_type(cur) {
+            cur = self.module.names.view_elem(var r, cur);
+            continue;
+        }
+        break;
     }
-    if self.module.names.starts_with(cur, "?") {
-        cur = self.module.names.trim_prefix(var r, cur, "?");
-    }
-    cur = self.deref_type(var r, cur);
     let parts = self.module.names.split_generic(var r, cur) orelse return;
     region tmp_r(r) {
         let cur_copy = self.module.names.copy_in(var tmp_r, cur);
@@ -1636,15 +1666,23 @@ fn (var self: Lowerer) ensure_struct_instance(var r: mem::Region, tree: ast::Ast
         if self.module.structs.contains(cur_bytes) or self.module.unions.contains(cur_bytes) {
             return;
         }
-        let base_copy = self.module.names.copy_in(var tmp_r, parts.base);
-        let base_copy_bytes = base_copy.as_bytes();
-        let decl = if self.struct_decls.get(base_copy_bytes) |structure| {
-            structure
-        } else {
-            self.union_decls.get(base_copy_bytes) orelse return
-        };
         var arg_list = array::new<Name>(var tmp_r);
         self.split_static_args_in(var tmp_r, var r, parts.args, var arg_list);
+        let base_copy = self.module.names.copy_in(var tmp_r, parts.base);
+        let base_copy_bytes = base_copy.as_bytes();
+        var maybe_decl: ?ast::Declaration = self.struct_decls.get(base_copy_bytes);
+        if maybe_decl |_| {} else {
+            maybe_decl = self.union_decls.get(base_copy_bytes);
+        }
+        if maybe_decl |_| {} else {
+            var arg_index = 0;
+            while arg_list.get(arg_index) |arg_type| {
+                arg_index = arg_index + 1;
+                self.ensure_struct_instance(var r, tree, arg_type);
+            }
+            return;
+        }
+        let decl = maybe_decl orelse return;
         match tree.declarations.at(decl.node) {
             Struct(declared) => {
                 if declared.type_params.len() == 0 {
@@ -1748,7 +1786,7 @@ fn (var self: Lowerer) lower_signature(var r: mem::Region, tree: ast::Ast, decl:
     while index < count {
         let facts = self.decl_param(decl, index);
         index = index + 1;
-        if self.has_generic_unions {
+        if self.has_generic_unions or self.has_generic_structs {
             let type_name = self.resolve_bound_type(var r, facts.type_name);
             self.ensure_struct_instance(var r, tree, type_name);
         }
@@ -1774,7 +1812,7 @@ fn (var self: Lowerer) lower_signature(var r: mem::Region, tree: ast::Ast, decl:
     }
     let declared_return = self.decl_facts.at(decl.node).return_type;
     let resolved = self.resolve_bound_type(var r, declared_return);
-    if self.has_generic_unions {
+    if self.has_generic_unions or self.has_generic_structs {
         self.ensure_struct_instance(var r, tree, resolved);
     }
     let returned = self.lower_return_type(var r, resolved);
