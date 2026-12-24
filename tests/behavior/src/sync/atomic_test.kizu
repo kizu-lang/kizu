@@ -148,5 +148,120 @@ test "compare-exchange returns its own comparison after a float comparison" {
     testing::expect(!compare_after_float(cell, 1.0, 2.0));
 }
 
+struct CounterTable {
+    fixed: [4]sync::AtomicU64,
+    flags: [2]sync::AtomicBool,
+}
+
+struct CounterSliceHolder {
+    view: []sync::AtomicU64,
+}
+
+fn bump_slice_direct(cells: []sync::AtomicU64, index: i64, delta: u64) -> u64 {
+    return cells[index].fetch_add(delta, sync::Ordering::AcqRel);
+}
+
+fn bump_table_direct(table: CounterTable, index: i64) -> u64 {
+    return table.fixed[index].fetch_add(2, sync::Ordering::SeqCst);
+}
+
+fn flip_flag_direct(table: CounterTable, index: i64) -> bool {
+    return table.flags[index].fetch_xor(true, sync::Ordering::AcqRel);
+}
+
+fn bump_holder_direct(holder: CounterSliceHolder, index: i64) -> u64 {
+    return holder.view[index].fetch_add(3, sync::Ordering::Relaxed);
+}
+
+fn make_grid_array(allocator: Allocator) -> mem::Error!array::Array<[2]sync::AtomicU64> {
+    var rows = array::new_alloc<[2]sync::AtomicU64>(allocator);
+    errdefer rows.deinit(allocator);
+    try rows.push_alloc(allocator, [2]sync::AtomicU64 { sync::atomic_u64(10), sync::atomic_u64(20) });
+    try rows.push_alloc(allocator, [2]sync::AtomicU64 { sync::atomic_u64(30), sync::atomic_u64(40) });
+    return move rows;
+}
+
+test "indexed atomic method receivers operate directly on fixed arrays and slices" {
+    let cells = [4]sync::AtomicU64 {
+        sync::atomic_u64(1),
+        sync::atomic_u64(2),
+        sync::atomic_u64(3),
+        sync::atomic_u64(4)
+    };
+    testing::expect(cells[0].fetch_add(5, sync::Ordering::Relaxed) == 1);
+    testing::expect(cells[0].load(sync::Ordering::Acquire) == 6);
+    cells[1].store(9, sync::Ordering::Release);
+    testing::expect(cells[1].swap(11, sync::Ordering::AcqRel) == 9);
+    let cas_ok = cells[2].compare_exchange(3, 30, sync::Ordering::SeqCst, sync::Ordering::Acquire);
+    testing::expect(cas_ok.exchanged and cas_ok.actual == 3);
+    testing::expect(cells[2].load(sync::Ordering::Relaxed) == 30);
+    testing::expect(cells[3].fetch_sub(1, sync::Ordering::Relaxed) == 4);
+    testing::expect(cells[3].fetch_or(8, sync::Ordering::Relaxed) == 3);
+    testing::expect(cells[3].fetch_and(10, sync::Ordering::Relaxed) == 11);
+    testing::expect(cells[3].fetch_xor(2, sync::Ordering::Relaxed) == 10);
+    testing::expect(cells[3].load(sync::Ordering::SeqCst) == 8);
+
+    let view = cells.as_slice();
+    testing::expect(view[0].fetch_add(4, sync::Ordering::Relaxed) == 6);
+    testing::expect(bump_slice_direct(view, 0, 5) == 10);
+    testing::expect(cells[0].load(sync::Ordering::Acquire) == 15);
+
+    var mutable_cells = [2]sync::AtomicI32 { sync::atomic_i32(10), sync::atomic_i32(-5) };
+    testing::expect(mutable_cells[0].fetch_add(7, sync::Ordering::Relaxed) == 10);
+    testing::expect(mutable_cells[1].fetch_sub(3, sync::Ordering::Relaxed) == -5);
+    testing::expect(mutable_cells[0].load(sync::Ordering::SeqCst) == 17);
+    testing::expect(mutable_cells[1].load(sync::Ordering::SeqCst) == -8);
+}
+
+test "indexed atomic method receivers work through struct fields, Arrays, and 2D arrays" {
+    let table = CounterTable {
+        fixed: [4]sync::AtomicU64 {
+            sync::atomic_u64(0),
+            sync::atomic_u64(10),
+            sync::atomic_u64(20),
+            sync::atomic_u64(30)
+        },
+        flags: [2]sync::AtomicBool {
+            sync::atomic_bool(false),
+            sync::atomic_bool(true)
+        }
+    };
+    testing::expect(table.fixed[1].fetch_add(1, sync::Ordering::Relaxed) == 10);
+    testing::expect(bump_table_direct(table, 1) == 11);
+    testing::expect(table.fixed[1].load(sync::Ordering::Acquire) == 13);
+    testing::expect(!flip_flag_direct(table, 0));
+    testing::expect(table.flags[0].load(sync::Ordering::SeqCst));
+
+    let table_view = table.fixed.as_slice();
+    let slice_holder = CounterSliceHolder { view: table_view };
+    testing::expect(slice_holder.view[2].fetch_add(5, sync::Ordering::Relaxed) == 20);
+    testing::expect(bump_holder_direct(slice_holder, 2) == 25);
+    testing::expect(table.fixed[2].load(sync::Ordering::Acquire) == 28);
+
+    let grid = [2][2]sync::AtomicU32 {
+        [2]sync::AtomicU32 { sync::atomic_u32(1), sync::atomic_u32(2) },
+        [2]sync::AtomicU32 { sync::atomic_u32(3), sync::atomic_u32(4) }
+    };
+    testing::expect(grid[1][0].fetch_add(10, sync::Ordering::Relaxed) == 3);
+    testing::expect(grid[1][0].load(sync::Ordering::SeqCst) == 13);
+
+    let allocator = mem::page_allocator();
+    var heap_cells = array::new_alloc<sync::AtomicUsize>(allocator);
+    defer heap_cells.deinit(allocator);
+    try heap_cells.push_alloc(allocator, sync::atomic_usize(5));
+    try heap_cells.push_alloc(allocator, sync::atomic_usize(9));
+    testing::expect(heap_cells[0].fetch_add(cast<usize>(4), sync::Ordering::Relaxed) == cast<usize>(5));
+    testing::expect(heap_cells[1].swap(cast<usize>(20), sync::Ordering::AcqRel) == cast<usize>(9));
+    testing::expect(heap_cells[0].load(sync::Ordering::Acquire) == cast<usize>(9));
+    testing::expect(heap_cells[1].load(sync::Ordering::Acquire) == cast<usize>(20));
+
+    let immutable_rows = try make_grid_array(allocator);
+    defer immutable_rows.deinit(allocator);
+    testing::expect(immutable_rows[0][1].fetch_add(7, sync::Ordering::Relaxed) == 20);
+    testing::expect(immutable_rows[1][0].fetch_add(11, sync::Ordering::Relaxed) == 30);
+    testing::expect(immutable_rows[0][1].load(sync::Ordering::SeqCst) == 27);
+    testing::expect(immutable_rows[1][0].load(sync::Ordering::SeqCst) == 41);
+}
+
 // test
 // features: std-sync ownership
