@@ -394,6 +394,34 @@ fn (var self: Engine) note_thread_call_storage(var r: mem::Region, tree: ast::As
     }
 }
 
+fn (var self: Engine) thread_storage_if(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, branch: ast::IfStmt) -> bool {
+    if (!text_empty(tree, branch.capture) or !text_empty(tree, branch.err_capture)) and
+        self.thread_storage_unknown(var r, tree, env, branch.condition) {
+        return true;
+    }
+    if self.thread_storage_block(var r, tree, env, branch.consequence) {
+        return true;
+    }
+    if branch.alternative |alternative| {
+        return self.thread_storage_block(var r, tree, env, alternative);
+    }
+    return false;
+}
+
+fn (var self: Engine) thread_storage_match(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, matched: ast::MatchStmt) -> bool {
+    if self.thread_storage_unknown(var r, tree, env, matched.value) {
+        return true;
+    }
+    var index = 0;
+    while matched.arms.get(index) |arm| {
+        if self.thread_storage_statement(var r, tree, env, arm.body) {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
 fn (var self: Engine) thread_storage_unknown(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> bool {
     match tree.expressions.at(expression.node) {
         Ident(_) => {
@@ -401,14 +429,25 @@ fn (var self: Engine) thread_storage_unknown(var r: mem::Region, tree: ast::Ast,
             return (self.unknown_thread_storage.get(self.store.binding_id(value)) orelse false) or
                 self.alloc_tied(value) or (self.capability_return(self.store.binding_type(value)) and self.has_borrow_targets(value));
         },
+        Int(_) => return false,
+        Float(_) => return false,
+        String(_) => return false,
+        CString(_) => return false,
+        Null(_) => return false,
+        Bool(_) => return false,
+        Type(_) => return false,
+        Recovered(_) => return false,
+        Comptime(marked) => return self.thread_storage_unknown(var r, tree, env, marked.expr),
         Move(marked) => return self.thread_storage_unknown(var r, tree, env, marked.value),
         Unsafe(marked) => return self.thread_storage_unknown(var r, tree, env, marked.value),
         Try(marked) => return self.thread_storage_unknown(var r, tree, env, marked.value),
         Prefix(prefix) => return self.thread_storage_unknown(var r, tree, env, prefix.right),
         Binary(binary) => return self.thread_storage_unknown(var r, tree, env, binary.left) or
             self.thread_storage_unknown(var r, tree, env, binary.right),
+        TypeApply(applied) => return self.thread_storage_unknown(var r, tree, env, applied.callee),
         Cast(cast) => return self.thread_storage_unknown(var r, tree, env, cast.value),
         Field(field) => return !field.namespace and self.thread_storage_unknown(var r, tree, env, field.receiver),
+        Deref(deref) => return self.thread_storage_unknown(var r, tree, env, deref.receiver),
         Index(index) => return self.thread_storage_unknown(var r, tree, env, index.target),
         Call(call) => {
             var callee = call.callee;
@@ -449,31 +488,20 @@ fn (var self: Engine) thread_storage_unknown(var r: mem::Region, tree: ast::Ast,
             }
             return false;
         },
-        Match(matched) => {
-            if self.thread_storage_unknown(var r, tree, env, matched.value) {
-                return true;
-            }
+        VectorLiteral(vector) => {
             var index = 0;
-            while matched.arms.get(index) |arm| {
-                if self.thread_storage_statement(var r, tree, env, arm.body) {
+            while vector.lanes.get(index) |lane| {
+                if self.thread_storage_unknown(var r, tree, env, lane) {
                     return true;
                 }
                 index = index + 1;
             }
             return false;
         },
-        If(branch) => {
-            if self.thread_storage_block(var r, tree, env, branch.consequence) {
-                return true;
-            }
-            if branch.alternative |alternative| {
-                return self.thread_storage_block(var r, tree, env, alternative);
-            }
-            return false;
-        },
+        Match(matched) => return self.thread_storage_match(var r, tree, env, matched),
+        If(branch) => return self.thread_storage_if(var r, tree, env, branch),
         OrelseGuard(guard) => return self.thread_storage_unknown(var r, tree, env, guard.condition),
         CatchGuard(guard) => return self.thread_storage_unknown(var r, tree, env, guard.condition),
-        _ => return false,
     }
 }
 
@@ -490,11 +518,29 @@ fn (var self: Engine) thread_storage_block(var r: mem::Region, tree: ast::Ast, e
 
 fn (var self: Engine) thread_storage_statement(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, statement: ast::Statement) -> bool {
     match tree.statements.at(statement.node) {
-        Expr(value) => return self.thread_storage_unknown(var r, tree, env, value.expr),
+        Block(_) => return self.thread_storage_block(var r, tree, env, ast::Block { node: statement.node, location: null }),
         Let(value) => return self.thread_storage_unknown(var r, tree, env, value.value),
         Assign(value) => return self.thread_storage_unknown(var r, tree, env, value.value),
-        Block(_) => return self.thread_storage_block(var r, tree, env, ast::Block { node: statement.node, location: null }),
-        If(value) => {
+        Return(value) => {
+            if value.value |expr| {
+                return self.thread_storage_unknown(var r, tree, env, expr);
+            }
+            return false;
+        },
+        Defer(value) => return self.thread_storage_unknown(var r, tree, env, value.expr),
+        ErrDefer(value) => return self.thread_storage_unknown(var r, tree, env, value.expr),
+        If(value) => return self.thread_storage_if(var r, tree, env, value),
+        While(value) => {
+            if !text_empty(tree, value.capture) and self.thread_storage_unknown(var r, tree, env, value.condition) {
+                return true;
+            }
+            return self.thread_storage_block(var r, tree, env, value.body);
+        },
+        For(value) => return self.thread_storage_block(var r, tree, env, value.body),
+        Break(_) => return false,
+        Continue(_) => return false,
+        Match(value) => return self.thread_storage_match(var r, tree, env, value),
+        ComptimeIf(value) => {
             if self.thread_storage_block(var r, tree, env, value.consequence) {
                 return true;
             }
@@ -503,6 +549,14 @@ fn (var self: Engine) thread_storage_statement(var r: mem::Region, tree: ast::As
             }
             return false;
         },
-        _ => return false,
+        ComptimeFor(value) => return self.thread_storage_block(var r, tree, env, value.body),
+        ComptimeMatch(value) => return self.thread_storage_unknown(var r, tree, env, value.value) or
+            self.thread_storage_block(var r, tree, env, value.body),
+        With(value) => return self.thread_storage_unknown(var r, tree, env, value.target) or
+            self.thread_storage_block(var r, tree, env, value.body),
+        Region(value) => return self.thread_storage_unknown(var r, tree, env, value.source) or
+            self.thread_storage_block(var r, tree, env, value.body),
+        Expr(value) => return self.thread_storage_unknown(var r, tree, env, value.expr),
+        Recovered(_) => return false,
     }
 }
