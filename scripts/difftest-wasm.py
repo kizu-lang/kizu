@@ -92,7 +92,7 @@ def exit_status(result):
     return result.returncode
 
 
-def check_case(kizu, work, case, env, generated_cases=None, *, binary=False, opt=False, compare_wat=False):
+def check_case(kizu, work, case, env, generated_cases=None, *, binary=False, opt=False, compare_wat=False, check_wasi_opt=False):
     source, args, bindings, dirs, must_fail, wasm_opt = case
     if source in TARGET_SPECIFIC:
         return "SKIP", TARGET_SPECIFIC[source]
@@ -134,7 +134,15 @@ def check_case(kizu, work, case, env, generated_cases=None, *, binary=False, opt
             text = run([*wasi_command, wat, *args], build_env)
             if (text.returncode, text.stdout, text.stderr) != (wasi.returncode, wasi.stdout, wasi.stderr):
                 return "FAIL", "binary and WAT execution differ"
-        for level in ("--opt", "--opt=size") if wasm_opt and not opt else ():
+        if opt:
+            opt_levels = ()
+        elif wasm_opt:
+            opt_levels = ("--opt", "--opt=size")
+        elif check_wasi_opt:
+            opt_levels = ("--opt",)
+        else:
+            opt_levels = ()
+        for level in opt_levels:
             result = run([*command, level, source], build_env)
             if result.returncode:
                 return "FAIL", f"WASI {level} build failed\n{result.stderr.decode(errors='replace')}"
@@ -147,9 +155,20 @@ def check_case(kizu, work, case, env, generated_cases=None, *, binary=False, opt
                 return "FAIL", (f"WASI {level} result differs (default {wasi.returncode}, {level} {optimized.returncode})"
                                 f"\ndefault stdout: {wasi.stdout!r}\n{level} stdout: {optimized.stdout!r}"
                                 f"\ndefault stderr: {wasi.stderr!r}\n{level} stderr: {optimized.stderr!r}")
+            if compare_wat and check_wasi_opt and level == "--opt":
+                wat_opt = work / "roundtrip-opt.wat"
+                built = run([kizu, "build", "--target", "wasm32-wasi", "--emit", "wat", "--opt", source], build_env)
+                if built.returncode:
+                    return "FAIL", f"WAT --opt build failed\n{built.stderr.decode(errors='replace')}"
+                wat_opt.write_bytes(built.stdout)
+                text = run([*wasi_command, wat_opt, *args], build_env)
+                if (text.returncode, text.stdout, text.stderr) != (
+                    optimized.returncode, optimized.stdout, optimized.stderr
+                ):
+                    return "FAIL", "binary --opt and WAT --opt execution differ"
         native_env = build_env | dict(binding.split("=", 1) for binding in bindings)
         variants = [("unoptimized", []), ("opt", ["--opt"]), ("debug info", ["-g"])]
-        if generated_cases is not None:
+        if generated_cases is not None or wasm_opt:
             variants.append(("opt=size", ["--opt=size"]))
         for variant, flags in variants:
             build = run(
@@ -186,6 +205,92 @@ def check_case(kizu, work, case, env, generated_cases=None, *, binary=False, opt
             return "FAIL", f"unexpected exit {wasi.returncode}\nWASI stderr: {wasi.stderr!r}"
     except subprocess.TimeoutExpired as error:
         return "FAIL", f"timed out: {error.cmd}"
+    return "MATCH", ""
+
+
+def check_generated_case(kizu, work, source, env, generated_cases, jobs):
+    work.mkdir()
+    wasi_command = ["wasmtime", "run", "-C", "parallel-compilation=n"]
+    tasks = [
+        ("wasi", "default", ["--target", "wasm32-wasi", "--emit", "wasm"], False),
+        ("wat", "default", ["--target", "wasm32-wasi", "--emit", "wat"], False),
+        ("wasi", "--opt", ["--target", "wasm32-wasi", "--emit", "wasm", "--opt"], False),
+        ("wasi", "--opt=size", ["--target", "wasm32-wasi", "--emit", "wasm", "--opt=size"], False),
+        ("native", "unoptimized", ["--target", "native"], True),
+        ("native", "opt", ["--target", "native", "--opt"], True),
+        ("native", "debug info", ["--target", "native", "-g"], True),
+        ("native", "opt=size", ["--target", "native", "--opt=size"], True),
+    ]
+
+    def run_variant(item):
+        idx, (kind, label, flags, is_native) = item
+        sub = work / f"v-{idx}"
+        sub.mkdir()
+        build_env = env | {"TMPDIR": str(sub)}
+        try:
+            if kind == "wat":
+                built = run([kizu, "build", *flags, source], build_env, timeout=180)
+                if built.returncode:
+                    return (kind, label), ("FAIL", f"WAT build failed\n{built.stderr.decode(errors='replace')}"), None
+                wat = sub / "roundtrip.wat"
+                wat.write_bytes(built.stdout)
+                res = run([*wasi_command, wat], build_env, timeout=120)
+                return (kind, label), ("OK", ""), (res.returncode, res.stdout, res.stderr)
+            out = sub / ("program" if is_native else "program.wasm")
+            built = run([kizu, "build", *flags, "-o", out, source], build_env, timeout=180)
+            if built.returncode:
+                tag = f"direct {label}" if is_native else f"WASI {label}"
+                return (kind, label), ("FAIL", f"{tag} build failed\n{built.stderr.decode(errors='replace')}"), None
+            cmd = [out] if is_native else [*wasi_command, out]
+            res = run(cmd, build_env, timeout=120)
+            code = exit_status(res) if is_native else res.returncode
+            return (kind, label), ("OK", ""), (code, res.stdout, res.stderr)
+        except subprocess.TimeoutExpired as error:
+            return (kind, label), ("FAIL", f"timed out: {error.cmd}"), None
+
+    workers = max(1, min(jobs, len(tasks)))
+    if workers == 1:
+        results = [run_variant(item) for item in enumerate(tasks)]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(run_variant, enumerate(tasks)))
+
+    by_key = {}
+    for key, (status, detail), output in results:
+        if status != "OK":
+            return "FAIL", detail
+        by_key[key] = output
+
+    wasi_code, wasi_stdout, wasi_stderr = by_key[("wasi", "default")]
+    if len(wasi_stdout.splitlines()) != 2 * generated_cases:
+        return "FAIL", f"WASI did not report {generated_cases} cases (exit {wasi_code})\n{wasi_stderr!r}"
+    if wasi_code != 0:
+        return "FAIL", f"unexpected exit {wasi_code}\nWASI stderr: {wasi_stderr!r}"
+    if by_key[("wat", "default")] != (wasi_code, wasi_stdout, wasi_stderr):
+        return "FAIL", "binary and WAT execution differ"
+    for level in ("--opt", "--opt=size"):
+        code, stdout, stderr = by_key[("wasi", level)]
+        if (code, stdout, stderr) != (wasi_code, wasi_stdout, wasi_stderr):
+            return "FAIL", (f"WASI {level} result differs (default {wasi_code}, {level} {code})"
+                            f"\ndefault stdout: {wasi_stdout!r}\n{level} stdout: {stdout!r}"
+                            f"\ndefault stderr: {wasi_stderr!r}\n{level} stderr: {stderr!r}")
+    for variant in ("unoptimized", "opt", "debug info", "opt=size"):
+        code, stdout, stderr = by_key[("native", variant)]
+        if code != wasi_code:
+            return "FAIL", (f"direct {variant} exited {code}, WASI exited {wasi_code}"
+                            f"\ndirect stderr: {stderr!r}\nWASI stderr: {wasi_stderr!r}")
+        for stream, expected, actual in (("stdout", wasi_stdout, stdout), ("stderr", wasi_stderr, stderr)):
+            if expected != actual:
+                diff = difflib.diff_bytes(
+                    difflib.unified_diff,
+                    expected.splitlines(keepends=True), actual.splitlines(keepends=True),
+                    b"WASI", b"direct",
+                )
+                lines = b"".join(line for _, line in zip(range(20), diff))
+                detail = lines.decode(errors="replace")
+                if stream == "stdout":
+                    detail += first_generated_difference(source, expected, actual)
+                return "FAIL", f"direct {variant} {stream} differs\n{detail}"
     return "MATCH", ""
 
 
@@ -417,8 +522,8 @@ def main():
                  str(args.seed), str(args.cases), program],
                 env=env, check=True, timeout=60,
             )
-            result, detail = check_case(
-                kizu, work / "run", (program, [], [], [], False, True), env, args.cases, binary=True, compare_wat=True
+            result, detail = check_generated_case(
+                kizu, work / "run", program, env, args.cases, args.jobs
             )
             label = f"generated seed {args.seed}, {args.cases} cases"
             if result != "MATCH":
@@ -455,42 +560,64 @@ def main():
             Path("examples/std_simd_int512_vnni.kizu"),
             Path("examples/std_sync_atomics.kizu"),
         )
-        for source in binary_sources:
-            case = (source, [], [], [], False, False)
-            for variant, opt in (("default", False), ("opt", True)):
-                result, detail = check_case(
-                    kizu, work / f"binary-{source.stem}-{variant}", case, env, binary=True, opt=opt, compare_wat=True
-                )
-                if result != "MATCH":
-                    print(f"{result} WASI binary {source} ({variant}): {detail}", file=sys.stderr)
-                    return 1
+        binary_set = set(binary_sources)
         oob_source = Path("compiler/tests/fixtures/wasm_simd128_oob_w3a.kizu")
-        oob_case = (oob_source, [], [], [], True, False)
-        for variant, opt in (("default", False), ("opt", True)):
-            result, detail = check_case(
-                kizu, work / f"binary-{oob_source.stem}-{variant}", oob_case, env, binary=True, opt=opt
-            )
-            if result != "MATCH":
-                print(f"{result} WASI binary {oob_source} ({variant}): {detail}", file=sys.stderr)
-                return 1
-        print("WASI binary: numeric, loop, nullable pointer, crypto, SIMD, and atomics regressions match (default and --opt)")
 
         cases = list(example_cases())
         if not cases:
             parser.error("no runnable example cases discovered")
+        example_paths = {case[0] for case in cases}
 
-        def check(job):
-            index, case = job
-            return check_case(kizu, work / str(index), case, env, binary=True)
+        jobs = []
+        for source in binary_sources:
+            if source not in example_paths:
+                jobs.append(("binary", f"binary-{source.stem}", (source, [], [], [], False, False), True, True))
+        jobs.append(("binary", f"binary-{oob_source.stem}", (oob_source, [], [], [], True, False), False, True))
+        for index, case in enumerate(cases):
+            is_bin = case[0] in binary_set
+            jobs.append(("example", str(index), case, is_bin, is_bin))
+
+        def job_weight(job):
+            _, _, case, compare_wat, check_wasi_opt = job
+            src = case[0]
+            try:
+                size = (src / "src/main.kizu").stat().st_size if src.is_dir() else src.stat().st_size
+            except OSError:
+                size = 0
+            multiplier = 3 if (case[5] or check_wasi_opt or compare_wat) else 1
+            return -(size * multiplier)
+
+        jobs.sort(key=job_weight)
+
+        def run_job(job):
+            kind, dirname, case, compare_wat, check_wasi_opt = job
+            return kind, case, check_case(
+                kizu,
+                work / dirname,
+                case,
+                env,
+                binary=True,
+                compare_wat=compare_wat,
+                check_wasi_opt=check_wasi_opt,
+            )
 
         counts = {"MATCH": 0, "SKIP": 0, "FAIL": 0}
+        binary_failed = False
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            for case, (result, detail) in zip(cases, pool.map(check, enumerate(cases))):
-                counts[result] += 1
-                if detail:
-                    print(f"{result} {case[0]}: {detail}", file=sys.stderr)
-                    if result == "FAIL":
-                        print(f"Bisect hint: scripts/tv-direct.sh bisect {args.kizu} {case[0]}", file=sys.stderr)
+            for kind, case, (result, detail) in pool.map(run_job, jobs):
+                if kind == "binary":
+                    if result != "MATCH":
+                        print(f"{result} WASI binary {case[0]}: {detail}", file=sys.stderr)
+                        binary_failed = True
+                else:
+                    counts[result] += 1
+                    if detail:
+                        print(f"{result} {case[0]}: {detail}", file=sys.stderr)
+                        if result == "FAIL":
+                            print(f"Bisect hint: scripts/tv-direct.sh bisect {args.kizu} {case[0]}", file=sys.stderr)
+        if binary_failed:
+            return 1
+        print("WASI binary: numeric, loop, nullable pointer, crypto, SIMD, and atomics regressions match (default and --opt)")
         print(f"WASI difftest: {counts['MATCH']} example cases match "
               f"(native default, --opt, and -g), {counts['SKIP']} skipped, {counts['FAIL']} failed")
         return int(counts["FAIL"] != 0 or counts["MATCH"] == 0)

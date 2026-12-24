@@ -138,7 +138,7 @@ def validate_wasm_batch(wasm_entries, env):
     return failures
 
 
-def check_example(kizu, work, case, env, gpu_expect):
+def check_example(kizu, work, case, env, gpu_expect, targets):
     source, args, bindings, dirs, features = case
     work.mkdir(parents=True, exist_ok=True)
     build_env = env | {"TMPDIR": str(work)}
@@ -157,104 +157,105 @@ def check_example(kizu, work, case, env, gpu_expect):
     failures = []
 
     native_base = None
-    for level_name, flags in OPT_LEVELS:
-        exe = work / f"native-{level_name}"
-        cmd = [str(kizu), "build", "--target", "native", *flags, "-o", str(exe), str(source)]
-        try:
-            built = run(cmd, build_env)
-        except subprocess.TimeoutExpired:
-            failures.append((source, "native", level_name, f"build timed out: {' '.join(cmd)}"))
-            break
-        if built.returncode != 0:
-            failures.append((source, "native", level_name,
-                             f"build failed:\n{built.stderr.decode(errors='replace')}"))
-            break
-        if not skip_exec:
+    if "native" in targets:
+        for level_name, flags in OPT_LEVELS:
+            exe = work / f"native-{level_name}"
+            cmd = [str(kizu), "build", "--target", "native", *flags, "-o", str(exe), str(source)]
             try:
-                res = run([str(exe), *args], native_env)
+                built = run(cmd, build_env)
             except subprocess.TimeoutExpired:
-                failures.append((source, "native", level_name, "execution timed out"))
+                failures.append((source, "native", level_name, f"build timed out: {' '.join(cmd)}"))
                 break
-            code = exit_status(res)
-            if code != 0:
+            if built.returncode != 0:
                 failures.append((source, "native", level_name,
-                                 f"exited {code}\nstderr: {res.stderr.decode(errors='replace')}"))
+                                 f"build failed:\n{built.stderr.decode(errors='replace')}"))
                 break
-            if native_base is None:
-                native_base = (code, res.stdout, res.stderr)
-            elif not nondet:
-                if (code, res.stdout, res.stderr) != native_base:
-                    detail = diff_preview("native-default", native_base[1], f"native-{level_name}", res.stdout)
+            if not skip_exec:
+                try:
+                    res = run([str(exe), *args], native_env)
+                except subprocess.TimeoutExpired:
+                    failures.append((source, "native", level_name, "execution timed out"))
+                    break
+                code = exit_status(res)
+                if code != 0:
                     failures.append((source, "native", level_name,
-                                     f"output differs from native default\n{detail}"))
+                                     f"exited {code}\nstderr: {res.stderr.decode(errors='replace')}"))
                     break
-        stats["native_ok"] += 1
+                if native_base is None:
+                    native_base = (code, res.stdout, res.stderr)
+                elif not nondet:
+                    if (code, res.stdout, res.stderr) != native_base:
+                        detail = diff_preview("native-default", native_base[1], f"native-{level_name}", res.stdout)
+                        failures.append((source, "native", level_name,
+                                         f"output differs from native default\n{detail}"))
+                        break
+            stats["native_ok"] += 1
 
-    wasi_command = ["wasmtime", "run", "-C", "parallel-compilation=n"]
-    for binding in bindings:
-        wasi_command.extend(["--env", binding])
-    for directory in dirs:
-        wasi_command.extend(["--dir", directory])
+    if "wasm32-wasi" in targets:
+        wasi_command = ["wasmtime", "run", "-C", "parallel-compilation=n"]
+        for binding in bindings:
+            wasi_command.extend(["--env", binding])
+        for directory in dirs:
+            wasi_command.extend(["--dir", directory])
 
-    wasi_base = None
-    wasi_supported = True
-    for level_name, flags in OPT_LEVELS:
-        wasm_path = work / f"wasi-{level_name}.wasm"
-        cmd = [str(kizu), "build", "--target", "wasm32-wasi", "--emit", "wasm", *flags, "-o", str(wasm_path), str(source)]
-        try:
-            built = run(cmd, build_env)
-        except subprocess.TimeoutExpired:
-            failures.append((source, "wasm32-wasi", level_name, f"build timed out: {' '.join(cmd)}"))
-            break
-        if built.returncode != 0:
-            if level_name == "default" and wasm_unsupported_reason("wasm32-wasi", built.stderr) is not None:
-                wasi_supported = False
-                stats["wasi_skip"] += 1
+        wasi_base = None
+        for level_name, flags in OPT_LEVELS:
+            wasm_path = work / f"wasi-{level_name}.wasm"
+            cmd = [str(kizu), "build", "--target", "wasm32-wasi", "--emit", "wasm", *flags, "-o", str(wasm_path), str(source)]
+            try:
+                built = run(cmd, build_env)
+            except subprocess.TimeoutExpired:
+                failures.append((source, "wasm32-wasi", level_name, f"build timed out: {' '.join(cmd)}"))
                 break
-            failures.append((source, "wasm32-wasi", level_name,
-                             f"build failed:\n{built.stderr.decode(errors='replace')}"))
-            break
-        try:
-            res = run([*wasi_command, str(wasm_path), *args], build_env)
-        except subprocess.TimeoutExpired:
-            failures.append((source, "wasm32-wasi", level_name, "wasmtime execution timed out"))
-            break
-        if res.returncode != 0:
-            failures.append((source, "wasm32-wasi", level_name,
-                             f"wasmtime exited {res.returncode}\nstderr: {res.stderr.decode(errors='replace')}"))
-            break
-        if wasi_base is None:
-            wasi_base = (res.returncode, res.stdout, res.stderr)
-            if native_base is not None and source not in TARGET_SPECIFIC and not nondet:
-                if wasi_base != native_base:
-                    detail = diff_preview("native-default", native_base[1], "wasi-default", wasi_base[1])
-                    failures.append((source, "wasm32-wasi", level_name,
-                                     f"differs from native default\n{detail}"))
+            if built.returncode != 0:
+                if level_name == "default" and wasm_unsupported_reason("wasm32-wasi", built.stderr) is not None:
+                    stats["wasi_skip"] += 1
                     break
-        elif not nondet and (res.returncode, res.stdout, res.stderr) != wasi_base:
-            detail = diff_preview("wasi-default", wasi_base[1], f"wasi-{level_name}", res.stdout)
-            failures.append((source, "wasm32-wasi", level_name,
-                             f"differs from wasi default\n{detail}"))
-            break
-        stats["wasi_ok"] += 1
-
-    for level_name, flags in OPT_LEVELS:
-        wasm_path = work / f"browser-{level_name}.wasm"
-        cmd = [str(kizu), "build", "--target", "wasm32-browser", "--emit", "wasm", *flags, "-o", str(wasm_path), str(source)]
-        try:
-            built = run(cmd, build_env)
-        except subprocess.TimeoutExpired:
-            failures.append((source, "wasm32-browser", level_name, f"build timed out: {' '.join(cmd)}"))
-            break
-        if built.returncode != 0:
-            if level_name == "default" and wasm_unsupported_reason("wasm32-browser", built.stderr) is not None:
-                stats["browser_skip"] += 1
+                failures.append((source, "wasm32-wasi", level_name,
+                                 f"build failed:\n{built.stderr.decode(errors='replace')}"))
                 break
-            failures.append((source, "wasm32-browser", level_name,
-                             f"build failed:\n{built.stderr.decode(errors='replace')}"))
-            break
-        browser_wasms.append((wasm_path, source, level_name))
-        stats["browser_ok"] += 1
+            try:
+                res = run([*wasi_command, str(wasm_path), *args], build_env)
+            except subprocess.TimeoutExpired:
+                failures.append((source, "wasm32-wasi", level_name, "wasmtime execution timed out"))
+                break
+            if res.returncode != 0:
+                failures.append((source, "wasm32-wasi", level_name,
+                                 f"wasmtime exited {res.returncode}\nstderr: {res.stderr.decode(errors='replace')}"))
+                break
+            if wasi_base is None:
+                wasi_base = (res.returncode, res.stdout, res.stderr)
+                if native_base is not None and source not in TARGET_SPECIFIC and not nondet:
+                    if wasi_base != native_base:
+                        detail = diff_preview("native-default", native_base[1], "wasi-default", wasi_base[1])
+                        failures.append((source, "wasm32-wasi", level_name,
+                                         f"differs from native default\n{detail}"))
+                        break
+            elif not nondet and (res.returncode, res.stdout, res.stderr) != wasi_base:
+                detail = diff_preview("wasi-default", wasi_base[1], f"wasi-{level_name}", res.stdout)
+                failures.append((source, "wasm32-wasi", level_name,
+                                 f"differs from wasi default\n{detail}"))
+                break
+            stats["wasi_ok"] += 1
+
+    if "wasm32-browser" in targets:
+        for level_name, flags in OPT_LEVELS:
+            wasm_path = work / f"browser-{level_name}.wasm"
+            cmd = [str(kizu), "build", "--target", "wasm32-browser", "--emit", "wasm", *flags, "-o", str(wasm_path), str(source)]
+            try:
+                built = run(cmd, build_env)
+            except subprocess.TimeoutExpired:
+                failures.append((source, "wasm32-browser", level_name, f"build timed out: {' '.join(cmd)}"))
+                break
+            if built.returncode != 0:
+                if level_name == "default" and wasm_unsupported_reason("wasm32-browser", built.stderr) is not None:
+                    stats["browser_skip"] += 1
+                    break
+                failures.append((source, "wasm32-browser", level_name,
+                                 f"build failed:\n{built.stderr.decode(errors='replace')}"))
+                break
+            browser_wasms.append((wasm_path, source, level_name))
+            stats["browser_ok"] += 1
 
     return stats, browser_wasms, failures
 
@@ -310,13 +311,25 @@ def main():
     parser.add_argument("kizu", type=Path)
     parser.add_argument("--jobs", default=1, type=int)
     parser.add_argument("--max-examples", default=0, type=int)
+    parser.add_argument("--only-feature", default=None, type=str)
+    parser.add_argument("--targets", default="native,wasm32-wasi,wasm32-browser", type=str)
     parser.add_argument("--skip-behavior", action="store_true")
     parser.add_argument("--skip-compiler-browser", action="store_true")
     args = parser.parse_args()
 
+    valid_targets = {"native", "wasm32-wasi", "wasm32-browser"}
+    targets = {item.strip() for item in args.targets.split(",") if item.strip()}
+    if not targets or not targets.issubset(valid_targets):
+        parser.error(f"--targets must be a comma-separated subset of {sorted(valid_targets)}")
+
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    for tool in ("wasmtime", "node"):
+    required_tools = []
+    if "wasm32-wasi" in targets:
+        required_tools.append("wasmtime")
+    if "wasm32-browser" in targets or not args.skip_compiler_browser:
+        required_tools.append("node")
+    for tool in required_tools:
         if not shutil.which(tool):
             parser.error(f"{tool} is required")
 
@@ -325,9 +338,13 @@ def main():
     os.chdir(ROOT)
 
     cases = discover_examples()
+    if args.only_feature:
+        cases = [case for case in cases if args.only_feature in case[4]]
     if args.max_examples > 0:
         cases = cases[:args.max_examples]
     if not cases:
+        if args.only_feature:
+            parser.error(f"no runnable example cases discovered for feature {args.only_feature!r}")
         parser.error("no runnable example cases discovered")
 
     started = time.monotonic()
@@ -352,7 +369,7 @@ def main():
 
         def worker(job):
             index, case = job
-            return check_example(kizu, work / f"case-{index}", case, env, gpu_expect)
+            return check_example(kizu, work / f"case-{index}", case, env, gpu_expect, targets)
 
         if args.jobs == 1:
             results = [worker(job) for job in enumerate(cases)]
