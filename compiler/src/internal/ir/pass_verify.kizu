@@ -1,11 +1,13 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
+import std::array;
 import std::mem;
 import std::string;
 
 pub union PassVerify {
     AtEnd,
     AfterEachPass,
+    ChangedOnly,
     StopAfter(i64),
 }
 
@@ -13,6 +15,7 @@ pub fn verify_after_pass(var r: mem::Region, module: Module, var verify: PassVer
     match verify {
         AtEnd => return null,
         AfterEachPass => {},
+        ChangedOnly => {},
         StopAfter(left) => {
             if left > 0 {
                 verify = PassVerify::StopAfter(left - 1);
@@ -30,6 +33,119 @@ pub fn verify_after_pass(var r: mem::Region, module: Module, var verify: PassVer
     text.append_string(var r, failed.message);
     let bytes = text.as_bytes();
     return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), bytes);
+}
+
+pub fn verify_changed_after_pass(
+    var r: mem::Region,
+    module: Module,
+    var verify: PassVerify,
+    pass: []u8,
+    changed: array::Array<Function>
+) -> ?diagnostic::Diagnostic {
+    region scratch(r) {
+        var verifier = new_verifier(var scratch, module, module.names.id_limit(), true);
+        return verify_changed_with_scratch(var r, var scratch, var verifier, module, var verify, pass, changed);
+    }
+}
+
+fn verify_changed_with_scratch(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var verifier: Verifier in scratch,
+    module: Module,
+    var verify: PassVerify,
+    pass: []u8,
+    changed: array::Array<Function>
+) -> ?diagnostic::Diagnostic in r {
+    match verify {
+        AtEnd => return null,
+        AfterEachPass => return verifier.verify_all_after_pass(var r, var scratch, module, pass),
+        ChangedOnly => return verifier.verify_list_after_pass(var r, var scratch, module, changed, pass),
+        StopAfter(left) => {
+            if left > 0 {
+                verify = PassVerify::StopAfter(left - 1);
+                return null;
+            }
+            var stopped = string::from_bytes(var r, "ir verify error: stopped after optimizer pass ");
+            stopped.append_bytes(var r, pass);
+            return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), stopped.as_bytes());
+        },
+    }
+}
+
+fn function_shape_fingerprint(module: Module, function: Function) -> u64 {
+    let fnode = module.function_nodes.at(function.node);
+    let block_count = fnode.blocks.len();
+    var h: u64 = cast<u64>(block_count) * 0x9e3779b97f4a7c15;
+    h = h ^ cast<u64>(fnode.params.len());
+    let blocks = fnode.blocks.as_slice();
+    var bi = 0;
+    while bi < block_count {
+        let bnode = module.blocks.at(blocks[bi].node);
+        let icount = bnode.instrs.len();
+        let term = bnode.terminator;
+        let top: u64 = match term.op {
+            None => 0,
+            Return => 1,
+            Jump => 2,
+            Branch => 3,
+            Unreachable => 4,
+        };
+        h = (h * 1099511628211) ^ cast<u64>(icount);
+        h = (h * 1099511628211) ^ top;
+        h = (h * 1099511628211) ^ cast<u64>(name_id(term.target));
+        h = (h * 1099511628211) ^ cast<u64>(name_id(term.else_target));
+        h = (h * 1099511628211) ^ cast<u64>(name_id(term.cond.name));
+        h = (h * 1099511628211) ^ cast<u64>(name_id(term.value.name));
+        if icount > 0 {
+            let first = bnode.instrs.get_or_panic(0);
+            let last = bnode.instrs.get_or_panic(icount - 1);
+            let fn0 = module.instrs.at(first.node);
+            let fn1 = module.instrs.at(last.node);
+            h = (h * 1099511628211) ^ cast<u64>(op_to_code(fn0.op));
+            h = (h * 1099511628211) ^ cast<u64>(op_to_code(fn1.op));
+            h = (h * 1099511628211) ^ cast<u64>(name_id(fn0.result.name));
+            h = (h * 1099511628211) ^ cast<u64>(name_id(fn1.result.name));
+        }
+        bi = bi + 1;
+    }
+    return h;
+}
+
+fn snapshot_fingerprints(var scratch: mem::Region, module: Module, var out: array::Array<u64> in scratch) -> void {
+    while out.len() > 0 {
+        let _ = out.pop();
+    }
+    let count = module.functions.len();
+    var idx = 0;
+    while idx < count {
+        out.push(var scratch, function_shape_fingerprint(module, module.functions.get_or_panic(idx)));
+        idx = idx + 1;
+    }
+    return;
+}
+
+fn collect_dirty_by_fingerprint(
+    var scratch: mem::Region,
+    module: Module,
+    before: array::Array<u64>,
+    var dirty: array::Array<Function> in scratch
+) -> void {
+    while dirty.len() > 0 {
+        let _ = dirty.pop();
+    }
+    let count = module.functions.len();
+    let prev_count = before.len();
+    var idx = 0;
+    while idx < count {
+        let function = module.functions.get_or_panic(idx);
+        let cur = function_shape_fingerprint(module, function);
+        if idx >= prev_count or before.get_or_panic(idx) != cur {
+            dirty.push(var scratch, function);
+        }
+        idx = idx + 1;
+    }
+    return;
 }
 
 pub fn stopped_pass(failed: diagnostic::Diagnostic) -> ?[]u8 {

@@ -4,6 +4,7 @@ import compiler::internal::parallel;
 import compiler::internal::stdtarget;
 import std::arena;
 import std::array;
+import std::io;
 import std::map;
 import std::mem;
 import std::string;
@@ -196,6 +197,8 @@ struct WorkerIrState {
     cleanups: array::Array<FlatCleanup>,
     cleanup_args: array::Array<Value>,
     cleanup_params: array::Array<Param>,
+    verify_error: array::Array<u8>,
+    verify_error_pos: i64,
 }
 
 fn new_worker_ir_state(allocator: Allocator) -> WorkerIrState {
@@ -213,7 +216,9 @@ fn new_worker_ir_state(allocator: Allocator) -> WorkerIrState {
         incoming: array::new_alloc<Incoming>(allocator),
         cleanups: array::new_alloc<FlatCleanup>(allocator),
         cleanup_args: array::new_alloc<Value>(allocator),
-        cleanup_params: array::new_alloc<Param>(allocator)
+        cleanup_params: array::new_alloc<Param>(allocator),
+        verify_error: array::new_alloc<u8>(allocator),
+        verify_error_pos: -1
     };
 }
 
@@ -232,6 +237,8 @@ fn (var self: WorkerIrState) clear(allocator: Allocator) -> void {
     self.cleanups.clear(allocator);
     self.cleanup_args.clear(allocator);
     self.cleanup_params.clear(allocator);
+    self.verify_error.clear(allocator);
+    self.verify_error_pos = -1;
     return;
 }
 
@@ -250,6 +257,7 @@ fn (move self: WorkerIrState) free_buffers(allocator: Allocator) -> void {
     self.cleanups.deinit(allocator);
     self.cleanup_args.deinit(allocator);
     self.cleanup_params.deinit(allocator);
+    self.verify_error.deinit(allocator);
     return;
 }
 
@@ -1035,6 +1043,7 @@ pub struct MiniBatchHydrator {
     visited_types: map::Map<i64, bool>,
     local_pure: map::Map<i64, bool>,
     local_return_fields: array::Array<ReturnFieldFact>,
+    verifier: Verifier,
 }
 
 pub fn new_mini_hydrator(var r: mem::Region, meta: SharedIrMeta) -> MiniBatchHydrator {
@@ -1054,13 +1063,16 @@ pub fn new_mini_hydrator(var r: mem::Region, meta: SharedIrMeta) -> MiniBatchHyd
         let gprim = meta.base_primitives.get_or_panic(pi);
         let _ = map_snap_name(var r, meta, gprim, var local_module, var global_to_local, var local_to_global);
     }
+    var verifier = new_verifier(var r, local_module, local_module.names.id_limit(), false);
+    verifier.check_types = false;
     return MiniBatchHydrator {
         module: move local_module,
         global_to_local: move global_to_local,
         local_to_global: move local_to_global,
         visited_types: map::new<i64, bool>(var r),
         local_pure: map::new<i64, bool>(var r),
-        local_return_fields: array::new<ReturnFieldFact>(var r)
+        local_return_fields: array::new<ReturnFieldFact>(var r),
+        verifier: move verifier
     };
 }
 
@@ -1557,26 +1569,46 @@ fn dehydrate_fn_into_state(
     return;
 }
 
+fn record_worker_verify_error(batch_pos: i64, failed: diagnostic::Diagnostic, var state: WorkerIrState in _) -> void {
+    if state.verify_error_pos >= 0 and state.verify_error_pos <= batch_pos {
+        return;
+    }
+    let page = mem::page_allocator();
+    state.verify_error.clear(page);
+    let prefix = "ir verify error: ";
+    if state.verify_error.push_bytes_alloc(page, prefix) {} else |_| {}
+    if state.verify_error.push_bytes_alloc(page, failed.message.as_bytes()) {} else |_| {}
+    state.verify_error_pos = batch_pos;
+    return;
+}
+
 fn run_ir_opt_with_hydrator(
     var r: mem::Region,
     ctx: BatchIrCtx,
     batch_pos: i64,
-    var h: MiniBatchHydrator,
+    var h: MiniBatchHydrator in r,
     var state: WorkerIrState in _
 ) -> parallel::RunError!void {
     let fn_index = ctx.bodies.get_or_panic(batch_pos).fn_index;
     if !ctx.meta.stage_b {
         let function = hydrate_step_into(var r, ctx, batch_pos, false, true, var h);
-        let was_threaded = optimize_function_stage_a(
-            var r, var h.module, function, ctx.meta.target, ctx.meta.level, ctx.meta.arm64, ctx.meta.has_f64
-        );
+        var was_threaded = false;
+        if optimize_function_stage_a_verified(
+            var r, var h.module, function, ctx.meta.target, ctx.meta.level, ctx.meta.arm64, ctx.meta.has_f64,
+            var h.verifier, var was_threaded
+        ) |failed| {
+            record_worker_verify_error(batch_pos, failed, var state);
+        }
         return dehydrate_fn_into_state(batch_pos, fn_index, was_threaded, h.module, function, h.local_to_global, var state);
     }
     let function = hydrate_step_into(var r, ctx, batch_pos, true, false, var h);
     let was_threaded = ctx.meta.threaded_flags.get(fn_index) orelse false;
-    optimize_function_stage_b(
-        var r, var h.module, function, ctx.meta.target, h.local_pure, h.local_return_fields, was_threaded
-    );
+    if optimize_function_stage_b_verified(
+        var r, var h.module, function, ctx.meta.target, h.local_pure, h.local_return_fields, was_threaded,
+        var h.verifier
+    ) |failed| {
+        record_worker_verify_error(batch_pos, failed, var state);
+    }
     return dehydrate_fn_into_state(batch_pos, fn_index, was_threaded, h.module, function, h.local_to_global, var state);
 }
 
@@ -1938,6 +1970,26 @@ fn clone_module_shell_for_stage(var r: mem::Region, source: Module) -> Module {
     };
 }
 
+fn first_worker_verify_error(var r: mem::Region, states: array::Array<WorkerIrState>) -> ?diagnostic::Diagnostic {
+    var best_pos: i64 = -1;
+    var best_worker: i64 = -1;
+    for 0..states.len() |w| {
+        if states.at(w) |state| {
+            if state.verify_error_pos >= 0 and (best_pos < 0 or state.verify_error_pos < best_pos) {
+                best_pos = state.verify_error_pos;
+                best_worker = w;
+            }
+        }
+    }
+    if best_worker < 0 {
+        return null;
+    }
+    if states.at(best_worker) |state| {
+        return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), state.verify_error.as_bytes());
+    }
+    return null;
+}
+
 fn run_ir_stage_into(
     io: Io,
     var out_r: mem::Region,
@@ -1952,6 +2004,31 @@ fn run_ir_stage_into(
     stage_b: bool,
     var pool: parallel::BuildPool in _
 ) -> void {
+    if run_ir_stage_into_checked(
+        io, var out_r, src_module, var dst_module, base_remap, pure,
+        var threaded_flags, target, level, arm64, stage_b, var pool
+    ) |failed| {
+        if io::write_stderr_line(io, failed.message.as_bytes()) {} else |_| {}
+        var trap = array::new<i64>(var out_r);
+        let _ = trap.get_or_panic(0);
+    }
+    return;
+}
+
+fn run_ir_stage_into_checked(
+    io: Io,
+    var out_r: mem::Region,
+    src_module: Module,
+    var dst_module: Module in out_r,
+    base_remap: array::Array<Name>,
+    pure: map::Map<i64, bool>,
+    var threaded_flags: array::Array<bool> in _,
+    target: stdtarget::Target,
+    level: OptLevel,
+    arm64: bool,
+    stage_b: bool,
+    var pool: parallel::BuildPool in _
+) -> ?diagnostic::Diagnostic {
     let count = src_module.functions.len();
     let workers = pool.worker_count();
     let state_count = if workers > 1 { workers } else { 1 };
@@ -1978,6 +2055,9 @@ fn run_ir_stage_into(
             clear_worker_ir_states(var states);
             fill_batch_ir_ctx(src_module, start, end, var ctx);
             dispatch_ir_opt_batch(io, var pool, ctx, var states);
+            if first_worker_verify_error(var out_r, states) |failed| {
+                return move failed;
+            }
             append_batch_ir_states(
                 var out_r, var dst_module.names, var new_functions, var new_function_nodes,
                 var new_blocks, var new_instrs, var new_cleanup_args, var new_cleanup_params,
@@ -1992,7 +2072,7 @@ fn run_ir_stage_into(
     dst_module.instrs = move new_instrs;
     dst_module.cleanup_args = move new_cleanup_args;
     dst_module.cleanup_params = move new_cleanup_params;
-    return;
+    return null;
 }
 
 pub fn optimize_at_level_with_pool(
@@ -2016,9 +2096,23 @@ pub fn optimize_at_level_with_pool(
         module.optimized = true;
         let is_gpu = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsGpu);
         let optimize_opt = !is_gpu;
-        canonicalize_noreturn_calls_in_region(var r, var module);
         var recursive = array::new<Function>(var r);
-        inline_calls_in_region(var r, var module, is_gpu, optimize_opt, level, var recursive);
+        region pre_verify_r(r) {
+            var verifier = new_verifier(var pre_verify_r, module, module.names.id_limit(), true);
+            var fp = array::new<u64>(var pre_verify_r);
+            var dirty = array::new<Function>(var pre_verify_r);
+            var mode = PassVerify::ChangedOnly;
+            snapshot_fingerprints(var pre_verify_r, module, var fp);
+            canonicalize_noreturn_calls_in_region(var r, var module);
+            if verify_fingerprinted_pass(var r, var pre_verify_r, var verifier, module, var mode, "canonicalize_noreturn_calls", fp, var dirty) |failed| {
+                return move failed;
+            }
+            snapshot_fingerprints(var pre_verify_r, module, var fp);
+            inline_calls_in_region(var r, var module, is_gpu, optimize_opt, level, var recursive);
+            if verify_fingerprinted_pass(var r, var pre_verify_r, var verifier, module, var mode, "inline_calls", fp, var dirty) |failed| {
+                return move failed;
+            }
+        }
         let count = module.functions.len();
         var recursive_indices = array::new<i64>(var r);
         if recursive.len() > 0 {
@@ -2044,10 +2138,12 @@ pub fn optimize_at_level_with_pool(
             var stage_a_module = clone_module_shell_for_stage(var stage_a_r, module);
             let empty_remap = array::new<Name>(var stage_a_r);
             let empty_pure = map::new<i64, bool>(var stage_a_r);
-            run_ir_stage_into(
+            if run_ir_stage_into_checked(
                 io, var stage_a_r, module, var stage_a_module, empty_remap, empty_pure,
                 var threaded_flags, target, level, arm64, false, var pool
-            );
+            ) |failed| {
+                return failed.clone(var r);
+            }
             var pure = map::new<i64, bool>(var stage_a_r);
             if optimize_opt {
                 pure = collect_pure_functions(var stage_a_r, stage_a_module);
@@ -2065,35 +2161,56 @@ pub fn optimize_at_level_with_pool(
                 let mapped = module.names.intern(var r, bytes);
                 base_remap.push(var stage_a_r, mapped);
             }
-            run_ir_stage_into(
+            if run_ir_stage_into_checked(
                 io, var r, stage_a_module, var module, base_remap, pure,
                 var threaded_flags, target, level, arm64, true, var pool
-            );
-        }
-        if !stdtarget::is_native(target) and target != stdtarget::Target::FreestandingArm64 {
-            let is_wasm = target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser;
-            let vectorize = is_wasm;
-            let reshape_bits = stdtarget::pointer_width(target);
-            var verify = PassVerify::AtEnd;
-            if reshape_for_target_in_region(var r, var module, vectorize, level == OptLevel::Speed, reshape_bits, var verify) |failed| {
+            ) |failed| {
                 return move failed;
             }
         }
-        if target == stdtarget::Target::GpuSpirv or target == stdtarget::Target::GpuMetal or target == stdtarget::Target::GpuPtx {
-            narrow_gpu_indices_in_region(var r, var module);
-            dead_code_eliminate(var r, var module);
-        }
-        if recursive_indices.len() > 0 {
-            var rebuilt_recursive = array::with_capacity<Function>(var r, recursive_indices.len());
-            for 0..recursive_indices.len() |ri| {
-                let idx = recursive_indices.get_or_panic(ri);
-                rebuilt_recursive.push(var r, module.functions.get_or_panic(idx));
+        region post_verify_r(r) {
+            var verifier = new_verifier(var post_verify_r, module, module.names.id_limit(), true);
+            var fp = array::new<u64>(var post_verify_r);
+            var dirty = array::new<Function>(var post_verify_r);
+            var verify = PassVerify::ChangedOnly;
+            if !stdtarget::is_native(target) and target != stdtarget::Target::FreestandingArm64 {
+                let is_wasm = target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser;
+                let vectorize = is_wasm;
+                let reshape_bits = stdtarget::pointer_width(target);
+                if reshape_for_target_with_scratch(
+                    var r, var post_verify_r, var verifier, var fp, var dirty,
+                    var module, vectorize, level == OptLevel::Speed, reshape_bits, var verify
+                ) |failed| {
+                    return move failed;
+                }
             }
-            pack_recursive_parameters(var r, var module, rebuilt_recursive);
+            if target == stdtarget::Target::GpuSpirv or target == stdtarget::Target::GpuMetal or target == stdtarget::Target::GpuPtx {
+                snapshot_fingerprints(var post_verify_r, module, var fp);
+                narrow_gpu_indices_in_region(var r, var module);
+                if verify_fingerprinted_pass(var r, var post_verify_r, var verifier, module, var verify, "narrow_gpu_indices", fp, var dirty) |failed| {
+                    return move failed;
+                }
+                snapshot_fingerprints(var post_verify_r, module, var fp);
+                dead_code_eliminate(var r, var module);
+                if verify_fingerprinted_pass(var r, var post_verify_r, var verifier, module, var verify, "dead_code_eliminate", fp, var dirty) |failed| {
+                    return move failed;
+                }
+            }
+            if recursive_indices.len() > 0 {
+                var rebuilt_recursive = array::with_capacity<Function>(var r, recursive_indices.len());
+                for 0..recursive_indices.len() |ri| {
+                    let idx = recursive_indices.get_or_panic(ri);
+                    rebuilt_recursive.push(var r, module.functions.get_or_panic(idx));
+                }
+                pack_recursive_parameters(var r, var module, rebuilt_recursive);
+                if verify_changed_with_scratch(var r, var post_verify_r, var verifier, module, var verify, "pack_recursive_parameters", rebuilt_recursive) |failed| {
+                    return move failed;
+                }
+            }
+            if verify_constant_time_in_region(var r, var module) |failed| {
+                return move failed;
+            }
+            return verifier.verify_all_final(var r, var post_verify_r, module);
         }
-        if verify_constant_time_in_region(var r, var module) |failed| {
-            return move failed;
-        }
-        return verify_in_region(var r, module);
     }
 }

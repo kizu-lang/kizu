@@ -21,7 +21,7 @@ pub fn optimize_in_region(var r: mem::Region, var module: Module, target: stdtar
 pub fn optimize_at_level(
     var r: mem::Region, var module: Module, target: stdtarget::Target, level: OptLevel, arm64: bool
 ) -> ?diagnostic::Diagnostic {
-    var verify = PassVerify::AtEnd;
+    var verify = PassVerify::ChangedOnly;
     return optimize_with_verify(var r, var module, target, level, arm64, var verify);
 }
 
@@ -32,11 +32,53 @@ pub fn optimize_verifying_each_pass(
     return optimize_with_verify(var r, var module, target, level, arm64, var verify);
 }
 
+pub fn optimize_verifying_changed_passes(
+    var r: mem::Region, var module: Module, target: stdtarget::Target, level: OptLevel, arm64: bool
+) -> ?diagnostic::Diagnostic {
+    var verify = PassVerify::ChangedOnly;
+    return optimize_with_verify(var r, var module, target, level, arm64, var verify);
+}
+
 pub fn optimize_stopping_after(
     var r: mem::Region, var module: Module, target: stdtarget::Target, level: OptLevel, arm64: bool, passes: i64
 ) -> ?diagnostic::Diagnostic {
     var verify = PassVerify::StopAfter(passes);
     return optimize_with_verify(var r, var module, target, level, arm64, var verify);
+}
+
+fn is_changed_only(verify: PassVerify) -> bool {
+    return match verify {
+        ChangedOnly => true,
+        _ => false,
+    };
+}
+
+fn maybe_snapshot_fingerprints(
+    var scratch: mem::Region,
+    module: Module,
+    verify: PassVerify,
+    var fp: array::Array<u64> in scratch
+) -> void {
+    if is_changed_only(verify) {
+        snapshot_fingerprints(var scratch, module, var fp);
+    }
+    return;
+}
+
+fn verify_fingerprinted_pass(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var verifier: Verifier in scratch,
+    module: Module,
+    var verify: PassVerify,
+    pass: []u8,
+    before: array::Array<u64>,
+    var dirty: array::Array<Function> in scratch
+) -> ?diagnostic::Diagnostic in r {
+    if is_changed_only(verify) {
+        collect_dirty_by_fingerprint(var scratch, module, before, var dirty);
+    }
+    return verify_changed_with_scratch(var r, var scratch, var verifier, module, var verify, pass, dirty);
 }
 
 fn optimize_with_verify(
@@ -49,296 +91,349 @@ fn optimize_with_verify(
     let is_gpu = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsGpu);
     let optimize_opt = !is_gpu;
     let speed = optimize_opt and level == OptLevel::Speed;
-    canonicalize_noreturn_calls_in_region(var r, var module);
-    if verify_after_pass(var r, module, var verify, "canonicalize_noreturn_calls") |failed| {
-        return move failed;
-    }
-    var recursive = array::new<Function>(var r);
-    inline_calls_in_region(var r, var module, is_gpu, optimize_opt, level, var recursive);
-    if verify_after_pass(var r, module, var verify, "inline_calls") |failed| {
-        return move failed;
-    }
-    eliminate_tail_recursion_in_region(var r, var module);
-    if verify_after_pass(var r, module, var verify, "eliminate_tail_recursion") |failed| {
-        return move failed;
-    }
-    propagate_constants(var r, var module, target);
-    if verify_after_pass(var r, module, var verify, "propagate_constants") |failed| {
-        return move failed;
-    }
-    if speed or (is_gpu and level == OptLevel::Speed) {
-        unroll_short_loops(var r, var module, target, is_gpu);
-        if verify_after_pass(var r, module, var verify, "unroll_short_loops") |failed| {
+    region vscratch(r) {
+        var verifier = new_verifier(var vscratch, module, module.names.id_limit(), true);
+        if is_changed_only(verify) {
+            verifier.check_types = false;
+        }
+        var fp = array::new<u64>(var vscratch);
+        var dirty = array::new<Function>(var vscratch);
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+        canonicalize_noreturn_calls_in_region(var r, var module);
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "canonicalize_noreturn_calls", fp, var dirty) |failed| {
             return move failed;
         }
-    }
-    fold_constant_tables_in_region(var r, var module);
-    if verify_after_pass(var r, module, var verify, "fold_constant_tables") |failed| {
-        return move failed;
-    }
-    forward_slot_reads_in_region_for(var r, var module, is_gpu);
-    if verify_after_pass(var r, module, var verify, "forward_slot_reads") |failed| {
-        return move failed;
-    }
-    var threaded = array::new<Function>(var r);
-    region pass_r(r) {
-        var work = OptimizerWork {
-            fields: array::new<Function>(var pass_r),
-            buffers: array::new<Function>(var pass_r),
-            byte_intervals: array::new<Function>(var pass_r),
-            borrowed: array::new<Function>(var pass_r),
-            indexes: array::new<Function>(var pass_r),
-            stores: array::new<Function>(var pass_r),
-            address_cse: array::new<Function>(var pass_r),
-            forward: array::new<Function>(var pass_r),
-            bounds: array::new<Function>(var pass_r)
-        };
-        copy_propagate(var r, var pass_r, var module, optimize_opt, var work);
-        if verify_after_pass(var r, module, var verify, "copy_propagate") |failed| {
+        var recursive = array::new<Function>(var r);
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+        inline_calls_in_region(var r, var module, is_gpu, optimize_opt, level, var recursive);
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "inline_calls", fp, var dirty) |failed| {
             return move failed;
         }
-        if optimize_opt {
-            var index = 0;
-            while work.borrowed.get(index) |function| {
-                index = index + 1;
-                region function_r(pass_r) {
-                    narrow_snapshot_projections(var r, var function_r, var module, function, Op::RefLoad);
-                }
-            }
-            if verify_after_pass(var r, module, var verify, "narrow_borrowed_projections") |failed| {
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+        eliminate_tail_recursion_in_region(var r, var module);
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "eliminate_tail_recursion", fp, var dirty) |failed| {
+            return move failed;
+        }
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+        propagate_constants(var r, var module, target);
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "propagate_constants", fp, var dirty) |failed| {
+            return move failed;
+        }
+        if speed or (is_gpu and level == OptLevel::Speed) {
+            maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+            unroll_short_loops(var r, var module, target, is_gpu);
+            if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "unroll_short_loops", fp, var dirty) |failed| {
                 return move failed;
             }
-            index = 0;
-            while work.forward.get(index) |function| {
-                index = index + 1;
-                if has_mutable_struct_parameter(module, function) {
+        }
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+        fold_constant_tables_in_region(var r, var module);
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "fold_constant_tables", fp, var dirty) |failed| {
+            return move failed;
+        }
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+        forward_slot_reads_in_region_for(var r, var module, is_gpu);
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "forward_slot_reads", fp, var dirty) |failed| {
+            return move failed;
+        }
+        var threaded = array::new<Function>(var r);
+        region pass_r(vscratch) {
+            var work = OptimizerWork {
+                fields: array::new<Function>(var pass_r),
+                buffers: array::new<Function>(var pass_r),
+                byte_intervals: array::new<Function>(var pass_r),
+                borrowed: array::new<Function>(var pass_r),
+                indexes: array::new<Function>(var pass_r),
+                stores: array::new<Function>(var pass_r),
+                address_cse: array::new<Function>(var pass_r),
+                forward: array::new<Function>(var pass_r),
+                bounds: array::new<Function>(var pass_r)
+            };
+            maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+            copy_propagate(var r, var pass_r, var module, optimize_opt, var work);
+            if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "copy_propagate", fp, var dirty) |failed| {
+                return move failed;
+            }
+            if optimize_opt {
+                var index = 0;
+                while work.borrowed.get(index) |function| {
+                    index = index + 1;
                     region function_r(pass_r) {
-                        promote_parameter_fields(var r, var function_r, var module, function);
+                        narrow_snapshot_projections(var r, var function_r, var module, function, Op::RefLoad);
                     }
                 }
+                if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "narrow_borrowed_projections", work.borrowed) |failed| {
+                    return move failed;
+                }
+                while dirty.len() > 0 {
+                    let _ = dirty.pop();
+                }
+                index = 0;
+                while work.forward.get(index) |function| {
+                    index = index + 1;
+                    if has_mutable_struct_parameter(module, function) {
+                        region function_r(pass_r) {
+                            promote_parameter_fields(var r, var function_r, var module, function);
+                        }
+                        if is_changed_only(verify) {
+                            dirty.push(var vscratch, function);
+                        }
+                    }
+                }
+                if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "promote_parameter_fields", dirty) |failed| {
+                    return move failed;
+                }
+                promote_scan_fields_in_region(var r, var pass_r, var module, work.bounds);
+                if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "promote_scan_fields", work.bounds) |failed| {
+                    return move failed;
+                }
+                promote_loop_struct_fields_in_region(var r, var pass_r, var module, work.forward);
+                if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "promote_loop_struct_fields", work.forward) |failed| {
+                    return move failed;
+                }
+                index = 0;
+                while work.byte_intervals.get(index) |function| {
+                    index = index + 1;
+                    region function_r(pass_r) {
+                        fold_byte_intervals(var r, var function_r, var module, function);
+                    }
+                }
+                if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "fold_byte_intervals", work.byte_intervals) |failed| {
+                    return move failed;
+                }
             }
-            if verify_after_pass(var r, module, var verify, "promote_parameter_fields") |failed| {
-                return move failed;
+            var index = 0;
+            while work.forward.get(index) |function| {
+                index = index + 1;
+                forward_field_loads_in(var r, var module, function);
             }
-            promote_scan_fields_in_region(var r, var pass_r, var module, work.bounds);
-            if verify_after_pass(var r, module, var verify, "promote_scan_fields") |failed| {
-                return move failed;
-            }
-            promote_loop_struct_fields_in_region(var r, var pass_r, var module, work.forward);
-            if verify_after_pass(var r, module, var verify, "promote_loop_struct_fields") |failed| {
+            if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "forward_field_loads", work.forward) |failed| {
                 return move failed;
             }
             index = 0;
-            while work.byte_intervals.get(index) |function| {
+            while work.fields.get(index) |function| {
                 index = index + 1;
-                region function_r(pass_r) {
-                    fold_byte_intervals(var r, var function_r, var module, function);
-                }
+                eliminate_common_subexpressions_in(var r, var module, function, true);
             }
-            if verify_after_pass(var r, module, var verify, "fold_byte_intervals") |failed| {
+            if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "eliminate_field_subexpressions", work.fields) |failed| {
                 return move failed;
             }
-        }
-        var index = 0;
-        while work.forward.get(index) |function| {
-            index = index + 1;
-            forward_field_loads_in(var r, var module, function);
-        }
-        if verify_after_pass(var r, module, var verify, "forward_field_loads") |failed| {
-            return move failed;
-        }
-        index = 0;
-        while work.fields.get(index) |function| {
-            index = index + 1;
-            eliminate_common_subexpressions_in(var r, var module, function, true);
-        }
-        if verify_after_pass(var r, module, var verify, "eliminate_field_subexpressions") |failed| {
-            return move failed;
-        }
-        index = 0;
-        while work.indexes.get(index) |function| {
-            index = index + 1;
-            region function_r(pass_r) {
-                narrow_snapshot_projections(var r, var function_r, var module, function, Op::SliceIndex);
-            }
-        }
-        if verify_after_pass(var r, module, var verify, "narrow_index_projections") |failed| {
-            return move failed;
-        }
-        index = 0;
-        var live = empty_live_values(var pass_r);
-        while work.stores.get(index) |function| {
-            index = index + 1;
-            var rewrote = false;
-            region function_r(pass_r) {
-                rewrote = scalarize_slice_store_updates(var r, var function_r, var pass_r, var module, function, var live);
-            }
-            if rewrote {
-                eliminate_common_subexpressions_in(var r, var module, function, true);
+            index = 0;
+            while work.indexes.get(index) |function| {
+                index = index + 1;
                 region function_r(pass_r) {
                     narrow_snapshot_projections(var r, var function_r, var module, function, Op::SliceIndex);
                 }
             }
-        }
-        if verify_after_pass(var r, module, var verify, "scalarize_slice_stores") |failed| {
-            return move failed;
-        }
-        if optimize_opt {
-            index = 0;
-            while work.address_cse.get(index) |function| {
-                index = index + 1;
-                eliminate_address_cse_in(var r, var module, function);
-            }
-            if verify_after_pass(var r, module, var verify, "eliminate_address_subexpressions") |failed| {
+            if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "narrow_index_projections", work.indexes) |failed| {
                 return move failed;
             }
+            while dirty.len() > 0 {
+                let _ = dirty.pop();
+            }
+            index = 0;
+            var live = empty_live_values(var pass_r);
+            while work.stores.get(index) |function| {
+                index = index + 1;
+                var rewrote = false;
+                region function_r(pass_r) {
+                    rewrote = scalarize_slice_store_updates(var r, var function_r, var pass_r, var module, function, var live);
+                }
+                if rewrote {
+                    eliminate_common_subexpressions_in(var r, var module, function, true);
+                    region function_r(pass_r) {
+                        narrow_snapshot_projections(var r, var function_r, var module, function, Op::SliceIndex);
+                    }
+                    if is_changed_only(verify) {
+                        dirty.push(var vscratch, function);
+                    }
+                }
+            }
+            if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "scalarize_slice_stores", dirty) |failed| {
+                return move failed;
+            }
+            if optimize_opt {
+                index = 0;
+                while work.address_cse.get(index) |function| {
+                    index = index + 1;
+                    eliminate_address_cse_in(var r, var module, function);
+                }
+                if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "eliminate_address_subexpressions", work.address_cse) |failed| {
+                    return move failed;
+                }
+            }
+            thread_phi_branches(var r, var module, var threaded);
+            if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "thread_phi_branches", threaded) |failed| {
+                return move failed;
+            }
+            index = 0;
+            let ptr_bits = stdtarget::pointer_width(target);
+            while work.bounds.get(index) |function| {
+                index = index + 1;
+                eliminate_bounds_checks_for(var r, var module, function, ptr_bits);
+            }
+            if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "eliminate_bounds_checks", work.bounds) |failed| {
+                return move failed;
+            }
+            maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+            simplify_branches_in_region(var r, var module);
+            if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "simplify_branches", fp, var dirty) |failed| {
+                return move failed;
+            }
+            if optimize_opt {
+                var buffer_index = 0;
+                while work.buffers.get(buffer_index) |function| {
+                    buffer_index = buffer_index + 1;
+                    region function_r(pass_r) {
+                        promote_buffer_fields(var r, var function_r, var module, function);
+                    }
+                }
+                if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "promote_buffer_fields", work.buffers) |failed| {
+                    return move failed;
+                }
+                if speed {
+                    version_loops_for_bounds_in_region(var r, var module, work.bounds, true);
+                    if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "version_loops_for_bounds", work.bounds) |failed| {
+                        return move failed;
+                    }
+                    if stdtarget::is_native(target) or target == stdtarget::Target::FreestandingArm64 or
+                        target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser {
+                        rewrite_prefix_match_loops_in_region(var r, var module, work.bounds);
+                        if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "rewrite_prefix_match_loops", work.bounds) |failed| {
+                            return move failed;
+                        }
+                    }
+                }
+                coalesce_bounds_windows_in_region(var r, var module, work.bounds);
+                if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "coalesce_bounds_windows", work.bounds) |failed| {
+                    return move failed;
+                }
+                if speed and work.buffers.len() != 0 {
+                    if module.names.lookup("f64") |_| {
+                        buffer_index = 0;
+                        while work.buffers.get(buffer_index) |function| {
+                            buffer_index = buffer_index + 1;
+                            region function_r(pass_r) {
+                                promote_packed_loop(var r, var function_r, var module, function, arm64);
+                            }
+                        }
+                        if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "promote_packed_loop", work.buffers) |failed| {
+                            return move failed;
+                        }
+                    }
+                }
+            }
         }
-        thread_phi_branches(var r, var module, var threaded);
-        if verify_after_pass(var r, module, var verify, "thread_phi_branches") |failed| {
-            return move failed;
-        }
-        index = 0;
-        let ptr_bits = stdtarget::pointer_width(target);
-        while work.bounds.get(index) |function| {
-            index = index + 1;
-            eliminate_bounds_checks_for(var r, var module, function, ptr_bits);
-        }
-        if verify_after_pass(var r, module, var verify, "eliminate_bounds_checks") |failed| {
-            return move failed;
-        }
-        simplify_branches_in_region(var r, var module);
-        if verify_after_pass(var r, module, var verify, "simplify_branches") |failed| {
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+        remove_empty_loops_in_region(var r, var module);
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "remove_empty_loops", fp, var dirty) |failed| {
             return move failed;
         }
         if optimize_opt {
-            var buffer_index = 0;
-            while work.buffers.get(buffer_index) |function| {
-                buffer_index = buffer_index + 1;
-                region function_r(pass_r) {
-                    promote_buffer_fields(var r, var function_r, var module, function);
-                }
-            }
-            if verify_after_pass(var r, module, var verify, "promote_buffer_fields") |failed| {
+            maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+            scalarize_aggregate_phis_in_region(var r, var module);
+            if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "scalarize_aggregate_phis", fp, var dirty) |failed| {
                 return move failed;
             }
             if speed {
-                version_loops_for_bounds_in_region(var r, var module, work.bounds, true);
-                if verify_after_pass(var r, module, var verify, "version_loops_for_bounds") |failed| {
+                maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+                unswitch_invariant_loops_in_region(var r, var module);
+                if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "unswitch_invariant_loops", fp, var dirty) |failed| {
                     return move failed;
                 }
-                if stdtarget::is_native(target) or target == stdtarget::Target::FreestandingArm64 or
-                    target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser {
-                    rewrite_prefix_match_loops_in_region(var r, var module, work.bounds);
-                    if verify_after_pass(var r, module, var verify, "rewrite_prefix_match_loops") |failed| {
-                        return move failed;
+            }
+            maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+            hoist_pure_calls_in_region(var r, var module);
+            if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "hoist_pure_calls", fp, var dirty) |failed| {
+                return move failed;
+            }
+            let fold_ptr_bits = stdtarget::pointer_width(target);
+            let fold_types = constant_types_with_ptr_bits(module, fold_ptr_bits);
+            while dirty.len() > 0 {
+                let _ = dirty.pop();
+            }
+            var fold_index = 0;
+            while module.functions.get(fold_index) |function| {
+                fold_index = fold_index + 1;
+                if fold_constants_in_mode(var r, var module, function, fold_types, true) {
+                    let _ = simplify_branches_in(var r, var module, function);
+                    if is_changed_only(verify) {
+                        dirty.push(var vscratch, function);
                     }
                 }
             }
-            coalesce_bounds_windows_in_region(var r, var module, work.bounds);
-            if verify_after_pass(var r, module, var verify, "coalesce_bounds_windows") |failed| {
+            if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "constant_fold", dirty) |failed| {
                 return move failed;
             }
-            if speed and work.buffers.len() != 0 {
-                if module.names.lookup("f64") |_| {
-                    buffer_index = 0;
-                    while work.buffers.get(buffer_index) |function| {
-                        buffer_index = buffer_index + 1;
-                        region function_r(pass_r) {
-                            promote_packed_loop(var r, var function_r, var module, function, arm64);
+        }
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+        dead_code_eliminate(var r, var module);
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "dead_code_eliminate", fp, var dirty) |failed| {
+            return move failed;
+        }
+        if optimize_opt {
+            while dirty.len() > 0 {
+                let _ = dirty.pop();
+            }
+            var index = 0;
+            while threaded.get(index) |function| {
+                index = index + 1;
+                region scratch(vscratch) {
+                    let blocks = block_index(var scratch, module, function);
+                    if fold_byte_branches(var r, var scratch, var module, function, blocks) {
+                        remove_unreachable_blocks(var r, var module, function);
+                        if is_changed_only(verify) {
+                            dirty.push(var vscratch, function);
                         }
                     }
-                    if verify_after_pass(var r, module, var verify, "promote_packed_loop") |failed| {
-                        return move failed;
-                    }
                 }
             }
-        }
-    }
-    remove_empty_loops_in_region(var r, var module);
-    if verify_after_pass(var r, module, var verify, "remove_empty_loops") |failed| {
-        return move failed;
-    }
-    if optimize_opt {
-        scalarize_aggregate_phis_in_region(var r, var module);
-        if verify_after_pass(var r, module, var verify, "scalarize_aggregate_phis") |failed| {
-            return move failed;
-        }
-        if speed {
-            unswitch_invariant_loops_in_region(var r, var module);
-            if verify_after_pass(var r, module, var verify, "unswitch_invariant_loops") |failed| {
+            if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "fold_byte_branches", dirty) |failed| {
                 return move failed;
             }
         }
-        hoist_pure_calls_in_region(var r, var module);
-        if verify_after_pass(var r, module, var verify, "hoist_pure_calls") |failed| {
-            return move failed;
-        }
-        let fold_ptr_bits = stdtarget::pointer_width(target);
-        let fold_types = constant_types_with_ptr_bits(module, fold_ptr_bits);
-        var fold_index = 0;
-        while module.functions.get(fold_index) |function| {
-            fold_index = fold_index + 1;
-            if fold_constants_in_mode(var r, var module, function, fold_types, true) {
-                let _ = simplify_branches_in(var r, var module, function);
-            }
-        }
-        if verify_after_pass(var r, module, var verify, "constant_fold") |failed| {
-            return move failed;
-        }
-    }
-    dead_code_eliminate(var r, var module);
-    if verify_after_pass(var r, module, var verify, "dead_code_eliminate") |failed| {
-        return move failed;
-    }
-    if optimize_opt {
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
         var index = 0;
-        while threaded.get(index) |function| {
+        while module.functions.get(index) |function| {
             index = index + 1;
-            region scratch(r) {
-                let blocks = block_index(var scratch, module, function);
-                if fold_byte_branches(var r, var scratch, var module, function, blocks) {
-                    remove_unreachable_blocks(var r, var module, function);
-                }
+            thread_correlated_branches(var r, var module, function);
+        }
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "thread_correlated_branches", fp, var dirty) |failed| {
+            return move failed;
+        }
+        if !stdtarget::is_native(target) and target != stdtarget::Target::FreestandingArm64 {
+            let is_wasm = target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser;
+            let vectorize = is_wasm;
+            let reshape_bits = stdtarget::pointer_width(target);
+            if reshape_for_target_with_scratch(
+                var r, var vscratch, var verifier, var fp, var dirty,
+                var module, vectorize, level == OptLevel::Speed, reshape_bits, var verify
+            ) |failed| {
+                return move failed;
             }
         }
-        if verify_after_pass(var r, module, var verify, "fold_byte_branches") |failed| {
+        if target == stdtarget::Target::GpuSpirv or target == stdtarget::Target::GpuMetal or target == stdtarget::Target::GpuPtx {
+            maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+            narrow_gpu_indices_in_region(var r, var module);
+            if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "narrow_gpu_indices", fp, var dirty) |failed| {
+                return move failed;
+            }
+            maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
+            dead_code_eliminate(var r, var module);
+            if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "dead_code_eliminate", fp, var dirty) |failed| {
+                return move failed;
+            }
+        }
+        pack_recursive_parameters(var r, var module, recursive);
+        if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "pack_recursive_parameters", recursive) |failed| {
             return move failed;
         }
-    }
-    var index = 0;
-    while module.functions.get(index) |function| {
-        index = index + 1;
-        thread_correlated_branches(var r, var module, function);
-    }
-    if verify_after_pass(var r, module, var verify, "thread_correlated_branches") |failed| {
-        return move failed;
-    }
-    if !stdtarget::is_native(target) and target != stdtarget::Target::FreestandingArm64 {
-        let is_wasm = target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser;
-        let vectorize = is_wasm;
-        let reshape_bits = stdtarget::pointer_width(target);
-        if reshape_for_target_in_region(var r, var module, vectorize, level == OptLevel::Speed, reshape_bits, var verify) |failed| {
+        if verify_constant_time_in_region(var r, var module) |failed| {
             return move failed;
         }
+        verifier.check_types = true;
+        return verifier.verify_all_final(var r, var vscratch, module);
     }
-    if target == stdtarget::Target::GpuSpirv or target == stdtarget::Target::GpuMetal or target == stdtarget::Target::GpuPtx {
-        narrow_gpu_indices_in_region(var r, var module);
-        if verify_after_pass(var r, module, var verify, "narrow_gpu_indices") |failed| {
-            return move failed;
-        }
-        dead_code_eliminate(var r, var module);
-        if verify_after_pass(var r, module, var verify, "dead_code_eliminate") |failed| {
-            return move failed;
-        }
-    }
-    pack_recursive_parameters(var r, var module, recursive);
-    if verify_after_pass(var r, module, var verify, "pack_recursive_parameters") |failed| {
-        return move failed;
-    }
-    if verify_constant_time_in_region(var r, var module) |failed| {
-        return move failed;
-    }
-    return verify_in_region(var r, module);
 }
 
 pub fn reshape_for_engine_in_region(var r: mem::Region, var module: Module) -> void {
@@ -350,53 +445,87 @@ pub fn reshape_for_engine_in_region(var r: mem::Region, var module: Module) -> v
 fn reshape_for_target_in_region(
     var r: mem::Region, var module: Module, vectorize: bool, speed: bool, ptr_bits: i64, var verify: PassVerify
 ) -> ?diagnostic::Diagnostic {
+    region vscratch(r) {
+        var verifier = new_verifier(var vscratch, module, module.names.id_limit(), true);
+        if is_changed_only(verify) {
+            verifier.check_types = false;
+        }
+        var fp = array::new<u64>(var vscratch);
+        var dirty = array::new<Function>(var vscratch);
+        return reshape_for_target_with_scratch(
+            var r, var vscratch, var verifier, var fp, var dirty,
+            var module, vectorize, speed, ptr_bits, var verify
+        );
+    }
+}
+
+fn reshape_for_target_with_scratch(
+    var r: mem::Region,
+    var vscratch: mem::Region,
+    var verifier: Verifier in vscratch,
+    var fp: array::Array<u64> in vscratch,
+    var dirty: array::Array<Function> in vscratch,
+    var module: Module in r,
+    vectorize: bool,
+    speed: bool,
+    ptr_bits: i64,
+    var verify: PassVerify
+) -> ?diagnostic::Diagnostic in r {
+    maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
     eliminate_common_subexpressions_in_region(var r, var module);
-    if verify_after_pass(var r, module, var verify, "reshape: eliminate_common_subexpressions") |failed| {
+    if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "reshape: eliminate_common_subexpressions", fp, var dirty) |failed| {
         return move failed;
     }
-    region pass_r(r) {
+    region pass_r(vscratch) {
         var candidates = array::new<Function>(var pass_r);
         eliminate_bounds_checks_in_region(var r, var pass_r, var module, var candidates, ptr_bits);
-        if verify_after_pass(var r, module, var verify, "reshape: eliminate_bounds_checks") |failed| {
+        if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "reshape: eliminate_bounds_checks", candidates) |failed| {
             return move failed;
         }
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
         simplify_branches_in_region(var r, var module);
-        if verify_after_pass(var r, module, var verify, "reshape: simplify_branches") |failed| {
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "reshape: simplify_branches", fp, var dirty) |failed| {
             return move failed;
         }
         if speed {
             version_loops_for_bounds_in_region(var r, var module, candidates, false);
-            if verify_after_pass(var r, module, var verify, "reshape: version_loops_for_bounds") |failed| {
+            if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "reshape: version_loops_for_bounds", candidates) |failed| {
                 return move failed;
             }
         }
     }
     if vectorize and speed {
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
         vectorize_loops_in_region(var r, var module);
-        if verify_after_pass(var r, module, var verify, "reshape: vectorize_loops") |failed| {
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "reshape: vectorize_loops", fp, var dirty) |failed| {
             return move failed;
         }
     }
+    maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
     simplify_branches_in_region(var r, var module);
-    if verify_after_pass(var r, module, var verify, "reshape: simplify_branches") |failed| {
+    if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "reshape: simplify_branches", fp, var dirty) |failed| {
         return move failed;
     }
     if speed {
+        maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
         rotate_loops_in_region(var r, var module);
-        if verify_after_pass(var r, module, var verify, "reshape: rotate_loops") |failed| {
+        if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "reshape: rotate_loops", fp, var dirty) |failed| {
             return move failed;
         }
     }
+    maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
     constant_fold_with_ptr_bits(var r, var module, 32);
-    if verify_after_pass(var r, module, var verify, "reshape: constant_fold") |failed| {
+    if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "reshape: constant_fold", fp, var dirty) |failed| {
         return move failed;
     }
+    maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
     simplify_branches_in_region(var r, var module);
-    if verify_after_pass(var r, module, var verify, "reshape: simplify_branches") |failed| {
+    if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "reshape: simplify_branches", fp, var dirty) |failed| {
         return move failed;
     }
+    maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
     dead_code_eliminate(var r, var module);
-    if verify_after_pass(var r, module, var verify, "reshape: dead_code_eliminate") |failed| {
+    if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "reshape: dead_code_eliminate", fp, var dirty) |failed| {
         return move failed;
     }
     return null;
@@ -1123,6 +1252,190 @@ fn optimize_function_stage_a(
     return was_threaded;
 }
 
+fn verify_if_dirty_fn(
+    var r: mem::Region,
+    var verifier: Verifier in r,
+    module: Module,
+    function: Function,
+    var last_fp: u64,
+    pass: []u8
+) -> ?diagnostic::Diagnostic {
+    let cur = function_shape_fingerprint(module, function);
+    if cur == last_fp {
+        return null;
+    }
+    last_fp = cur;
+    return verifier.verify_function_after_pass(var r, module, function, pass);
+}
+
+fn optimize_function_stage_a_verified(
+    var r: mem::Region,
+    var module: Module,
+    function: Function,
+    target: stdtarget::Target,
+    level: OptLevel,
+    arm64: bool,
+    has_f64: bool,
+    var verifier: Verifier in r,
+    var was_threaded_out: bool
+) -> ?diagnostic::Diagnostic {
+    let is_gpu = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsGpu);
+    let optimize_opt = !is_gpu;
+    let speed = optimize_opt and level == OptLevel::Speed;
+    let ptr_bits = stdtarget::pointer_width(target);
+    var fp = function_shape_fingerprint(module, function);
+    eliminate_tail_recursion_in(var r, var module, function);
+    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "eliminate_tail_recursion") |failed| {
+        return move failed;
+    }
+    let const_types = constant_types_with_ptr_bits(module, ptr_bits);
+    propagate_constants_in(var r, var module, function, const_types);
+    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "propagate_constants") |failed| {
+        return move failed;
+    }
+    if speed or (is_gpu and level == OptLevel::Speed) {
+        unroll_short_loops_in(var r, var module, function, ptr_bits, is_gpu);
+        if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "unroll_short_loops") |failed| {
+            return move failed;
+        }
+    }
+    fold_constant_tables_in(var r, var module, function);
+    forward_slot_reads_in(var r, var module, function, is_gpu);
+    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "forward_slot_reads") |failed| {
+        return move failed;
+    }
+    var was_threaded = false;
+    region pass_r(r) {
+        let at_least = module.names.lookup(">=") orelse empty_name();
+        let byte_type = module.names.lookup("u8") orelse empty_name();
+        let flags = copy_propagate_in(var r, var pass_r, var module, function, optimize_opt, at_least, byte_type);
+        if optimize_opt {
+            if flags.borrowed {
+                region function_r(pass_r) {
+                    narrow_snapshot_projections(var r, var function_r, var module, function, Op::RefLoad);
+                }
+            }
+            if flags.forward and has_mutable_struct_parameter(module, function) {
+                region function_r(pass_r) {
+                    promote_parameter_fields(var r, var function_r, var module, function);
+                }
+            }
+            if flags.bounds {
+                promote_scan_fields_in(var r, var pass_r, var module, function);
+            }
+            if flags.forward {
+                promote_loop_struct_fields_in(var r, var pass_r, var module, function);
+            }
+            if flags.byte_intervals {
+                region function_r(pass_r) {
+                    fold_byte_intervals(var r, var function_r, var module, function);
+                }
+            }
+        }
+        if flags.forward {
+            forward_field_loads_in(var r, var module, function);
+        }
+        if flags.fields {
+            eliminate_common_subexpressions_in(var r, var module, function, true);
+        }
+        if flags.indexes {
+            region function_r(pass_r) {
+                narrow_snapshot_projections(var r, var function_r, var module, function, Op::SliceIndex);
+            }
+        }
+        if flags.stores {
+            var live = empty_live_values(var pass_r);
+            var rewrote = false;
+            region function_r(pass_r) {
+                rewrote = scalarize_slice_store_updates(var r, var function_r, var pass_r, var module, function, var live);
+            }
+            if rewrote {
+                eliminate_common_subexpressions_in(var r, var module, function, true);
+                region function_r(pass_r) {
+                    narrow_snapshot_projections(var r, var function_r, var module, function, Op::SliceIndex);
+                }
+            }
+        }
+        if optimize_opt and flags.address_cse {
+            eliminate_address_cse_in(var r, var module, function);
+        }
+        if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "field_and_copy_passes") |failed| {
+            return move failed;
+        }
+        var used = empty_live_values(var r);
+        region thread_r(pass_r) {
+            was_threaded = thread_phi_branches_in(var r, var thread_r, var module, function, var used);
+        }
+        if was_threaded {
+            fp = function_shape_fingerprint(module, function);
+            if verifier.verify_function_after_pass(var r, module, function, "thread_phi_branches") |failed| {
+                return move failed;
+            }
+        }
+        if flags.bounds {
+            eliminate_bounds_checks_for(var r, var module, function, ptr_bits);
+        }
+        if simplify_branches_in(var r, var module, function) {
+            fp = function_shape_fingerprint(module, function);
+            if verifier.verify_function_after_pass(var r, module, function, "simplify_branches") |failed| {
+                return move failed;
+            }
+        }
+        if optimize_opt {
+            if flags.buffers {
+                region function_r(pass_r) {
+                    promote_buffer_fields(var r, var function_r, var module, function);
+                }
+            }
+            if speed and flags.bounds {
+                version_loops_in(var r, var module, function, true);
+                if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "version_loops_for_bounds") |failed| {
+                    return move failed;
+                }
+                if stdtarget::is_native(target) or target == stdtarget::Target::FreestandingArm64 or
+                    target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser {
+                    rewrite_prefix_match_loops_in(var r, var module, function);
+                    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "rewrite_prefix_match_loops") |failed| {
+                        return move failed;
+                    }
+                }
+            }
+            if flags.bounds {
+                coalesce_bounds_windows_in(var r, var module, function);
+                if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "coalesce_bounds_windows") |failed| {
+                    return move failed;
+                }
+            }
+            if speed and flags.buffers and has_f64 {
+                region function_r(pass_r) {
+                    promote_packed_loop(var r, var function_r, var module, function, arm64);
+                }
+                if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "promote_packed_loop") |failed| {
+                    return move failed;
+                }
+            }
+        }
+    }
+    remove_empty_loops_in(var r, var module, function);
+    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "remove_empty_loops") |failed| {
+        return move failed;
+    }
+    if optimize_opt {
+        scalarize_aggregate_phis_in(var r, var module, function);
+        if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "scalarize_aggregate_phis") |failed| {
+            return move failed;
+        }
+        if speed {
+            unswitch_invariant_loops_in(var r, var module, function);
+            if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "unswitch_invariant_loops") |failed| {
+                return move failed;
+            }
+        }
+    }
+    was_threaded_out = was_threaded;
+    return null;
+}
+
 fn optimize_function_stage_b(
     var r: mem::Region,
     var module: Module,
@@ -1158,6 +1471,63 @@ fn optimize_function_stage_b(
     }
     thread_correlated_branches_with_facts(var r, var module, function, return_fields, true);
     return;
+}
+
+fn optimize_function_stage_b_verified(
+    var r: mem::Region,
+    var module: Module,
+    function: Function,
+    target: stdtarget::Target,
+    pure: map::Map<i64, bool>,
+    return_fields: array::Array<ReturnFieldFact>,
+    was_threaded: bool,
+    var verifier: Verifier in r
+) -> ?diagnostic::Diagnostic {
+    let is_gpu = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsGpu);
+    let optimize_opt = !is_gpu;
+    let ptr_bits = stdtarget::pointer_width(target);
+    var fp = function_shape_fingerprint(module, function);
+    if optimize_opt {
+        if pure.len() > 0 and function_block_count(module, function) > 0 and function_calls_pure(module, function, pure) {
+            hoist_pure_calls_in(var r, var module, function, pure);
+            if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "hoist_pure_calls") |failed| {
+                return move failed;
+            }
+        }
+        let types = constant_types_with_ptr_bits(module, ptr_bits);
+        if fold_constants_in_mode(var r, var module, function, types, true) {
+            let _ = simplify_branches_in(var r, var module, function);
+            fp = function_shape_fingerprint(module, function);
+            if verifier.verify_function_after_pass(var r, module, function, "constant_fold") |failed| {
+                return move failed;
+            }
+        }
+    }
+    region dce_r(r) {
+        var used = empty_live_values(var dce_r);
+        dead_code_eliminate_in(var r, var dce_r, var module, function, var used);
+    }
+    if optimize_opt and was_threaded {
+        var folded = false;
+        region scratch(r) {
+            let blocks = block_index(var scratch, module, function);
+            if fold_byte_branches(var r, var scratch, var module, function, blocks) {
+                remove_unreachable_blocks(var r, var module, function);
+                folded = true;
+            }
+        }
+        if folded {
+            fp = function_shape_fingerprint(module, function);
+            if verifier.verify_function_after_pass(var r, module, function, "fold_byte_branches") |failed| {
+                return move failed;
+            }
+        }
+    }
+    thread_correlated_branches_with_facts(var r, var module, function, return_fields, true);
+    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "thread_correlated_branches") |failed| {
+        return move failed;
+    }
+    return null;
 }
 
 fn function_block_at(module: Module, function: Function, index: i64) -> ?Block {
