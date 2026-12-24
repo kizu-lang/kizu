@@ -1,0 +1,65 @@
+import std::time;
+
+/// Cooperative cancellation token with zero heap allocation.
+pub resource struct Cancel {
+    state: AtomicU32,
+    waiters: AtomicU32,
+}
+
+/// Creates an uncanceled token with no waiting threads.
+pub fn cancel_new() -> Cancel {
+    return Cancel { state: atomic_u32(0), waiters: atomic_u32(0) };
+}
+
+/// Marks the token canceled and wakes all waiting threads. Calling more than once is a no-op.
+pub fn (self: Cancel) cancel() -> void {
+    if self.state.swap(1, Ordering::SeqCst) == 0 {
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            futex_wake_all(self.state);
+        }
+    }
+}
+
+/// Returns true once `cancel` has been called.
+pub fn (self: Cancel) is_canceled() -> bool {
+    return self.state.load(Ordering::Acquire) != 0;
+}
+
+/// Blocks until `cancel` has been called. Returns immediately if already canceled.
+pub fn (self: Cancel) wait() -> void {
+    let _ = self.wait_millis(0 - 1);
+}
+
+/// Blocks until `cancel` has been called or the monotonic deadline expires.
+/// Returns true if canceled and false if the deadline expired first.
+pub fn (self: Cancel) wait_until(deadline: time::Instant) -> bool {
+    let millis = deadline.as_millis();
+    return self.wait_millis(if millis < 0 { 0 } else { millis });
+}
+
+fn (self: Cancel) wait_millis(deadline: i64) -> bool {
+    if self.state.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let _ = self.waiters.fetch_add(1, Ordering::SeqCst);
+    var canceled = false;
+    while true {
+        if self.state.load(Ordering::SeqCst) != 0 {
+            canceled = true;
+            break;
+        }
+        if !futex_wait(self.state, 0, deadline) {
+            canceled = self.state.load(Ordering::Acquire) != 0;
+            break;
+        }
+    }
+    let _ = self.waiters.fetch_sub(1, Ordering::AcqRel);
+    return canceled;
+}
+
+/// Consumes the cancellation token after all waiters have returned.
+pub fn (move self: Cancel) deinit() -> void {
+    if self.waiters.load(Ordering::Relaxed) != 0 {
+        std::internal::builtin::panic("cancel: waiters still registered");
+    }
+}
