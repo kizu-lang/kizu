@@ -422,6 +422,29 @@ fn (var self: Engine) check_deinitialized_borrow(var r: mem::Region, tree: ast::
     return self.check_dead_region_use(var r, tree, env, name, value, span);
 }
 
+fn (self: Engine) is_active_type_param(name: Name) -> bool {
+    let function = self.current_function orelse return false;
+    let info = self.functions.at(function.index);
+    var index = 0;
+    while info.static_params.get(index) |param| {
+        if param.is_type and same_name(param.name, name) {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn (self: Engine) cacheable_type_prop() -> bool {
+    if !self.in_generic_function() {
+        return true;
+    }
+    if self.type_arg_values.current |_| {
+        return true;
+    }
+    return false;
+}
+
 fn (var self: Engine) is_copy_type(var r: mem::Region, type_name: Name) -> bool {
     if self.names.is_trivial_copy(type_name) or self.names.has_flag(type_name, flag_nullable_ptr()) {
         return true;
@@ -430,7 +453,8 @@ fn (var self: Engine) is_copy_type(var r: mem::Region, type_name: Name) -> bool 
     if (bits & (tp_is_enum() | tp_is_error_set())) != 0 {
         return true;
     }
-    if (bits & tp_copy_known()) != 0 {
+    let cacheable = self.cacheable_type_prop();
+    if cacheable and (bits & tp_copy_known()) != 0 {
         return (bits & tp_copy_yes()) != 0;
     }
     var copy = false;
@@ -439,7 +463,7 @@ fn (var self: Engine) is_copy_type(var r: mem::Region, type_name: Name) -> bool 
     } else {
         copy = self.is_plain_data_type(var r, type_name) and !self.contains_atomic_cell(var r, type_name);
     }
-    if self.plain_data_ready {
+    if cacheable and self.plain_data_ready {
         var mask = tp_copy_known();
         if copy {
             mask = mask | tp_copy_yes();
@@ -458,7 +482,7 @@ fn (var self: Engine) is_plain_data_type(var r: mem::Region, type_name: Name) ->
     if (bits & (tp_is_enum() | tp_is_error_set())) != 0 {
         return true;
     }
-    if (bits & tp_plain_known()) != 0 {
+    if self.cacheable_type_prop() and (bits & tp_plain_known()) != 0 {
         return (bits & tp_plain_yes()) != 0;
     }
     var seen = map::new<i64, bool>(var r);
@@ -498,15 +522,18 @@ fn mark_seen_id(var r: mem::Region, var seen: map::Map<i64, bool>, type_name: Na
 }
 
 fn (var self: Engine) is_plain_data_aggregate(var r: mem::Region, type_name: Name, var seen: map::Map<i64, bool>) -> bool {
-    let bits = self.type_prop_bits(type_name);
-    if (bits & tp_plain_known()) != 0 {
-        return (bits & tp_plain_yes()) != 0;
+    let cacheable = self.cacheable_type_prop();
+    if cacheable {
+        let bits = self.type_prop_bits(type_name);
+        if (bits & tp_plain_known()) != 0 {
+            return (bits & tp_plain_yes()) != 0;
+        }
     }
     let root = self.plain_data_depth == 0;
     self.plain_data_depth = self.plain_data_depth + 1;
     let plain = self.walk_plain_data_aggregate(var r, type_name, var seen);
     self.plain_data_depth = self.plain_data_depth - 1;
-    if self.plain_data_ready and (plain or root) {
+    if cacheable and self.plain_data_ready and (plain or root) {
         var mask = tp_plain_known();
         if plain {
             mask = mask | tp_plain_yes();
@@ -520,8 +547,11 @@ fn (var self: Engine) walk_plain_data_aggregate(var r: mem::Region, type_name: N
     if self.is_resource_type(type_name) {
         return false;
     }
-    let is_struct = self.is_struct(type_name);
-    let is_union = self.is_union(type_name);
+    let is_struct = self.struct_index(type_name) >= 0;
+    if !is_struct {
+        self.ensure_union_instance(var r, type_name);
+    }
+    let is_union = !is_struct and self.is_union(type_name);
     if !is_struct and !is_union {
         return false;
     }
@@ -542,8 +572,48 @@ fn (var self: Engine) is_plain_data_members(var r: mem::Region, type_name: Name,
             return true;
         }
         var count = 0;
+        var param_count = 0;
         if self.struct_list.at(idx) |info| {
             count = info.entries.len();
+            param_count = info.type_params.len();
+        }
+        if param_count > 0 {
+            let open = self.names.generic_open(type_name) orelse return false;
+            let end = self.names.len(type_name) - 1;
+            if end <= open {
+                return false;
+            }
+            let arg_text = self.names.intern_slice(var r, type_name, open + 1, end);
+            let args = self.names.split_generic_arg_strings(var r, arg_text) orelse return false;
+            if args.len() != param_count {
+                return false;
+            }
+            var params = array::new<string::String>(var r);
+            if self.struct_list.at(idx) |info| {
+                var offset = 0;
+                while info.type_params.get(offset) |param| {
+                    let text = name_text(self.names, param);
+                    let bytes = text.as_bytes();
+                    let copied = string::from_bytes(var r, bytes);
+                    params.push(var r, move copied);
+                    offset = offset + 1;
+                }
+            }
+            while index < count {
+                var field_type = empty_name();
+                if self.struct_list.at(idx) |info| {
+                    field_type = info.entries.get_or_panic(index).typ;
+                }
+                index = index + 1;
+                field_type = self.names.substitute_text(var r, field_type, params, args);
+                if !self.is_plain_data(var r, field_type, var seen) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if self.names.generic_open(type_name) |_| {
+            return false;
         }
         while index < count {
             var field_type = empty_name();
@@ -562,8 +632,13 @@ fn (var self: Engine) is_plain_data_members(var r: mem::Region, type_name: Name,
         return true;
     }
     var count = 0;
+    var union_params = 0;
     if self.union_list.at(idx) |info| {
         count = info.entries.len();
+        union_params = info.type_params.len();
+    }
+    if union_params > 0 {
+        return false;
     }
     while index < count {
         var payload = empty_name();

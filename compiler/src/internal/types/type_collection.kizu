@@ -414,16 +414,22 @@ fn (var self: Checker) is_plain_data_type(var r: mem::Region, tree: ast::Ast, va
 }
 
 fn (var self: Checker) is_plain_data_aggregate(var r: mem::Region, tree: ast::Ast, value: Type, name: []u8, var seen: array::Array<Type>) -> bool {
-    if value.node |handle| {
-        let entry = self.types.entries.at(handle);
-        let bytes = entry.spelling.as_bytes();
-        if self.plain_data.get(bytes) |known| {
-            return known;
+    var cacheable = true;
+    if self.type_params.current |_| {
+        cacheable = false;
+    }
+    if cacheable {
+        if value.node |handle| {
+            let entry = self.types.entries.at(handle);
+            let bytes = entry.spelling.as_bytes();
+            if self.plain_data.get(bytes) |known| {
+                return known;
+            }
         }
     }
     let root = seen.len() == 0;
     let plain = self.walk_plain_data_aggregate(var r, tree, value, name, var seen);
-    if self.plain_data_ready and (plain or root) {
+    if cacheable and self.plain_data_ready and (plain or root) {
         if value.node |handle| {
             let entry = self.types.entries.at(handle);
             let bytes = entry.spelling.as_bytes();
@@ -434,31 +440,72 @@ fn (var self: Checker) is_plain_data_aggregate(var r: mem::Region, tree: ast::As
 }
 
 fn (var self: Checker) walk_plain_data_aggregate(var r: mem::Region, tree: ast::Ast, value: Type, name: []u8, var seen: array::Array<Type>) -> bool {
-    if self.base_is_resource(name) {
+    let open = generic_base_end(name);
+    let base = if open > 0 { name[0..open] } else { name };
+    if self.base_is_resource(base) {
         return false;
     }
-    if self.metadata.impls.at(name) |methods| {
+    if self.metadata.impls.at(base) |methods| {
         if methods.contains(typ::cleanup_method()) {
             return false;
         }
     }
-    let struct_declaration = self.metadata.structs.get(name);
-    let union_handle = self.metadata.unions_by_name.get(name);
+    if open > 0 {
+        if self.metadata.impls.at(name) |methods| {
+            if methods.contains(typ::cleanup_method()) {
+                return false;
+            }
+        }
+    }
+    let struct_declaration = self.metadata.structs.get(base);
     seen.push(var r, value);
     var plain = true;
     if struct_declaration |handle| {
         match tree.declarations.at(handle.node) {
             Struct(declaration) => {
-                var index = 0;
-                while declaration.fields.at(index) |field| {
-                    let resolved = resolve_element_type_forms_in(var r, tree.types, field.type_name);
-                    let field_type = self.intern_collection_text(var r, move resolved);
-                    if field.borrow or
-                        !self.is_plain_data_type(var r, tree, field_type, var seen) {
+                let param_count = declaration.type_params.len();
+                var substitutions = map::new<[]u8, Type>(var r);
+                if param_count > 0 {
+                    if open <= 0 or mem::len(name) < open + 2 {
                         plain = false;
-                        break;
+                    } else {
+                        let arguments = name[(open + 1)..(mem::len(name) - 1)];
+                        if split_generic_args(var r, arguments) |args| {
+                            if args.len() != param_count {
+                                plain = false;
+                            } else {
+                                var p_idx = 0;
+                                while declaration.type_params.get(p_idx) |param| {
+                                    if args.at(p_idx) |arg| {
+                                        let bytes = arg.as_bytes();
+                                        let replacement = self.types.intern(var r, bytes);
+                                        let _ = substitutions.put(var r, semantic_text(tree, param), replacement);
+                                    }
+                                    p_idx = p_idx + 1;
+                                }
+                            }
+                        } else {
+                            plain = false;
+                        }
                     }
-                    index = index + 1;
+                } else if open >= 0 {
+                    plain = false;
+                }
+                if plain {
+                    var index = 0;
+                    while declaration.fields.at(index) |field| {
+                        let resolved = resolve_element_type_forms_in(var r, tree.types, field.type_name);
+                        var field_type = self.intern_collection_text(var r, move resolved);
+                        if param_count > 0 {
+                            field_type = self.types.substitute_type_params(var r, field_type, substitutions);
+                        }
+                        if field.borrow or
+                            !self.is_plain_data_type(var r, tree, field_type, var seen) {
+                            plain = false;
+                            break;
+                        }
+                        index = index + 1;
+                    }
                 }
             },
             _ => {
@@ -466,28 +513,34 @@ fn (var self: Checker) walk_plain_data_aggregate(var r: mem::Region, tree: ast::
             },
         }
     } else {
-        if union_handle |handle| {
+        if self.union_for_type(var r, value) |handle| {
             var payloads = array::new<Type>(var r);
             if self.metadata.unions.at(handle.index) |union_type| {
-                var index = 0;
-                while union_type.variants.key_at(index) |variant| {
-                    if union_type.variants.get(variant) |payload| {
-                        if !same_type(payload, empty_type()) {
-                            payloads.push(var r, payload);
+                if union_type.type_params.len() > 0 {
+                    plain = false;
+                } else {
+                    var index = 0;
+                    while union_type.variants.key_at(index) |variant| {
+                        if union_type.variants.get(variant) |payload| {
+                            if !same_type(payload, empty_type()) {
+                                payloads.push(var r, payload);
+                            }
                         }
+                        index = index + 1;
                     }
-                    index = index + 1;
                 }
             } else {
                 plain = false;
             }
-            var payload_index = 0;
-            while payloads.get(payload_index) |payload| {
-                if !self.is_plain_data_type(var r, tree, payload, var seen) {
-                    plain = false;
-                    break;
+            if plain {
+                var payload_index = 0;
+                while payloads.get(payload_index) |payload| {
+                    if !self.is_plain_data_type(var r, tree, payload, var seen) {
+                        plain = false;
+                        break;
+                    }
+                    payload_index = payload_index + 1;
                 }
-                payload_index = payload_index + 1;
             }
         } else {
             plain = false;
