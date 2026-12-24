@@ -814,9 +814,6 @@ fn (var self: Engine) check_return_stmt(var r: mem::Region, tree: ast::Ast, env:
         }
     }
     let returned = value.value orelse return self.check_owners_consumed(var r, tree, env, 0, plain_exit());
-    if self.check_return_region_escape(var r, tree, env, returned) {
-        return true;
-    }
     var done = false;
     if self.check_return_value_escapes(var r, tree, env, returned, var done) {
         return true;
@@ -846,6 +843,10 @@ fn (var self: Engine) check_return_stmt(var r: mem::Region, tree: ast::Ast, env:
             return true;
         }
         self.borrow_return = saved;
+    }
+    if self.check_return_region_escape(var r, tree, env, returned) {
+        self.clear_returned_views();
+        return true;
     }
     self.clear_returned_views();
     let error_path = self.type_takes_error_path(got_type) or
@@ -946,6 +947,9 @@ fn (var self: Engine) check_return_value_escapes(var r: mem::Region, tree: ast::
     }
     if handled {
         return false;
+    }
+    if self.check_explicit_borrow_return(var r, tree, env, returned) {
+        return true;
     }
     if call_expr(tree, returned) |call| {
         if self.check_tied_allocator_return(var r, tree, env, call, var handled) {
@@ -1103,6 +1107,129 @@ fn (var self: Engine) check_arena_borrow_return(var r: mem::Region, tree: ast::A
         return self.fail1(var r, tree, expression_span(tree, expression), "borrow error: Arena.at borrow from local `%s` cannot escape", Arg::Str(self.store.binding_name(target)));
     }
     return false;
+}
+
+fn (var self: Engine) check_explicit_borrow_return(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> bool {
+    let function = self.current_function orelse return false;
+    let ret_type = self.names.after_bang(var r, self.return_type_name(function));
+    let parts = self.names.explicit_borrow(var r, ret_type) orelse return false;
+    return self.check_explicit_borrow_return_expr(var r, tree, env, expression, parts.mutable);
+}
+
+fn (var self: Engine) check_explicit_borrow_return_expr(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, mutable: bool) -> bool {
+    let unwrapped = unwrap_expression_markers(tree, expression);
+    match tree.expressions.at(unwrapped.node) {
+        Move(marked) => return self.check_explicit_borrow_return_expr(var r, tree, env, marked.value, mutable),
+        Cast(cast) => return self.check_explicit_borrow_return_expr(var r, tree, env, cast.value, mutable),
+        OrelseGuard(guard) => return self.check_explicit_borrow_return_expr(var r, tree, env, guard.condition, mutable),
+        CatchGuard(guard) => return self.check_explicit_borrow_return_expr(var r, tree, env, guard.condition, mutable),
+        Binary(binary) => {
+            if !text_equals(tree, binary.operator, "orelse") and !text_equals(tree, binary.operator, "catch") {
+                return false;
+            }
+            if self.check_explicit_borrow_return_expr(var r, tree, env, binary.left, mutable) {
+                return true;
+            }
+            return self.check_explicit_borrow_return_expr(var r, tree, env, binary.right, mutable);
+        },
+        If(statement) => {
+            if self.check_explicit_borrow_return_block(var r, tree, env, statement.consequence, mutable) {
+                return true;
+            }
+            if statement.alternative |alt| {
+                return self.check_explicit_borrow_return_block(var r, tree, env, alt, mutable);
+            }
+            return false;
+        },
+        Match(_) => {
+            let arms = match_expr_arms_in(var r, tree, unwrapped);
+            var index = 0;
+            while arms.get(index) |arm| {
+                index = index + 1;
+                if self.check_explicit_borrow_return_stmt(var r, tree, env, arm.body, mutable) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        Call(call) => {
+            let copied = call;
+            var receiver: ?ast::Expression = null;
+            var ret_name = empty_name();
+            let called = self.resolve_borrow_call(var r, tree, env, copied, var receiver, var ret_name) orelse return false;
+            let payload = self.names.after_bang(var r, ret_name);
+            if !self.names.is_explicit_borrow(payload) {
+                return false;
+            }
+            let base = self.borrow_sources_buf.len();
+            if self.call_borrow_return_sources(var r, tree, env, called.name, called.function, copied, mutable, false, false, receiver) {
+                while self.borrow_sources_buf.len() > base {
+                    let _ = self.borrow_sources_buf.pop();
+                }
+                return true;
+            }
+            var index = base;
+            let total = self.borrow_sources_buf.len();
+            while index < total {
+                let source = self.borrow_sources_buf.get_or_panic(index);
+                if !self.param_rooted_binding(source.target) {
+                    let name = self.store.binding_name(source.target);
+                    while self.borrow_sources_buf.len() > base {
+                        let _ = self.borrow_sources_buf.pop();
+                    }
+                    return self.fail1(var r, tree, expression_span(tree, unwrapped), "borrow error: borrowed value `%s` cannot escape", Arg::Str(name));
+                }
+                index = index + 1;
+            }
+            while self.borrow_sources_buf.len() > base {
+                let _ = self.borrow_sources_buf.pop();
+            }
+            return false;
+        },
+        _ => return false,
+    }
+}
+
+fn (var self: Engine) check_explicit_borrow_return_block(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, block: ast::Block, mutable: bool) -> bool {
+    let count = block_len(tree, block);
+    if count == 0 {
+        return false;
+    }
+    let last = block_statement_at(tree, block, count - 1) orelse return false;
+    return self.check_explicit_borrow_return_stmt(var r, tree, env, last, mutable);
+}
+
+fn (var self: Engine) check_explicit_borrow_return_stmt(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, statement: ast::Statement, mutable: bool) -> bool {
+    match tree.statements.at(statement.node) {
+        Expr(value) => {
+            if value.semicolon {
+                return false;
+            }
+            return self.check_explicit_borrow_return_expr(var r, tree, env, value.expr, mutable);
+        },
+        Block(_) => return self.check_explicit_borrow_return_block(var r, tree, env, ast::Block { node: statement.node, location: null }, mutable),
+        If(value) => {
+            if self.check_explicit_borrow_return_block(var r, tree, env, value.consequence, mutable) {
+                return true;
+            }
+            if value.alternative |alt| {
+                return self.check_explicit_borrow_return_block(var r, tree, env, alt, mutable);
+            }
+            return false;
+        },
+        Match(_) => {
+            let arms = match_stmt_arms_in(var r, tree, statement);
+            var index = 0;
+            while arms.get(index) |arm| {
+                index = index + 1;
+                if self.check_explicit_borrow_return_stmt(var r, tree, env, arm.body, mutable) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        _ => return false,
+    }
 }
 
 fn (var self: Engine) check_tied_allocator_return(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr, var handled: bool) -> bool {

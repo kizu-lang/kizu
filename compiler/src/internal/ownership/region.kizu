@@ -84,34 +84,84 @@ fn (var self: Engine) is_region_param_type(var r: mem::Region, type_name: Name) 
         self.names.is(base, "std::mem::BoundedRegion");
 }
 
+fn (var self: Engine) type_contains_buffer(var r: mem::Region, type_name: Name) -> bool {
+    return self.type_contains_buffer_depth(var r, type_name, 0);
+}
+
+fn (var self: Engine) type_contains_buffer_depth(var r: mem::Region, type_name: Name, depth: i64) -> bool {
+    if is_empty(type_name) or depth > 8 {
+        return false;
+    }
+    let base = self.names.borrowed_value(var r, type_name);
+    if self.names.is_buffer_type(base) {
+        return true;
+    }
+    if self.names.is_trivial_copy(base) or self.names.is_arena_handle(base) or
+        self.names.is_function_pointer(base) or self.is_enum(base) or self.is_error_set(base) {
+        return false;
+    }
+    if self.names.optional_elem(var r, base) |elem| {
+        return self.type_contains_buffer_depth(var r, elem, depth + 1);
+    }
+    if self.names.error_union_parts(var r, base) |parts| {
+        return self.type_contains_buffer_depth(var r, parts.success, depth + 1);
+    }
+    let aggregate_base = self.names.generic_base_or_self(var r, base);
+    if self.is_struct(aggregate_base) {
+        var fidx = 0;
+        while self.struct_field_at(aggregate_base, fidx) |fname| {
+            fidx = fidx + 1;
+            if self.instantiated_field_path_type(var r, base, fname) |ftype| {
+                if self.type_contains_buffer_depth(var r, ftype, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    } else if self.is_union(aggregate_base) {
+        var vidx = 0;
+        while self.union_variant_at(aggregate_base, vidx) |vname| {
+            vidx = vidx + 1;
+            if self.union_variant_payload_name(aggregate_base, vname) |vtype| {
+                if !is_empty(vtype) {
+                    let subst = self.substitute_struct_field(var r, base, vtype);
+                    if self.type_contains_buffer_depth(var r, subst, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn (var self: Engine) is_plain_non_slice_type(var r: mem::Region, type_name: Name) -> bool {
     if is_empty(type_name) {
         return false;
     }
-    let base = self.names.borrowed_value(var r, type_name);
-    if self.names.is_trivial_copy(base) or self.names.is_arena_handle(base) or
-        self.names.is_function_pointer(base) {
-        return true;
-    }
-    if self.names.is(base, "std::mem::Backing") or
-        self.names.is(base, "std::mem::Heap") or
-        self.names.is(base, "Allocator") or
-        self.names.is(base, "std::thread::Pool") {
-        return true;
-    }
-    if self.is_enum(base) or self.is_error_set(base) {
-        return true;
-    }
-    if self.names.is_view_type(base) {
+    if self.names.is_explicit_borrow(type_name) or self.names.is_view_type(type_name) or
+        self.names.is_borrow_optional(type_name) {
         return false;
     }
-    if self.value_type_needs_consume(var r, base) {
+    if self.names.is_trivial_copy(type_name) or self.names.is_arena_handle(type_name) or
+        self.names.is_function_pointer(type_name) {
+        return true;
+    }
+    if self.names.is(type_name, "std::mem::Backing") or
+        self.names.is(type_name, "std::mem::Heap") or
+        self.names.is(type_name, "Allocator") or
+        self.names.is(type_name, "std::thread::Pool") {
+        return true;
+    }
+    if self.is_enum(type_name) or self.is_error_set(type_name) {
+        return true;
+    }
+    if self.value_type_needs_consume(var r, type_name) {
         return false;
     }
-    if self.view_carrying_type(var r, base) {
+    if self.view_carrying_type(var r, type_name) {
         return false;
     }
-    return self.is_copy_type(var r, base);
+    return self.is_copy_type(var r, type_name);
 }
 
 fn region_fits(val_depth: i64, val_root: i64, dst_depth: i64, dst_root: i64) -> bool {
@@ -195,13 +245,22 @@ fn (var self: Engine) param_region_plan(var r: mem::Region, handle: FunctionHand
             region_param_count = region_param_count + 1;
             single_region_idx = index;
         } else if !self.is_plain_non_slice_type(var r, param.type_name) {
-            tracked = true;
-            if param.mode == ast::ParamMode::Var {
-                non_plain_var_count = non_plain_var_count + 1;
-                single_var_idx = index;
-                non_plain_var_move_count = non_plain_var_move_count + 1;
-            } else if param.mode == ast::ParamMode::Move {
-                non_plain_var_move_count = non_plain_var_move_count + 1;
+            var is_plain_var_slice = false;
+            if param.mode == ast::ParamMode::Var and self.names.is_view_type(param.type_name) {
+                let velem = self.names.view_elem(var r, param.type_name);
+                if self.is_plain_non_slice_type(var r, velem) {
+                    is_plain_var_slice = true;
+                }
+            }
+            if !is_plain_var_slice {
+                tracked = true;
+                if param.mode == ast::ParamMode::Var {
+                    non_plain_var_count = non_plain_var_count + 1;
+                    single_var_idx = index;
+                    non_plain_var_move_count = non_plain_var_move_count + 1;
+                } else if param.mode == ast::ParamMode::Move {
+                    non_plain_var_move_count = non_plain_var_move_count + 1;
+                }
             }
         }
         is_tracked_value.push(var r, tracked);
@@ -297,14 +356,18 @@ fn (var self: Engine) init_function_regions(var r: mem::Region, handle: Function
     let plan = self.param_region_plan(var r, handle);
     var has_region_holder_param = false;
     var has_allocator_param = false;
+    var has_movable_region_param = false;
     var pcheck = 0;
     while pcheck < param_count {
         if self.param_at(handle, pcheck) |param| {
             if same_name(param.type_name, self.common.allocator_name) {
                 has_allocator_param = true;
             }
-            if !self.is_region_param_type(var r, param.type_name) and
-                self.type_contains_region(var r, param.type_name) {
+            if self.is_region_param_type(var r, param.type_name) {
+                if param.mode == ast::ParamMode::Move {
+                    has_movable_region_param = true;
+                }
+            } else if self.type_contains_region(var r, param.type_name) {
                 has_region_holder_param = true;
             }
         }
@@ -315,6 +378,7 @@ fn (var self: Engine) init_function_regions(var r: mem::Region, handle: Function
         return;
     }
     self.func_uses_regions = true;
+    self.fn_has_caller_regions = !has_movable_region_param;
     self.current_region_depth = 1;
     var roots = array::new<i64>(var r);
     var index = 0;
@@ -618,6 +682,20 @@ fn (var self: Engine) compute_expr_region(var r: mem::Region, tree: ast::Ast, en
             let effective_type = if !is_empty(expr_type) { expr_type } else { ftype };
             let rdata = base.is_region_data and !self.is_resource_type(effective_type) and
                 !self.names.is_view_type(effective_type);
+            if !is_empty(effective_type) and !self.view_carrying_type(var r, effective_type) {
+                if ident_expr(tree, unwrap_expression_markers(tree, receiver)) |ident| {
+                    if self.lookup_text(tree, env, ident.name) |binding| {
+                        let d_depth = self.store.binding_data_region_depth(binding);
+                        if d_depth > 0 {
+                            return ExprRegion {
+                                depth: d_depth,
+                                root: self.store.binding_data_region_root(binding),
+                                is_region_data: rdata
+                            };
+                        }
+                    }
+                }
+            }
             return ExprRegion { depth: base.depth, root: base.root, is_region_data: rdata };
         },
         Index(index) => {
@@ -642,13 +720,11 @@ fn (var self: Engine) compute_expr_region(var r: mem::Region, tree: ast::Ast, en
             var depth = base.depth;
             var root = base.root;
             if depth == 0 and index.slice {
-                if ident_expr(tree, target) |ident| {
-                    if self.lookup_text(tree, env, ident.name) |binding| {
-                        let btype = self.names.borrowed_value(var r, self.store.binding_type(binding));
-                        if self.names.is_buffer_type(btype) {
-                            depth = self.store.binding_decl_region_depth(binding);
-                            root = self.store.binding_region_root(binding);
-                        }
+                if self.region_arg_owner(tree, env, target) |owner| {
+                    let target_type = self.expr_binding_type_for_region(var r, tree, env, target);
+                    if !is_empty(target_type) and self.type_contains_buffer(var r, target_type) {
+                        depth = self.store.binding_decl_region_depth(owner);
+                        root = self.store.binding_region_root(owner);
                     }
                 }
             }
@@ -854,6 +930,13 @@ fn (var self: Engine) compute_block_tail_region(var r: mem::Region, tree: ast::A
 }
 
 fn (var self: Engine) expr_binding_type_for_region(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> Name {
+    return self.expr_binding_type_for_region_depth(var r, tree, env, expression, 0);
+}
+
+fn (var self: Engine) expr_binding_type_for_region_depth(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, depth: i64) -> Name {
+    if depth > 8 {
+        return empty_name();
+    }
     let unwrapped = unwrap_expression_markers(tree, expression);
     if ident_expr(tree, unwrapped) |ident| {
         if self.lookup_text(tree, env, ident.name) |binding| {
@@ -862,15 +945,81 @@ fn (var self: Engine) expr_binding_type_for_region(var r: mem::Region, tree: ast
     }
     if field_expr(tree, unwrapped) |field| {
         if !field.namespace {
-            let owner_type = self.expr_binding_type_for_region(var r, tree, env, field.receiver);
+            let owner_type = self.expr_binding_type_for_region_depth(var r, tree, env, field.receiver, depth + 1);
             if !is_empty(owner_type) {
                 if self.struct_field_type_text(owner_type, tree, field.name) |ftype| {
-                    return self.names.borrowed_value(var r, ftype);
+                    let subst = self.substitute_struct_field(var r, owner_type, ftype);
+                    return self.names.borrowed_value(var r, subst);
                 }
             }
         }
     }
+    if call_expr(tree, unwrapped) |call| {
+        if field_expr(tree, call.callee) |field| {
+            if !field.namespace {
+                let recv_type = self.expr_binding_type_for_region_depth(var r, tree, env, field.receiver, depth + 1);
+                if !is_empty(recv_type) {
+                    let mname = self.names.intern_text(var r, tree, field.name);
+                    var method_fn: ?FunctionHandle = null;
+                    if self.std_container_base(var r, recv_type) |base| {
+                        method_fn = self.std_method_info(var r, base, recv_type, mname);
+                    } else {
+                        method_fn = self.impl_method(recv_type, mname);
+                    }
+                    if method_fn |found| {
+                        let raw_ret = self.functions.at(found.index).return_type;
+                        let subst_ret = self.substitute_struct_field(var r, recv_type, raw_ret);
+                        let unwrapped_ret = self.unwrap_result_type_for_region(var r, subst_ret);
+                        return self.names.borrowed_value(var r, unwrapped_ret);
+                    }
+                }
+            }
+        }
+        if self.called_function_for_region(var r, tree, call.callee) |found| {
+            let raw_ret = self.functions.at(found.index).return_type;
+            let unwrapped_ret = self.unwrap_result_type_for_region(var r, raw_ret);
+            return self.names.borrowed_value(var r, unwrapped_ret);
+        }
+    }
+    if index_expr(tree, unwrapped) |index| {
+        let target_type = self.expr_binding_type_for_region_depth(var r, tree, env, index.target, depth + 1);
+        if !is_empty(target_type) {
+            if index.slice {
+                return target_type;
+            }
+            if self.names.is_view_type(target_type) {
+                let elem = self.names.view_elem(var r, target_type);
+                return self.names.borrowed_value(var r, elem);
+            }
+            if self.names.is_buffer_type(target_type) {
+                let elem = self.names.buffer_elem(var r, target_type);
+                return self.names.borrowed_value(var r, elem);
+            }
+            if self.names.generic_base_is(target_type, "std::array::Array") {
+                let elem = self.container_elem_type(var r, target_type);
+                return self.names.borrowed_value(var r, elem);
+            }
+        }
+    }
     return empty_name();
+}
+
+fn (var self: Engine) local_storage_expr_region(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expr: ast::Expression, expr_type: Name, ret_type: Name) -> ExprRegion {
+    let needs_decl = self.names.is_explicit_borrow(ret_type) or
+        (!is_empty(expr_type) and self.type_contains_buffer(var r, expr_type));
+    if !needs_decl {
+        return zero_expr_region();
+    }
+    let owner = self.region_arg_owner(tree, env, expr) orelse return zero_expr_region();
+    let decl_depth = self.store.binding_decl_region_depth(owner);
+    if decl_depth <= 0 {
+        return zero_expr_region();
+    }
+    return ExprRegion {
+        depth: decl_depth,
+        root: self.store.binding_region_root(owner),
+        is_region_data: false
+    };
 }
 
 fn (var self: Engine) fresh_local_region_expr() -> ExprRegion {
@@ -895,11 +1044,14 @@ fn (var self: Engine) compute_call_expr_region(var r: mem::Region, tree: ast::As
             var method_return_region = empty_name();
             var method_ret_type = expr_type;
             var recv_can_flow = true;
+            var recv_is_std = false;
             if !is_empty(recv_type) {
                 let mname = self.names.intern_text(var r, tree, field.name);
                 if self.std_container_base(var r, recv_type) |base| {
+                    recv_is_std = true;
                     method_fn = self.std_method_info(var r, base, recv_type, mname);
                 } else {
+                    recv_is_std = self.names.is_buffer_type(recv_type);
                     method_fn = self.impl_method(recv_type, mname);
                 }
                 if method_fn |found| {
@@ -933,43 +1085,34 @@ fn (var self: Engine) compute_call_expr_region(var r: mem::Region, tree: ast::As
                         self.view_carrying_type(var r, unwrapped_mret);
                 }
             }
-            if text_equals(tree, field.name, "as_bytes") or
+            if recv_is_std and (text_equals(tree, field.name, "as_bytes") or
                 text_equals(tree, field.name, "as_slice") or
                 text_equals(tree, field.name, "as_mut_bytes") or
                 text_equals(tree, field.name, "as_mut_slice") or
                 text_equals(tree, field.name, "at") or
                 text_equals(tree, field.name, "at_mut") or
-                text_equals(tree, field.name, "key_at") {
-                var depth = recv_reg.depth;
-                var root = recv_reg.root;
-                if depth == 0 {
-                    if ident_expr(tree, field.receiver) |ident| {
-                        if self.lookup_text(tree, env, ident.name) |binding| {
-                            let btype = self.names.borrowed_value(var r, self.store.binding_type(binding));
-                            if self.names.is_buffer_type(btype) {
-                                depth = self.store.binding_decl_region_depth(binding);
-                                root = self.store.binding_region_root(binding);
-                            }
-                        }
-                    }
-                }
-                return ExprRegion { depth: depth, root: root, is_region_data: false };
+                text_equals(tree, field.name, "key_at")) {
+                var out = ExprRegion { depth: recv_reg.depth, root: recv_reg.root, is_region_data: false };
+                let storage = self.local_storage_expr_region(var r, tree, env, field.receiver, recv_type, effective_ret);
+                out = combine_expr_regions(out, storage);
+                return out;
             }
-            if text_equals(tree, field.name, "pop") or
+            if recv_is_std and (text_equals(tree, field.name, "pop") or
                 text_equals(tree, field.name, "pop_or_panic") or
                 text_equals(tree, field.name, "remove") or text_equals(tree, field.name, "remove_alloc") or
                 text_equals(tree, field.name, "take") or
                 text_equals(tree, field.name, "remove_bounded") or
                 text_equals(tree, field.name, "replace") or text_equals(tree, field.name, "put_alloc") or
                 text_equals(tree, field.name, "get") or
-                text_equals(tree, field.name, "get_or_panic") {
+                text_equals(tree, field.name, "get_or_panic")) {
                 let rdata = recv_reg.is_region_data and !self.is_resource_type(effective_ret) and
                     !self.names.is_view_type(effective_ret);
                 return ExprRegion { depth: recv_reg.depth, root: recv_reg.root, is_region_data: rdata };
             }
             let arg_region = self.find_region_arg_in_call_offset(var r, tree, env, call.args, method_return_region, method_fn, recv_reg, 1);
-            if arg_region.depth > 0 {
-                let rdata = !self.is_resource_type(expr_type) and !self.names.is_view_type(expr_type);
+            let rdata = arg_region.depth > 0 and !self.is_resource_type(effective_ret) and
+                !self.names.is_view_type(effective_ret) and !self.names.is_explicit_borrow(effective_ret);
+            if arg_region.depth > 0 and (!is_empty(method_return_region) or !ret_is_view) {
                 return ExprRegion { depth: arg_region.depth, root: arg_region.root, is_region_data: rdata };
             }
             var out_reg = if recv_can_flow or ret_is_view {
@@ -977,6 +1120,13 @@ fn (var self: Engine) compute_call_expr_region(var r: mem::Region, tree: ast::As
             } else {
                 zero_expr_region()
             };
+            if ret_is_view {
+                let recv_storage = self.local_storage_expr_region(var r, tree, env, field.receiver, recv_type, effective_ret);
+                out_reg = combine_expr_regions(out_reg, recv_storage);
+            }
+            if arg_region.depth > 0 {
+                out_reg = combine_expr_regions(out_reg, ExprRegion { depth: arg_region.depth, root: arg_region.root, is_region_data: false });
+            }
             var a_idx = 0;
             while arg_at(tree, call.args, a_idx) |arg| {
                 var arg_flows = ret_is_view;
@@ -995,6 +1145,14 @@ fn (var self: Engine) compute_call_expr_region(var r: mem::Region, tree: ast::As
                 }
                 let areg = self.compute_expr_region(var r, tree, env, arg, empty_name());
                 out_reg = combine_expr_regions(out_reg, ExprRegion { depth: areg.depth, root: areg.root, is_region_data: false });
+                if ret_is_view {
+                    let arg_type = self.expr_binding_type_for_region(var r, tree, env, arg);
+                    let arg_storage = self.local_storage_expr_region(var r, tree, env, arg, arg_type, effective_ret);
+                    out_reg = combine_expr_regions(out_reg, arg_storage);
+                }
+            }
+            if rdata {
+                out_reg.is_region_data = true;
             }
             return out_reg;
         }
@@ -1036,16 +1194,20 @@ fn (var self: Engine) compute_call_expr_region(var r: mem::Region, tree: ast::As
     if !is_empty(unwrapped_ret) and self.is_plain_non_slice_type(var r, unwrapped_ret) {
         return zero_expr_region();
     }
-    let region_arg = self.find_region_arg_in_call_offset(var r, tree, env, call.args, return_region, fn_handle, zero_expr_region(), 0);
-    if region_arg.depth > 0 {
-        let rdata = !self.is_resource_type(unwrapped_ret) and !self.names.is_view_type(unwrapped_ret);
-        return ExprRegion { depth: region_arg.depth, root: region_arg.root, is_region_data: rdata };
-    }
     let free_ret_is_view = is_empty(unwrapped_ret) or
         self.names.is_view_type(unwrapped_ret) or
         self.view_carrying_type(var r, unwrapped_ret);
-    var max_depth = 0;
-    var combined_root = 0;
+    let region_arg = self.find_region_arg_in_call_offset(var r, tree, env, call.args, return_region, fn_handle, zero_expr_region(), 0);
+    let rdata_free = region_arg.depth > 0 and !self.is_resource_type(unwrapped_ret) and
+        !self.names.is_view_type(unwrapped_ret) and !self.names.is_explicit_borrow(unwrapped_ret);
+    if region_arg.depth > 0 and (!is_empty(return_region) or !free_ret_is_view) {
+        return ExprRegion { depth: region_arg.depth, root: region_arg.root, is_region_data: rdata_free };
+    }
+    var out_free = if region_arg.depth > 0 {
+        ExprRegion { depth: region_arg.depth, root: region_arg.root, is_region_data: false }
+    } else {
+        zero_expr_region()
+    };
     var idx = 0;
     while arg_at(tree, call.args, idx) |arg| {
         var arg_flows = free_ret_is_view;
@@ -1063,14 +1225,17 @@ fn (var self: Engine) compute_call_expr_region(var r: mem::Region, tree: ast::As
             continue;
         }
         let areg = self.compute_expr_region(var r, tree, env, arg, empty_name());
-        if areg.depth > 0 {
-            combined_root = combine_region_root(max_depth, combined_root, areg.depth, areg.root);
-            if areg.depth > max_depth {
-                max_depth = areg.depth;
-            }
+        out_free = combine_expr_regions(out_free, ExprRegion { depth: areg.depth, root: areg.root, is_region_data: false });
+        if free_ret_is_view {
+            let arg_type = self.expr_binding_type_for_region(var r, tree, env, arg);
+            let arg_storage = self.local_storage_expr_region(var r, tree, env, arg, arg_type, unwrapped_ret);
+            out_free = combine_expr_regions(out_free, arg_storage);
         }
     }
-    return ExprRegion { depth: max_depth, root: combined_root, is_region_data: false };
+    if rdata_free {
+        out_free.is_region_data = true;
+    }
+    return out_free;
 }
 
 fn (var self: Engine) unwrap_result_type_for_region(var r: mem::Region, type_name: Name) -> Name {
@@ -1190,6 +1355,39 @@ fn (var self: Engine) region_binding_from_arg(var r: mem::Region, tree: ast::Ast
     return zero_expr_region();
 }
 
+fn (var self: Engine) compute_struct_data_region(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, value: ast::Expression) -> ExprRegion {
+    let unwrapped = unwrap_expression_markers(tree, value);
+    match tree.expressions.at(unwrapped.node) {
+        StructLiteral(literal) => {
+            let type_name = self.names.intern_text(var r, tree, literal.type_name);
+            var max_depth = 0;
+            var combined_root = 0;
+            var idx = 0;
+            while literal.fields.at(idx) |field| {
+                let fval = field.value;
+                let fname = field.name;
+                idx = idx + 1;
+                var ftype = empty_name();
+                if self.struct_field_type_text(type_name, tree, fname) |found_t| {
+                    ftype = self.substitute_struct_field(var r, type_name, found_t);
+                }
+                if is_empty(ftype) or self.view_carrying_type(var r, ftype) {
+                    continue;
+                }
+                let freg = self.compute_expr_region(var r, tree, env, fval, ftype);
+                if freg.depth > 0 {
+                    combined_root = combine_region_root(max_depth, combined_root, freg.depth, freg.root);
+                    if freg.depth > max_depth {
+                        max_depth = freg.depth;
+                    }
+                }
+            }
+            return ExprRegion { depth: max_depth, root: combined_root, is_region_data: false };
+        },
+        _ => return zero_expr_region(),
+    }
+}
+
 fn (var self: Engine) attach_region_provenance(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, handle: BindingHandle, value: ast::Expression) -> void {
     if !self.func_uses_regions {
         return;
@@ -1197,11 +1395,20 @@ fn (var self: Engine) attach_region_provenance(var r: mem::Region, tree: ast::As
     let btype = self.store.binding_type(handle);
     let reg = self.compute_expr_region(var r, tree, env, value, btype);
     var root = reg.root;
-    if root == 0 and self.names.is_buffer_type(self.names.borrowed_value(var r, btype)) {
+    if root == 0 and self.type_contains_buffer(var r, btype) {
         root = self.fresh_region_root();
     }
     let rdata = reg.is_region_data and !self.is_resource_type(btype);
-    return self.store.set_region_info(var r, handle, self.current_region_depth, reg.depth, root, rdata);
+    self.store.set_region_info(var r, handle, self.current_region_depth, reg.depth, root, rdata);
+    if self.view_carrying_type(var r, btype) {
+        let data_reg = self.compute_struct_data_region(var r, tree, env, value);
+        if data_reg.depth > 0 {
+            self.store.set_data_region_info(var r, handle, data_reg.depth, data_reg.root);
+        } else if rdata and reg.depth > 0 and root > 0 {
+            self.store.set_data_region_info(var r, handle, reg.depth, root);
+        }
+    }
+    return;
 }
 
 fn (var self: Engine) check_return_region_escape(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, returned: ast::Expression) -> bool {
@@ -1209,14 +1416,26 @@ fn (var self: Engine) check_return_region_escape(var r: mem::Region, tree: ast::
         return false;
     }
     var expected_type = empty_name();
+    var has_explicit_return_region = false;
     if self.current_function |function| {
         expected_type = self.unwrap_result_type_for_region(var r, self.return_type_name(function));
+        has_explicit_return_region = !is_empty(self.functions.at(function.index).return_region);
     }
     if self.is_region_param_type(var r, expected_type) {
         return false;
     }
     let reg = self.compute_expr_region(var r, tree, env, returned, expected_type);
     if reg.depth <= 0 {
+        return false;
+    }
+    let is_pure_view_return = !reg.is_region_data and !is_empty(expected_type) and
+        self.view_carrying_type(var r, expected_type) and
+        !self.value_type_needs_consume(var r, expected_type);
+    if is_pure_view_return and !has_explicit_return_region {
+        let allowed_depth = if self.fn_has_ambiguous_region_params { 1 } else { self.fn_return_region_depth };
+        if reg.depth > allowed_depth {
+            return self.fail2(var r, tree, expression_span(tree, returned), "region escape: value at region depth %d cannot escape to return region at depth %d", Arg::Int(reg.depth), Arg::Int(allowed_depth));
+        }
         return false;
     }
     if self.fn_has_ambiguous_region_params {
@@ -1257,7 +1476,21 @@ fn (var self: Engine) fits_or_adopt_local(
         self.store.set_val_region_info(var r, owner, next_depth, next_root, self.store.binding_region_data(owner));
         return true;
     }
-    return region_fits(val_depth, val_root, dst_depth, dst_root);
+    if region_fits(val_depth, val_root, dst_depth, dst_root) {
+        return true;
+    }
+    if self.fn_has_caller_regions and !self.store.binding_mut_borrow(owner) and
+        dst_depth == 1 and val_depth == 1 and self.store.binding_decl_region_depth(owner) == 1 {
+        if self.store.binding_data_region_depth(owner) == 0 and dst_root > 0 {
+            self.store.set_data_region_info(var r, owner, dst_depth, dst_root);
+        }
+        let cur_val = self.store.binding_val_region_depth(owner);
+        let next_depth = if val_depth > cur_val { val_depth } else { cur_val };
+        let next_root = combine_region_root(cur_val, dst_root, val_depth, val_root);
+        self.store.set_val_region_info(var r, owner, next_depth, next_root, self.store.binding_region_data(owner));
+        return true;
+    }
+    return false;
 }
 
 fn (var self: Engine) check_assign_region_escape(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, target: BindingHandle, value: ast::Expression, update_target: bool) -> bool {
@@ -1461,12 +1694,38 @@ fn (var self: Engine) check_call_region_compatibility_at(
                         }
                     }
                     if !adopted_anchor {
-                        let o_dst = if o_val > 0 and o_val < o_decl { o_val } else { o_decl };
-                        if anchor_depth > 0 and !region_fits(anchor_depth, anchor_root, o_dst, o_root) {
-                            return self.fail3(var r, tree, arg_span, "region escape: cannot pass `%s` at region depth %d with region at depth %d", Arg::Str(self.store.binding_name(owner)), Arg::Int(o_dst), Arg::Int(anchor_depth));
-                        }
-                        if o_val > 0 and anchor_depth > 0 and !region_fits(o_val, o_root, anchor_depth, anchor_root) {
-                            return self.fail3(var r, tree, arg_span, "region escape: `%s` at region depth %d cannot be passed to region at depth %d", Arg::Str(self.store.binding_name(owner)), Arg::Int(o_val), Arg::Int(anchor_depth));
+                        let o_type = self.store.binding_type(owner);
+                        let local_view_carrier = !self.store.binding_mut_borrow(owner) and
+                            self.view_carrying_type(var r, o_type);
+                        if local_view_carrier and anchor_depth > 0 {
+                            if anchor_depth > o_decl {
+                                return self.fail3(var r, tree, arg_span, "region escape: cannot pass `%s` at region depth %d with region at depth %d", Arg::Str(self.store.binding_name(owner)), Arg::Int(o_decl), Arg::Int(anchor_depth));
+                            }
+                            let d_depth = self.store.binding_data_region_depth(owner);
+                            let d_root = self.store.binding_data_region_root(owner);
+                            if d_depth > 0 and d_root != 0 {
+                                if !region_fits(anchor_depth, anchor_root, d_depth, d_root) {
+                                    return self.fail3(var r, tree, arg_span, "region escape: cannot pass `%s` at region depth %d with region at depth %d", Arg::Str(self.store.binding_name(owner)), Arg::Int(d_depth), Arg::Int(anchor_depth));
+                                }
+                                if !region_fits(d_depth, d_root, anchor_depth, anchor_root) {
+                                    return self.fail3(var r, tree, arg_span, "region escape: `%s` at region depth %d cannot be passed to region at depth %d", Arg::Str(self.store.binding_name(owner)), Arg::Int(d_depth), Arg::Int(anchor_depth));
+                                }
+                            } else {
+                                let next_depth = if anchor_depth > o_val { anchor_depth } else { o_val };
+                                let next_root = combine_region_root(o_val, o_root, anchor_depth, anchor_root);
+                                self.store.set_val_region_info(var r, owner, next_depth, next_root, self.store.binding_region_data(owner));
+                                if d_depth == 0 and anchor_root != 0 {
+                                    self.store.set_data_region_info(var r, owner, anchor_depth, anchor_root);
+                                }
+                            }
+                        } else {
+                            let o_dst = if o_val > 0 and o_val < o_decl { o_val } else { o_decl };
+                            if anchor_depth > 0 and !region_fits(anchor_depth, anchor_root, o_dst, o_root) {
+                                return self.fail3(var r, tree, arg_span, "region escape: cannot pass `%s` at region depth %d with region at depth %d", Arg::Str(self.store.binding_name(owner)), Arg::Int(o_dst), Arg::Int(anchor_depth));
+                            }
+                            if o_val > 0 and anchor_depth > 0 and !region_fits(o_val, o_root, anchor_depth, anchor_root) {
+                                return self.fail3(var r, tree, arg_span, "region escape: `%s` at region depth %d cannot be passed to region at depth %d", Arg::Str(self.store.binding_name(owner)), Arg::Int(o_val), Arg::Int(anchor_depth));
+                            }
                         }
                     }
                 }
@@ -1501,7 +1760,26 @@ fn (var self: Engine) check_call_region_compatibility_at(
                     }
                 }
                 if !adopted and !region_fits(vreg.depth, vreg.root, anchor_depth, anchor_root) {
-                    return self.fail2(var r, tree, arg_span, "region escape: value at region depth %d cannot be passed to region at depth %d", Arg::Int(vreg.depth), Arg::Int(anchor_depth));
+                    var local_caller_ok = false;
+                    if self.fn_has_caller_regions and vreg.depth == 1 and anchor_depth == 1 {
+                        if receiver_opt |recv| {
+                            let recv_owner = self.region_binding_owner(recv);
+                            if !self.store.binding_mut_borrow(recv_owner) and
+                                self.store.binding_decl_region_depth(recv_owner) == 1 {
+                                let r_root = self.store.binding_region_root(recv_owner);
+                                if self.store.binding_data_region_depth(recv_owner) == 0 and r_root > 0 {
+                                    self.store.set_data_region_info(var r, recv_owner, 1, r_root);
+                                }
+                                let r_val = self.store.binding_val_region_depth(recv_owner);
+                                let next_root = combine_region_root(r_val, r_root, vreg.depth, vreg.root);
+                                self.store.set_val_region_info(var r, recv_owner, 1, next_root, self.store.binding_region_data(recv_owner));
+                                local_caller_ok = true;
+                            }
+                        }
+                    }
+                    if !local_caller_ok {
+                        return self.fail2(var r, tree, arg_span, "region escape: value at region depth %d cannot be passed to region at depth %d", Arg::Int(vreg.depth), Arg::Int(anchor_depth));
+                    }
                 }
             }
         }
@@ -1654,8 +1932,12 @@ fn (var self: Engine) check_method_region_escape(var r: mem::Region, tree: ast::
         self.names.is(method, "append_string") {
         if arg_at(tree, args, 0) |r_arg| {
             let r_reg = self.region_binding_from_arg(var r, tree, env, r_arg);
-            if r_reg.depth > 0 and !self.fits_or_adopt_local(var r, owner, r_reg.depth, r_reg.root, dst_depth, dst_root) {
-                return self.fail3(var r, tree, expression_span(tree, r_arg), "region escape: cannot grow `%s` at region depth %d using region at depth %d", Arg::Str(self.store.binding_name(owner)), Arg::Int(dst_depth), Arg::Int(r_reg.depth));
+            let d_depth = self.store.binding_data_region_depth(owner);
+            let d_root = self.store.binding_data_region_root(owner);
+            let grow_depth = if d_depth > 0 and d_root != 0 { d_depth } else { dst_depth };
+            let grow_root = if d_depth > 0 and d_root != 0 { d_root } else { dst_root };
+            if r_reg.depth > 0 and !self.fits_or_adopt_local(var r, owner, r_reg.depth, r_reg.root, grow_depth, grow_root) {
+                return self.fail3(var r, tree, expression_span(tree, r_arg), "region escape: cannot grow `%s` at region depth %d using region at depth %d", Arg::Str(self.store.binding_name(owner)), Arg::Int(grow_depth), Arg::Int(r_reg.depth));
             }
         }
     }

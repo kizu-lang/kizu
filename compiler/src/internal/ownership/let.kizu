@@ -221,8 +221,10 @@ fn (var self: Engine) check_explicit_borrow_result_let_stmt(var r: mem::Region, 
 fn (var self: Engine) explicit_returned_borrow_initializer(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, var returned: ReturnedBorrow, var recognized: bool) -> bool {
     recognized = false;
     let call = call_expr(tree, expression) orelse return false;
-    let called = self.called_user_function(var r, tree, env, call.callee) orelse return false;
-    if !self.names.is_explicit_borrow(self.return_type_name(called.function)) {
+    var receiver: ?ast::Expression = null;
+    var ret_name = empty_name();
+    let _ = self.resolve_borrow_call(var r, tree, env, call, var receiver, var ret_name) orelse return false;
+    if !self.names.is_explicit_borrow(ret_name) {
         return false;
     }
     return self.returned_borrow_initializer(var r, tree, env, expression, var returned, var recognized);
@@ -514,24 +516,25 @@ fn (var self: Engine) returned_borrow_initializer(var r: mem::Region, tree: ast:
     var ret_name = empty_name();
     let called = self.resolve_borrow_call(var r, tree, env, call, var receiver, var ret_name) orelse return false;
     let wrapped_view = self.wrapped_view_type(var r, ret_name);
-    if receiver |present| {
-        if !wrapped_view and !self.names.is_sync_guard(ret_name) and
-            !self.capability_return(ret_name) and
-            !self.has_borrowed_view_method_argument(var r, called.function) and
-            !self.owner_view_method(var r, tree, env, present, called.function, ret_name) {
-            return false;
-        }
-    }
     var payload = ret_name;
     if unwrapped {
         payload = self.names.after_bang(var r, ret_name);
+    }
+    if receiver |_| {
+        if !wrapped_view and !self.names.is_explicit_borrow(payload) and
+            !self.names.is_sync_guard(ret_name) and
+            !self.capability_return(ret_name) and
+            !self.names.is_view_type(payload) and
+            !self.view_carrier_escape_type(var r, payload) {
+            return false;
+        }
     }
     var mutable = false;
     var elem = empty_name();
     var allocator_return = false;
     var view_return = false;
     var tied_struct = false;
-    if self.names.explicit_borrow(var r, ret_name) |parts| {
+    if self.names.explicit_borrow(var r, payload) |parts| {
         mutable = parts.mutable;
         elem = parts.inner;
     } else if self.capability_return(ret_name) {
@@ -550,13 +553,13 @@ fn (var self: Engine) returned_borrow_initializer(var r: mem::Region, tree: ast:
             !self.names.is_sync_guard(ret_name) and !self.names.is(ret_name, "std::mem::Heap");
         allocator_return = self.task_set_return(ret_name) or scope or mem_tied;
         elem = self.view_carrier_payload(var r, ret_name);
-    } else if wrapped_view or self.names.is_view_type(payload) or self.view_capture_struct_type(var r, payload) {
+    } else if wrapped_view or self.names.is_view_type(payload) or self.view_carrier_escape_type(var r, payload) {
         view_return = true;
         elem = payload;
     } else {
         return false;
     }
-    if wrapped_view and self.has_static_view_result(tree, called.function) {
+    if view_return and self.has_static_view_result(tree, called.function) {
         return false;
     }
     let before = self.borrow_sources_buf.len();
@@ -607,12 +610,44 @@ fn (var self: Engine) resolve_borrow_call(var r: mem::Region, tree: ast::Ast, en
     if field.namespace {
         return null;
     }
-    let place = self.capture_receiver_place(var r, tree, env, field.receiver) orelse return null;
+    var recv_type = empty_name();
+    if self.capture_receiver_place(var r, tree, env, field.receiver) |place| {
+        recv_type = place.type_name;
+    } else {
+        var arena_src = ArenaAtSource { target: null, field: empty_name(), elem: empty_name() };
+        if !self.arena_at_borrow_source(var r, tree, env, field.receiver, var arena_src) {
+            if arena_src.target |_| {
+                recv_type = arena_src.elem;
+            }
+        } else {
+            self.clear_failure(var r);
+        }
+        if is_empty(recv_type) {
+            if call_expr(tree, unwrap_expression_markers(tree, field.receiver)) |inner_call| {
+                var inner_recv: ?ast::Expression = null;
+                var inner_ret = empty_name();
+                if self.resolve_borrow_call(var r, tree, env, inner_call, var inner_recv, var inner_ret) |_| {
+                    let inner_payload = self.view_carrier_payload(var r, inner_ret);
+                    recv_type = self.names.borrowed_value(var r, inner_payload);
+                }
+            }
+        }
+    }
+    if is_empty(recv_type) {
+        return null;
+    }
     let method = self.names.intern_text(var r, tree, field.name);
-    let base = self.names.generic_base_or_self(var r, place.type_name);
+    let base = self.names.generic_base_or_self(var r, recv_type);
+    if self.std_container(base) |container| {
+        if self.std_method_facts(container, method) |facts| {
+            if facts.access == stdmethod::Access::View {
+                return null;
+            }
+        }
+    }
     let function = self.impl_method(base, method) orelse return null;
     receiver = field.receiver;
-    result = self.substitute_struct_field(var r, place.type_name, self.return_type_name(function));
+    result = self.substitute_struct_field(var r, recv_type, self.return_type_name(function));
     return CalledFunction { name: method, function: function };
 }
 
@@ -651,12 +686,6 @@ fn (var self: Engine) view_call_sources(var r: mem::Region, tree: ast::Ast, env:
     if !wrapped and !direct_view {
         return false;
     }
-    if receiver |present| {
-        if !wrapped and !self.has_borrowed_view_method_argument(var r, called.function) and
-            !self.owner_view_method(var r, tree, env, present, called.function, result) {
-            return false;
-        }
-    }
     recognized = true;
     if self.has_static_view_result(tree, called.function) {
         return false;
@@ -671,17 +700,6 @@ fn (var self: Engine) optional_view_type(var r: mem::Region, type_name: Name) ->
 
 fn (var self: Engine) is_view_or_opt_view(var r: mem::Region, type_name: Name) -> bool {
     return self.names.is_view_type(type_name) or self.optional_view_type(var r, type_name);
-}
-
-fn (var self: Engine) has_borrowed_view_method_argument(var r: mem::Region, function: FunctionHandle) -> bool {
-    var index = 1;
-    while self.param_at(function, index) |parameter| {
-        if parameter.borrow and self.is_view_or_opt_view(var r, parameter.type_name) {
-            return true;
-        }
-        index = index + 1;
-    }
-    return false;
 }
 
 fn (var self: Engine) attach_future_capability_provenance(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, value: BindingHandle, expression: ast::Expression) -> bool {
@@ -753,7 +771,8 @@ fn (var self: Engine) call_borrow_return_sources(var r: mem::Region, tree: ast::
         if !scope_context and !can_borrow_copy and !param.mut_borrow and
             self.is_plain_non_slice_type(var r, param_type) and
             !self.is_view_or_opt_view(var r, param_type) and
-            !self.names.is_buffer_type(param_type) {
+            !self.names.is_buffer_type(param_type) and
+            !self.type_contains_buffer(var r, param_type) {
             if allocator_return {
                 self.collect_tied_arg_sources(var r, tree, env, arg);
             }
@@ -763,7 +782,7 @@ fn (var self: Engine) call_borrow_return_sources(var r: mem::Region, tree: ast::
             if allocator_return {
                 self.collect_tied_arg_sources(var r, tree, env, arg);
             }
-            if view_return and self.is_view_or_opt_view(var r, param.type_name) {
+            if view_return and (self.is_view_or_opt_view(var r, param_type) or self.view_carrying_type(var r, param_type)) {
                 if self.borrow_class_view_root(var r, tree, env, arg) |view| {
                     self.borrow_sources_buf.push(var r, BorrowSource { target: view, field: empty_name() });
                 }
@@ -783,7 +802,16 @@ fn (var self: Engine) call_borrow_return_sources(var r: mem::Region, tree: ast::
             self.borrow_sources_buf.push(var r, BorrowSource { target: target.value, field: target.field });
             continue;
         }
-        if view_return and !mutable and self.is_view_or_opt_view(var r, param.type_name) {
+        var arena_src = ArenaAtSource { target: null, field: empty_name(), elem: empty_name() };
+        if !self.arena_at_borrow_source(var r, tree, env, arg, var arena_src) {
+            if arena_src.target |arena_target| {
+                self.borrow_sources_buf.push(var r, BorrowSource { target: arena_target, field: arena_src.field });
+                continue;
+            }
+        } else {
+            self.clear_failure(var r);
+        }
+        if view_return and !mutable and (self.is_view_or_opt_view(var r, param_type) or self.view_carrying_type(var r, param_type)) {
             let roots_base = self.view_roots_buf.len();
             self.borrow_class_view_roots(var r, tree, env, arg);
             while self.view_roots_buf.len() > roots_base {
@@ -791,6 +819,21 @@ fn (var self: Engine) call_borrow_return_sources(var r: mem::Region, tree: ast::
                 self.borrow_sources_buf.push(var r, BorrowSource { target: root, field: empty_name() });
             }
             continue;
+        }
+        if call_expr(tree, unwrap_expression_markers(tree, arg)) |inner_call| {
+            var inner_recv: ?ast::Expression = null;
+            var inner_ret = empty_name();
+            if self.resolve_borrow_call(var r, tree, env, inner_call, var inner_recv, var inner_ret) |inner_called| {
+                let inner_payload = self.names.after_bang(var r, inner_ret);
+                if self.names.is_explicit_borrow(inner_payload) or
+                    self.wrapped_view_type(var r, inner_ret) or
+                    self.view_carrier_escape_type(var r, inner_payload) {
+                    if self.call_borrow_return_sources(var r, tree, env, inner_called.name, inner_called.function, inner_call, mutable, false, view_return, inner_recv) {
+                        return true;
+                    }
+                    continue;
+                }
+            }
         }
         return self.fail2(var r, tree, ast::zero_span(), "borrow error: `%s` borrow source `%s` must be a local binding or direct field", Arg::Str(name), Arg::Str(param.name));
     }
