@@ -1,0 +1,295 @@
+import std::io;
+import std::mem;
+import std::net;
+import std::sync;
+import std::testing;
+import std::thread;
+import std::time;
+
+resource struct SpawnWakeArg {
+    waker: net::PollerWaker,
+    delay_ms: i64,
+}
+
+resource struct ScopeWakeContext {
+    waker: net::PollerWaker,
+    wakes_sent: sync::AtomicU32,
+}
+
+fn (move self: ScopeWakeContext) deinit(allocator: Allocator) -> void {
+    self.waker.deinit(allocator);
+    return;
+}
+
+resource struct CloseRaceArg {
+    waker: net::PollerWaker,
+    rounds: i64,
+}
+
+fn delayed_spawn_wake(move arg: SpawnWakeArg) -> bool {
+    let allocator = mem::page_allocator();
+    let handle = io::blocking();
+    let waker = move arg.waker;
+    defer waker.deinit(allocator);
+    time::sleep(handle, time::millis(arg.delay_ms));
+    if waker.wake(handle) {
+        return true;
+    } else |_| {
+        return false;
+    }
+}
+
+fn scoped_worker_wake(ctx: ScopeWakeContext, move delay_ms: i64) -> void {
+    let handle = io::blocking();
+    time::sleep(handle, time::millis(delay_ms));
+    if ctx.waker.wake(handle) {
+        let _ = ctx.wakes_sent.fetch_add(1, sync::Ordering::Release);
+    } else |_| {}
+    return;
+}
+
+fn close_race_worker(move arg: CloseRaceArg) -> i64 {
+    let allocator = mem::page_allocator();
+    let handle = io::blocking();
+    let waker = move arg.waker;
+    defer waker.deinit(allocator);
+    var ok: i64 = 0;
+    for 0..arg.rounds |_| {
+        if waker.wake(handle) {
+            ok = ok + 1;
+        } else |_| {
+            return -1;
+        }
+    }
+    return ok;
+}
+
+test "poller waker pre-wake delivers registered token and drains cleanly" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var poller = try net::poller_new(handle, 8);
+    defer poller.deinit();
+    let waker = try poller.waker_alloc(handle, allocator, 777);
+    defer waker.deinit(allocator);
+
+    try waker.wake(handle);
+
+    let count = try poller.wait(handle, time::after(handle, time::millis(1000)));
+    testing::expect_equal<i64>(1, count);
+    if poller.ready(0) |event| {
+        testing::expect_equal<i64>(777, event.token);
+        testing::expect(event.readable);
+    } else {
+        testing::fail("pre-wake produced no ready event");
+    }
+
+    let again = try poller.wait(handle, time::after(handle, time::millis(40)));
+    testing::expect_equal<i64>(0, again);
+}
+
+test "poller waker coalesces repeated wakes and remains reusable" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var poller = try net::poller_new(handle, 8);
+    defer poller.deinit();
+    let waker = try poller.waker_alloc(handle, allocator, 909);
+    defer waker.deinit(allocator);
+
+    for 0..10 |_| {
+        try waker.wake(handle);
+    }
+
+    let first = try poller.wait(handle, time::after(handle, time::millis(1000)));
+    testing::expect_equal<i64>(1, first);
+    if poller.ready(0) |event| {
+        testing::expect_equal<i64>(909, event.token);
+        testing::expect(event.readable);
+    } else {
+        testing::fail("coalesced wakes produced no ready event");
+    }
+
+    let idle = try poller.wait(handle, time::after(handle, time::millis(40)));
+    testing::expect_equal<i64>(0, idle);
+
+    try waker.wake(handle);
+    let second = try poller.wait(handle, time::after(handle, time::millis(1000)));
+    testing::expect_equal<i64>(1, second);
+    if poller.ready(0) |event| {
+        testing::expect_equal<i64>(909, event.token);
+    } else {
+        testing::fail("reused waker produced no ready event");
+    }
+}
+
+test "poller waker clone wakes waiting poller from spawned thread" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var poller = try net::poller_new(handle, 8);
+    defer poller.deinit();
+    let waker = try poller.waker_alloc(handle, allocator, 12345);
+    defer waker.deinit(allocator);
+
+    let cloned = waker.clone();
+    let outcome = thread::spawn<SpawnWakeArg, bool>(
+        handle,
+        allocator,
+        delayed_spawn_wake,
+        SpawnWakeArg { waker: move cloned, delay_ms: 25 }
+    );
+    match outcome {
+        Started(worker) => {
+            errdefer worker.deinit(allocator);
+            let count = try poller.wait(handle, time::after(handle, time::millis(3000)));
+            let ok = worker.join(allocator);
+            testing::expect(ok);
+            testing::expect_equal<i64>(1, count);
+            if poller.ready(0) |event| {
+                testing::expect_equal<i64>(12345, event.token);
+                testing::expect(event.readable);
+            } else {
+                testing::fail("spawned thread wake produced no ready event");
+            }
+        },
+        Failed(failure) => {
+            let arg = failure.take_state();
+            arg.waker.deinit(allocator);
+            testing::fail("failed to spawn waker worker");
+        },
+    }
+}
+
+error WakeTestError = net::Error or thread::Error;
+
+fn run_scoped_wake_test() -> WakeTestError!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var poller = try net::poller_new(handle, 8);
+    defer poller.deinit();
+    let waker = try poller.waker_alloc(handle, allocator, 54321);
+    let ctx = ScopeWakeContext {
+        waker: move waker,
+        wakes_sent: sync::atomic_u32(0),
+    };
+    defer ctx.deinit(allocator);
+    {
+        var group = try thread::scope<ScopeWakeContext>(handle, allocator, ctx);
+        defer group.deinit(allocator);
+        match group.spawn<i64>(scoped_worker_wake, 25) {
+            Started => {},
+            Failed(failure) => {
+                let err = failure.err;
+                let _ = failure.take_state();
+                return err;
+            },
+        }
+        let count = try poller.wait(handle, time::after(handle, time::millis(3000)));
+        testing::expect_equal<i64>(1, count);
+        if poller.ready(0) |event| {
+            testing::expect_equal<i64>(54321, event.token);
+            testing::expect(event.readable);
+        } else {
+            testing::fail("scoped worker wake produced no ready event");
+        }
+    }
+    testing::expect_equal<u32>(1, ctx.wakes_sent.load(sync::Ordering::Acquire));
+    return;
+}
+
+test "poller waker shared via thread scope wakes waiting poller" {
+    if run_scoped_wake_test() {} else |_| {
+        testing::fail("scoped waker test failed");
+    }
+}
+
+test "poller waker wake after poller deinit is safe and never touches closed fd" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var poller = try net::poller_new(handle, 8);
+    errdefer poller.deinit();
+    let waker = try poller.waker_alloc(handle, allocator, 333);
+    defer waker.deinit(allocator);
+
+    poller.deinit();
+
+    var reused = try net::tcp_listen(handle, "127.0.0.1:0");
+    defer reused.deinit();
+
+    try waker.wake(handle);
+    let extra = waker.clone();
+    defer extra.deinit(allocator);
+    try extra.wake(handle);
+}
+
+test "poller deinit after waker deinit frees control block cleanly" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var poller = try net::poller_new(handle, 8);
+    errdefer poller.deinit();
+    let waker = try poller.waker_alloc(handle, allocator, 444);
+    errdefer waker.deinit(allocator);
+    try waker.wake(handle);
+    waker.deinit(allocator);
+    poller.deinit();
+}
+
+test "concurrent poller deinit and worker wake loop stays safe" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var poller = try net::poller_new(handle, 8);
+    errdefer poller.deinit();
+    let waker = try poller.waker_alloc(handle, allocator, 888);
+    let worker_waker = waker.clone();
+    defer waker.deinit(allocator);
+
+    let outcome = thread::spawn<CloseRaceArg, i64>(
+        handle,
+        allocator,
+        close_race_worker,
+        CloseRaceArg { waker: move worker_waker, rounds: 200 }
+    );
+    match outcome {
+        Started(worker) => {
+            let _ = poller.wait(handle, time::after(handle, time::millis(50)));
+            poller.deinit();
+            let completed = worker.join(allocator);
+            testing::expect_equal<i64>(200, completed);
+        },
+        Failed(failure) => {
+            poller.deinit();
+            let arg = failure.take_state();
+            arg.waker.deinit(allocator);
+            testing::fail("failed to spawn close-race worker");
+        },
+    }
+}
+
+test "poller waker reports failing io and duplicate registration" {
+    let handle = io::blocking();
+    let bad = testing::failing_io();
+    let allocator = mem::page_allocator();
+    var poller = try net::poller_new(handle, 8);
+    defer poller.deinit();
+
+    if poller.waker_alloc(bad, allocator, 1) |w| {
+        w.deinit(allocator);
+        testing::fail("failing io allocated a waker");
+    } else |err| {
+        testing::expect(err == net::Error::IoFailing);
+    }
+
+    let waker = try poller.waker_alloc(handle, allocator, 3);
+    defer waker.deinit(allocator);
+
+    if poller.waker_alloc(handle, allocator, 4) |dup| {
+        dup.deinit(allocator);
+        testing::fail("duplicate waker_alloc unexpectedly succeeded");
+    } else |err| {
+        testing::expect(err == net::Error::LimitExceeded);
+    }
+
+    if waker.wake(bad) {
+        testing::fail("failing io woke a poller");
+    } else |err| {
+        testing::expect(err == net::Error::IoFailing);
+    }
+}
