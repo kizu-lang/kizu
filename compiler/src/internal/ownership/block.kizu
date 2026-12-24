@@ -262,6 +262,8 @@ fn (var self: Engine) register_cleanup(var r: mem::Region, tree: ast::Ast, env: 
         ErrDefer => {
             var entry = ErrDeferEntry {
                 receiver: owner.expression,
+                expr: expression,
+                env: env,
                 name: empty_name(),
                 id: 0,
                 reads_start: reads_start,
@@ -282,6 +284,23 @@ struct DeferredOwner {
     expression: ast::Expression,
 }
 
+fn (var self: Engine) deferred_receiver_binding(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expr: ast::Expression) -> ?BindingHandle {
+    if self.lookup_ident(tree, env, expr) |found| {
+        return found;
+    }
+    if field_expr(tree, expr) |rfield| {
+        if !rfield.namespace {
+            var direct = self.empty_direct_field_receiver();
+            if self.direct_field_receiver(var r, tree, env, rfield, var direct) {
+                self.clear_failure(var r);
+            } else {
+                return self.binding_for_direct_field_receiver(var r, direct);
+            }
+        }
+    }
+    return self.region_arg_owner(tree, env, expr);
+}
+
 fn (var self: Engine) read_deferred_call(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, kind: CleanupKind, call: ast::CallExpr, var owner: DeferredOwner) -> bool {
     let keyword = self.cleanup_keyword_name(kind);
     if field_expr(tree, call.callee) |field| {
@@ -292,6 +311,61 @@ fn (var self: Engine) read_deferred_call(var r: mem::Region, tree: ast::Ast, env
             }
             if self.check_deferred_release_args(var r, tree, env, receiver_type, field, call.args) {
                 return true;
+            }
+            let recv_value_type = self.names.borrowed_value(var r, receiver_type);
+            let mname = self.names.intern_text(var r, tree, field.name);
+            var matched_method = false;
+            if self.deferred_receiver_binding(var r, tree, env, field.receiver) |recv_binding| {
+                if self.std_container_base(var r, recv_value_type) |base| {
+                    matched_method = true;
+                    if self.check_method_region_escape(var r, tree, env, recv_binding, mname, call.args) {
+                        return true;
+                    }
+                    if self.std_method_info(var r, base, recv_value_type, mname) |mfn| {
+                        if self.check_call_alloc_effects(var r, tree, env, mfn, recv_binding, call.args) {
+                            return true;
+                        }
+                        if self.func_has_tied_allocator {
+                            if self.check_tied_allocator_var_args(var r, tree, env, mfn, recv_binding, call.args) {
+                                return true;
+                            }
+                        }
+                    }
+                } else if self.impl_method(recv_value_type, mname) |raw_mfn| {
+                    matched_method = true;
+                    var mfn = raw_mfn;
+                    if self.static_param_count(raw_mfn) > 0 {
+                        let rbase = self.names.generic_base_or_self(var r, recv_value_type);
+                        if self.std_method_info(var r, rbase, recv_value_type, mname) |inst_mfn| {
+                            mfn = inst_mfn;
+                        }
+                    }
+                    if self.check_call_alloc_effects(var r, tree, env, mfn, recv_binding, call.args) {
+                        return true;
+                    }
+                    if self.func_has_tied_allocator {
+                        if self.check_tied_allocator_var_args(var r, tree, env, mfn, recv_binding, call.args) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if !matched_method {
+                var ftype = empty_name();
+                if self.read_field_expr(var r, tree, env, field, var ftype) {
+                    self.clear_failure(var r);
+                } else if self.names.is_function_pointer(ftype) {
+                    if self.function_pointer_handle(var r, ftype) |fp_fn| {
+                        if self.check_call_alloc_effects(var r, tree, env, fp_fn, null, call.args) {
+                            return true;
+                        }
+                        if self.func_has_tied_allocator {
+                            if self.check_tied_allocator_var_args(var r, tree, env, fp_fn, null, call.args) {
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
             self.record_deferred_method_callee(var r, tree, call.callee, field, receiver_type);
             if self.lookup_ident(tree, env, field.receiver) |found| {
@@ -316,14 +390,115 @@ fn (var self: Engine) read_deferred_call(var r: mem::Region, tree: ast::Ast, env
             if self.qualified_field_callee(var r, tree, field) |qname| {
                 if self.function_named(qname) |function| {
                     self.reach_std_function(var r, function);
+                    if self.check_call_alloc_effects(var r, tree, env, function, null, call.args) {
+                        return true;
+                    }
+                    if self.func_has_tied_allocator {
+                        if self.check_tied_allocator_var_args(var r, tree, env, function, null, call.args) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    } else if type_apply_expr(tree, call.callee) |apply| {
+        if field_expr(tree, apply.callee) |mfield| {
+            if !mfield.namespace {
+                var receiver_type = empty_name();
+                if self.read_expr(var r, tree, env, mfield.receiver, var receiver_type) {
+                    return true;
+                }
+                if self.check_deferred_release_args(var r, tree, env, receiver_type, mfield, call.args) {
+                    return true;
+                }
+                var consumes_recv = false;
+                if self.resolve_typed_method_fn(var r, tree, receiver_type, mfield.name, apply.type_arg) |mfn| {
+                    self.reach_std_function(var r, mfn);
+                    consumes_recv = self.function_consumes_receiver(mfn);
+                    if self.deferred_receiver_binding(var r, tree, env, mfield.receiver) |recv_binding| {
+                        if self.check_call_alloc_effects(var r, tree, env, mfn, recv_binding, call.args) {
+                            return true;
+                        }
+                        if self.func_has_tied_allocator {
+                            if self.check_tied_allocator_var_args(var r, tree, env, mfn, recv_binding, call.args) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if self.lookup_ident(tree, env, mfield.receiver) |found| {
+                    if consumes_recv or self.method_consumes_receiver(var r, found, tree, mfield.name) {
+                        owner.value = found;
+                        owner.expression = mfield.receiver;
+                    } else if kind == CleanupKind::ErrDefer {
+                        self.err_defer_reads.push(var r, ErrDeferRead {
+                            name: self.store.binding_name(found),
+                            id: self.store.binding_id(found)
+                        });
+                    }
+                } else if kind == CleanupKind::ErrDefer {
+                    if self.direct_field_root(var r, tree, env, mfield.receiver) |root| {
+                        self.err_defer_reads.push(var r, ErrDeferRead {
+                            name: self.store.binding_name(root.root),
+                            id: self.store.binding_id(root.root)
+                        });
+                    }
+                }
+            } else if self.called_user_function(var r, tree, env, call.callee) |called| {
+                self.reach_std_function(var r, called.function);
+                if self.check_call_alloc_effects(var r, tree, env, called.function, null, call.args) {
+                    return true;
+                }
+                if self.func_has_tied_allocator {
+                    if self.check_tied_allocator_var_args(var r, tree, env, called.function, null, call.args) {
+                        return true;
+                    }
+                }
+            }
+        } else if self.called_user_function(var r, tree, env, call.callee) |called| {
+            self.reach_std_function(var r, called.function);
+            if self.check_call_alloc_effects(var r, tree, env, called.function, null, call.args) {
+                return true;
+            }
+            if self.func_has_tied_allocator {
+                if self.check_tied_allocator_var_args(var r, tree, env, called.function, null, call.args) {
+                    return true;
                 }
             }
         }
     } else if ident_text(tree, call.callee) |ident| {
-        let user_name = self.names.intern_text(var r, tree, ident);
-        let called = self.resolve_called_function(var r, user_name);
-        if self.function_named(called) |function| {
+        var resolved_fn: ?FunctionHandle = null;
+        if self.lookup_text(tree, env, ident) |local_b| {
+            let btype = self.store.binding_type(local_b);
+            if self.names.is_function_pointer(btype) {
+                if self.store.binding_known_fn_target(local_b) |known| {
+                    resolved_fn = known;
+                } else {
+                    resolved_fn = self.function_pointer_handle(var r, btype);
+                }
+                if kind == CleanupKind::ErrDefer {
+                    self.err_defer_reads.push(var r, ErrDeferRead {
+                        name: self.store.binding_name(local_b),
+                        id: self.store.binding_id(local_b)
+                    });
+                }
+            }
+        }
+        if resolved_fn == null {
+            let user_name = self.names.intern_text(var r, tree, ident);
+            let called = self.resolve_called_function(var r, user_name);
+            resolved_fn = self.function_named(called);
+        }
+        if resolved_fn |function| {
             self.reach_std_function(var r, function);
+            if self.check_call_alloc_effects(var r, tree, env, function, null, call.args) {
+                return true;
+            }
+            if self.func_has_tied_allocator {
+                if self.check_tied_allocator_var_args(var r, tree, env, function, null, call.args) {
+                    return true;
+                }
+            }
         }
     }
     var index = 0;
@@ -449,7 +624,8 @@ fn (var self: Engine) check_deferred_release_args(var r: mem::Region, tree: ast:
     if arg_count(tree, args) != 1 or !text_equals(tree, field.name, typ::cleanup_method()) {
         return false;
     }
-    let receiver = self.lookup_ident(tree, env, field.receiver) orelse return false;
+    let receiver = self.lookup_ident(tree, env, field.receiver) orelse
+        (self.region_arg_owner(tree, env, field.receiver) orelse return false);
     let label = self.release_label(var r, receiver_type);
     let argument = args.get_or_panic(tree, 0);
     return self.check_release_tie(var r, tree, env, label, receiver, argument);
@@ -460,6 +636,183 @@ fn (var self: Engine) release_label(var r: mem::Region, receiver_type: Name) -> 
     let base = self.names.generic_base_or_self(var r, owned);
     let tail = self.names.after_last_path_separator(var r, base);
     return self.names.format(var r, "%s.deinit", tail, empty_name(), empty_name());
+}
+
+fn (var self: Engine) recheck_err_defer_call_provenance(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    expression: ast::Expression
+) -> bool {
+    let call = call_expr(tree, unwrap_expression_markers(tree, expression)) orelse return false;
+    let cp = self.store.begin_checkpoint(var r);
+    let failed = self.recheck_err_defer_call_provenance_inner(var r, tree, env, call);
+    self.store.undo_checkpoint(var r, cp);
+    if failed {
+        return self.locate_failure(var r, expression_span(tree, expression));
+    }
+    return false;
+}
+
+fn (var self: Engine) recheck_err_defer_call_provenance_inner(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    call: ast::CallExpr
+) -> bool {
+    if field_expr(tree, call.callee) |field| {
+        if !field.namespace {
+            let recv_binding_opt = self.deferred_receiver_binding(var r, tree, env, field.receiver);
+            var receiver_type = self.expr_binding_type_for_region(var r, tree, env, field.receiver);
+            if is_empty(receiver_type) {
+                if recv_binding_opt |rb| {
+                    receiver_type = self.store.binding_type(rb);
+                }
+            }
+            if self.check_deferred_release_args(var r, tree, env, receiver_type, field, call.args) {
+                return true;
+            }
+            let recv_value_type = self.names.borrowed_value(var r, receiver_type);
+            let mname = self.names.intern_text(var r, tree, field.name);
+            var matched_method = false;
+            if recv_binding_opt |recv_binding| {
+                if self.std_container_base(var r, recv_value_type) |base| {
+                    matched_method = true;
+                    if self.check_method_region_escape(var r, tree, env, recv_binding, mname, call.args) {
+                        return true;
+                    }
+                    if self.std_method_info(var r, base, recv_value_type, mname) |mfn| {
+                        if self.check_call_alloc_effects(var r, tree, env, mfn, recv_binding, call.args) {
+                            return true;
+                        }
+                        if self.func_has_tied_allocator {
+                            if self.check_tied_allocator_var_args(var r, tree, env, mfn, recv_binding, call.args) {
+                                return true;
+                            }
+                        }
+                    }
+                } else if self.impl_method(recv_value_type, mname) |raw_mfn| {
+                    matched_method = true;
+                    var mfn = raw_mfn;
+                    if self.static_param_count(raw_mfn) > 0 {
+                        let rbase = self.names.generic_base_or_self(var r, recv_value_type);
+                        if self.std_method_info(var r, rbase, recv_value_type, mname) |inst_mfn| {
+                            mfn = inst_mfn;
+                        }
+                    }
+                    if self.check_call_alloc_effects(var r, tree, env, mfn, recv_binding, call.args) {
+                        return true;
+                    }
+                    if self.func_has_tied_allocator {
+                        if self.check_tied_allocator_var_args(var r, tree, env, mfn, recv_binding, call.args) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if !matched_method {
+                let ftype = self.expr_binding_type_for_region(var r, tree, env, call.callee);
+                if self.names.is_function_pointer(ftype) {
+                    if self.function_pointer_handle(var r, ftype) |fp_fn| {
+                        if self.check_call_alloc_effects(var r, tree, env, fp_fn, null, call.args) {
+                            return true;
+                        }
+                        if self.func_has_tied_allocator {
+                            if self.check_tied_allocator_var_args(var r, tree, env, fp_fn, null, call.args) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if self.qualified_field_callee(var r, tree, field) |qname| {
+                if self.function_named(qname) |function| {
+                    if self.check_call_alloc_effects(var r, tree, env, function, null, call.args) {
+                        return true;
+                    }
+                    if self.func_has_tied_allocator {
+                        if self.check_tied_allocator_var_args(var r, tree, env, function, null, call.args) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    } else if type_apply_expr(tree, call.callee) |apply| {
+        if field_expr(tree, apply.callee) |mfield| {
+            if !mfield.namespace {
+                let recv_binding_opt = self.deferred_receiver_binding(var r, tree, env, mfield.receiver);
+                var receiver_type = self.expr_binding_type_for_region(var r, tree, env, mfield.receiver);
+                if is_empty(receiver_type) {
+                    if recv_binding_opt |rb| {
+                        receiver_type = self.store.binding_type(rb);
+                    }
+                }
+                if self.check_deferred_release_args(var r, tree, env, receiver_type, mfield, call.args) {
+                    return true;
+                }
+                if self.resolve_typed_method_fn(var r, tree, receiver_type, mfield.name, apply.type_arg) |mfn| {
+                    if recv_binding_opt |recv_binding| {
+                        if self.check_call_alloc_effects(var r, tree, env, mfn, recv_binding, call.args) {
+                            return true;
+                        }
+                        if self.func_has_tied_allocator {
+                            if self.check_tied_allocator_var_args(var r, tree, env, mfn, recv_binding, call.args) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } else if self.called_user_function(var r, tree, env, call.callee) |called| {
+                if self.check_call_alloc_effects(var r, tree, env, called.function, null, call.args) {
+                    return true;
+                }
+                if self.func_has_tied_allocator {
+                    if self.check_tied_allocator_var_args(var r, tree, env, called.function, null, call.args) {
+                        return true;
+                    }
+                }
+            }
+        } else if self.called_user_function(var r, tree, env, call.callee) |called| {
+            if self.check_call_alloc_effects(var r, tree, env, called.function, null, call.args) {
+                return true;
+            }
+            if self.func_has_tied_allocator {
+                if self.check_tied_allocator_var_args(var r, tree, env, called.function, null, call.args) {
+                    return true;
+                }
+            }
+        }
+    } else if ident_text(tree, call.callee) |ident| {
+        var resolved_fn: ?FunctionHandle = null;
+        if self.lookup_text(tree, env, ident) |local_b| {
+            let btype = self.store.binding_type(local_b);
+            if self.names.is_function_pointer(btype) {
+                if self.store.binding_known_fn_target(local_b) |known| {
+                    resolved_fn = known;
+                } else {
+                    resolved_fn = self.function_pointer_handle(var r, btype);
+                }
+            }
+        }
+        if resolved_fn == null {
+            let user_name = self.names.intern_text(var r, tree, ident);
+            let called = self.resolve_called_function(var r, user_name);
+            resolved_fn = self.function_named(called);
+        }
+        if resolved_fn |function| {
+            if self.check_call_alloc_effects(var r, tree, env, function, null, call.args) {
+                return true;
+            }
+            if self.func_has_tied_allocator {
+                if self.check_tied_allocator_var_args(var r, tree, env, function, null, call.args) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 fn (var self: Engine) validate_err_defer_receivers(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, var retired: array::Array<ast::Expression>) -> bool {
@@ -491,6 +844,11 @@ fn (var self: Engine) validate_err_defer_receivers(var r: mem::Region, tree: ast
                     }
                 }
                 r_idx = r_idx + 1;
+            }
+        }
+        if !entry_retired {
+            if self.recheck_err_defer_call_provenance(var r, tree, entry.env, entry.expr) {
+                return true;
             }
         }
     }
@@ -571,7 +929,7 @@ fn (var self: Engine) binding_needs_consume(var r: mem::Region, value: BindingHa
         self.store.binding_consume_exempt(value) {
         return false;
     }
-    if self.store.binding_region_data(value) and !self.is_resource_type(self.store.binding_type(value)) {
+    if self.store.binding_pure_region_data(value) and !self.is_resource_type(self.store.binding_type(value)) {
         return false;
     }
     if self.store.binding_handle_arena_id(value) != 0 {

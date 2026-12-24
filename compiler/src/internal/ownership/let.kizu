@@ -33,15 +33,62 @@ fn (var self: Engine) check_let_stmt(var r: mem::Region, tree: ast::Ast, env: Sc
         }
         if self.func_uses_regions {
             self.attach_region_provenance(var r, tree, env, handle, statement.value);
+            if self.store.binding_local_borrow(handle) and self.has_borrow_targets(handle) and
+                !self.names.is_view_type(handle_type) {
+                var bi = 0;
+                while self.borrow_target_at(handle, bi) |src| {
+                    bi = bi + 1;
+                    if !same_name(self.store.binding_type(src.target), self.common.allocator_name) {
+                        if self.store.binding_may_be_region(src.target) {
+                            let s_decl = self.store.binding_decl_region_depth(src.target);
+                            let s_val = self.store.binding_val_region_depth(src.target);
+                            let s_root = self.store.binding_region_root(src.target);
+                            let cur_alloc = self.store.binding_may_be_alloc(handle) or
+                                self.store.binding_may_be_alloc(src.target);
+                            self.store.set_region_info(var r, handle, s_decl, s_val, s_root, true, cur_alloc);
+                        } else if self.store.binding_may_be_alloc(src.target) {
+                            self.store.set_may_be_alloc(var r, handle, true);
+                        }
+                    }
+                }
+            }
             if is_reg {
                 let unwrapped_val = unwrap_expression_markers(tree, statement.value);
                 if ident_expr(tree, unwrapped_val) |_| {
                     let fresh = self.fresh_local_region_expr();
-                    self.store.set_region_info(var r, handle, self.current_region_depth, fresh.depth, fresh.root, false);
+                    self.store.set_region_info(var r, handle, self.current_region_depth, fresh.depth, fresh.root, false, false);
                 }
             } else if contains_region {
                 let fresh = self.fresh_local_region_expr();
                 self.store.set_owned_region_info(var r, handle, fresh.depth, fresh.root);
+            }
+        }
+        if !statement.mutable and self.names.is_function_pointer(handle_type) {
+            let unwrapped_fp = unwrap_expression_markers(tree, statement.value);
+            if ident_text(tree, unwrapped_fp) |fp_ident| {
+                if self.lookup_text(tree, env, fp_ident) |src_b| {
+                    if self.store.binding_known_fn_target(src_b) |known| {
+                        self.store.set_known_fn_target(var r, handle, known);
+                    }
+                } else if self.function_for_text(tree, fp_ident) |fn_h| {
+                    self.store.set_known_fn_target(var r, handle, fn_h);
+                }
+            } else if self.qualified_name(var r, tree, unwrapped_fp) |qname| {
+                if self.function_named(qname) |fn_h| {
+                    self.store.set_known_fn_target(var r, handle, fn_h);
+                }
+            }
+        }
+        if !is_reg and self.expr_is_param_origin(tree, env, statement.value) {
+            self.store.set_param_origin(var r, handle, true);
+        }
+        if !self.func_uses_regions and !is_reg {
+            if self.is_resource_type(handle_type) {
+                self.store.set_may_be_alloc(var r, handle, true);
+            } else if self.value_type_needs_consume(var r, handle_type) {
+                let has_alloc = self.expr_has_allocator_owner(var r, tree, env, statement.value, handle_type) or
+                    self.store.binding_param_origin(handle);
+                self.store.set_may_be_alloc(var r, handle, has_alloc);
             }
         }
     }
@@ -734,7 +781,8 @@ fn (var self: Engine) check_tied_factory_call(var r: mem::Region, tree: ast::Ast
         if self.lookup_text(tree, env, text) |value| {
             let pointer = self.store.binding_type(value);
             if self.names.is_function_pointer(pointer) {
-                return self.check_func_pointer_call(var r, tree, env, name, pointer, call.args, true, var out);
+                let known_target = self.store.binding_known_fn_target(value);
+                return self.check_func_pointer_call(var r, tree, env, name, pointer, known_target, call.args, true, var out);
             }
         }
     }
@@ -842,6 +890,10 @@ fn (var self: Engine) call_borrow_return_sources(var r: mem::Region, tree: ast::
 
 fn (var self: Engine) collect_tied_arg_sources(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, arg: ast::Expression) -> void {
     let unwrapped = unwrap_expression_markers(tree, arg);
+    if self.may_be_tied_allocator_arg(tree, env, unwrapped) |alloc| {
+        self.borrow_sources_buf.push(var r, BorrowSource { target: alloc, field: empty_name() });
+        return;
+    }
     if self.tied_capability_arg(tree, env, unwrapped) |capability| {
         self.borrow_sources_buf.push(var r, BorrowSource { target: capability, field: empty_name() });
         return;
@@ -871,6 +923,18 @@ fn (self: Engine) tied_allocator_arg(tree: ast::Ast, env: ScopeHandle, arg: ast:
     if !same_name(self.store.binding_type(value), self.common.allocator_name) {
         return null;
     }
+    if !self.store.binding_borrowed_param(value) or !self.has_borrow_targets(value) or
+        self.store.binding_alloc_mixed(value) {
+        return null;
+    }
+    return value;
+}
+
+fn (self: Engine) may_be_tied_allocator_arg(tree: ast::Ast, env: ScopeHandle, arg: ast::Expression) -> ?BindingHandle {
+    let value = self.direct_assignment_root(tree, env, arg) orelse return null;
+    if !same_name(self.store.binding_type(value), self.common.allocator_name) {
+        return null;
+    }
     if !self.store.binding_borrowed_param(value) or !self.has_borrow_targets(value) {
         return null;
     }
@@ -882,7 +946,8 @@ fn (self: Engine) tied_capability_arg(tree: ast::Ast, env: ScopeHandle, arg: ast
     if !self.capability_return(self.store.binding_type(value)) {
         return null;
     }
-    if !self.store.binding_borrowed_param(value) or !self.has_borrow_targets(value) {
+    if !self.store.binding_borrowed_param(value) or !self.has_borrow_targets(value) or
+        self.store.binding_alloc_mixed(value) {
         return null;
     }
     return value;
@@ -909,7 +974,7 @@ fn (var self: Engine) call_ties_allocator(tree: ast::Ast, function: FunctionHand
         if args |present| {
             if env |scope| {
                 if arg_at(tree, present, index) |arg| {
-                    if self.tied_allocator_arg(tree, scope, arg) |_| {
+                    if self.may_be_tied_allocator_arg(tree, scope, arg) |_| {
                         return true;
                     }
                 }
@@ -926,7 +991,8 @@ fn (var self: Engine) called_user_function(var r: mem::Region, tree: ast::Ast, e
             if self.lookup_text(tree, env, ident.name) |value| {
                 let pointer = self.store.binding_type(value);
                 if self.names.is_function_pointer(pointer) {
-                    let function = self.function_pointer_handle(var r, pointer) orelse return null;
+                    let function = self.store.binding_known_fn_target(value) orelse
+                        (self.function_pointer_handle(var r, pointer) orelse return null);
                     let name = self.names.intern_text(var r, tree, ident.name);
                     return CalledFunction { name: name, function: function };
                 }

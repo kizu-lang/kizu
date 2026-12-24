@@ -1,0 +1,4381 @@
+import compiler::internal::ast;
+import compiler::internal::stdmethod;
+import std::array;
+import std::map;
+import std::mem;
+
+pub enum ParamAllocEffectKind {
+    Release,
+    MutateWithAlloc,
+    StoreIntoRegion,
+    GrowWithRegion,
+}
+
+pub struct ParamAllocEffect {
+    pub param_idx: i64,
+    pub alloc_param_idx: i64,
+    pub kind: ParamAllocEffectKind,
+}
+
+pub struct FunctionAllocSummary {
+    pub computed: bool,
+    pub returns_alloc_owned: bool,
+    pub returns_region: bool,
+    pub return_alloc_param_mask: u64,
+    pub return_param_mask: u64,
+    pub effects_start: i64,
+    pub effects_len: i64,
+}
+
+struct SummaryBinding {
+    name: Name,
+    type_name: Name,
+    param_mask: u64,
+    alloc_param: i64,
+    is_region_local: bool,
+    alloc_owned: bool,
+    alloc_src_mask: u64,
+}
+
+struct SummaryExprInfo {
+    type_name: Name,
+    param_mask: u64,
+    alloc_param: i64,
+    is_region_local: bool,
+    alloc_owned: bool,
+    alloc_src_mask: u64,
+}
+
+struct SummaryBatchEntry {
+    handle: FunctionHandle,
+    inst_depth: i64,
+    dirty: bool,
+    visits: i64,
+    returns_alloc_owned: bool,
+    returns_region: bool,
+    return_alloc_param_mask: u64,
+    return_param_mask: u64,
+    effects: array::Array<ParamAllocEffect>,
+    callers: array::Array<i64>,
+}
+
+struct SummaryBatch {
+    entries: array::Array<SummaryBatchEntry>,
+    fn_to_batch: map::Map<i64, i64>,
+    worklist: array::Array<i64>,
+}
+
+struct LocalAllocEntry {
+    name: Name,
+    has_alloc: bool,
+    is_decl: bool,
+    alias_target: Name,
+}
+
+fn zero_summary_expr() -> SummaryExprInfo {
+    return SummaryExprInfo {
+        type_name: empty_name(),
+        param_mask: 0,
+        alloc_param: -1,
+        is_region_local: false,
+        alloc_owned: false,
+        alloc_src_mask: 0
+    };
+}
+
+fn param_bit(index: i64) -> u64 {
+    if index < 0 or index >= 64 {
+        return 0;
+    }
+    return cast<u64>(1) << cast<u64>(index);
+}
+
+fn (self: Engine) is_var_param_rooted(value: BindingHandle) -> bool {
+    if self.store.binding_field_owner(value) |parent| {
+        return self.is_var_param_rooted(parent);
+    }
+    if self.store.binding_local_borrow(value) and self.has_borrow_targets(value) {
+        var index = 0;
+        while self.borrow_target_at(value, index) |source| {
+            if !self.is_var_param_rooted(source.target) {
+                return false;
+            }
+            index = index + 1;
+        }
+        return true;
+    }
+    return self.store.binding_param_origin(value);
+}
+
+fn (self: Engine) binding_effective_region_depth(owner: BindingHandle) -> i64 {
+    let decl_d = self.store.binding_decl_region_depth(owner);
+    let val_d = self.store.binding_val_region_depth(owner);
+    if val_d > 0 and (decl_d <= 0 or val_d < decl_d) {
+        return val_d;
+    }
+    return decl_d;
+}
+
+fn (self: Engine) binding_storage_region_depth(owner: BindingHandle) -> i64 {
+    let d_depth = self.store.binding_data_region_depth(owner);
+    let d_root = self.store.binding_data_region_root(owner);
+    if d_depth > 0 and d_root > 0 {
+        return d_depth;
+    }
+    return self.binding_effective_region_depth(owner);
+}
+
+fn (self: Engine) binding_storage_region_root(owner: BindingHandle) -> i64 {
+    let d_depth = self.store.binding_data_region_depth(owner);
+    let d_root = self.store.binding_data_region_root(owner);
+    if d_depth > 0 and d_root > 0 {
+        return d_root;
+    }
+    return self.store.binding_region_root(owner);
+}
+
+fn (var self: Engine) binding_has_matching_region_allocator(var r: mem::Region, owner: BindingHandle, dst_depth: i64, dst_root: i64) -> bool {
+    if dst_root <= 0 or dst_depth <= 0 or self.store.binding_alloc_mixed(owner) {
+        return false;
+    }
+    var found = false;
+    var index = 0;
+    while self.borrow_target_at(owner, index) |source| {
+        index = index + 1;
+        if !same_name(self.store.binding_type(source.target), self.common.allocator_name) {
+            continue;
+        }
+        if self.store.binding_alloc_mixed(source.target) {
+            return false;
+        }
+        var alloc_matched = false;
+        var bi = 0;
+        while self.borrow_target_at(source.target, bi) |tsrc| {
+            bi = bi + 1;
+            if self.is_region_param_type(var r, self.store.binding_type(tsrc.target)) {
+                let d = self.store.binding_val_region_depth(tsrc.target);
+                let rt = self.store.binding_region_root(tsrc.target);
+                if rt == dst_root and d == dst_depth {
+                    alloc_matched = true;
+                }
+            }
+        }
+        if !alloc_matched {
+            return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
+fn (self: Engine) binding_matches_tied_allocator(tree: ast::Ast, env: ScopeHandle, owner: BindingHandle, alloc_arg: ast::Expression) -> bool {
+    let tied = self.tied_allocator_arg(tree, env, alloc_arg) orelse return false;
+    var index = 0;
+    while self.borrow_target_at(owner, index) |source| {
+        index = index + 1;
+        if same_name(self.store.binding_type(source.target), self.common.allocator_name) and
+            self.store.binding_id(tied) == self.store.binding_id(source.target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (self: Engine) expr_is_param_origin(tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> bool {
+    var inner = unwrap_expression_markers(tree, expression);
+    if borrow_prefix(tree, inner) |prefix| {
+        inner = prefix.right;
+    }
+    match tree.expressions.at(inner.node) {
+        Move(marker) => {
+            return self.expr_is_param_origin(tree, env, marker.value);
+        },
+        Ident(ident) => {
+            if self.lookup_text(tree, env, ident.name) |binding| {
+                return self.is_var_param_rooted(binding);
+            }
+            return false;
+        },
+        Field(field) => {
+            if field.namespace {
+                return false;
+            }
+            return self.expr_is_param_origin(tree, env, field.receiver);
+        },
+        Index(index) => {
+            if index.slice {
+                return false;
+            }
+            return self.expr_is_param_origin(tree, env, index.target);
+        },
+        _ => return false,
+    }
+}
+
+fn (self: Engine) is_alloc_mutating_method(method: Name) -> bool {
+    return self.names.is(method, "push_alloc") or
+        self.names.is(method, "push_bytes_alloc") or
+        self.names.is(method, "put_alloc") or
+        self.names.is(method, "add_alloc") or
+        self.names.is(method, "reserve_alloc") or
+        self.names.is(method, "append_bytes_alloc") or
+        self.names.is(method, "append_byte_alloc") or
+        self.names.is(method, "append_string_alloc") or
+        self.names.is(method, "remove_alloc");
+}
+
+fn (self: Engine) is_region_grow_method(container: stdmethod::Container, method: Name) -> bool {
+    if container == stdmethod::Container::Box {
+        return false;
+    }
+    if container == stdmethod::Container::Map and
+        (self.names.is(method, "remove") or self.names.is(method, "remove_bounded")) {
+        return true;
+    }
+    return self.names.is(method, "push") or
+        self.names.is(method, "try_push") or
+        self.names.is(method, "push_bytes") or
+        self.names.is(method, "try_push_bytes") or
+        self.names.is(method, "reserve") or
+        self.names.is(method, "try_reserve") or
+        self.names.is(method, "put") or
+        self.names.is(method, "try_put") or
+        self.names.is(method, "add") or
+        self.names.is(method, "try_add") or
+        self.names.is(method, "append_bytes") or
+        self.names.is(method, "try_append_bytes") or
+        self.names.is(method, "append_byte") or
+        self.names.is(method, "try_append_byte") or
+        self.names.is(method, "append_string");
+}
+
+fn lvalue_root_ident(tree: ast::Ast, expression: ast::Expression) -> ?ast::IdentExpr {
+    var current = expression;
+    while true {
+        current = unwrap_expression_markers(tree, current);
+        if borrow_prefix(tree, current) |prefix| {
+            current = prefix.right;
+            continue;
+        }
+        match tree.expressions.at(current.node) {
+            Ident(ident) => return ident,
+            Field(field) => {
+                if field.namespace {
+                    return null;
+                }
+                current = field.receiver;
+            },
+            Index(index) => {
+                if index.slice {
+                    return null;
+                }
+                current = index.target;
+            },
+            _ => return null,
+        }
+    }
+    return null;
+}
+
+fn (var self: Engine) allocator_arg_region_expr(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, alloc_arg: ast::Expression) -> ExprRegion {
+    let alloc_b = self.tied_allocator_arg(tree, env, alloc_arg) orelse return zero_expr_region();
+    var bi = 0;
+    while self.borrow_target_at(alloc_b, bi) |tsrc| {
+        bi = bi + 1;
+        if self.is_region_param_type(var r, self.store.binding_type(tsrc.target)) {
+            let depth = self.store.binding_val_region_depth(tsrc.target);
+            let root = self.store.binding_region_root(tsrc.target);
+            if root > 0 and depth > 0 {
+                return plain_expr_region(depth, root);
+            }
+        }
+    }
+    return zero_expr_region();
+}
+
+fn (var self: Engine) allocator_arg_matches_region(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, alloc_arg: ast::Expression, dst_depth: i64, dst_root: i64) -> bool {
+    if dst_root <= 0 or dst_depth <= 0 {
+        return false;
+    }
+    let reg = self.allocator_arg_region_expr(var r, tree, env, alloc_arg);
+    return reg.root > 0 and reg.root == dst_root and reg.depth > 0 and reg.depth == dst_depth;
+}
+
+fn (var self: Engine) expr_tied_allocator_region(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> ExprRegion {
+    let owner = self.region_arg_owner(tree, env, expression) orelse return zero_expr_region();
+    var out = zero_expr_region();
+    var bi = 0;
+    while self.borrow_target_at(owner, bi) |src| {
+        bi = bi + 1;
+        if same_name(self.store.binding_type(src.target), self.common.allocator_name) {
+            var ai = 0;
+            while self.borrow_target_at(src.target, ai) |tsrc| {
+                ai = ai + 1;
+                if self.is_region_param_type(var r, self.store.binding_type(tsrc.target)) {
+                    let d = self.store.binding_val_region_depth(tsrc.target);
+                    let rt = self.store.binding_region_root(tsrc.target);
+                    if d > 0 and rt > 0 {
+                        out = combine_expr_regions(out, plain_expr_region(d, rt));
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn (var self: Engine) resolve_typed_method_fn(
+    var r: mem::Region,
+    tree: ast::Ast,
+    receiver_type: Name,
+    method_text: ast::Text,
+    raw_type_arg: ast::Text
+) -> ?FunctionHandle {
+    let recv_val = self.names.borrowed_value(var r, receiver_type);
+    if is_empty(recv_val) {
+        return null;
+    }
+    let method = self.names.intern_text(var r, tree, method_text);
+    let function = self.impl_method(recv_val, method) orelse return null;
+    if self.static_param_count(function) == 0 {
+        return function;
+    }
+    let raw = self.names.intern_text(var r, tree, raw_type_arg);
+    let type_arg = self.instantiate_type_arg_text(var r, raw);
+    if self.names.has_meta_form(type_arg) {
+        return null;
+    }
+    let base = self.names.generic_base_or_self(var r, recv_val);
+    let method_name = self.names.format(var r, "%s.%s", base, method, empty_name());
+    var joined = type_arg;
+    if self.names.split_generic(var r, recv_val) |parts| {
+        joined = self.names.format(var r, "%s, %s", parts.args, type_arg, empty_name());
+    }
+    var subst = self.empty_subst(var r);
+    if self.generic_call_subst(var r, tree, method_name, function, joined, var subst) {
+        self.clear_failure(var r);
+        return null;
+    }
+    let values = self.generic_call_values(var r, function, joined);
+    return self.instantiate_function_info(var r, function, subst, values);
+}
+
+fn lookup_local_alloc(locals: array::Array<LocalAllocEntry>, name: Name) -> ?bool {
+    var idx = locals.len();
+    while idx > 0 {
+        idx = idx - 1;
+        if locals.get(idx) |entry| {
+            if same_name(entry.name, name) {
+                return entry.has_alloc;
+            }
+        }
+    }
+    return null;
+}
+
+fn (var self: Engine) expr_has_allocator_owner(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, expected_type: Name) -> bool {
+    var locals = array::new<LocalAllocEntry>(var r);
+    return self.expr_has_allocator_owner_locals(var r, tree, env, expression, expected_type, var locals, 0);
+}
+
+fn (var self: Engine) expr_has_allocator_owner_locals(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    expression: ast::Expression,
+    expected_type: Name,
+    var locals: array::Array<LocalAllocEntry>,
+    depth: i64
+) -> bool {
+    if !is_empty(expected_type) {
+        let unwrapped_exp = self.unwrap_result_type_for_region(var r, expected_type);
+        if !is_empty(unwrapped_exp) and !self.is_resource_type(unwrapped_exp) and
+            !self.field_type_needs_consume(var r, unwrapped_exp) {
+            return false;
+        }
+    }
+    if depth > 128 {
+        return true;
+    }
+    match tree.expressions.at(expression.node) {
+        Move(marker) => {
+            let inner = marker.value;
+            return self.expr_has_allocator_owner_locals(var r, tree, env, inner, expected_type, var locals, depth + 1);
+        },
+        Try(tried) => {
+            let inner = tried.value;
+            return self.expr_has_allocator_owner_locals(var r, tree, env, inner, expected_type, var locals, depth + 1);
+        },
+        Unsafe(_marked) => {
+            return false;
+        },
+        Prefix(prefix) => {
+            let inner = prefix.right;
+            return self.expr_has_allocator_owner_locals(var r, tree, env, inner, expected_type, var locals, depth + 1);
+        },
+        Cast(cast) => {
+            let written_t = self.names.intern_type(var r, tree, cast.target_type);
+            let target_t = self.substitute_ownership_type(var r, written_t);
+            if !is_empty(target_t) and !self.is_resource_type(target_t) and
+                !self.field_type_needs_consume(var r, target_t) {
+                return false;
+            }
+            let inner = cast.value;
+            return self.expr_has_allocator_owner_locals(var r, tree, env, inner, target_t, var locals, depth + 1);
+        },
+        OrelseGuard(guard) => {
+            let inner = guard.condition;
+            return self.expr_has_allocator_owner_locals(var r, tree, env, inner, expected_type, var locals, depth + 1);
+        },
+        CatchGuard(guard) => {
+            let inner = guard.condition;
+            return self.expr_has_allocator_owner_locals(var r, tree, env, inner, expected_type, var locals, depth + 1);
+        },
+        Binary(binary) => {
+            if text_equals(tree, binary.operator, "orelse") or
+                text_equals(tree, binary.operator, "catch") {
+                if self.expr_has_allocator_owner_locals(var r, tree, env, binary.left, expected_type, var locals, depth + 1) {
+                    return true;
+                }
+                return self.expr_has_allocator_owner_locals(var r, tree, env, binary.right, expected_type, var locals, depth + 1);
+            }
+            return false;
+        },
+        BufferLiteral(literal) => {
+            let elem_t = if !is_empty(expected_type) and self.names.is_buffer_type(expected_type) {
+                self.names.buffer_elem(var r, expected_type)
+            } else {
+                empty_name()
+            };
+            let count = literal.elements.len();
+            var idx = 0;
+            while idx < count {
+                let elem = literal.elements.get_or_panic(idx);
+                idx = idx + 1;
+                if self.expr_has_allocator_owner_locals(var r, tree, env, elem, elem_t, var locals, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        If(stmt) => {
+            let copied = stmt;
+            return self.if_expr_has_allocator_owner(var r, tree, env, copied, expected_type, var locals, depth + 1);
+        },
+        Match(stmt) => {
+            return self.match_expr_has_allocator_owner(var r, tree, env, stmt, expected_type, var locals, depth + 1);
+        },
+        Ident(ident) => {
+            if locals.len() > 0 {
+                let iname = self.names.intern_text(var r, tree, ident.name);
+                if lookup_local_alloc(locals, iname) |found| {
+                    return found;
+                }
+            }
+            let binding = self.lookup_text(tree, env, ident.name) orelse return false;
+            let btype = self.names.borrowed_value(var r, self.store.binding_type(binding));
+            if self.is_resource_type(btype) {
+                return true;
+            }
+            if !self.field_type_needs_consume(var r, btype) {
+                return false;
+            }
+            if self.is_var_param_rooted(binding) {
+                return false;
+            }
+            return self.store.binding_may_be_alloc(binding);
+        },
+        Field(field) => {
+            if field.namespace {
+                return false;
+            }
+            let ftype = self.expr_binding_type_for_region(var r, tree, env, expression);
+            let effective = if !is_empty(ftype) { ftype } else { expected_type };
+            if !is_empty(effective) and !self.is_resource_type(effective) and
+                !self.field_type_needs_consume(var r, effective) {
+                return false;
+            }
+            if !is_empty(effective) and self.is_resource_type(effective) {
+                return true;
+            }
+            let receiver = field.receiver;
+            return self.expr_has_allocator_owner_locals(var r, tree, env, receiver, empty_name(), var locals, depth + 1);
+        },
+        Index(index) => {
+            if index.slice {
+                return false;
+            }
+            let target_type = self.expr_binding_type_for_region(var r, tree, env, index.target);
+            var elem_type = expected_type;
+            if !is_empty(target_type) {
+                if self.names.is_view_type(target_type) {
+                    elem_type = self.names.view_elem(var r, target_type);
+                } else if self.names.is_buffer_type(target_type) {
+                    elem_type = self.names.buffer_elem(var r, target_type);
+                } else if self.names.generic_base_is(target_type, "std::array::Array") {
+                    elem_type = self.container_elem_type(var r, target_type);
+                }
+            }
+            if !is_empty(elem_type) and !self.is_resource_type(elem_type) and
+                !self.field_type_needs_consume(var r, elem_type) {
+                return false;
+            }
+            let target = index.target;
+            return self.expr_has_allocator_owner_locals(var r, tree, env, target, empty_name(), var locals, depth + 1);
+        },
+        StructLiteral(literal) => {
+            let written = self.names.intern_text(var r, tree, literal.type_name);
+            let type_name = self.substitute_ownership_type(var r, written);
+            if self.is_resource_type(type_name) {
+                return true;
+            }
+            var idx = 0;
+            while literal.fields.at(idx) |field| {
+                let fval = field.value;
+                let fname = field.name;
+                idx = idx + 1;
+                var ftype = empty_name();
+                if self.struct_field_type_text(type_name, tree, fname) |found_t| {
+                    ftype = self.substitute_struct_field(var r, type_name, found_t);
+                }
+                if !is_empty(ftype) and !self.is_resource_type(ftype) and
+                    !self.field_type_needs_consume(var r, ftype) {
+                    continue;
+                }
+                if self.expr_has_allocator_owner_locals(var r, tree, env, fval, ftype, var locals, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        Call(call) => {
+            let copied = call;
+            return self.call_expr_has_allocator_owner(var r, tree, env, copied, expected_type, var locals, depth + 1);
+        },
+        Int(_) => return false,
+        Float(_) => return false,
+        String(_) => return false,
+        CString(_) => return false,
+        Null(_) => return false,
+        Bool(_) => return false,
+        Type(_) => return false,
+        Comptime(_) => return false,
+        TypeApply(_) => return false,
+        VectorLiteral(_) => return false,
+        Deref(_) => return false,
+        Recovered(_) => return false,
+    }
+}
+
+fn (var self: Engine) if_expr_has_allocator_owner(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    stmt: ast::IfStmt,
+    expected_type: Name,
+    var locals: array::Array<LocalAllocEntry>,
+    depth: i64
+) -> bool {
+    let cap_alloc = if tree.texts.at(stmt.capture.node).len() > 0 {
+        self.expr_has_allocator_owner_locals(var r, tree, env, stmt.condition, empty_name(), var locals, depth + 1)
+    } else {
+        false
+    };
+    if self.block_tail_has_allocator_owner(var r, tree, env, stmt.consequence, expected_type, stmt.capture, cap_alloc, var locals, depth + 1) {
+        return true;
+    }
+    if stmt.alternative |alt| {
+        return self.block_tail_has_allocator_owner(var r, tree, env, alt, expected_type, stmt.err_capture, false, var locals, depth + 1);
+    }
+    return false;
+}
+
+fn (var self: Engine) match_expr_has_allocator_owner(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    stmt: ast::MatchStmt,
+    expected_type: Name,
+    var locals: array::Array<LocalAllocEntry>,
+    depth: i64
+) -> bool {
+    let scrut_alloc = self.expr_has_allocator_owner_locals(var r, tree, env, stmt.value, empty_name(), var locals, depth + 1);
+    var idx = 0;
+    while stmt.arms.at(idx) |arm| {
+        idx = idx + 1;
+        if self.stmt_tail_has_allocator_owner(var r, tree, env, arm.body, expected_type, arm.binding, scrut_alloc, var locals, depth + 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (var self: Engine) block_tail_has_allocator_owner(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    block: ast::Block,
+    expected_type: Name,
+    capture: ast::Text,
+    capture_alloc: bool,
+    var locals: array::Array<LocalAllocEntry>,
+    depth: i64
+) -> bool {
+    let stmt = ast::Statement { node: block.node, span: null };
+    return self.stmt_tail_has_allocator_owner(var r, tree, env, stmt, expected_type, capture, capture_alloc, var locals, depth);
+}
+
+fn lookup_local_alloc_index(locals: array::Array<LocalAllocEntry>, name: Name) -> ?i64 {
+    var idx = locals.len();
+    while idx > 0 {
+        idx = idx - 1;
+        if locals.get(idx) |entry| {
+            if same_name(entry.name, name) {
+                return idx;
+            }
+        }
+    }
+    return null;
+}
+
+fn compact_local_allocs(var locals: array::Array<LocalAllocEntry>, mark: i64) -> void {
+    var write = mark;
+    var read = mark;
+    let total = locals.len();
+    while read < total {
+        let entry = locals.get_or_panic(read);
+        read = read + 1;
+        if !entry.is_decl {
+            if write < read - 1 {
+                if locals.set(write, entry) {} else |_| {}
+            }
+            write = write + 1;
+        }
+    }
+    while locals.len() > write {
+        let _ = locals.pop();
+    }
+    return;
+}
+
+fn (var self: Engine) env_binding_has_alloc(var r: mem::Region, env: ScopeHandle, name: Name) -> bool {
+    let binding = self.lookup_name(env, name) orelse return false;
+    let btype = self.names.borrowed_value(var r, self.store.binding_type(binding));
+    if self.is_resource_type(btype) {
+        return true;
+    }
+    if !self.field_type_needs_consume(var r, btype) {
+        return false;
+    }
+    if self.is_var_param_rooted(binding) {
+        return false;
+    }
+    return self.store.binding_may_be_alloc(binding);
+}
+
+fn (var self: Engine) update_local_alloc(
+    var r: mem::Region,
+    env: ScopeHandle,
+    var locals: array::Array<LocalAllocEntry>,
+    name: Name,
+    has_alloc: bool,
+    combine: bool,
+    hops: i64
+) -> void {
+    if hops > 8 {
+        return;
+    }
+    var alias = empty_name();
+    if lookup_local_alloc_index(locals, name) |slot_idx| {
+        if locals.at_mut(slot_idx) |slot| {
+            slot.has_alloc = if combine { slot.has_alloc or has_alloc } else { has_alloc };
+            alias = slot.alias_target;
+        }
+    } else {
+        let next = if combine {
+            self.env_binding_has_alloc(var r, env, name) or has_alloc
+        } else {
+            has_alloc
+        };
+        locals.push(var r, LocalAllocEntry {
+            name: name,
+            has_alloc: next,
+            is_decl: false,
+            alias_target: empty_name()
+        });
+    }
+    if !is_empty(alias) and !same_name(alias, name) and has_alloc {
+        self.update_local_alloc(var r, env, var locals, alias, true, true, hops + 1);
+    }
+    return;
+}
+
+fn (var self: Engine) scan_expr_mutations_alloc(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    expression: ast::Expression,
+    var locals: array::Array<LocalAllocEntry>,
+    depth: i64
+) -> void {
+    if depth > 64 {
+        return;
+    }
+    match tree.expressions.at(expression.node) {
+        Move(marker) => {
+            let inner = marker.value;
+            self.scan_expr_mutations_alloc(var r, tree, env, inner, var locals, depth + 1);
+        },
+        Try(tried) => {
+            let inner = tried.value;
+            self.scan_expr_mutations_alloc(var r, tree, env, inner, var locals, depth + 1);
+        },
+        Unsafe(marked) => {
+            let inner = marked.value;
+            self.scan_expr_mutations_alloc(var r, tree, env, inner, var locals, depth + 1);
+        },
+        Prefix(prefix) => {
+            let inner = prefix.right;
+            self.scan_expr_mutations_alloc(var r, tree, env, inner, var locals, depth + 1);
+        },
+        Cast(cast) => {
+            let inner = cast.value;
+            self.scan_expr_mutations_alloc(var r, tree, env, inner, var locals, depth + 1);
+        },
+        OrelseGuard(guard) => {
+            let cond = guard.condition;
+            self.scan_expr_mutations_alloc(var r, tree, env, cond, var locals, depth + 1);
+        },
+        CatchGuard(guard) => {
+            let cond = guard.condition;
+            self.scan_expr_mutations_alloc(var r, tree, env, cond, var locals, depth + 1);
+        },
+        Binary(binary) => {
+            let left = binary.left;
+            let right = binary.right;
+            self.scan_expr_mutations_alloc(var r, tree, env, left, var locals, depth + 1);
+            self.scan_expr_mutations_alloc(var r, tree, env, right, var locals, depth + 1);
+        },
+        If(if_stmt) => {
+            let copied = if_stmt;
+            self.scan_if_local_allocs(var r, tree, env, copied, var locals, depth + 1);
+        },
+        Match(match_stmt) => {
+            self.scan_match_local_allocs(var r, tree, env, match_stmt, var locals, depth + 1);
+        },
+        Call(call) => {
+            let copied = call;
+            self.scan_call_mutations_alloc(var r, tree, env, copied, var locals, depth + 1);
+        },
+        _ => {},
+    }
+    return;
+}
+
+fn (var self: Engine) scan_call_mutations_alloc(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    call: ast::CallExpr,
+    var locals: array::Array<LocalAllocEntry>,
+    depth: i64
+) -> void {
+    var a_idx = 0;
+    while arg_at(tree, call.args, a_idx) |arg| {
+        a_idx = a_idx + 1;
+        self.scan_expr_mutations_alloc(var r, tree, env, arg, var locals, depth + 1);
+    }
+    var method_field: ?ast::FieldExpr = null;
+    var method_type_arg: ?ast::Text = null;
+    if field_expr(tree, call.callee) |field| {
+        if !field.namespace {
+            method_field = field;
+        }
+    } else if type_apply_expr(tree, call.callee) |apply| {
+        if field_expr(tree, apply.callee) |mfield| {
+            if !mfield.namespace {
+                method_field = mfield;
+                method_type_arg = apply.type_arg;
+            }
+        }
+    }
+    var fn_handle: ?FunctionHandle = null;
+    var recv_expr_opt: ?ast::Expression = null;
+    if method_field |field| {
+        recv_expr_opt = field.receiver;
+        self.scan_expr_mutations_alloc(var r, tree, env, field.receiver, var locals, depth + 1);
+        let mname = self.names.intern_text(var r, tree, field.name);
+        if lvalue_root_ident(tree, field.receiver) |root_ident| {
+            let rname = self.names.intern_text(var r, tree, root_ident.name);
+            if self.is_alloc_mutating_method(mname) {
+                if arg_at(tree, call.args, 0) |alloc_arg| {
+                    let areg = self.allocator_arg_region_expr(var r, tree, env, alloc_arg);
+                    if areg.root <= 0 or areg.depth <= 0 {
+                        self.update_local_alloc(var r, env, var locals, rname, true, true, 0);
+                    }
+                }
+            }
+            var val_idx = -1;
+            if self.names.is(mname, "push") or self.names.is(mname, "try_push") or
+                self.names.is(mname, "push_alloc") or self.names.is(mname, "set") or
+                self.names.is(mname, "replace") or self.names.is(mname, "restore_swap") or
+                self.names.is(mname, "add") or self.names.is(mname, "try_add") or
+                self.names.is(mname, "add_alloc") {
+                val_idx = 1;
+            } else if self.names.is(mname, "put") or self.names.is(mname, "try_put") or
+                self.names.is(mname, "put_alloc") {
+                val_idx = 2;
+            }
+            if val_idx >= 0 {
+                if arg_at(tree, call.args, val_idx) |val_arg| {
+                    if self.expr_has_allocator_owner_locals(var r, tree, env, val_arg, empty_name(), var locals, depth + 1) {
+                        self.update_local_alloc(var r, env, var locals, rname, true, true, 0);
+                    }
+                }
+            }
+        }
+        let recv_type = self.expr_binding_type_for_region(var r, tree, env, field.receiver);
+        if !is_empty(recv_type) {
+            if method_type_arg |targ| {
+                fn_handle = self.resolve_typed_method_fn(var r, tree, recv_type, field.name, targ);
+            } else if self.std_container_base(var r, recv_type) |base| {
+                fn_handle = self.std_method_info(var r, base, recv_type, mname);
+            } else if self.impl_method(recv_type, mname) |mfn| {
+                fn_handle = mfn;
+                if self.static_param_count(mfn) > 0 {
+                    let recv_base = self.names.generic_base_or_self(var r, recv_type);
+                    if self.std_method_info(var r, recv_base, recv_type, mname) |inst| {
+                        fn_handle = inst;
+                    }
+                }
+            }
+        }
+    } else if self.called_user_function(var r, tree, env, call.callee) |called| {
+        fn_handle = called.function;
+    } else if self.called_function_for_region(var r, tree, call.callee) |found| {
+        fn_handle = found;
+    }
+    let callee = fn_handle orelse return;
+    let param_offset = if recv_expr_opt != null { 1 } else { 0 };
+    let summary_idx = self.ensure_alloc_summary(var r, tree, callee);
+    var eff_start = 0;
+    var eff_len = 0;
+    if self.alloc_summaries.at(summary_idx) |summary| {
+        eff_start = summary.effects_start;
+        eff_len = summary.effects_len;
+    }
+    var fi = 0;
+    while fi < eff_len {
+        let eff = self.alloc_summary_effects.get_or_panic(eff_start + fi);
+        fi = fi + 1;
+        if eff.kind == ParamAllocEffectKind::MutateWithAlloc {
+            let param = self.param_at(callee, eff.param_idx) orelse continue;
+            if !param.mut_borrow {
+                continue;
+            }
+            var tgt_opt: ?ast::Expression = null;
+            if eff.param_idx == 0 and param_offset == 1 {
+                tgt_opt = recv_expr_opt;
+            } else {
+                let ta = eff.param_idx - param_offset;
+                if ta >= 0 {
+                    tgt_opt = arg_at(tree, call.args, ta);
+                }
+            }
+            let tgt_expr = tgt_opt orelse continue;
+            let root_ident = lvalue_root_ident(tree, tgt_expr) orelse continue;
+            let tname = self.names.intern_text(var r, tree, root_ident.name);
+            var is_reg_alloc = false;
+            if eff.alloc_param_idx >= 0 and eff.alloc_param_idx != eff.param_idx {
+                let aa = eff.alloc_param_idx - param_offset;
+                if aa >= 0 {
+                    if arg_at(tree, call.args, aa) |a_arg| {
+                        let areg = self.allocator_arg_region_expr(var r, tree, env, a_arg);
+                        if areg.root > 0 and areg.depth > 0 {
+                            is_reg_alloc = true;
+                        }
+                    }
+                }
+            }
+            if !is_reg_alloc {
+                self.update_local_alloc(var r, env, var locals, tname, true, true, 0);
+            }
+        } else if eff.kind == ParamAllocEffectKind::StoreIntoRegion and eff.alloc_param_idx >= 0 {
+            let dst_param = self.param_at(callee, eff.alloc_param_idx) orelse continue;
+            if !dst_param.mut_borrow {
+                continue;
+            }
+            var dst_opt: ?ast::Expression = null;
+            if eff.alloc_param_idx == 0 and param_offset == 1 {
+                dst_opt = recv_expr_opt;
+            } else {
+                let da = eff.alloc_param_idx - param_offset;
+                if da >= 0 {
+                    dst_opt = arg_at(tree, call.args, da);
+                }
+            }
+            let dst_expr = dst_opt orelse continue;
+            let root_ident = lvalue_root_ident(tree, dst_expr) orelse continue;
+            let dname = self.names.intern_text(var r, tree, root_ident.name);
+            var val_opt: ?ast::Expression = null;
+            if eff.param_idx == 0 and param_offset == 1 {
+                val_opt = recv_expr_opt;
+            } else {
+                let va = eff.param_idx - param_offset;
+                if va >= 0 {
+                    val_opt = arg_at(tree, call.args, va);
+                }
+            }
+            if val_opt |val_expr| {
+                if self.expr_has_allocator_owner_locals(var r, tree, env, val_expr, empty_name(), var locals, depth + 1) {
+                    self.update_local_alloc(var r, env, var locals, dname, true, true, 0);
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn (var self: Engine) scan_if_local_allocs(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    if_stmt: ast::IfStmt,
+    var locals: array::Array<LocalAllocEntry>,
+    depth: i64
+) -> void {
+    self.scan_expr_mutations_alloc(var r, tree, env, if_stmt.condition, var locals, depth + 1);
+    let cap_alloc = if !text_empty(tree, if_stmt.capture) {
+        self.expr_has_allocator_owner_locals(var r, tree, env, if_stmt.condition, empty_name(), var locals, depth + 1)
+    } else {
+        false
+    };
+    let then_mark = locals.len();
+    if !text_empty(tree, if_stmt.capture) {
+        let cname = self.names.intern_text(var r, tree, if_stmt.capture);
+        let alias = self.capture_alias_root_name(var r, tree, if_stmt.condition);
+        locals.push(var r, LocalAllocEntry {
+            name: cname,
+            has_alloc: cap_alloc,
+            is_decl: true,
+            alias_target: alias
+        });
+    }
+    self.scan_block_local_allocs(var r, tree, env, if_stmt.consequence, var locals, true, depth + 1);
+    compact_local_allocs(var locals, then_mark);
+    if if_stmt.alternative |alt| {
+        let alt_mark = locals.len();
+        if !text_empty(tree, if_stmt.err_capture) {
+            let ename = self.names.intern_text(var r, tree, if_stmt.err_capture);
+            locals.push(var r, LocalAllocEntry {
+                name: ename,
+                has_alloc: false,
+                is_decl: true,
+                alias_target: empty_name()
+            });
+        }
+        self.scan_block_local_allocs(var r, tree, env, alt, var locals, true, depth + 1);
+        compact_local_allocs(var locals, alt_mark);
+    }
+    return;
+}
+
+fn (var self: Engine) scan_match_local_allocs(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    match_stmt: ast::MatchStmt,
+    var locals: array::Array<LocalAllocEntry>,
+    depth: i64
+) -> void {
+    self.scan_expr_mutations_alloc(var r, tree, env, match_stmt.value, var locals, depth + 1);
+    let scrut_alloc = self.expr_has_allocator_owner_locals(var r, tree, env, match_stmt.value, empty_name(), var locals, depth + 1);
+    var a_idx = 0;
+    while match_stmt.arms.at(a_idx) |arm| {
+        a_idx = a_idx + 1;
+        let arm_mark = locals.len();
+        if !text_empty(tree, arm.binding) {
+            let bname = self.names.intern_text(var r, tree, arm.binding);
+            locals.push(var r, LocalAllocEntry {
+                name: bname,
+                has_alloc: scrut_alloc,
+                is_decl: true,
+                alias_target: empty_name()
+            });
+        }
+        self.scan_stmt_local_allocs(var r, tree, env, arm.body, var locals, true, depth + 1);
+        compact_local_allocs(var locals, arm_mark);
+    }
+    return;
+}
+
+fn (var self: Engine) scan_block_local_allocs(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    block: ast::Block,
+    var locals: array::Array<LocalAllocEntry>,
+    conditional: bool,
+    depth: i64
+) -> void {
+    if depth > 64 {
+        return;
+    }
+    let mark = locals.len();
+    var idx = 0;
+    while block_statement_at(tree, block, idx) |item| {
+        idx = idx + 1;
+        self.scan_stmt_local_allocs(var r, tree, env, item, var locals, conditional, depth + 1);
+    }
+    compact_local_allocs(var locals, mark);
+    return;
+}
+
+fn (var self: Engine) scan_stmt_local_allocs(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    stmt: ast::Statement,
+    var locals: array::Array<LocalAllocEntry>,
+    conditional: bool,
+    depth: i64
+) -> void {
+    if depth > 64 {
+        return;
+    }
+    match tree.statements.at(stmt.node) {
+        Block(_) => {
+            self.scan_block_local_allocs(var r, tree, env, ast::Block { node: stmt.node, location: null }, var locals, conditional, depth + 1);
+        },
+        Let(let_stmt) => {
+            let copied = let_stmt;
+            self.scan_expr_mutations_alloc(var r, tree, env, copied.value, var locals, depth + 1);
+            let lname = self.names.intern_text(var r, tree, copied.name);
+            let lalloc = self.expr_has_allocator_owner_locals(var r, tree, env, copied.value, empty_name(), var locals, depth + 1);
+            let alias = self.capture_alias_root_name(var r, tree, copied.value);
+            locals.push(var r, LocalAllocEntry {
+                name: lname,
+                has_alloc: lalloc,
+                is_decl: true,
+                alias_target: alias
+            });
+        },
+        Assign(assign_stmt) => {
+            let copied = assign_stmt;
+            self.scan_expr_mutations_alloc(var r, tree, env, copied.value, var locals, depth + 1);
+            let tgt = unwrap_expression_markers(tree, copied.target);
+            let aalloc = self.expr_has_allocator_owner_locals(var r, tree, env, copied.value, empty_name(), var locals, depth + 1);
+            if ident_expr(tree, tgt) |ident| {
+                let aname = self.names.intern_text(var r, tree, ident.name);
+                self.update_local_alloc(var r, env, var locals, aname, aalloc, conditional, 0);
+            } else if lvalue_root_ident(tree, tgt) |root_ident| {
+                if aalloc {
+                    let aname = self.names.intern_text(var r, tree, root_ident.name);
+                    self.update_local_alloc(var r, env, var locals, aname, true, true, 0);
+                }
+            }
+        },
+        Expr(expr_stmt) => {
+            let expr = expr_stmt.expr;
+            self.scan_expr_mutations_alloc(var r, tree, env, expr, var locals, depth + 1);
+        },
+        If(if_stmt) => {
+            let copied = if_stmt;
+            self.scan_if_local_allocs(var r, tree, env, copied, var locals, depth + 1);
+        },
+        Match(match_stmt) => {
+            self.scan_match_local_allocs(var r, tree, env, match_stmt, var locals, depth + 1);
+        },
+        While(while_stmt) => {
+            let copied = while_stmt;
+            self.scan_expr_mutations_alloc(var r, tree, env, copied.condition, var locals, depth + 1);
+            let cond_alloc = if !text_empty(tree, copied.capture) {
+                self.expr_has_allocator_owner_locals(var r, tree, env, copied.condition, empty_name(), var locals, depth + 1)
+            } else {
+                false
+            };
+            let loop_mark = locals.len();
+            if !text_empty(tree, copied.capture) {
+                let cname = self.names.intern_text(var r, tree, copied.capture);
+                let alias = self.capture_alias_root_name(var r, tree, copied.condition);
+                locals.push(var r, LocalAllocEntry {
+                    name: cname,
+                    has_alloc: cond_alloc,
+                    is_decl: true,
+                    alias_target: alias
+                });
+            }
+            self.scan_block_local_allocs(var r, tree, env, copied.body, var locals, true, depth + 1);
+            compact_local_allocs(var locals, loop_mark);
+        },
+        For(for_stmt) => {
+            let copied = for_stmt;
+            let loop_mark = locals.len();
+            let cname = self.names.intern_text(var r, tree, copied.name);
+            locals.push(var r, LocalAllocEntry {
+                name: cname,
+                has_alloc: false,
+                is_decl: true,
+                alias_target: empty_name()
+            });
+            self.scan_block_local_allocs(var r, tree, env, copied.body, var locals, true, depth + 1);
+            compact_local_allocs(var locals, loop_mark);
+        },
+        With(with_stmt) => {
+            let copied = with_stmt;
+            let tgt_alloc = self.expr_has_allocator_owner_locals(var r, tree, env, copied.target, empty_name(), var locals, depth + 1);
+            let alias = if copied.mutable {
+                self.capture_alias_root_name(var r, tree, copied.target)
+            } else {
+                empty_name()
+            };
+            let with_mark = locals.len();
+            let bname = self.names.intern_text(var r, tree, copied.binding);
+            locals.push(var r, LocalAllocEntry {
+                name: bname,
+                has_alloc: tgt_alloc,
+                is_decl: true,
+                alias_target: alias
+            });
+            self.scan_block_local_allocs(var r, tree, env, copied.body, var locals, conditional, depth + 1);
+            compact_local_allocs(var locals, with_mark);
+        },
+        Region(region_stmt) => {
+            let copied = region_stmt;
+            let reg_mark = locals.len();
+            let rname = self.names.intern_text(var r, tree, copied.name);
+            locals.push(var r, LocalAllocEntry {
+                name: rname,
+                has_alloc: false,
+                is_decl: true,
+                alias_target: empty_name()
+            });
+            self.scan_block_local_allocs(var r, tree, env, copied.body, var locals, conditional, depth + 1);
+            compact_local_allocs(var locals, reg_mark);
+        },
+        ComptimeIf(c_stmt) => {
+            let copied = c_stmt;
+            self.scan_block_local_allocs(var r, tree, env, copied.consequence, var locals, true, depth + 1);
+            if copied.alternative |alt| {
+                self.scan_block_local_allocs(var r, tree, env, alt, var locals, true, depth + 1);
+            }
+        },
+        ComptimeFor(c_stmt) => {
+            let copied = c_stmt;
+            self.scan_block_local_allocs(var r, tree, env, copied.body, var locals, true, depth + 1);
+        },
+        ComptimeMatch(c_stmt) => {
+            let copied = c_stmt;
+            self.scan_block_local_allocs(var r, tree, env, copied.body, var locals, true, depth + 1);
+        },
+        Return(_) => {},
+        Defer(_) => {},
+        ErrDefer(_) => {},
+        Break(_) => {},
+        Continue(_) => {},
+        Recovered(_) => {},
+    }
+    return;
+}
+
+fn (var self: Engine) stmt_tail_has_allocator_owner(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    stmt: ast::Statement,
+    expected_type: Name,
+    capture: ast::Text,
+    capture_alloc: bool,
+    var locals: array::Array<LocalAllocEntry>,
+    depth: i64
+) -> bool {
+    let mark = locals.len();
+    if tree.texts.at(capture.node).len() > 0 {
+        let cname = self.names.intern_text(var r, tree, capture);
+        locals.push(var r, LocalAllocEntry {
+            name: cname,
+            has_alloc: capture_alloc,
+            is_decl: true,
+            alias_target: empty_name()
+        });
+    }
+    let res = self.stmt_tail_has_allocator_owner_inner(var r, tree, env, stmt, expected_type, var locals, depth + 1);
+    while locals.len() > mark {
+        let _ = locals.pop();
+    }
+    return res;
+}
+
+fn (var self: Engine) stmt_tail_has_allocator_owner_inner(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    stmt: ast::Statement,
+    expected_type: Name,
+    var locals: array::Array<LocalAllocEntry>,
+    depth: i64
+) -> bool {
+    if !is_empty(expected_type) {
+        let unwrapped_exp = self.unwrap_result_type_for_region(var r, expected_type);
+        if !is_empty(unwrapped_exp) and !self.is_resource_type(unwrapped_exp) and
+            !self.field_type_needs_consume(var r, unwrapped_exp) {
+            return false;
+        }
+    }
+    if depth > 128 {
+        return true;
+    }
+    match tree.statements.at(stmt.node) {
+        Block(block) => {
+            let count = block.statements.len();
+            if count == 0 {
+                return false;
+            }
+            let mark = locals.len();
+            var idx = 0;
+            while idx + 1 < count {
+                let item = block.statements.get_or_panic(idx);
+                idx = idx + 1;
+                self.scan_stmt_local_allocs(var r, tree, env, item, var locals, false, depth + 1);
+            }
+            let last = block.statements.get_or_panic(count - 1);
+            let res = self.stmt_tail_has_allocator_owner_inner(var r, tree, env, last, expected_type, var locals, depth + 1);
+            while locals.len() > mark {
+                let _ = locals.pop();
+            }
+            return res;
+        },
+        Expr(expr_stmt) => {
+            return self.expr_has_allocator_owner_locals(var r, tree, env, expr_stmt.expr, expected_type, var locals, depth + 1);
+        },
+        If(if_stmt) => {
+            let copied = if_stmt;
+            return self.if_expr_has_allocator_owner(var r, tree, env, copied, expected_type, var locals, depth + 1);
+        },
+        Match(match_stmt) => {
+            return self.match_expr_has_allocator_owner(var r, tree, env, match_stmt, expected_type, var locals, depth + 1);
+        },
+        Let(_) => return false,
+        Assign(_) => return false,
+        Return(_) => return false,
+        Defer(_) => return false,
+        ErrDefer(_) => return false,
+        While(_) => return false,
+        For(_) => return false,
+        Break(_) => return false,
+        Continue(_) => return false,
+        ComptimeIf(_) => return false,
+        ComptimeFor(_) => return false,
+        ComptimeMatch(_) => return false,
+        With(_) => return false,
+        Region(_) => return false,
+        Recovered(_) => return false,
+    }
+}
+
+fn (var self: Engine) call_expr_has_allocator_owner(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    call: ast::CallExpr,
+    expected_type: Name,
+    var locals: array::Array<LocalAllocEntry>,
+    depth: i64
+) -> bool {
+    var method_field: ?ast::FieldExpr = null;
+    var method_type_arg: ?ast::Text = null;
+    if field_expr(tree, call.callee) |field| {
+        if !field.namespace {
+            method_field = field;
+        }
+    } else if type_apply_expr(tree, call.callee) |apply| {
+        if field_expr(tree, apply.callee) |field| {
+            if !field.namespace {
+                method_field = field;
+                method_type_arg = apply.type_arg;
+            }
+        }
+    }
+    if method_field |field| {
+        let recv_type = self.expr_binding_type_for_region(var r, tree, env, field.receiver);
+        let mname = self.names.intern_text(var r, tree, field.name);
+        var method_fn: ?FunctionHandle = null;
+        var recv_is_std = false;
+        if !is_empty(recv_type) {
+            if method_type_arg |targ| {
+                method_fn = self.resolve_typed_method_fn(var r, tree, recv_type, field.name, targ);
+            } else if self.std_container_base(var r, recv_type) |base| {
+                recv_is_std = true;
+                method_fn = self.std_method_info(var r, base, recv_type, mname);
+            } else if self.impl_method(recv_type, mname) |mfn| {
+                method_fn = mfn;
+                if self.static_param_count(mfn) > 0 {
+                    let recv_base = self.names.generic_base_or_self(var r, recv_type);
+                    if self.std_method_info(var r, recv_base, recv_type, mname) |inst| {
+                        method_fn = inst;
+                    }
+                }
+            }
+        }
+        var ret_type = expected_type;
+        if method_fn |found| {
+            let raw_ret = self.return_type_name(found);
+            let subst_ret = if !is_empty(recv_type) {
+                self.substitute_struct_field(var r, recv_type, raw_ret)
+            } else {
+                raw_ret
+            };
+            if !is_empty(subst_ret) {
+                ret_type = subst_ret;
+            }
+        }
+        let unwrapped_ret = self.unwrap_result_type_for_region(var r, ret_type);
+        if !is_empty(unwrapped_ret) {
+            if self.is_resource_type(unwrapped_ret) {
+                return true;
+            }
+            if !self.field_type_needs_consume(var r, unwrapped_ret) {
+                return false;
+            }
+        }
+        if recv_is_std {
+            if text_equals(tree, field.name, "clone") or text_equals(tree, field.name, "try_clone") {
+                return false;
+            }
+            if text_equals(tree, field.name, "clone_alloc") {
+                if arg_at(tree, call.args, 0) |alloc_arg| {
+                    let reg = self.allocator_arg_region_expr(var r, tree, env, alloc_arg);
+                    if reg.root > 0 and reg.depth > 0 {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if text_equals(tree, field.name, "pop") or text_equals(tree, field.name, "pop_or_panic") or
+                text_equals(tree, field.name, "remove") or text_equals(tree, field.name, "remove_alloc") or
+                text_equals(tree, field.name, "remove_bounded") or text_equals(tree, field.name, "replace") or
+                text_equals(tree, field.name, "put_alloc") or text_equals(tree, field.name, "put") or
+                text_equals(tree, field.name, "try_put") or text_equals(tree, field.name, "take") {
+                let recv_reg = self.compute_expr_region(var r, tree, env, field.receiver, empty_name());
+                if recv_reg.is_region_data and !recv_reg.may_be_alloc {
+                    return false;
+                }
+                return self.expr_has_allocator_owner_locals(var r, tree, env, field.receiver, empty_name(), var locals, depth + 1);
+            }
+            if text_equals(tree, field.name, "at") or text_equals(tree, field.name, "at_mut") or
+                text_equals(tree, field.name, "as_bytes") or text_equals(tree, field.name, "as_slice") or
+                text_equals(tree, field.name, "as_mut_bytes") or text_equals(tree, field.name, "as_mut_slice") {
+                return false;
+            }
+        }
+        if method_fn |found| {
+            let summary_idx = self.ensure_alloc_summary(var r, tree, found);
+            var ret_alloc = false;
+            var ret_alloc_mask: u64 = 0;
+            var ret_mask: u64 = 0;
+            if self.alloc_summaries.at(summary_idx) |summary| {
+                ret_alloc = summary.returns_alloc_owned;
+                ret_alloc_mask = summary.return_alloc_param_mask;
+                ret_mask = summary.return_param_mask;
+            }
+            if ret_alloc {
+                return true;
+            }
+            if ret_alloc_mask != 0 {
+                var ai = 0;
+                while arg_at(tree, call.args, ai) |a_expr| {
+                    if (ret_alloc_mask & param_bit(ai + 1)) != 0 {
+                        let areg = self.allocator_arg_region_expr(var r, tree, env, a_expr);
+                        if areg.root <= 0 or areg.depth <= 0 {
+                            return true;
+                        }
+                    }
+                    ai = ai + 1;
+                }
+            }
+            if ret_mask != 0 {
+                if (ret_mask & param_bit(0)) != 0 {
+                    if self.expr_has_allocator_owner_locals(var r, tree, env, field.receiver, recv_type, var locals, depth + 1) {
+                        return true;
+                    }
+                }
+                var ai = 0;
+                while arg_at(tree, call.args, ai) |a_expr| {
+                    if (ret_mask & param_bit(ai + 1)) != 0 {
+                        var p_type = empty_name();
+                        if self.param_at(found, ai + 1) |param| {
+                            p_type = self.substitute_struct_field(var r, recv_type, param.type_name);
+                        }
+                        if self.expr_has_allocator_owner_locals(var r, tree, env, a_expr, p_type, var locals, depth + 1) {
+                            return true;
+                        }
+                    }
+                    ai = ai + 1;
+                }
+                return false;
+            }
+            return false;
+        }
+        if self.func_uses_regions {
+            let creg = self.compute_call_expr_region(var r, tree, env, call, unwrapped_ret);
+            if creg.is_region_data and !creg.may_be_alloc {
+                return false;
+            }
+        }
+        return !is_empty(unwrapped_ret) and self.field_type_needs_consume(var r, unwrapped_ret);
+    }
+    var union_field: ?ast::FieldExpr = null;
+    if field_expr(tree, call.callee) |field| {
+        if field.namespace {
+            union_field = field;
+        }
+    } else if type_apply_expr(tree, call.callee) |apply| {
+        if field_expr(tree, apply.callee) |ufield| {
+            if ufield.namespace {
+                union_field = ufield;
+            }
+        }
+    }
+    if union_field |field| {
+        if self.qualified_name(var r, tree, field.receiver) |dotted| {
+            let ns_key = self.namespace_key(var r, dotted);
+            if self.is_union(ns_key) {
+                if self.is_resource_type(ns_key) {
+                    return true;
+                }
+                if arg_at(tree, call.args, 0) |payload| {
+                    var payload_t = empty_name();
+                    if self.union_variant_payload_text(ns_key, tree, field.name) |found| {
+                        payload_t = found;
+                    }
+                    return self.expr_has_allocator_owner_locals(var r, tree, env, payload, payload_t, var locals, depth + 1);
+                }
+                return false;
+            }
+        }
+    }
+    var fn_handle: ?FunctionHandle = null;
+    if self.called_user_function(var r, tree, env, call.callee) |called| {
+        fn_handle = called.function;
+    } else if self.called_function_for_region(var r, tree, call.callee) |found| {
+        fn_handle = found;
+    }
+    var ret_type = expected_type;
+    if fn_handle |found| {
+        let raw_ret = self.return_type_name(found);
+        if !is_empty(raw_ret) {
+            ret_type = raw_ret;
+        }
+    }
+    let unwrapped_ret = self.unwrap_result_type_for_region(var r, ret_type);
+    if !is_empty(unwrapped_ret) {
+        if self.is_resource_type(unwrapped_ret) {
+            return true;
+        }
+        if !self.field_type_needs_consume(var r, unwrapped_ret) {
+            return false;
+        }
+    }
+    if fn_handle |found| {
+        let summary_idx = self.ensure_alloc_summary(var r, tree, found);
+        var ret_alloc = false;
+        var ret_alloc_mask: u64 = 0;
+        var ret_mask: u64 = 0;
+        if self.alloc_summaries.at(summary_idx) |summary| {
+            ret_alloc = summary.returns_alloc_owned;
+            ret_alloc_mask = summary.return_alloc_param_mask;
+            ret_mask = summary.return_param_mask;
+        }
+        if ret_alloc {
+            return true;
+        }
+        if ret_alloc_mask != 0 {
+            var ai = 0;
+            while arg_at(tree, call.args, ai) |a_expr| {
+                if (ret_alloc_mask & param_bit(ai)) != 0 {
+                    let areg = self.allocator_arg_region_expr(var r, tree, env, a_expr);
+                    if areg.root <= 0 or areg.depth <= 0 {
+                        return true;
+                    }
+                }
+                ai = ai + 1;
+            }
+        }
+        if ret_mask != 0 {
+            var ai = 0;
+            while arg_at(tree, call.args, ai) |a_expr| {
+                if (ret_mask & param_bit(ai)) != 0 {
+                    var p_type = empty_name();
+                    if self.param_at(found, ai) |param| {
+                        p_type = param.type_name;
+                    }
+                    if self.expr_has_allocator_owner_locals(var r, tree, env, a_expr, p_type, var locals, depth + 1) {
+                        return true;
+                    }
+                }
+                ai = ai + 1;
+            }
+            return false;
+        }
+        return false;
+    }
+    if self.func_uses_regions {
+        let creg = self.compute_call_expr_region(var r, tree, env, call, unwrapped_ret);
+        if creg.is_region_data and !creg.may_be_alloc {
+            return false;
+        }
+    }
+    return !is_empty(unwrapped_ret) and self.field_type_needs_consume(var r, unwrapped_ret);
+}
+
+fn (var self: Engine) ensure_alloc_summary_slot(var r: mem::Region, fn_idx: i64) -> void {
+    while self.alloc_summaries.len() <= fn_idx {
+        self.alloc_summaries.push(var r, FunctionAllocSummary {
+            computed: false,
+            returns_alloc_owned: false,
+            returns_region: false,
+            return_alloc_param_mask: 0,
+            return_param_mask: 0,
+            effects_start: 0,
+            effects_len: 0
+        });
+    }
+    return;
+}
+
+fn add_param_effect(var r: mem::Region, var effects: array::Array<ParamAllocEffect>, effect: ParamAllocEffect) -> bool {
+    var index = 0;
+    while effects.get(index) |seen| {
+        index = index + 1;
+        if seen.param_idx == effect.param_idx and
+            seen.alloc_param_idx == effect.alloc_param_idx and
+            seen.kind == effect.kind {
+            return false;
+        }
+    }
+    effects.push(var r, effect);
+    return true;
+}
+
+fn (var self: Engine) ensure_alloc_summary(var r: mem::Region, tree: ast::Ast, root_fn: FunctionHandle) -> i64 {
+    let root_idx = root_fn.fn_idx;
+    self.ensure_alloc_summary_slot(var r, root_idx);
+    if self.alloc_summaries.at(root_idx) |existing| {
+        if existing.computed {
+            return root_idx;
+        }
+    }
+    region scratch(r) {
+        var batch = SummaryBatch {
+            entries: array::new<SummaryBatchEntry>(var scratch),
+            fn_to_batch: map::new<i64, i64>(var scratch),
+            worklist: array::new<i64>(var scratch)
+        };
+        let _ = enqueue_summary_fn(var scratch, var batch, root_fn, 0);
+        while batch.worklist.pop() |cursor| {
+            var should_walk = false;
+            var entry_fn = root_fn;
+            var entry_depth = 0;
+            var old_ret_alloc = false;
+            var old_ret_reg = false;
+            var old_ret_alloc_mask: u64 = 0;
+            var old_ret_mask: u64 = 0;
+            var old_eff_len = 0;
+            if batch.entries.at_mut(cursor) |entry| {
+                if entry.dirty and entry.visits < 64 {
+                    entry.dirty = false;
+                    entry.visits = entry.visits + 1;
+                    should_walk = true;
+                    entry_fn = entry.handle;
+                    entry_depth = entry.inst_depth;
+                    old_ret_alloc = entry.returns_alloc_owned;
+                    old_ret_reg = entry.returns_region;
+                    old_ret_alloc_mask = entry.return_alloc_param_mask;
+                    old_ret_mask = entry.return_param_mask;
+                    old_eff_len = entry.effects.len();
+                }
+            }
+            if !should_walk {
+                continue;
+            }
+            self.extract_local_alloc_summary(var r, var scratch, tree, var batch, cursor, entry_fn, entry_depth);
+            var changed = false;
+            var notify = array::new<i64>(var scratch);
+            if batch.entries.at(cursor) |entry| {
+                if entry.returns_alloc_owned != old_ret_alloc or
+                    entry.returns_region != old_ret_reg or
+                    entry.return_alloc_param_mask != old_ret_alloc_mask or
+                    entry.return_param_mask != old_ret_mask or
+                    entry.effects.len() != old_eff_len {
+                    changed = true;
+                    var ci = 0;
+                    while entry.callers.get(ci) |caller_idx| {
+                        ci = ci + 1;
+                        notify.push(var scratch, caller_idx);
+                    }
+                }
+            }
+            if changed {
+                var ni = 0;
+                while notify.get(ni) |caller_idx| {
+                    ni = ni + 1;
+                    if batch.entries.at_mut(caller_idx) |caller_entry| {
+                        if !caller_entry.dirty and caller_entry.visits < 64 {
+                            caller_entry.dirty = true;
+                            batch.worklist.push(var scratch, caller_idx);
+                        }
+                    }
+                }
+            }
+        }
+        var b_idx = 0;
+        while b_idx < batch.entries.len() {
+            var entry_handle = root_fn;
+            var entry_ret_alloc = false;
+            var entry_ret_reg = false;
+            var entry_ret_alloc_mask: u64 = 0;
+            var entry_ret_mask: u64 = 0;
+            let eff_start = self.alloc_summary_effects.len();
+            if batch.entries.at(b_idx) |entry| {
+                entry_handle = entry.handle;
+                entry_ret_alloc = entry.returns_alloc_owned;
+                entry_ret_reg = entry.returns_region;
+                entry_ret_alloc_mask = entry.return_alloc_param_mask;
+                entry_ret_mask = entry.return_param_mask;
+                var fi = 0;
+                while entry.effects.get(fi) |eff| {
+                    fi = fi + 1;
+                    self.alloc_summary_effects.push(var r, eff);
+                }
+            }
+            let eff_len = self.alloc_summary_effects.len() - eff_start;
+            self.ensure_alloc_summary_slot(var r, entry_handle.fn_idx);
+            if self.alloc_summaries.at_mut(entry_handle.fn_idx) |slot| {
+                slot.computed = true;
+                slot.returns_alloc_owned = entry_ret_alloc;
+                slot.returns_region = entry_ret_reg;
+                slot.return_alloc_param_mask = entry_ret_alloc_mask;
+                slot.return_param_mask = entry_ret_mask;
+                slot.effects_start = eff_start;
+                slot.effects_len = eff_len;
+            }
+            b_idx = b_idx + 1;
+        }
+    }
+    return root_idx;
+}
+
+fn enqueue_summary_fn(var scratch: mem::Region, var batch: SummaryBatch, handle: FunctionHandle, inst_depth: i64) -> i64 {
+    if batch.fn_to_batch.get(handle.fn_idx) |found| {
+        return found;
+    }
+    let idx = batch.entries.len();
+    let effects = array::new<ParamAllocEffect>(var scratch);
+    let callers = array::new<i64>(var scratch);
+    batch.entries.push(var scratch, SummaryBatchEntry {
+        handle: handle,
+        inst_depth: inst_depth,
+        dirty: true,
+        visits: 0,
+        returns_alloc_owned: false,
+        returns_region: false,
+        return_alloc_param_mask: 0,
+        return_param_mask: 0,
+        effects: move effects,
+        callers: move callers
+    });
+    let _ = batch.fn_to_batch.put(var scratch, handle.fn_idx, idx);
+    batch.worklist.push(var scratch, idx);
+    return idx;
+}
+
+fn record_summary_caller(var scratch: mem::Region, var batch: SummaryBatch, callee_idx: i64, caller_idx: i64) -> void {
+    if batch.entries.at_mut(callee_idx) |entry| {
+        var ci = 0;
+        while entry.callers.get(ci) |seen| {
+            ci = ci + 1;
+            if seen == caller_idx {
+                return;
+            }
+        }
+        entry.callers.push(var scratch, caller_idx);
+    }
+    return;
+}
+
+fn (var self: Engine in r) summarize_std_container_fn(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    handle: FunctionHandle
+) -> bool {
+    var fn_name = empty_name();
+    var is_recv = false;
+    var param_count = 0;
+    var ret_type = empty_name();
+    with self.functions |functions| {
+        let info = functions.at(handle.index);
+        fn_name = info.name;
+        is_recv = info.receiver;
+        param_count = info.params.len();
+        ret_type = info.return_type;
+    }
+    if is_recv and param_count > 0 {
+        if self.param_at(handle, 0) |first| {
+            let recv_type = self.names.borrowed_value(var r, first.type_name);
+            if self.std_container_base(var r, recv_type) |base| {
+                let dot = self.names.last_index_of(fn_name, '.');
+                if dot >= 0 {
+                    let method = self.names.intern_slice(var r, fn_name, dot + 1, self.names.len(fn_name));
+                    if self.std_container(base) |container| {
+                        if self.std_method_facts(container, method) |facts| {
+                            if batch.entries.at_mut(batch_idx) |entry| {
+                                if self.names.is(method, "clone_alloc") {
+                                    entry.return_alloc_param_mask = entry.return_alloc_param_mask | param_bit(1);
+                                }
+                                if self.names.is(method, "clone") or self.names.is(method, "try_clone") {
+                                    entry.returns_region = true;
+                                }
+                                if self.is_region_grow_method(container, method) {
+                                    let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                        param_idx: 0,
+                                        alloc_param_idx: -1,
+                                        kind: ParamAllocEffectKind::GrowWithRegion
+                                    });
+                                }
+                                if self.names.is(method, "pop") or self.names.is(method, "pop_or_panic") or
+                                    self.names.is(method, "remove") or self.names.is(method, "remove_alloc") or
+                                    self.names.is(method, "remove_bounded") or self.names.is(method, "replace") or
+                                    self.names.is(method, "put") or self.names.is(method, "try_put") or
+                                    self.names.is(method, "put_alloc") or self.names.is(method, "take") or
+                                    self.names.is(method, "get") or self.names.is(method, "get_or_panic") {
+                                    entry.return_param_mask = entry.return_param_mask | param_bit(0);
+                                }
+                                if same_name(method, self.common.deinit_name) or self.names.is(method, "take") {
+                                    if param_count >= 2 {
+                                        if self.param_at(handle, 1) |second| {
+                                            if same_name(second.type_name, self.common.allocator_name) {
+                                                let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                                    param_idx: 0,
+                                                    alloc_param_idx: 1,
+                                                    kind: ParamAllocEffectKind::Release
+                                                });
+                                            }
+                                        }
+                                    }
+                                } else if self.names.is(method, "clear") or self.names.is(method, "truncate") {
+                                    if container == stdmethod::Container::Array and param_count >= 2 {
+                                        let elem = self.container_elem_type(var r, recv_type);
+                                        if is_empty(elem) or self.value_type_needs_consume(var r, elem) {
+                                            let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                                param_idx: 0,
+                                                alloc_param_idx: 1,
+                                                kind: ParamAllocEffectKind::Release
+                                            });
+                                        }
+                                    }
+                                } else if facts.names_allocator or self.is_alloc_mutating_method(method) {
+                                    let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                        param_idx: 0,
+                                        alloc_param_idx: 1,
+                                        kind: ParamAllocEffectKind::MutateWithAlloc
+                                    });
+                                }
+                                let elem = self.container_elem_type(var r, recv_type);
+                                let elem_needs_consume = is_empty(elem) or self.is_resource_type(elem) or self.field_type_needs_consume(var r, elem);
+                                if container == stdmethod::Container::Array {
+                                    if self.names.is(method, "push") or self.names.is(method, "try_push") {
+                                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                            param_idx: 2,
+                                            alloc_param_idx: -1,
+                                            kind: ParamAllocEffectKind::StoreIntoRegion
+                                        });
+                                    } else if self.names.is(method, "set") or self.names.is(method, "replace") or
+                                        self.names.is(method, "restore_swap") or self.names.is(method, "push_alloc") {
+                                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                            param_idx: 2,
+                                            alloc_param_idx: 0,
+                                            kind: ParamAllocEffectKind::StoreIntoRegion
+                                        });
+                                        if self.names.is(method, "push_alloc") and elem_needs_consume {
+                                            let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                                param_idx: 2,
+                                                alloc_param_idx: 1,
+                                                kind: ParamAllocEffectKind::MutateWithAlloc
+                                            });
+                                        }
+                                    }
+                                } else if container == stdmethod::Container::Arena {
+                                    if self.names.is(method, "add") or self.names.is(method, "try_add") {
+                                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                            param_idx: 2,
+                                            alloc_param_idx: -1,
+                                            kind: ParamAllocEffectKind::StoreIntoRegion
+                                        });
+                                    } else if self.names.is(method, "add_alloc") {
+                                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                            param_idx: 2,
+                                            alloc_param_idx: 0,
+                                            kind: ParamAllocEffectKind::StoreIntoRegion
+                                        });
+                                        if elem_needs_consume {
+                                            let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                                param_idx: 2,
+                                                alloc_param_idx: 1,
+                                                kind: ParamAllocEffectKind::MutateWithAlloc
+                                            });
+                                        }
+                                    }
+                                } else if container == stdmethod::Container::Map {
+                                    if self.names.is(method, "put") or self.names.is(method, "try_put") {
+                                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                            param_idx: 3,
+                                            alloc_param_idx: -1,
+                                            kind: ParamAllocEffectKind::StoreIntoRegion
+                                        });
+                                    } else if self.names.is(method, "put_alloc") {
+                                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                            param_idx: 3,
+                                            alloc_param_idx: 0,
+                                            kind: ParamAllocEffectKind::StoreIntoRegion
+                                        });
+                                        if elem_needs_consume {
+                                            let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                                param_idx: 3,
+                                                alloc_param_idx: 1,
+                                                kind: ParamAllocEffectKind::MutateWithAlloc
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if self.names.is(fn_name, "std::mem::Region.deinit") or
+        self.names.is(fn_name, "std::mem::BoundedRegion.deinit") or
+        self.names.is(fn_name, "std::mem::Heap.deinit") {
+        return true;
+    }
+    if self.names.is(fn_name, "std::mem::release_owned") {
+        if batch.entries.at_mut(batch_idx) |entry| {
+            let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                param_idx: 1,
+                alloc_param_idx: 0,
+                kind: ParamAllocEffectKind::Release
+            });
+        }
+        return true;
+    }
+    if self.names.is(fn_name, "std::mem::box") {
+        if batch.entries.at_mut(batch_idx) |entry| {
+            entry.return_alloc_param_mask = entry.return_alloc_param_mask | param_bit(0);
+            if self.param_at(handle, 1) |val_param| {
+                if self.is_resource_type(val_param.type_name) or self.value_type_needs_consume(var r, val_param.type_name) {
+                    let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                        param_idx: 1,
+                        alloc_param_idx: 0,
+                        kind: ParamAllocEffectKind::MutateWithAlloc
+                    });
+                    let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                        param_idx: 1,
+                        alloc_param_idx: 0,
+                        kind: ParamAllocEffectKind::StoreIntoRegion
+                    });
+                }
+            }
+        }
+        return true;
+    }
+    if self.names.is(fn_name, "std::array::new_alloc") or
+        self.names.is(fn_name, "std::map::new_alloc") or
+        self.names.is(fn_name, "std::string::new_alloc") or
+        self.names.is(fn_name, "std::string::from_bytes_alloc") or
+        self.names.is(fn_name, "std::string::join_alloc") or
+        self.names.is(fn_name, "std::arena::new_alloc") {
+        if batch.entries.at_mut(batch_idx) |entry| {
+            entry.return_alloc_param_mask = entry.return_alloc_param_mask | param_bit(0);
+        }
+        return true;
+    }
+    if self.names.is(fn_name, "std::array::new") or
+        self.names.is(fn_name, "std::array::with_capacity") or
+        self.names.is(fn_name, "std::array::in_bounded") or
+        self.names.is(fn_name, "std::map::new") or
+        self.names.is(fn_name, "std::map::in_bounded") or
+        self.names.is(fn_name, "std::string::new") or
+        self.names.is(fn_name, "std::string::from_bytes") or
+        self.names.is(fn_name, "std::string::join") or
+        self.names.is(fn_name, "std::string::split") or
+        self.names.is(fn_name, "std::string::trim_space") or
+        self.names.is(fn_name, "std::string::in_bounded") or
+        self.names.is(fn_name, "std::string::try_from_bytes") or
+        self.names.is(fn_name, "std::arena::new") or
+        self.names.is(fn_name, "std::arena::in_bounded") {
+        if batch.entries.at_mut(batch_idx) |entry| {
+            entry.returns_region = true;
+        }
+        return true;
+    }
+    let _ = ret_type;
+    return false;
+}
+
+fn (var self: Engine in r) summarize_bodyless_fn(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    handle: FunctionHandle
+) -> void {
+    var has_extern = false;
+    var is_std = false;
+    var is_void_deinit = false;
+    var param_count = 0;
+    var ret_type = empty_name();
+    with self.functions |functions| {
+        let info = functions.at(handle.index);
+        has_extern = info.has_extern_abi;
+        is_std = info.is_std_fn;
+        is_void_deinit = info.is_void_deinit;
+        param_count = info.params.len();
+        ret_type = info.return_type;
+    }
+    if has_extern {
+        return;
+    }
+    var alloc_idx = -1;
+    var has_region = false;
+    var pi = 0;
+    while pi < param_count {
+        if self.param_at(handle, pi) |param| {
+            if same_name(param.type_name, self.common.allocator_name) and alloc_idx < 0 {
+                alloc_idx = pi;
+            }
+            if self.is_region_param_type(var r, param.type_name) {
+                has_region = true;
+            }
+        }
+        pi = pi + 1;
+    }
+    let unwrapped_ret = self.unwrap_result_type_for_region(var r, ret_type);
+    if !is_empty(unwrapped_ret) and !has_region and
+        (self.is_resource_type(unwrapped_ret) or self.field_type_needs_consume(var r, unwrapped_ret)) {
+        if alloc_idx >= 0 {
+            if batch.entries.at_mut(batch_idx) |entry| {
+                if is_std {
+                    entry.return_alloc_param_mask = entry.return_alloc_param_mask | param_bit(alloc_idx);
+                } else {
+                    entry.returns_alloc_owned = true;
+                }
+            }
+        } else if self.is_resource_type(unwrapped_ret) {
+            if !is_std {
+                if batch.entries.at_mut(batch_idx) |entry| {
+                    entry.returns_alloc_owned = true;
+                }
+            }
+        } else {
+            var move_mask: u64 = 0;
+            var mi = 0;
+            while mi < param_count {
+                if self.param_at(handle, mi) |param| {
+                    if param.mode == ast::ParamMode::Move and
+                        !self.is_plain_non_slice_type(var r, param.type_name) and
+                        !self.names.is_view_type(param.type_name) and
+                        self.value_type_needs_consume(var r, param.type_name) {
+                        move_mask = move_mask | param_bit(mi);
+                    }
+                }
+                mi = mi + 1;
+            }
+            if batch.entries.at_mut(batch_idx) |entry| {
+                if move_mask != 0 {
+                    entry.return_param_mask = move_mask;
+                } else {
+                    entry.returns_alloc_owned = true;
+                }
+            }
+        }
+    }
+    if is_void_deinit and param_count >= 2 and alloc_idx >= 0 {
+        if batch.entries.at_mut(batch_idx) |entry| {
+            let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                param_idx: 0,
+                alloc_param_idx: alloc_idx,
+                kind: ParamAllocEffectKind::Release
+            });
+        }
+        return;
+    }
+    if is_std and alloc_idx < 0 {
+        return;
+    }
+    let eff_alloc_idx = if is_std { alloc_idx } else { -1 };
+    pi = 0;
+    while pi < param_count {
+        if self.param_at(handle, pi) |param| {
+            if !self.is_plain_non_slice_type(var r, param.type_name) and
+                !self.names.is_view_type(param.type_name) and
+                !self.is_region_param_type(var r, param.type_name) and
+                !self.is_resource_type(param.type_name) and
+                self.value_type_needs_consume(var r, param.type_name) {
+                if param.mut_borrow {
+                    if batch.entries.at_mut(batch_idx) |entry| {
+                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                            param_idx: pi,
+                            alloc_param_idx: eff_alloc_idx,
+                            kind: ParamAllocEffectKind::MutateWithAlloc
+                        });
+                    }
+                } else if param.mode == ast::ParamMode::Move {
+                    if batch.entries.at_mut(batch_idx) |entry| {
+                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                            param_idx: pi,
+                            alloc_param_idx: eff_alloc_idx,
+                            kind: ParamAllocEffectKind::Release
+                        });
+                    }
+                }
+            }
+        }
+        pi = pi + 1;
+    }
+    return;
+}
+
+fn (var self: Engine in r) extract_local_alloc_summary(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    tree: ast::Ast,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    handle: FunctionHandle,
+    cur_inst_depth: i64
+) -> void {
+    let saved_subst = self.type_arg_values.current;
+    let saved_fn = self.current_function;
+    self.type_arg_values.current = self.functions.at(handle.index).inst_subst;
+    self.current_function = handle;
+    self.extract_local_alloc_summary_inner(var r, var scratch, tree, var batch, batch_idx, handle, cur_inst_depth);
+    self.type_arg_values.current = saved_subst;
+    self.current_function = saved_fn;
+    return;
+}
+
+fn (var self: Engine in r) extract_local_alloc_summary_inner(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    tree: ast::Ast,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    handle: FunctionHandle,
+    cur_inst_depth: i64
+) -> void {
+    if self.summarize_std_container_fn(var r, var scratch, var batch, batch_idx, handle) {
+        return;
+    }
+    var body_opt: ?ast::Block = null;
+    var param_count = 0;
+    var has_extern = false;
+    with self.functions |functions| {
+        let info = functions.at(handle.index);
+        body_opt = info.body;
+        param_count = info.params.len();
+        has_extern = info.has_extern_abi;
+    }
+    if has_extern {
+        return;
+    }
+    if body_opt |body| {
+        var env = array::new<SummaryBinding>(var scratch);
+        var pi = 0;
+        while pi < param_count {
+            if self.param_at(handle, pi) |param| {
+                let is_reg = self.is_region_param_type(var r, param.type_name);
+                let is_alloc = same_name(param.type_name, self.common.allocator_name);
+                let ap = if is_alloc or is_reg { pi } else { -1 };
+                let pmask = if is_reg or is_alloc or
+                    self.is_plain_non_slice_type(var r, param.type_name) or
+                    self.names.is_view_type(param.type_name) {
+                    0
+                } else {
+                    param_bit(pi)
+                };
+                env.push(var scratch, SummaryBinding {
+                    name: param.name,
+                    type_name: param.type_name,
+                    param_mask: pmask,
+                    alloc_param: ap,
+                    is_region_local: false,
+                    alloc_owned: false,
+                    alloc_src_mask: 0
+                });
+            }
+            pi = pi + 1;
+        }
+        self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, handle, cur_inst_depth, body, var env);
+        return;
+    }
+    self.summarize_bodyless_fn(var r, var scratch, var batch, batch_idx, handle);
+    return;
+}
+
+fn lookup_summary_binding(env: array::Array<SummaryBinding>, name: Name) -> ?i64 {
+    var idx = env.len();
+    while idx > 0 {
+        idx = idx - 1;
+        if env.at(idx) |entry| {
+            if same_name(entry.name, name) {
+                return idx;
+            }
+        }
+    }
+    return null;
+}
+
+fn (var self: Engine in r) summary_walk_block(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    tree: ast::Ast,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    cur_fn: FunctionHandle,
+    cur_inst_depth: i64,
+    block: ast::Block,
+    var env: array::Array<SummaryBinding> in scratch
+) -> void {
+    let mark = env.len();
+    var deferred = array::new<ast::Expression>(var scratch);
+    var idx = 0;
+    while block_statement_at(tree, block, idx) |stmt| {
+        idx = idx + 1;
+        match tree.statements.at(stmt.node) {
+            Defer(d) => {
+                deferred.push(var scratch, d.expr);
+            },
+            ErrDefer(d) => {
+                deferred.push(var scratch, d.expr);
+            },
+            _ => {},
+        }
+        self.summary_walk_stmt(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt, var env);
+    }
+    while deferred.pop() |dexpr| {
+        let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, dexpr, var env);
+    }
+    while env.len() > mark {
+        let _ = env.pop();
+    }
+    return;
+}
+
+fn (var self: Engine in r) summary_walk_stmt(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    tree: ast::Ast,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    cur_fn: FunctionHandle,
+    cur_inst_depth: i64,
+    statement: ast::Statement,
+    var env: array::Array<SummaryBinding> in scratch
+) -> void {
+    match tree.statements.at(statement.node) {
+        Block(_) => {
+            self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, ast::Block { node: statement.node, location: null }, var env);
+        },
+        Let(stmt) => {
+            let val_info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt.value, var env);
+            var btype = val_info.type_name;
+            if stmt.type_name |ann| {
+                let written = self.names.intern_type(var r, tree, ann);
+                let subst = self.substitute_ownership_type(var r, written);
+                if !is_empty(subst) {
+                    btype = subst;
+                }
+            }
+            let bname = self.names.intern_text(var r, tree, stmt.name);
+            env.push(var scratch, SummaryBinding {
+                name: bname,
+                type_name: btype,
+                param_mask: val_info.param_mask,
+                alloc_param: val_info.alloc_param,
+                is_region_local: val_info.is_region_local,
+                alloc_owned: val_info.alloc_owned,
+                alloc_src_mask: val_info.alloc_src_mask
+            });
+        },
+        Assign(stmt) => {
+            let tgt_info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt.target, var env);
+            let val_info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt.value, var env);
+            let val_is_owner = is_empty(val_info.type_name) or
+                self.is_resource_type(val_info.type_name) or
+                self.field_type_needs_consume(var r, val_info.type_name);
+            let tgt_is_owner = is_empty(tgt_info.type_name) or
+                self.is_resource_type(tgt_info.type_name) or
+                self.field_type_needs_consume(var r, tgt_info.type_name);
+            if same_name(tgt_info.type_name, self.common.allocator_name) and tgt_info.param_mask != 0 {
+                if batch.entries.at_mut(batch_idx) |entry| {
+                    var p = 0;
+                    while p < 64 {
+                        if (tgt_info.param_mask & param_bit(p)) != 0 {
+                            let eff_alloc = if val_info.alloc_param >= 0 {
+                                val_info.alloc_param
+                            } else if (val_info.param_mask & param_bit(p)) != 0 {
+                                p
+                            } else {
+                                -1
+                            };
+                            let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                param_idx: p,
+                                alloc_param_idx: eff_alloc,
+                                kind: ParamAllocEffectKind::MutateWithAlloc
+                            });
+                        }
+                        p = p + 1;
+                    }
+                }
+            }
+            if tgt_info.param_mask != 0 and val_is_owner and tgt_is_owner {
+                if val_info.is_region_local {
+                    if batch.entries.at_mut(batch_idx) |entry| {
+                        var p = 0;
+                        while p < 64 {
+                            if (tgt_info.param_mask & param_bit(p)) != 0 {
+                                let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                    param_idx: p,
+                                    alloc_param_idx: -1,
+                                    kind: ParamAllocEffectKind::GrowWithRegion
+                                });
+                            }
+                            p = p + 1;
+                        }
+                    }
+                }
+                if val_info.alloc_owned {
+                    if batch.entries.at_mut(batch_idx) |entry| {
+                        var p = 0;
+                        while p < 64 {
+                            if (tgt_info.param_mask & param_bit(p)) != 0 {
+                                let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                    param_idx: p,
+                                    alloc_param_idx: -1,
+                                    kind: ParamAllocEffectKind::MutateWithAlloc
+                                });
+                            }
+                            p = p + 1;
+                        }
+                    }
+                }
+                if val_info.alloc_src_mask != 0 {
+                    if batch.entries.at_mut(batch_idx) |entry| {
+                        var p = 0;
+                        while p < 64 {
+                            if (tgt_info.param_mask & param_bit(p)) != 0 {
+                                var q = 0;
+                                while q < 64 {
+                                    if (val_info.alloc_src_mask & param_bit(q)) != 0 {
+                                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                            param_idx: p,
+                                            alloc_param_idx: q,
+                                            kind: ParamAllocEffectKind::MutateWithAlloc
+                                        });
+                                    }
+                                    q = q + 1;
+                                }
+                            }
+                            p = p + 1;
+                        }
+                    }
+                }
+            }
+            if val_info.param_mask != 0 and val_is_owner and tgt_is_owner {
+                if tgt_info.is_region_local {
+                    if batch.entries.at_mut(batch_idx) |entry| {
+                        var p = 0;
+                        while p < 64 {
+                            if (val_info.param_mask & param_bit(p)) != 0 {
+                                let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                    param_idx: p,
+                                    alloc_param_idx: -1,
+                                    kind: ParamAllocEffectKind::StoreIntoRegion
+                                });
+                            }
+                            p = p + 1;
+                        }
+                    }
+                } else if tgt_info.param_mask != 0 {
+                    if batch.entries.at_mut(batch_idx) |entry| {
+                        var p = 0;
+                        while p < 64 {
+                            if (val_info.param_mask & param_bit(p)) != 0 {
+                                var q = 0;
+                                while q < 64 {
+                                    if (tgt_info.param_mask & param_bit(q)) != 0 and q != p {
+                                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                            param_idx: p,
+                                            alloc_param_idx: q,
+                                            kind: ParamAllocEffectKind::StoreIntoRegion
+                                        });
+                                    }
+                                    q = q + 1;
+                                }
+                            }
+                            p = p + 1;
+                        }
+                    }
+                }
+            }
+            let unwrapped_t = unwrap_expression_markers(tree, stmt.target);
+            let direct_ident = ident_expr(tree, unwrapped_t) != null;
+            if lvalue_root_ident(tree, unwrapped_t) |ident| {
+                let iname = self.names.intern_text(var r, tree, ident.name);
+                if lookup_summary_binding(env, iname) |slot_idx| {
+                    if env.at_mut(slot_idx) |slot| {
+                        slot.param_mask = slot.param_mask | val_info.param_mask;
+                        if direct_ident and slot.alloc_param != val_info.alloc_param {
+                            slot.alloc_param = -1;
+                        }
+                        if val_info.is_region_local {
+                            slot.is_region_local = true;
+                        } else if direct_ident and same_name(slot.type_name, self.common.allocator_name) {
+                            slot.is_region_local = false;
+                        }
+                        if val_info.alloc_owned {
+                            slot.alloc_owned = true;
+                        }
+                        slot.alloc_src_mask = slot.alloc_src_mask | val_info.alloc_src_mask;
+                    }
+                }
+            }
+        },
+        Expr(stmt) => {
+            let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt.expr, var env);
+        },
+        Return(stmt) => {
+            if stmt.value |val| {
+                let ret_info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, val, var env);
+                let ret_type = self.unwrap_result_type_for_region(var r, self.return_type_name(cur_fn));
+                if !is_empty(ret_type) and
+                    (self.is_resource_type(ret_type) or self.field_type_needs_consume(var r, ret_type)) {
+                    if ret_info.alloc_owned {
+                        if batch.entries.at_mut(batch_idx) |entry| {
+                            entry.returns_alloc_owned = true;
+                        }
+                    }
+                    if ret_info.is_region_local {
+                        if batch.entries.at_mut(batch_idx) |entry| {
+                            entry.returns_region = true;
+                        }
+                    }
+                    if ret_info.alloc_src_mask != 0 {
+                        if batch.entries.at_mut(batch_idx) |entry| {
+                            entry.return_alloc_param_mask = entry.return_alloc_param_mask | ret_info.alloc_src_mask;
+                        }
+                    }
+                    if ret_info.param_mask != 0 {
+                        if batch.entries.at_mut(batch_idx) |entry| {
+                            entry.return_param_mask = entry.return_param_mask | ret_info.param_mask;
+                        }
+                    }
+                }
+            }
+        },
+        Defer(stmt) => {
+            let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt.expr, var env);
+        },
+        ErrDefer(stmt) => {
+            let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt.expr, var env);
+        },
+        If(stmt) => {
+            let copied = stmt;
+            let cond_info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.condition, var env);
+            let mark = env.len();
+            if !text_empty(tree, copied.capture) {
+                let cname = self.names.intern_text(var r, tree, copied.capture);
+                let opt_t = self.names.optional_payload_name(var r, cond_info.type_name);
+                let elem_t = self.names.borrowed_value(var r, opt_t);
+                env.push(var scratch, SummaryBinding {
+                    name: cname,
+                    type_name: elem_t,
+                    param_mask: cond_info.param_mask,
+                    alloc_param: cond_info.alloc_param,
+                    is_region_local: cond_info.is_region_local,
+                    alloc_owned: cond_info.alloc_owned,
+                    alloc_src_mask: cond_info.alloc_src_mask
+                });
+            }
+            self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.consequence, var env);
+            while env.len() > mark {
+                let _ = env.pop();
+            }
+            if copied.alternative |alt| {
+                let alt_mark = env.len();
+                if !text_empty(tree, copied.err_capture) {
+                    let ename = self.names.intern_text(var r, tree, copied.err_capture);
+                    env.push(var scratch, SummaryBinding {
+                        name: ename,
+                        type_name: empty_name(),
+                        param_mask: 0,
+                        alloc_param: -1,
+                        is_region_local: false,
+                        alloc_owned: false,
+                        alloc_src_mask: 0
+                    });
+                }
+                self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, alt, var env);
+                while env.len() > alt_mark {
+                    let _ = env.pop();
+                }
+            }
+        },
+        While(stmt) => {
+            let copied = stmt;
+            let snap_len = env.len();
+            var pass = 0;
+            while pass < 2 {
+                pass = pass + 1;
+                var before_hash: u64 = 0;
+                var si = 0;
+                while si < snap_len {
+                    if env.at(si) |slot| {
+                        if is_empty(slot.type_name) or !self.is_plain_non_slice_type(var r, slot.type_name) {
+                            before_hash = before_hash ^ slot.param_mask ^ slot.alloc_src_mask;
+                            if slot.alloc_owned {
+                                before_hash = before_hash ^ (cast<u64>(1) << cast<u64>(si % 63));
+                            }
+                            if slot.is_region_local {
+                                before_hash = before_hash ^ (cast<u64>(1) << cast<u64>((si + 7) % 63));
+                            }
+                        }
+                    }
+                    si = si + 1;
+                }
+                let cond_info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.condition, var env);
+                let mark = env.len();
+                if !text_empty(tree, copied.capture) {
+                    let cname = self.names.intern_text(var r, tree, copied.capture);
+                    let opt_t = self.names.optional_payload_name(var r, cond_info.type_name);
+                    let elem_t = self.names.borrowed_value(var r, opt_t);
+                    env.push(var scratch, SummaryBinding {
+                        name: cname,
+                        type_name: elem_t,
+                        param_mask: cond_info.param_mask,
+                        alloc_param: cond_info.alloc_param,
+                        is_region_local: cond_info.is_region_local,
+                        alloc_owned: cond_info.alloc_owned,
+                        alloc_src_mask: cond_info.alloc_src_mask
+                    });
+                }
+                self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.body, var env);
+                while env.len() > mark {
+                    let _ = env.pop();
+                }
+                var after_hash: u64 = 0;
+                si = 0;
+                while si < snap_len {
+                    if env.at(si) |slot| {
+                        if is_empty(slot.type_name) or !self.is_plain_non_slice_type(var r, slot.type_name) {
+                            after_hash = after_hash ^ slot.param_mask ^ slot.alloc_src_mask;
+                            if slot.alloc_owned {
+                                after_hash = after_hash ^ (cast<u64>(1) << cast<u64>(si % 63));
+                            }
+                            if slot.is_region_local {
+                                after_hash = after_hash ^ (cast<u64>(1) << cast<u64>((si + 7) % 63));
+                            }
+                        }
+                    }
+                    si = si + 1;
+                }
+                if after_hash == before_hash {
+                    break;
+                }
+            }
+        },
+        For(stmt) => {
+            let copied = stmt;
+            let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.start, var env);
+            let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.end, var env);
+            let mark = env.len();
+            let cname = self.names.intern_text(var r, tree, copied.name);
+            env.push(var scratch, SummaryBinding {
+                name: cname,
+                type_name: self.common.i64_name,
+                param_mask: 0,
+                alloc_param: -1,
+                is_region_local: false,
+                alloc_owned: false,
+                alloc_src_mask: 0
+            });
+            self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.body, var env);
+            while env.len() > mark {
+                let _ = env.pop();
+            }
+        },
+        Match(stmt) => {
+            let scrut_info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt.value, var env);
+            let scrut_type = self.names.borrowed_value(var r, scrut_info.type_name);
+            var a_idx = 0;
+            while stmt.arms.at(a_idx) |arm| {
+                a_idx = a_idx + 1;
+                let arm_mark = env.len();
+                if !text_empty(tree, arm.binding) {
+                    let bname = self.names.intern_text(var r, tree, arm.binding);
+                    var ptype = empty_name();
+                    if !is_empty(scrut_type) {
+                        if self.union_variant_payload_text(scrut_type, tree, arm.tag) |found| {
+                            ptype = self.substitute_struct_field(var r, scrut_type, found);
+                        }
+                    }
+                    env.push(var scratch, SummaryBinding {
+                        name: bname,
+                        type_name: ptype,
+                        param_mask: scrut_info.param_mask,
+                        alloc_param: scrut_info.alloc_param,
+                        is_region_local: scrut_info.is_region_local,
+                        alloc_owned: scrut_info.alloc_owned,
+                        alloc_src_mask: scrut_info.alloc_src_mask
+                    });
+                }
+                self.summary_walk_stmt(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, arm.body, var env);
+                while env.len() > arm_mark {
+                    let _ = env.pop();
+                }
+            }
+        },
+        With(stmt) => {
+            let copied = stmt;
+            let tgt_info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.target, var env);
+            let mark = env.len();
+            let bname = self.names.intern_text(var r, tree, copied.binding);
+            env.push(var scratch, SummaryBinding {
+                name: bname,
+                type_name: self.names.borrowed_value(var r, tgt_info.type_name),
+                param_mask: tgt_info.param_mask,
+                alloc_param: tgt_info.alloc_param,
+                is_region_local: tgt_info.is_region_local,
+                alloc_owned: tgt_info.alloc_owned,
+                alloc_src_mask: tgt_info.alloc_src_mask
+            });
+            self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.body, var env);
+            while env.len() > mark {
+                let _ = env.pop();
+            }
+        },
+        Region(stmt) => {
+            let copied = stmt;
+            let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.source, var env);
+            let mark = env.len();
+            let rname = self.names.intern_text(var r, tree, copied.name);
+            let rtype = self.names.intern(var r, "std::mem::Region");
+            env.push(var scratch, SummaryBinding {
+                name: rname,
+                type_name: rtype,
+                param_mask: 0,
+                alloc_param: -1,
+                is_region_local: true,
+                alloc_owned: false,
+                alloc_src_mask: 0
+            });
+            self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.body, var env);
+            while env.len() > mark {
+                let _ = env.pop();
+            }
+        },
+        ComptimeIf(stmt) => {
+            let copied = stmt;
+            self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.consequence, var env);
+            if copied.alternative |alt| {
+                self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, alt, var env);
+            }
+        },
+        ComptimeFor(stmt) => {
+            let copied = stmt;
+            self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.body, var env);
+        },
+        ComptimeMatch(stmt) => {
+            let copied = stmt;
+            let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.value, var env);
+            self.summary_walk_block(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.body, var env);
+        },
+        Break(_) => {},
+        Continue(_) => {},
+        Recovered(_) => {},
+    }
+    return;
+}
+
+fn (var self: Engine in r) summary_walk_expr(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    tree: ast::Ast,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    cur_fn: FunctionHandle,
+    cur_inst_depth: i64,
+    expression: ast::Expression,
+    var env: array::Array<SummaryBinding> in scratch
+) -> SummaryExprInfo {
+    match tree.expressions.at(expression.node) {
+        Move(marker) => {
+            let inner = marker.value;
+            return self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, inner, var env);
+        },
+        Try(tried) => {
+            let inner = tried.value;
+            var info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, inner, var env);
+            if self.names.error_union_parts(var r, info.type_name) |parts| {
+                info.type_name = parts.success;
+            }
+            return info;
+        },
+        Unsafe(marked) => {
+            let inner = marked.value;
+            return self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, inner, var env);
+        },
+        Prefix(prefix) => {
+            let inner = prefix.right;
+            return self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, inner, var env);
+        },
+        Cast(cast) => {
+            let inner = cast.value;
+            var info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, inner, var env);
+            let written_t = self.names.intern_type(var r, tree, cast.target_type);
+            let target_t = self.substitute_ownership_type(var r, written_t);
+            if !is_empty(target_t) {
+                info.type_name = target_t;
+            }
+            return info;
+        },
+        OrelseGuard(guard) => {
+            var info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, guard.condition, var env);
+            self.summary_walk_stmt(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, guard.exit, var env);
+            info.type_name = self.names.optional_payload_name(var r, info.type_name);
+            return info;
+        },
+        CatchGuard(guard) => {
+            var info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, guard.condition, var env);
+            self.summary_walk_stmt(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, guard.exit, var env);
+            if self.names.error_union_parts(var r, info.type_name) |parts| {
+                info.type_name = parts.success;
+            }
+            return info;
+        },
+        Binary(binary) => {
+            let left = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, binary.left, var env);
+            let right = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, binary.right, var env);
+            if text_equals(tree, binary.operator, "orelse") or text_equals(tree, binary.operator, "catch") {
+                var out_t = left.type_name;
+                if text_equals(tree, binary.operator, "orelse") {
+                    out_t = self.names.optional_payload_name(var r, out_t);
+                } else if self.names.error_union_parts(var r, out_t) |parts| {
+                    out_t = parts.success;
+                }
+                if is_empty(out_t) {
+                    out_t = right.type_name;
+                }
+                let ap = if left.alloc_param == right.alloc_param { left.alloc_param } else { -1 };
+                return SummaryExprInfo {
+                    type_name: out_t,
+                    param_mask: left.param_mask | right.param_mask,
+                    alloc_param: ap,
+                    is_region_local: left.is_region_local or right.is_region_local,
+                    alloc_owned: left.alloc_owned or right.alloc_owned,
+                    alloc_src_mask: left.alloc_src_mask | right.alloc_src_mask
+                };
+            }
+            return zero_summary_expr();
+        },
+        BufferLiteral(literal) => {
+            var mask: u64 = 0;
+            var alloc_src: u64 = 0;
+            var any_region = false;
+            var any_alloc = false;
+            var idx = 0;
+            while idx < literal.elements.len() {
+                let elem = literal.elements.get_or_panic(idx);
+                idx = idx + 1;
+                let einfo = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, elem, var env);
+                mask = mask | einfo.param_mask;
+                alloc_src = alloc_src | einfo.alloc_src_mask;
+                if einfo.is_region_local {
+                    any_region = true;
+                }
+                if einfo.alloc_owned {
+                    any_alloc = true;
+                }
+            }
+            return SummaryExprInfo {
+                type_name: empty_name(),
+                param_mask: mask,
+                alloc_param: -1,
+                is_region_local: any_region,
+                alloc_owned: any_alloc,
+                alloc_src_mask: alloc_src
+            };
+        },
+        VectorLiteral(literal) => {
+            var idx = 0;
+            while idx < literal.lanes.len() {
+                let lane = literal.lanes.get_or_panic(idx);
+                idx = idx + 1;
+                let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, lane, var env);
+            }
+            return zero_summary_expr();
+        },
+        Ident(ident) => {
+            let iname = self.names.intern_text(var r, tree, ident.name);
+            if lookup_summary_binding(env, iname) |slot_idx| {
+                if env.at(slot_idx) |slot| {
+                    return SummaryExprInfo {
+                        type_name: slot.type_name,
+                        param_mask: slot.param_mask,
+                        alloc_param: slot.alloc_param,
+                        is_region_local: slot.is_region_local,
+                        alloc_owned: slot.alloc_owned,
+                        alloc_src_mask: slot.alloc_src_mask
+                    };
+                }
+            }
+            return zero_summary_expr();
+        },
+        Field(field) => {
+            if field.namespace {
+                return zero_summary_expr();
+            }
+            let base = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, field.receiver, var env);
+            let owner_type = self.names.borrowed_value(var r, base.type_name);
+            var ftype = empty_name();
+            if !is_empty(owner_type) {
+                if self.struct_field_type_text(owner_type, tree, field.name) |found| {
+                    ftype = self.substitute_struct_field(var r, owner_type, found);
+                }
+            }
+            let f_is_alloc = same_name(ftype, self.common.allocator_name) or
+                (!is_empty(ftype) and self.capability_carrying_type(var r, ftype));
+            let f_has_owner = is_empty(ftype) or
+                f_is_alloc or
+                self.is_resource_type(ftype) or
+                self.field_type_needs_consume(var r, ftype);
+            let alloc_owned = base.alloc_owned and !is_empty(ftype) and !f_is_alloc and
+                (self.is_resource_type(ftype) or self.field_type_needs_consume(var r, ftype));
+            return SummaryExprInfo {
+                type_name: ftype,
+                param_mask: if f_has_owner { base.param_mask } else { 0 },
+                alloc_param: -1,
+                is_region_local: base.is_region_local and !f_is_alloc,
+                alloc_owned: alloc_owned,
+                alloc_src_mask: if f_has_owner and !f_is_alloc { base.alloc_src_mask } else { 0 }
+            };
+        },
+        Index(index) => {
+            let base = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, index.target, var env);
+            if index.index |idx_expr| {
+                let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, idx_expr, var env);
+            }
+            if index.start |start_expr| {
+                let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, start_expr, var env);
+            }
+            if index.end |end_expr| {
+                let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, end_expr, var env);
+            }
+            if index.slice {
+                return SummaryExprInfo {
+                    type_name: base.type_name,
+                    param_mask: 0,
+                    alloc_param: -1,
+                    is_region_local: false,
+                    alloc_owned: false,
+                    alloc_src_mask: 0
+                };
+            }
+            var elem_t = empty_name();
+            let base_t = self.names.borrowed_value(var r, base.type_name);
+            if !is_empty(base_t) {
+                if self.names.is_view_type(base_t) {
+                    elem_t = self.names.view_elem(var r, base_t);
+                } else if self.names.is_buffer_type(base_t) {
+                    elem_t = self.names.buffer_elem(var r, base_t);
+                } else if self.names.generic_base_is(base_t, "std::array::Array") {
+                    elem_t = self.container_elem_type(var r, base_t);
+                }
+            }
+            let e_has_owner = is_empty(elem_t) or
+                self.is_resource_type(elem_t) or
+                self.field_type_needs_consume(var r, elem_t);
+            return SummaryExprInfo {
+                type_name: elem_t,
+                param_mask: if e_has_owner { base.param_mask } else { 0 },
+                alloc_param: -1,
+                is_region_local: base.is_region_local,
+                alloc_owned: base.alloc_owned and !is_empty(elem_t) and self.field_type_needs_consume(var r, elem_t),
+                alloc_src_mask: if e_has_owner { base.alloc_src_mask } else { 0 }
+            };
+        },
+        StructLiteral(literal) => {
+            let written = self.names.intern_text(var r, tree, literal.type_name);
+            let type_name = self.substitute_ownership_type(var r, written);
+            var mask: u64 = 0;
+            var alloc_src: u64 = 0;
+            var any_region = false;
+            var any_alloc = false;
+            var idx = 0;
+            while literal.fields.at(idx) |field| {
+                let fval = field.value;
+                idx = idx + 1;
+                let finfo = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, fval, var env);
+                mask = mask | finfo.param_mask;
+                alloc_src = alloc_src | finfo.alloc_src_mask;
+                if finfo.is_region_local {
+                    any_region = true;
+                }
+                if finfo.alloc_owned {
+                    any_alloc = true;
+                }
+            }
+            return SummaryExprInfo {
+                type_name: type_name,
+                param_mask: mask,
+                alloc_param: -1,
+                is_region_local: any_region,
+                alloc_owned: any_alloc,
+                alloc_src_mask: alloc_src
+            };
+        },
+        If(stmt) => {
+            let copied = stmt;
+            let cond_info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.condition, var env);
+            let mark = env.len();
+            if !text_empty(tree, copied.capture) {
+                let cname = self.names.intern_text(var r, tree, copied.capture);
+                let opt_t = self.names.optional_payload_name(var r, cond_info.type_name);
+                let elem_t = self.names.borrowed_value(var r, opt_t);
+                env.push(var scratch, SummaryBinding {
+                    name: cname,
+                    type_name: elem_t,
+                    param_mask: cond_info.param_mask,
+                    alloc_param: cond_info.alloc_param,
+                    is_region_local: cond_info.is_region_local,
+                    alloc_owned: cond_info.alloc_owned,
+                    alloc_src_mask: cond_info.alloc_src_mask
+                });
+            }
+            let then_info = self.summary_walk_block_tail(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied.consequence, var env);
+            while env.len() > mark {
+                let _ = env.pop();
+            }
+            var else_info = zero_summary_expr();
+            if copied.alternative |alt| {
+                let alt_mark = env.len();
+                if !text_empty(tree, copied.err_capture) {
+                    let ename = self.names.intern_text(var r, tree, copied.err_capture);
+                    env.push(var scratch, SummaryBinding {
+                        name: ename,
+                        type_name: empty_name(),
+                        param_mask: 0,
+                        alloc_param: -1,
+                        is_region_local: false,
+                        alloc_owned: false,
+                        alloc_src_mask: 0
+                    });
+                }
+                else_info = self.summary_walk_block_tail(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, alt, var env);
+                while env.len() > alt_mark {
+                    let _ = env.pop();
+                }
+            }
+            let out_t = if !is_empty(then_info.type_name) { then_info.type_name } else { else_info.type_name };
+            let ap = if then_info.alloc_param == else_info.alloc_param { then_info.alloc_param } else { -1 };
+            return SummaryExprInfo {
+                type_name: out_t,
+                param_mask: then_info.param_mask | else_info.param_mask,
+                alloc_param: ap,
+                is_region_local: then_info.is_region_local or else_info.is_region_local,
+                alloc_owned: then_info.alloc_owned or else_info.alloc_owned,
+                alloc_src_mask: then_info.alloc_src_mask | else_info.alloc_src_mask
+            };
+        },
+        Match(stmt) => {
+            let scrut_info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt.value, var env);
+            let scrut_type = self.names.borrowed_value(var r, scrut_info.type_name);
+            var out_t = empty_name();
+            var mask: u64 = 0;
+            var alloc_src: u64 = 0;
+            var any_alloc = false;
+            var any_region = false;
+            var a_idx = 0;
+            while stmt.arms.at(a_idx) |arm| {
+                a_idx = a_idx + 1;
+                let arm_mark = env.len();
+                if !text_empty(tree, arm.binding) {
+                    let bname = self.names.intern_text(var r, tree, arm.binding);
+                    var ptype = empty_name();
+                    if !is_empty(scrut_type) {
+                        if self.union_variant_payload_text(scrut_type, tree, arm.tag) |found| {
+                            ptype = self.substitute_struct_field(var r, scrut_type, found);
+                        }
+                    }
+                    env.push(var scratch, SummaryBinding {
+                        name: bname,
+                        type_name: ptype,
+                        param_mask: scrut_info.param_mask,
+                        alloc_param: scrut_info.alloc_param,
+                        is_region_local: scrut_info.is_region_local,
+                        alloc_owned: scrut_info.alloc_owned,
+                        alloc_src_mask: scrut_info.alloc_src_mask
+                    });
+                }
+                let arm_info = self.summary_walk_stmt_tail(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, arm.body, var env);
+                while env.len() > arm_mark {
+                    let _ = env.pop();
+                }
+                if is_empty(out_t) {
+                    out_t = arm_info.type_name;
+                }
+                mask = mask | arm_info.param_mask;
+                alloc_src = alloc_src | arm_info.alloc_src_mask;
+                if arm_info.alloc_owned {
+                    any_alloc = true;
+                }
+                if arm_info.is_region_local {
+                    any_region = true;
+                }
+            }
+            return SummaryExprInfo {
+                type_name: out_t,
+                param_mask: mask,
+                alloc_param: -1,
+                is_region_local: any_region,
+                alloc_owned: any_alloc,
+                alloc_src_mask: alloc_src
+            };
+        },
+        Call(call) => {
+            let copied = call;
+            return self.summary_walk_call(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, copied, var env);
+        },
+        Deref(deref) => {
+            let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, deref.receiver, var env);
+            return zero_summary_expr();
+        },
+        Int(_) => return zero_summary_expr(),
+        Float(_) => return zero_summary_expr(),
+        String(_) => return zero_summary_expr(),
+        CString(_) => return zero_summary_expr(),
+        Null(_) => return zero_summary_expr(),
+        Bool(_) => return zero_summary_expr(),
+        Type(_) => return zero_summary_expr(),
+        Comptime(_) => return zero_summary_expr(),
+        TypeApply(_) => return zero_summary_expr(),
+        Recovered(_) => return zero_summary_expr(),
+    }
+}
+
+fn (var self: Engine in r) summary_walk_block_tail(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    tree: ast::Ast,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    cur_fn: FunctionHandle,
+    cur_inst_depth: i64,
+    block: ast::Block,
+    var env: array::Array<SummaryBinding> in scratch
+) -> SummaryExprInfo {
+    let mark = env.len();
+    var deferred = array::new<ast::Expression>(var scratch);
+    let count = block_len(tree, block);
+    var res = zero_summary_expr();
+    var idx = 0;
+    while idx < count {
+        if block_statement_at(tree, block, idx) |stmt| {
+            match tree.statements.at(stmt.node) {
+                Defer(d) => {
+                    deferred.push(var scratch, d.expr);
+                },
+                ErrDefer(d) => {
+                    deferred.push(var scratch, d.expr);
+                },
+                _ => {},
+            }
+            if idx + 1 == count {
+                res = self.summary_walk_stmt_tail(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt, var env);
+            } else {
+                self.summary_walk_stmt(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt, var env);
+            }
+        }
+        idx = idx + 1;
+    }
+    while deferred.pop() |dexpr| {
+        let _ = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, dexpr, var env);
+    }
+    while env.len() > mark {
+        let _ = env.pop();
+    }
+    return res;
+}
+
+fn (var self: Engine in r) summary_walk_stmt_tail(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    tree: ast::Ast,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    cur_fn: FunctionHandle,
+    cur_inst_depth: i64,
+    stmt: ast::Statement,
+    var env: array::Array<SummaryBinding> in scratch
+) -> SummaryExprInfo {
+    match tree.statements.at(stmt.node) {
+        Block(_) => return self.summary_walk_block_tail(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, ast::Block { node: stmt.node, location: null }, var env),
+        Expr(expr_stmt) => return self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, expr_stmt.expr, var env),
+        _ => {
+            self.summary_walk_stmt(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, stmt, var env);
+            return zero_summary_expr();
+        },
+    }
+}
+
+fn (var self: Engine in r) summary_resolve_generic_fn(
+    var r: mem::Region,
+    tree: ast::Ast,
+    apply: ast::TypeApplyExpr,
+    cur_inst_depth: i64
+) -> ?FunctionHandle {
+    if cur_inst_depth >= 64 {
+        return null;
+    }
+    var target = empty_type_apply_target();
+    if self.type_apply_target(var r, tree, apply, var target) {
+        self.clear_failure(var r);
+        return null;
+    }
+    let base_fn = self.function_named(target.name) orelse return null;
+    if self.static_param_count(base_fn) == 0 {
+        return base_fn;
+    }
+    let resolved_arg = if self.type_arg_values.current != null {
+        self.instantiate_type_arg_text(var r, target.type_arg)
+    } else {
+        target.type_arg
+    };
+    if self.names.has_meta_form(resolved_arg) {
+        return null;
+    }
+    var subst = self.empty_subst(var r);
+    if self.generic_call_subst(var r, tree, target.name, base_fn, resolved_arg, var subst) {
+        self.clear_failure(var r);
+        return base_fn;
+    }
+    let values = self.instance_values(var r, base_fn, resolved_arg);
+    return self.instantiate_function_info(var r, base_fn, subst, values);
+}
+
+fn (var self: Engine in r) summary_apply_callee_and_result(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    cur_inst_depth: i64,
+    callee: FunctionHandle,
+    ret_type: Name,
+    recv_info: SummaryExprInfo,
+    has_recv: bool,
+    arg_infos: array::Array<SummaryExprInfo>,
+    callee_is_inst: bool
+) -> SummaryExprInfo {
+    var callee_effects = array::new<ParamAllocEffect>(var scratch);
+    var callee_returns_alloc = false;
+    var callee_returns_region = false;
+    var callee_ret_alloc_mask: u64 = 0;
+    var callee_ret_mask: u64 = 0;
+    var already_computed = false;
+    if callee.fn_idx < self.alloc_summaries.len() {
+        if self.alloc_summaries.at(callee.fn_idx) |summary| {
+            if summary.computed {
+                already_computed = true;
+                callee_returns_alloc = summary.returns_alloc_owned;
+                callee_returns_region = summary.returns_region;
+                callee_ret_alloc_mask = summary.return_alloc_param_mask;
+                callee_ret_mask = summary.return_param_mask;
+                var fi = 0;
+                while fi < summary.effects_len {
+                    let eff = self.alloc_summary_effects.get_or_panic(summary.effects_start + fi);
+                    fi = fi + 1;
+                    callee_effects.push(var scratch, eff);
+                }
+            }
+        }
+    }
+    if !already_computed {
+        let next_depth = if callee_is_inst { cur_inst_depth + 1 } else { cur_inst_depth };
+        let callee_batch_idx = enqueue_summary_fn(var scratch, var batch, callee, next_depth);
+        record_summary_caller(var scratch, var batch, callee_batch_idx, batch_idx);
+        if batch.entries.at(callee_batch_idx) |callee_entry| {
+            callee_returns_alloc = callee_entry.returns_alloc_owned;
+            callee_returns_region = callee_entry.returns_region;
+            callee_ret_alloc_mask = callee_entry.return_alloc_param_mask;
+            callee_ret_mask = callee_entry.return_param_mask;
+            var fi = 0;
+            while callee_entry.effects.get(fi) |eff| {
+                fi = fi + 1;
+                callee_effects.push(var scratch, eff);
+            }
+        }
+    }
+    var all_args = array::new<SummaryExprInfo>(var scratch);
+    if has_recv {
+        all_args.push(var scratch, recv_info);
+    }
+    var ai_copy = 0;
+    while arg_infos.get(ai_copy) |item| {
+        ai_copy = ai_copy + 1;
+        all_args.push(var scratch, item);
+    }
+    let total_args = all_args.len();
+    var eff_idx = 0;
+    while callee_effects.get(eff_idx) |eff| {
+        eff_idx = eff_idx + 1;
+        if eff.param_idx < 0 or eff.param_idx >= total_args {
+            continue;
+        }
+        let target_arg = all_args.get_or_panic(eff.param_idx);
+        if eff.kind == ParamAllocEffectKind::StoreIntoRegion and eff.alloc_param_idx >= 0 and eff.alloc_param_idx < total_args {
+            let dst_arg = all_args.get_or_panic(eff.alloc_param_idx);
+            if dst_arg.param_mask != 0 {
+                if target_arg.is_region_local {
+                    if batch.entries.at_mut(batch_idx) |caller_entry| {
+                        var q = 0;
+                        while q < 64 {
+                            if (dst_arg.param_mask & param_bit(q)) != 0 {
+                                let _ = add_param_effect(var scratch, var caller_entry.effects, ParamAllocEffect {
+                                    param_idx: q,
+                                    alloc_param_idx: -1,
+                                    kind: ParamAllocEffectKind::GrowWithRegion
+                                });
+                            }
+                            q = q + 1;
+                        }
+                    }
+                }
+                if target_arg.alloc_owned {
+                    if batch.entries.at_mut(batch_idx) |caller_entry| {
+                        var q = 0;
+                        while q < 64 {
+                            if (dst_arg.param_mask & param_bit(q)) != 0 {
+                                let _ = add_param_effect(var scratch, var caller_entry.effects, ParamAllocEffect {
+                                    param_idx: q,
+                                    alloc_param_idx: -1,
+                                    kind: ParamAllocEffectKind::MutateWithAlloc
+                                });
+                            }
+                            q = q + 1;
+                        }
+                    }
+                }
+                if target_arg.alloc_src_mask != 0 {
+                    if batch.entries.at_mut(batch_idx) |caller_entry| {
+                        var q = 0;
+                        while q < 64 {
+                            if (dst_arg.param_mask & param_bit(q)) != 0 {
+                                var a_bit = 0;
+                                while a_bit < 64 {
+                                    if (target_arg.alloc_src_mask & param_bit(a_bit)) != 0 {
+                                        let _ = add_param_effect(var scratch, var caller_entry.effects, ParamAllocEffect {
+                                            param_idx: q,
+                                            alloc_param_idx: a_bit,
+                                            kind: ParamAllocEffectKind::MutateWithAlloc
+                                        });
+                                    }
+                                    a_bit = a_bit + 1;
+                                }
+                            }
+                            q = q + 1;
+                        }
+                    }
+                }
+            }
+        }
+        if target_arg.param_mask == 0 {
+            continue;
+        }
+        if eff.kind == ParamAllocEffectKind::GrowWithRegion {
+            var mapped_reg = -1;
+            if eff.alloc_param_idx >= 0 and eff.alloc_param_idx < total_args {
+                let r_arg = all_args.get_or_panic(eff.alloc_param_idx);
+                if r_arg.alloc_param >= 0 {
+                    mapped_reg = r_arg.alloc_param;
+                }
+            }
+            if batch.entries.at_mut(batch_idx) |caller_entry| {
+                var p = 0;
+                while p < 64 {
+                    if (target_arg.param_mask & param_bit(p)) != 0 {
+                        let _ = add_param_effect(var scratch, var caller_entry.effects, ParamAllocEffect {
+                            param_idx: p,
+                            alloc_param_idx: mapped_reg,
+                            kind: ParamAllocEffectKind::GrowWithRegion
+                        });
+                    }
+                    p = p + 1;
+                }
+            }
+            continue;
+        }
+        if eff.kind == ParamAllocEffectKind::StoreIntoRegion {
+            if eff.alloc_param_idx < 0 {
+                if batch.entries.at_mut(batch_idx) |caller_entry| {
+                    var p = 0;
+                    while p < 64 {
+                        if (target_arg.param_mask & param_bit(p)) != 0 {
+                            let _ = add_param_effect(var scratch, var caller_entry.effects, ParamAllocEffect {
+                                param_idx: p,
+                                alloc_param_idx: -1,
+                                kind: ParamAllocEffectKind::StoreIntoRegion
+                            });
+                        }
+                        p = p + 1;
+                    }
+                }
+            } else if eff.alloc_param_idx < total_args {
+                let dst_arg = all_args.get_or_panic(eff.alloc_param_idx);
+                if batch.entries.at_mut(batch_idx) |caller_entry| {
+                    var p = 0;
+                    while p < 64 {
+                        if (target_arg.param_mask & param_bit(p)) != 0 {
+                            if dst_arg.is_region_local {
+                                let _ = add_param_effect(var scratch, var caller_entry.effects, ParamAllocEffect {
+                                    param_idx: p,
+                                    alloc_param_idx: -1,
+                                    kind: ParamAllocEffectKind::StoreIntoRegion
+                                });
+                            }
+                            var q = 0;
+                            while q < 64 {
+                                if (dst_arg.param_mask & param_bit(q)) != 0 and q != p {
+                                    let _ = add_param_effect(var scratch, var caller_entry.effects, ParamAllocEffect {
+                                        param_idx: p,
+                                        alloc_param_idx: q,
+                                        kind: ParamAllocEffectKind::StoreIntoRegion
+                                    });
+                                }
+                                q = q + 1;
+                            }
+                        }
+                        p = p + 1;
+                    }
+                }
+            }
+            continue;
+        }
+        let self_alloc = eff.alloc_param_idx >= 0 and eff.alloc_param_idx == eff.param_idx;
+        var base_mapped_alloc = -1;
+        var alloc_arg_mask: u64 = 0;
+        var alloc_arg_is_reg = false;
+        if !self_alloc and eff.alloc_param_idx >= 0 and eff.alloc_param_idx < total_args {
+            let alloc_arg = all_args.get_or_panic(eff.alloc_param_idx);
+            base_mapped_alloc = alloc_arg.alloc_param;
+            alloc_arg_mask = alloc_arg.param_mask;
+            alloc_arg_is_reg = alloc_arg.is_region_local;
+        }
+        if batch.entries.at_mut(batch_idx) |caller_entry| {
+            var p = 0;
+            while p < 64 {
+                if (target_arg.param_mask & param_bit(p)) != 0 {
+                    let mapped_alloc = if self_alloc {
+                        p
+                    } else if base_mapped_alloc >= 0 {
+                        base_mapped_alloc
+                    } else if (alloc_arg_mask & param_bit(p)) != 0 {
+                        p
+                    } else {
+                        -1
+                    };
+                    let _ = add_param_effect(var scratch, var caller_entry.effects, ParamAllocEffect {
+                        param_idx: p,
+                        alloc_param_idx: mapped_alloc,
+                        kind: eff.kind
+                    });
+                    if eff.kind == ParamAllocEffectKind::MutateWithAlloc and alloc_arg_is_reg {
+                        let _ = add_param_effect(var scratch, var caller_entry.effects, ParamAllocEffect {
+                            param_idx: p,
+                            alloc_param_idx: base_mapped_alloc,
+                            kind: ParamAllocEffectKind::GrowWithRegion
+                        });
+                    }
+                }
+                p = p + 1;
+            }
+        }
+    }
+    let unwrapped = self.unwrap_result_type_for_region(var r, ret_type);
+    var has_region_arg = false;
+    var has_alloc_arg = false;
+    var p_idx = 0;
+    while self.param_at(callee, p_idx) |param| {
+        if self.is_region_param_type(var r, param.type_name) {
+            has_region_arg = true;
+        }
+        if same_name(param.type_name, self.common.allocator_name) {
+            has_alloc_arg = true;
+        }
+        p_idx = p_idx + 1;
+    }
+    var mask: u64 = 0;
+    let returns_ref = self.names.is_explicit_borrow(unwrapped) or self.names.is_borrow_optional(ret_type);
+    let returns_owner = !is_empty(unwrapped) and
+        (self.is_resource_type(unwrapped) or self.field_type_needs_consume(var r, unwrapped));
+    if returns_ref {
+        var ai = 0;
+        while all_args.get(ai) |info| {
+            if self.param_at(callee, ai) |param| {
+                if param.borrow {
+                    mask = mask | info.param_mask;
+                }
+            }
+            ai = ai + 1;
+        }
+    }
+    var is_reg_local = callee_returns_region or (has_region_arg and !has_alloc_arg and
+        !self.is_resource_type(unwrapped) and
+        (is_empty(unwrapped) or !self.is_plain_non_slice_type(var r, unwrapped)));
+    var alloc_owned = false;
+    var alloc_src: u64 = 0;
+    if returns_owner {
+        if callee_returns_alloc {
+            alloc_owned = true;
+        }
+        if callee_ret_alloc_mask != 0 {
+            var ai = 0;
+            while all_args.get(ai) |ainfo| {
+                if (callee_ret_alloc_mask & param_bit(ai)) != 0 {
+                    if ainfo.is_region_local {
+                        is_reg_local = true;
+                    } else if ainfo.alloc_param >= 0 {
+                        alloc_src = alloc_src | param_bit(ainfo.alloc_param);
+                    } else if ainfo.param_mask != 0 {
+                        alloc_src = alloc_src | ainfo.param_mask;
+                    } else {
+                        alloc_owned = true;
+                    }
+                }
+                ai = ai + 1;
+            }
+        }
+        if callee_ret_mask != 0 {
+            var ri = 0;
+            while all_args.get(ri) |rinfo| {
+                if (callee_ret_mask & param_bit(ri)) != 0 {
+                    if rinfo.alloc_owned {
+                        alloc_owned = true;
+                    }
+                    if rinfo.is_region_local {
+                        is_reg_local = true;
+                    }
+                    alloc_src = alloc_src | rinfo.alloc_src_mask;
+                    mask = mask | rinfo.param_mask;
+                }
+                ri = ri + 1;
+            }
+        }
+    }
+    return SummaryExprInfo {
+        type_name: ret_type,
+        param_mask: mask,
+        alloc_param: -1,
+        is_region_local: is_reg_local,
+        alloc_owned: alloc_owned,
+        alloc_src_mask: alloc_src
+    };
+}
+
+fn (var self: Engine in r) summary_invalidate_var_alloc_args(
+    var r: mem::Region,
+    tree: ast::Ast,
+    callee: FunctionHandle,
+    param_offset: i64,
+    args: ast::ExpressionList,
+    var env: array::Array<SummaryBinding> in _
+) -> void {
+    var a_idx = 0;
+    while arg_at(tree, args, a_idx) |arg| {
+        if self.param_at(callee, a_idx + param_offset) |param| {
+            if param.mut_borrow and same_name(param.type_name, self.common.allocator_name) {
+                if lvalue_root_ident(tree, arg) |ident| {
+                    let iname = self.names.intern_text(var r, tree, ident.name);
+                    if lookup_summary_binding(env, iname) |slot_idx| {
+                        if env.at_mut(slot_idx) |slot| {
+                            slot.alloc_param = -1;
+                            slot.is_region_local = false;
+                        }
+                    }
+                }
+            }
+        }
+        a_idx = a_idx + 1;
+    }
+    return;
+}
+
+fn (var self: Engine in r) summary_walk_call(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    tree: ast::Ast,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    cur_fn: FunctionHandle,
+    cur_inst_depth: i64,
+    call: ast::CallExpr,
+    var env: array::Array<SummaryBinding> in scratch
+) -> SummaryExprInfo {
+    var arg_infos = array::new<SummaryExprInfo>(var scratch);
+    var a_idx = 0;
+    while arg_at(tree, call.args, a_idx) |arg| {
+        a_idx = a_idx + 1;
+        let info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, arg, var env);
+        arg_infos.push(var scratch, info);
+    }
+    var method_field: ?ast::FieldExpr = null;
+    var method_type_arg: ?ast::Text = null;
+    if field_expr(tree, call.callee) |field| {
+        if !field.namespace {
+            method_field = field;
+        }
+    } else if type_apply_expr(tree, call.callee) |apply| {
+        if field_expr(tree, apply.callee) |mfield| {
+            if !mfield.namespace {
+                method_field = mfield;
+                method_type_arg = apply.type_arg;
+            }
+        }
+    }
+    if method_field |field| {
+        let recv_info = self.summary_walk_expr(var r, var scratch, tree, var batch, batch_idx, cur_fn, cur_inst_depth, field.receiver, var env);
+        let recv_type = self.names.borrowed_value(var r, recv_info.type_name);
+        let method = self.names.intern_text(var r, tree, field.name);
+        if !is_empty(recv_type) {
+            if method_type_arg |targ| {
+                if cur_inst_depth < 64 {
+                    if self.resolve_typed_method_fn(var r, tree, recv_type, field.name, targ) |inst_fn| {
+                        self.summary_invalidate_var_alloc_args(var r, tree, inst_fn, 1, call.args, var env);
+                        let raw_ret = self.return_type_name(inst_fn);
+                        let subst_ret = self.substitute_struct_field(var r, recv_type, raw_ret);
+                        return self.summary_apply_callee_and_result(var r, var scratch, var batch, batch_idx, cur_inst_depth, inst_fn, subst_ret, recv_info, true, arg_infos, true);
+                    }
+                }
+                return zero_summary_expr();
+            }
+            if self.std_container_base(var r, recv_type) |base| {
+                return self.summary_walk_std_method(var r, var scratch, tree, var batch, batch_idx, field.receiver, recv_info, recv_type, base, method, arg_infos, var env);
+            }
+            if self.impl_method(recv_type, method) |callee_fn| {
+                var target_fn = callee_fn;
+                var was_inst = false;
+                if self.static_param_count(callee_fn) > 0 and cur_inst_depth < 64 {
+                    let recv_base = self.names.generic_base_or_self(var r, recv_type);
+                    if self.std_method_info(var r, recv_base, recv_type, method) |inst_fn| {
+                        target_fn = inst_fn;
+                        was_inst = true;
+                    }
+                }
+                self.summary_invalidate_var_alloc_args(var r, tree, target_fn, 1, call.args, var env);
+                let raw_ret = self.return_type_name(target_fn);
+                let subst_ret = self.substitute_struct_field(var r, recv_type, raw_ret);
+                return self.summary_apply_callee_and_result(var r, var scratch, var batch, batch_idx, cur_inst_depth, target_fn, subst_ret, recv_info, true, arg_infos, was_inst);
+            }
+        }
+        if same_name(method, self.common.deinit_name) and arg_infos.len() == 1 {
+            let alloc_info = arg_infos.get_or_panic(0);
+            if same_name(alloc_info.type_name, self.common.allocator_name) or alloc_info.alloc_param >= 0 {
+                if batch.entries.at_mut(batch_idx) |entry| {
+                    var p = 0;
+                    while p < 64 {
+                        if (recv_info.param_mask & param_bit(p)) != 0 {
+                            let eff_alloc = if alloc_info.alloc_param >= 0 {
+                                alloc_info.alloc_param
+                            } else if (alloc_info.param_mask & param_bit(p)) != 0 {
+                                p
+                            } else {
+                                -1
+                            };
+                            let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                param_idx: p,
+                                alloc_param_idx: eff_alloc,
+                                kind: ParamAllocEffectKind::Release
+                            });
+                        }
+                        p = p + 1;
+                    }
+                }
+            }
+            return zero_summary_expr();
+        }
+        if self.is_alloc_mutating_method(method) and arg_infos.len() >= 1 {
+            let alloc_info = arg_infos.get_or_panic(0);
+            if batch.entries.at_mut(batch_idx) |entry| {
+                var p = 0;
+                while p < 64 {
+                    if (recv_info.param_mask & param_bit(p)) != 0 {
+                        let eff_alloc = if alloc_info.alloc_param >= 0 {
+                            alloc_info.alloc_param
+                        } else if (alloc_info.param_mask & param_bit(p)) != 0 {
+                            p
+                        } else {
+                            -1
+                        };
+                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                            param_idx: p,
+                            alloc_param_idx: eff_alloc,
+                            kind: ParamAllocEffectKind::MutateWithAlloc
+                        });
+                    }
+                    p = p + 1;
+                }
+            }
+            return zero_summary_expr();
+        }
+        return zero_summary_expr();
+    }
+    var union_field: ?ast::FieldExpr = null;
+    if field_expr(tree, call.callee) |field| {
+        if field.namespace {
+            union_field = field;
+        }
+    } else if type_apply_expr(tree, call.callee) |apply| {
+        if field_expr(tree, apply.callee) |ufield| {
+            if ufield.namespace {
+                union_field = ufield;
+            }
+        }
+    }
+    if union_field |field| {
+        if self.qualified_name(var r, tree, field.receiver) |dotted| {
+            let ns_key = self.namespace_key(var r, dotted);
+            if self.is_union(ns_key) {
+                if arg_infos.get(0) |pinfo| {
+                    return SummaryExprInfo {
+                        type_name: ns_key,
+                        param_mask: pinfo.param_mask,
+                        alloc_param: -1,
+                        is_region_local: pinfo.is_region_local,
+                        alloc_owned: pinfo.alloc_owned,
+                        alloc_src_mask: pinfo.alloc_src_mask
+                    };
+                }
+                return SummaryExprInfo {
+                    type_name: ns_key,
+                    param_mask: 0,
+                    alloc_param: -1,
+                    is_region_local: false,
+                    alloc_owned: false,
+                    alloc_src_mask: 0
+                };
+            }
+        }
+    }
+    var callee_opt: ?FunctionHandle = null;
+    var callee_name = empty_name();
+    var callee_is_inst = false;
+    if type_apply_expr(tree, call.callee) |apply| {
+        var fast_target = empty_type_apply_target();
+        if !self.type_apply_target(var r, tree, apply, var fast_target) {
+            let is_arr_new = self.names.is(fast_target.name, "std::array::new") or
+                self.names.is(fast_target.name, "std::array::with_capacity") or
+                self.names.is(fast_target.name, "std::array::in_bounded");
+            let is_map_new = self.names.is(fast_target.name, "std::map::new") or
+                self.names.is(fast_target.name, "std::map::in_bounded");
+            let is_arena_new = self.names.is(fast_target.name, "std::arena::new") or
+                self.names.is(fast_target.name, "std::arena::in_bounded");
+            if is_arr_new or is_map_new or is_arena_new {
+                let resolved_arg = if self.type_arg_values.current != null {
+                    self.instantiate_type_arg_text(var r, fast_target.type_arg)
+                } else {
+                    fast_target.type_arg
+                };
+                let base_name = if is_arr_new {
+                    self.names.intern(var r, "std::array::Array")
+                } else if is_map_new {
+                    self.names.intern(var r, "std::map::Map")
+                } else {
+                    self.names.intern(var r, "std::arena::Arena")
+                };
+                let container_t = self.names.format(var r, "%s<%s>", base_name, resolved_arg, empty_name());
+                return SummaryExprInfo {
+                    type_name: container_t,
+                    param_mask: 0,
+                    alloc_param: -1,
+                    is_region_local: true,
+                    alloc_owned: false,
+                    alloc_src_mask: 0
+                };
+            }
+            let is_arr_alloc = self.names.is(fast_target.name, "std::array::new_alloc");
+            let is_map_alloc = self.names.is(fast_target.name, "std::map::new_alloc");
+            let is_arena_alloc = self.names.is(fast_target.name, "std::arena::new_alloc");
+            if is_arr_alloc or is_map_alloc or is_arena_alloc {
+                let resolved_arg = if self.type_arg_values.current != null {
+                    self.instantiate_type_arg_text(var r, fast_target.type_arg)
+                } else {
+                    fast_target.type_arg
+                };
+                let base_name = if is_arr_alloc {
+                    self.names.intern(var r, "std::array::Array")
+                } else if is_map_alloc {
+                    self.names.intern(var r, "std::map::Map")
+                } else {
+                    self.names.intern(var r, "std::arena::Arena")
+                };
+                let container_t = self.names.format(var r, "%s<%s>", base_name, resolved_arg, empty_name());
+                var a_owned = true;
+                var a_src: u64 = 0;
+                var a_reg = false;
+                if arg_infos.get(0) |a_info| {
+                    if a_info.is_region_local {
+                        a_reg = true;
+                        a_owned = false;
+                    } else if a_info.alloc_param >= 0 {
+                        a_src = param_bit(a_info.alloc_param);
+                        a_owned = false;
+                    } else if a_info.param_mask != 0 {
+                        a_src = a_info.param_mask;
+                        a_owned = false;
+                    }
+                }
+                return SummaryExprInfo {
+                    type_name: container_t,
+                    param_mask: 0,
+                    alloc_param: -1,
+                    is_region_local: a_reg,
+                    alloc_owned: a_owned,
+                    alloc_src_mask: a_src
+                };
+            }
+        } else {
+            self.clear_failure(var r);
+        }
+        callee_opt = self.summary_resolve_generic_fn(var r, tree, apply, cur_inst_depth);
+        if callee_opt |found| {
+            callee_name = self.functions.at(found.index).name;
+            callee_is_inst = self.static_param_count(found) > 0;
+        }
+    } else if ident_text(tree, call.callee) |ident| {
+        let iname = self.names.intern_text(var r, tree, ident);
+        if lookup_summary_binding(env, iname) |slot_idx| {
+            if env.at(slot_idx) |slot| {
+                if self.names.is_function_pointer(slot.type_name) {
+                    callee_opt = self.function_pointer_handle(var r, slot.type_name);
+                    callee_name = slot.type_name;
+                }
+            }
+        }
+        if callee_opt == null {
+            let resolved = self.resolve_called_function(var r, iname);
+            callee_opt = self.function_named(resolved);
+            callee_name = resolved;
+        }
+    } else if field_expr(tree, call.callee) |qfield| {
+        if qfield.namespace {
+            if self.qualified_field_callee(var r, tree, qfield) |qname| {
+                callee_opt = self.function_named(qname);
+                callee_name = qname;
+            }
+        }
+    }
+    if self.names.is(callee_name, "std::mem::region_allocator") or
+        self.names.is(callee_name, "std::mem::region_try_allocator") or
+        self.names.is(callee_name, "std::mem::bounded_region_try_allocator") {
+        var ap = -1;
+        if arg_infos.get(0) |r_info| {
+            ap = r_info.alloc_param;
+        }
+        return SummaryExprInfo {
+            type_name: self.common.allocator_name,
+            param_mask: 0,
+            alloc_param: ap,
+            is_region_local: true,
+            alloc_owned: false,
+            alloc_src_mask: 0
+        };
+    }
+    if self.names.is(callee_name, "std::mem::page_allocator") {
+        return SummaryExprInfo {
+            type_name: self.common.allocator_name,
+            param_mask: 0,
+            alloc_param: -1,
+            is_region_local: false,
+            alloc_owned: false,
+            alloc_src_mask: 0
+        };
+    }
+    if callee_opt |callee_fn| {
+        self.summary_invalidate_var_alloc_args(var r, tree, callee_fn, 0, call.args, var env);
+        let ret_t = self.return_type_name(callee_fn);
+        return self.summary_apply_callee_and_result(var r, var scratch, var batch, batch_idx, cur_inst_depth, callee_fn, ret_t, zero_summary_expr(), false, arg_infos, callee_is_inst);
+    }
+    return zero_summary_expr();
+}
+
+fn (var self: Engine in r) summary_walk_std_method(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    tree: ast::Ast,
+    var batch: SummaryBatch in scratch,
+    batch_idx: i64,
+    recv_expr: ast::Expression,
+    recv_info: SummaryExprInfo,
+    recv_type: Name,
+    base: Name,
+    method: Name,
+    arg_infos: array::Array<SummaryExprInfo>,
+    var env: array::Array<SummaryBinding> in scratch
+) -> SummaryExprInfo {
+    let container = self.std_container(base) orelse return zero_summary_expr();
+    if self.is_region_grow_method(container, method) {
+        if recv_info.param_mask != 0 {
+            var reg_param = -1;
+            if arg_infos.get(0) |r_info| {
+                if r_info.alloc_param >= 0 {
+                    reg_param = r_info.alloc_param;
+                }
+            }
+            if batch.entries.at_mut(batch_idx) |entry| {
+                var p = 0;
+                while p < 64 {
+                    if (recv_info.param_mask & param_bit(p)) != 0 {
+                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                            param_idx: p,
+                            alloc_param_idx: reg_param,
+                            kind: ParamAllocEffectKind::GrowWithRegion
+                        });
+                    }
+                    p = p + 1;
+                }
+            }
+        }
+        if lvalue_root_ident(tree, recv_expr) |root_ident| {
+            let rname = self.names.intern_text(var r, tree, root_ident.name);
+            if lookup_summary_binding(env, rname) |slot_idx| {
+                if env.at_mut(slot_idx) |slot| {
+                    slot.is_region_local = true;
+                }
+            }
+        }
+    }
+    if same_name(method, self.common.deinit_name) or self.names.is(method, "take") {
+        if arg_infos.get(0) |alloc_info| {
+            if batch.entries.at_mut(batch_idx) |entry| {
+                var p = 0;
+                while p < 64 {
+                    if (recv_info.param_mask & param_bit(p)) != 0 {
+                        let eff_alloc = if alloc_info.alloc_param >= 0 {
+                            alloc_info.alloc_param
+                        } else if (alloc_info.param_mask & param_bit(p)) != 0 {
+                            p
+                        } else {
+                            -1
+                        };
+                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                            param_idx: p,
+                            alloc_param_idx: eff_alloc,
+                            kind: ParamAllocEffectKind::Release
+                        });
+                    }
+                    p = p + 1;
+                }
+            }
+        }
+        if self.names.is(method, "take") {
+            let elem = self.container_elem_type(var r, recv_type);
+            return SummaryExprInfo {
+                type_name: elem,
+                param_mask: recv_info.param_mask,
+                alloc_param: -1,
+                is_region_local: recv_info.is_region_local,
+                alloc_owned: recv_info.alloc_owned and self.field_type_needs_consume(var r, elem),
+                alloc_src_mask: recv_info.alloc_src_mask
+            };
+        }
+        return zero_summary_expr();
+    }
+    if (self.names.is(method, "clear") or self.names.is(method, "truncate")) and container == stdmethod::Container::Array {
+        let elem = self.container_elem_type(var r, recv_type);
+        if is_empty(elem) or self.value_type_needs_consume(var r, elem) {
+            if arg_infos.get(0) |alloc_info| {
+                if batch.entries.at_mut(batch_idx) |entry| {
+                    var p = 0;
+                    while p < 64 {
+                        if (recv_info.param_mask & param_bit(p)) != 0 {
+                            let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                param_idx: p,
+                                alloc_param_idx: alloc_info.alloc_param,
+                                kind: ParamAllocEffectKind::Release
+                            });
+                        }
+                        p = p + 1;
+                    }
+                }
+            }
+        }
+        return zero_summary_expr();
+    }
+    if self.is_alloc_mutating_method(method) {
+        if arg_infos.get(0) |alloc_info| {
+            if batch.entries.at_mut(batch_idx) |entry| {
+                var p = 0;
+                while p < 64 {
+                    if (recv_info.param_mask & param_bit(p)) != 0 {
+                        let eff_alloc = if alloc_info.alloc_param >= 0 {
+                            alloc_info.alloc_param
+                        } else if (alloc_info.param_mask & param_bit(p)) != 0 {
+                            p
+                        } else {
+                            -1
+                        };
+                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                            param_idx: p,
+                            alloc_param_idx: eff_alloc,
+                            kind: ParamAllocEffectKind::MutateWithAlloc
+                        });
+                        if alloc_info.is_region_local {
+                            let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                param_idx: p,
+                                alloc_param_idx: alloc_info.alloc_param,
+                                kind: ParamAllocEffectKind::GrowWithRegion
+                            });
+                        }
+                    }
+                    p = p + 1;
+                }
+            }
+        }
+    }
+    var val_arg_idx = -1;
+    var is_region_store = false;
+    if container == stdmethod::Container::Array {
+        if self.names.is(method, "push") or self.names.is(method, "try_push") {
+            val_arg_idx = 1;
+            is_region_store = true;
+        } else if self.names.is(method, "set") or self.names.is(method, "replace") or
+            self.names.is(method, "restore_swap") or self.names.is(method, "push_alloc") {
+            val_arg_idx = 1;
+        }
+    } else if container == stdmethod::Container::Arena {
+        if self.names.is(method, "add") or self.names.is(method, "try_add") {
+            val_arg_idx = 1;
+            is_region_store = true;
+        } else if self.names.is(method, "add_alloc") {
+            val_arg_idx = 1;
+        }
+    } else if container == stdmethod::Container::Map {
+        if self.names.is(method, "put") or self.names.is(method, "try_put") {
+            val_arg_idx = 2;
+            is_region_store = true;
+        } else if self.names.is(method, "put_alloc") {
+            val_arg_idx = 2;
+        }
+    }
+    let elem = self.container_elem_type(var r, recv_type);
+    let elem_is_owner = is_empty(elem) or self.is_resource_type(elem) or self.field_type_needs_consume(var r, elem);
+    if val_arg_idx >= 0 and elem_is_owner {
+        if arg_infos.get(val_arg_idx) |val_info| {
+            if lvalue_root_ident(tree, recv_expr) |root_ident| {
+                let rname = self.names.intern_text(var r, tree, root_ident.name);
+                if lookup_summary_binding(env, rname) |slot_idx| {
+                    if env.at_mut(slot_idx) |slot| {
+                        slot.param_mask = slot.param_mask | val_info.param_mask;
+                        if val_info.is_region_local {
+                            slot.is_region_local = true;
+                        }
+                        if val_info.alloc_owned {
+                            slot.alloc_owned = true;
+                        }
+                        slot.alloc_src_mask = slot.alloc_src_mask | val_info.alloc_src_mask;
+                    }
+                }
+            }
+            if recv_info.param_mask != 0 {
+                if val_info.is_region_local {
+                    if batch.entries.at_mut(batch_idx) |entry| {
+                        var p = 0;
+                        while p < 64 {
+                            if (recv_info.param_mask & param_bit(p)) != 0 {
+                                let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                    param_idx: p,
+                                    alloc_param_idx: -1,
+                                    kind: ParamAllocEffectKind::GrowWithRegion
+                                });
+                            }
+                            p = p + 1;
+                        }
+                    }
+                }
+                if val_info.alloc_owned {
+                    if batch.entries.at_mut(batch_idx) |entry| {
+                        var p = 0;
+                        while p < 64 {
+                            if (recv_info.param_mask & param_bit(p)) != 0 {
+                                let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                    param_idx: p,
+                                    alloc_param_idx: -1,
+                                    kind: ParamAllocEffectKind::MutateWithAlloc
+                                });
+                            }
+                            p = p + 1;
+                        }
+                    }
+                }
+                if val_info.alloc_src_mask != 0 {
+                    if batch.entries.at_mut(batch_idx) |entry| {
+                        var p = 0;
+                        while p < 64 {
+                            if (recv_info.param_mask & param_bit(p)) != 0 {
+                                var q = 0;
+                                while q < 64 {
+                                    if (val_info.alloc_src_mask & param_bit(q)) != 0 {
+                                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                            param_idx: p,
+                                            alloc_param_idx: q,
+                                            kind: ParamAllocEffectKind::MutateWithAlloc
+                                        });
+                                    }
+                                    q = q + 1;
+                                }
+                            }
+                            p = p + 1;
+                        }
+                    }
+                }
+            }
+            if val_info.param_mask != 0 {
+                let is_alloc_store = self.names.is(method, "push_alloc") or
+                    self.names.is(method, "put_alloc") or
+                    self.names.is(method, "add_alloc");
+                var alloc_store_is_reg = false;
+                if is_alloc_store {
+                    if arg_infos.get(0) |alloc_info| {
+                        alloc_store_is_reg = alloc_info.is_region_local;
+                        if batch.entries.at_mut(batch_idx) |entry| {
+                            var p = 0;
+                            while p < 64 {
+                                if (val_info.param_mask & param_bit(p)) != 0 {
+                                    let eff_alloc = if alloc_info.alloc_param >= 0 {
+                                        alloc_info.alloc_param
+                                    } else if (alloc_info.param_mask & param_bit(p)) != 0 {
+                                        p
+                                    } else {
+                                        -1
+                                    };
+                                    let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                        param_idx: p,
+                                        alloc_param_idx: eff_alloc,
+                                        kind: ParamAllocEffectKind::MutateWithAlloc
+                                    });
+                                }
+                                p = p + 1;
+                            }
+                        }
+                    }
+                }
+                if batch.entries.at_mut(batch_idx) |entry| {
+                    var p = 0;
+                    while p < 64 {
+                        if (val_info.param_mask & param_bit(p)) != 0 {
+                            if is_region_store or recv_info.is_region_local or alloc_store_is_reg {
+                                let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                    param_idx: p,
+                                    alloc_param_idx: -1,
+                                    kind: ParamAllocEffectKind::StoreIntoRegion
+                                });
+                            } else if recv_info.param_mask != 0 {
+                                var q = 0;
+                                while q < 64 {
+                                    if (recv_info.param_mask & param_bit(q)) != 0 and q != p {
+                                        let _ = add_param_effect(var scratch, var entry.effects, ParamAllocEffect {
+                                            param_idx: p,
+                                            alloc_param_idx: q,
+                                            kind: ParamAllocEffectKind::StoreIntoRegion
+                                        });
+                                    }
+                                    q = q + 1;
+                                }
+                            }
+                        }
+                        p = p + 1;
+                    }
+                }
+            }
+        }
+    }
+    if self.names.is(method, "at") or self.names.is(method, "at_mut") or
+        self.names.is(method, "borrow") or self.names.is(method, "borrow_mut") or
+        self.names.is(method, "pop") or self.names.is(method, "pop_or_panic") or
+        self.names.is(method, "remove") or self.names.is(method, "remove_alloc") or
+        self.names.is(method, "remove_bounded") or self.names.is(method, "replace") or
+        self.names.is(method, "put_alloc") or self.names.is(method, "put") or
+        self.names.is(method, "try_put") or self.names.is(method, "get") or
+        self.names.is(method, "get_or_panic") {
+        let is_reg_method = (container == stdmethod::Container::Map and
+            (self.names.is(method, "remove") or self.names.is(method, "remove_bounded") or
+                self.names.is(method, "put") or self.names.is(method, "try_put")));
+        let elem_is_reg = recv_info.is_region_local or is_reg_method;
+        return SummaryExprInfo {
+            type_name: elem,
+            param_mask: if elem_is_owner and !is_reg_method { recv_info.param_mask } else { 0 },
+            alloc_param: -1,
+            is_region_local: elem_is_reg,
+            alloc_owned: !is_reg_method and recv_info.alloc_owned and self.field_type_needs_consume(var r, elem),
+            alloc_src_mask: if elem_is_owner and !is_reg_method { recv_info.alloc_src_mask } else { 0 }
+        };
+    }
+    if self.names.is(method, "clone_alloc") {
+        var clone_alloc_src: u64 = 0;
+        var clone_alloc_owned = true;
+        var clone_reg_local = false;
+        if arg_infos.get(0) |a_info| {
+            if a_info.is_region_local {
+                clone_reg_local = true;
+                clone_alloc_owned = false;
+            } else if a_info.alloc_param >= 0 {
+                clone_alloc_src = param_bit(a_info.alloc_param);
+                clone_alloc_owned = false;
+            } else if a_info.param_mask != 0 {
+                clone_alloc_src = a_info.param_mask;
+                clone_alloc_owned = false;
+            }
+        }
+        return SummaryExprInfo {
+            type_name: recv_type,
+            param_mask: 0,
+            alloc_param: -1,
+            is_region_local: clone_reg_local,
+            alloc_owned: clone_alloc_owned,
+            alloc_src_mask: clone_alloc_src
+        };
+    }
+    if self.names.is(method, "clone") or self.names.is(method, "try_clone") {
+        return SummaryExprInfo {
+            type_name: recv_type,
+            param_mask: 0,
+            alloc_param: -1,
+            is_region_local: true,
+            alloc_owned: false,
+            alloc_src_mask: 0
+        };
+    }
+    return zero_summary_expr();
+}
+
+fn (var self: Engine) check_call_alloc_effects(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    function: FunctionHandle,
+    receiver_opt: ?BindingHandle,
+    args: ast::ExpressionList
+) -> bool {
+    return self.check_call_alloc_effects_at(var r, tree, env, function, receiver_opt, args, 0);
+}
+
+fn (var self: Engine) check_call_alloc_effects_at(
+    var r: mem::Region,
+    tree: ast::Ast,
+    env: ScopeHandle,
+    function: FunctionHandle,
+    receiver_opt: ?BindingHandle,
+    args: ast::ExpressionList,
+    arg_offset: i64
+) -> bool {
+    let summary_idx = self.ensure_alloc_summary(var r, tree, function);
+    var eff_start = 0;
+    var eff_len = 0;
+    if self.alloc_summaries.at(summary_idx) |summary| {
+        eff_start = summary.effects_start;
+        eff_len = summary.effects_len;
+    }
+    if eff_len == 0 {
+        return false;
+    }
+    let fn_name = self.functions.at(function.index).name;
+    let param_offset = if receiver_opt != null { 1 } else { 0 };
+    var fi = 0;
+    while fi < eff_len {
+        let eff = self.alloc_summary_effects.get_or_panic(eff_start + fi);
+        fi = fi + 1;
+        if !self.func_uses_regions {
+            if eff.kind != ParamAllocEffectKind::GrowWithRegion and
+                eff.kind != ParamAllocEffectKind::MutateWithAlloc and
+                (eff.kind != ParamAllocEffectKind::StoreIntoRegion or eff.alloc_param_idx >= 0) {
+                continue;
+            }
+        }
+        let param = self.param_at(function, eff.param_idx) orelse continue;
+        var arg_expr_opt: ?ast::Expression = null;
+        var arg_owner_opt: ?BindingHandle = null;
+        var arg_span = ast::zero_span();
+        var arg_name = param.name;
+        var arg_is_region = false;
+        var arg_may_alloc = false;
+        var arg_depth = 0;
+        var arg_root = 0;
+        if eff.param_idx == 0 and param_offset == 1 {
+            if receiver_opt |recv| {
+                let owner = self.region_binding_owner(recv);
+                arg_owner_opt = owner;
+                arg_span = self.store.binding_decl_span(recv);
+                arg_name = self.store.binding_name(owner);
+                arg_is_region = self.store.binding_may_be_region(owner) and
+                    !self.is_region_param_type(var r, self.store.binding_type(recv));
+                arg_may_alloc = self.store.binding_may_be_alloc(owner);
+                arg_depth = self.binding_storage_region_depth(owner);
+                arg_root = self.binding_storage_region_root(owner);
+            }
+        } else {
+            let a_idx = eff.param_idx - param_offset;
+            if a_idx < 0 {
+                continue;
+            }
+            let a_expr = arg_at(tree, args, a_idx + arg_offset) orelse continue;
+            arg_expr_opt = a_expr;
+            arg_span = expression_span(tree, a_expr);
+            if param.mut_borrow {
+                if self.region_arg_owner(tree, env, a_expr) |owner| {
+                    arg_owner_opt = owner;
+                    arg_name = self.store.binding_name(owner);
+                    arg_is_region = self.store.binding_may_be_region(owner);
+                    arg_may_alloc = self.store.binding_may_be_alloc(owner);
+                    arg_depth = self.binding_storage_region_depth(owner);
+                    arg_root = self.binding_storage_region_root(owner);
+                }
+            } else {
+                let vreg = self.compute_expr_region(var r, tree, env, a_expr, param.type_name);
+                arg_is_region = vreg.may_be_region or vreg.is_region_data;
+                arg_may_alloc = vreg.may_be_alloc;
+                arg_depth = vreg.depth;
+                arg_root = vreg.root;
+                if self.region_arg_owner(tree, env, a_expr) |owner| {
+                    arg_owner_opt = owner;
+                    arg_name = self.store.binding_name(owner);
+                    let od = self.binding_storage_region_depth(owner);
+                    if od > 0 and (arg_depth <= 0 or od < arg_depth) {
+                        arg_depth = od;
+                    }
+                } else {
+                    arg_name = self.names.intern_expression(var r, tree, a_expr);
+                }
+            }
+        }
+        if eff.kind == ParamAllocEffectKind::Release {
+            if arg_is_region {
+                if arg_owner_opt |owner| {
+                    if self.is_var_param_rooted(owner) {
+                        continue;
+                    }
+                }
+                var tied_ok = false;
+                if !arg_may_alloc and eff.alloc_param_idx >= 0 {
+                    if arg_owner_opt |owner| {
+                        if eff.alloc_param_idx == eff.param_idx {
+                            tied_ok = self.binding_has_matching_region_allocator(var r, owner, arg_depth, arg_root);
+                        } else {
+                            let alloc_a_idx = eff.alloc_param_idx - param_offset;
+                            if alloc_a_idx >= 0 {
+                                if arg_at(tree, args, alloc_a_idx + arg_offset) |alloc_arg| {
+                                    tied_ok = self.binding_matches_tied_allocator(tree, env, owner, alloc_arg);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !tied_ok {
+                    return self.fail2(var r, tree, arg_span, "move error: `%s` cannot release region-allocated `%s` with an allocator; the region owns its storage", Arg::Str(fn_name), Arg::Str(arg_name));
+                }
+            }
+            continue;
+        }
+        if eff.kind == ParamAllocEffectKind::MutateWithAlloc {
+            if arg_is_region {
+                if arg_owner_opt |owner| {
+                    if self.is_var_param_rooted(owner) {
+                        continue;
+                    }
+                }
+                var matched = false;
+                if !arg_may_alloc and eff.alloc_param_idx >= 0 {
+                    if eff.alloc_param_idx == eff.param_idx {
+                        if arg_owner_opt |owner| {
+                            matched = self.binding_has_matching_region_allocator(var r, owner, arg_depth, arg_root);
+                        }
+                    } else {
+                        let alloc_a_idx = eff.alloc_param_idx - param_offset;
+                        if alloc_a_idx >= 0 {
+                            if arg_at(tree, args, alloc_a_idx + arg_offset) |alloc_arg| {
+                                if self.param_at(function, eff.alloc_param_idx) |aparam| {
+                                    if self.is_region_param_type(var r, aparam.type_name) {
+                                        let r_reg = self.region_binding_from_arg(var r, tree, env, alloc_arg);
+                                        if r_reg.root > 0 and r_reg.root == arg_root and r_reg.depth > 0 and r_reg.depth == arg_depth {
+                                            matched = true;
+                                        }
+                                    } else {
+                                        matched = self.allocator_arg_matches_region(var r, tree, env, alloc_arg, arg_depth, arg_root);
+                                        if !matched {
+                                            if arg_owner_opt |owner| {
+                                                matched = self.binding_matches_tied_allocator(tree, env, owner, alloc_arg);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !matched {
+                    return self.fail2(var r, tree, arg_span, "move error: `%s` cannot mutate region-allocated `%s` with a different allocator", Arg::Str(fn_name), Arg::Str(arg_name));
+                }
+            } else if arg_owner_opt |owner| {
+                let owner_t = self.store.binding_type(owner);
+                if !self.is_var_param_rooted(owner) and
+                    !same_name(owner_t, self.common.allocator_name) and
+                    !self.is_region_param_type(var r, owner_t) and
+                    !self.names.is_view_type(owner_t) {
+                    var alloc_is_reg = false;
+                    if eff.alloc_param_idx >= 0 and eff.alloc_param_idx != eff.param_idx {
+                        let alloc_a_idx = eff.alloc_param_idx - param_offset;
+                        if alloc_a_idx >= 0 {
+                            if arg_at(tree, args, alloc_a_idx + arg_offset) |alloc_arg| {
+                                let areg = self.allocator_arg_region_expr(var r, tree, env, alloc_arg);
+                                if areg.root > 0 and areg.depth > 0 {
+                                    alloc_is_reg = true;
+                                }
+                            }
+                        }
+                    }
+                    if alloc_is_reg {
+                        self.store.set_may_be_region(var r, owner, true);
+                    } else {
+                        self.store.set_may_be_alloc(var r, owner, true);
+                    }
+                }
+            }
+            continue;
+        }
+        if eff.kind == ParamAllocEffectKind::GrowWithRegion {
+            if arg_owner_opt |owner| {
+                if !self.is_var_param_rooted(owner) and
+                    self.store.binding_may_be_alloc(owner) and
+                    !self.store.binding_pure_region_data(owner) {
+                    return self.fail2(var r, tree, arg_span, "move error: `%s` cannot grow allocator-owned `%s` with a region", Arg::Str(fn_name), Arg::Str(arg_name));
+                }
+                let owner_t = self.store.binding_type(owner);
+                if !self.names.is_view_type(owner_t) and
+                    !self.is_region_param_type(var r, owner_t) and
+                    !same_name(owner_t, self.common.allocator_name) {
+                    self.store.set_may_be_region(var r, owner, true);
+                    self.store.set_param_origin(var r, owner, false);
+                }
+            } else {
+                var temp_is_alloc = arg_may_alloc;
+                if !temp_is_alloc {
+                    if arg_expr_opt |val_expr| {
+                        temp_is_alloc = self.expr_has_allocator_owner(var r, tree, env, val_expr, param.type_name);
+                    }
+                }
+                if temp_is_alloc {
+                    return self.fail2(var r, tree, arg_span, "move error: `%s` cannot grow allocator-owned `%s` with a region", Arg::Str(fn_name), Arg::Str(arg_name));
+                }
+            }
+            continue;
+        }
+        if eff.kind == ParamAllocEffectKind::StoreIntoRegion {
+            if param.mode != ast::ParamMode::Move and !param.mut_borrow {
+                continue;
+            }
+            var dst_is_region = eff.alloc_param_idx < 0;
+            var dst_is_alloc_param = false;
+            var dst_alloc_arg: ?ast::Expression = null;
+            var dst_owner_opt: ?BindingHandle = null;
+            var dst_name = fn_name;
+            if eff.alloc_param_idx >= 0 {
+                if eff.alloc_param_idx == 0 and param_offset == 1 {
+                    if receiver_opt |recv| {
+                        let owner = self.region_binding_owner(recv);
+                        dst_owner_opt = owner;
+                        dst_name = self.store.binding_name(owner);
+                        if self.store.binding_may_be_region(owner) and !self.is_var_param_rooted(owner) {
+                            dst_is_region = true;
+                        }
+                    }
+                } else {
+                    let dst_a_idx = eff.alloc_param_idx - param_offset;
+                    if dst_a_idx >= 0 {
+                        if arg_at(tree, args, dst_a_idx + arg_offset) |dst_arg| {
+                            if self.param_at(function, eff.alloc_param_idx) |dst_param| {
+                                dst_is_alloc_param = same_name(dst_param.type_name, self.common.allocator_name);
+                            }
+                            if dst_is_alloc_param {
+                                dst_alloc_arg = dst_arg;
+                                dst_name = self.names.intern_expression(var r, tree, dst_arg);
+                                let areg = self.allocator_arg_region_expr(var r, tree, env, dst_arg);
+                                if areg.root > 0 and areg.depth > 0 {
+                                    dst_is_region = true;
+                                }
+                            } else if self.region_arg_owner(tree, env, dst_arg) |owner| {
+                                dst_owner_opt = owner;
+                                dst_name = self.store.binding_name(owner);
+                                if self.store.binding_may_be_region(owner) and !self.is_var_param_rooted(owner) {
+                                    dst_is_region = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if dst_is_region {
+                if arg_expr_opt |val_expr| {
+                    if self.expr_has_allocator_owner(var r, tree, env, val_expr, param.type_name) {
+                        return self.fail2(var r, tree, arg_span, "move error: allocator-owned value `%s` cannot be stored into region-backed `%s`; allocate it in the region instead", Arg::Str(arg_name), Arg::Str(dst_name));
+                    }
+                }
+            }
+            if eff.alloc_param_idx >= 0 and arg_is_region {
+                let param_needs_consume = is_empty(param.type_name) or
+                    self.is_resource_type(param.type_name) or
+                    self.field_type_needs_consume(var r, param.type_name);
+                let val_param_rooted = if arg_owner_opt |vo| {
+                    self.is_var_param_rooted(vo)
+                } else {
+                    false
+                };
+                if param_needs_consume and !val_param_rooted {
+                    if dst_is_alloc_param {
+                        var matches = false;
+                        if dst_alloc_arg |darg| {
+                            matches = self.allocator_arg_matches_region(var r, tree, env, darg, arg_depth, arg_root);
+                        }
+                        if !matches {
+                            return self.fail2(var r, tree, arg_span, "move error: region-allocated value `%s` cannot be stored using non-matching allocator `%s`", Arg::Str(arg_name), Arg::Str(dst_name));
+                        }
+                    } else if dst_owner_opt |dst_owner| {
+                        if !self.is_var_param_rooted(dst_owner) and
+                            self.store.binding_may_be_alloc(dst_owner) and
+                            !self.store.binding_pure_region_data(dst_owner) {
+                            return self.fail2(var r, tree, arg_span, "move error: region-allocated value `%s` cannot be stored in allocator-backed `%s`", Arg::Str(arg_name), Arg::Str(dst_name));
+                        }
+                        if !self.store.binding_may_be_alloc(dst_owner) and
+                            !self.store.binding_may_be_region(dst_owner) and
+                            !self.names.is_view_type(self.store.binding_type(dst_owner)) {
+                            self.store.set_may_be_region(var r, dst_owner, true);
+                            self.store.set_param_origin(var r, dst_owner, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
