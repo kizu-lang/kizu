@@ -149,6 +149,74 @@ fn has_vector_rmw_candidate(module: Module, function: Function) -> bool {
     return false;
 }
 
+fn strict_slice_elem_size(module: Module, type_name: Name) -> i64 {
+    let text = name_text(module.names, type_name);
+    let bytes = text.as_bytes();
+    let length = mem::len(bytes);
+    if length < 3 or bytes[0] != '[' or bytes[1] != ']' {
+        return 0;
+    }
+    let elem = bytes[2..length];
+    if mem::equal_bytes(elem, "u8") or mem::equal_bytes(elem, "i8") or mem::equal_bytes(elem, "bool") {
+        return 1;
+    }
+    if mem::equal_bytes(elem, "u16") or mem::equal_bytes(elem, "i16") {
+        return 2;
+    }
+    if mem::equal_bytes(elem, "u32") or mem::equal_bytes(elem, "i32") or mem::equal_bytes(elem, "f32") {
+        return 4;
+    }
+    if mem::equal_bytes(elem, "u64") or mem::equal_bytes(elem, "i64") or mem::equal_bytes(elem, "f64") or
+        mem::equal_bytes(elem, "usize") or mem::equal_bytes(elem, "isize") {
+        return 8;
+    }
+    if mem::equal_bytes(elem, "u8x16") or mem::equal_bytes(elem, "i8x16") or
+        mem::equal_bytes(elem, "i32x4") or mem::equal_bytes(elem, "u32x4") or
+        mem::equal_bytes(elem, "f32x4") or mem::equal_bytes(elem, "f64x2") {
+        return 16;
+    }
+    if mem::equal_bytes(elem, "u8x32") or mem::equal_bytes(elem, "i8x32") or
+        mem::equal_bytes(elem, "i32x8") or mem::equal_bytes(elem, "f32x8") or
+        mem::equal_bytes(elem, "f64x4") {
+        return 32;
+    }
+    if mem::equal_bytes(elem, "u8x64") or mem::equal_bytes(elem, "i8x64") or
+        mem::equal_bytes(elem, "i32x16") or mem::equal_bytes(elem, "f32x16") or
+        mem::equal_bytes(elem, "f64x8") {
+        return 64;
+    }
+    return 0;
+}
+
+fn is_vec_promote_block_name(module: Module, name: Name) -> bool {
+    let text = name_text(module.names, name);
+    let bytes = text.as_bytes();
+    if !mem::starts_with(bytes, "vp") {
+        return false;
+    }
+    var pos = 2;
+    while pos < mem::len(bytes) and bytes[pos] >= '0' and bytes[pos] <= '9' {
+        pos = pos + 1;
+    }
+    return pos > 2 and pos < mem::len(bytes) and bytes[pos] == '.';
+}
+
+fn is_vec_promote_alias_name(module: Module, name: Name) -> bool {
+    let text = name_text(module.names, name);
+    let bytes = text.as_bytes();
+    if !mem::starts_with(bytes, "vp") {
+        return false;
+    }
+    var pos = 2;
+    while pos < mem::len(bytes) and bytes[pos] >= '0' and bytes[pos] <= '9' {
+        pos = pos + 1;
+    }
+    if pos <= 2 or pos >= mem::len(bytes) or bytes[pos] != '.' {
+        return false;
+    }
+    return mem::equal_bytes(bytes[pos + 1..mem::len(bytes)], "alias");
+}
+
 fn next_vec_promote_site(module: Module, function: Function) -> i64 {
     var next = 1;
     var index = 0;
@@ -192,6 +260,7 @@ fn promote_vector_accumulators_in(
     }
     let budget = vec_promote_budget(module, function, target, arm64);
     var site = next_vec_promote_site(module, function);
+    var skipped = map::new<i64, bool>(var scratch);
     var changed = false;
     var rounds = 0;
     while rounds < 8 {
@@ -206,9 +275,17 @@ fn promote_vector_accumulators_in(
             while header < blocks.len() {
                 let h = header;
                 header = header + 1;
+                let h_name = blocks.name_at(h);
+                if skipped.contains(name_id(h_name)) {
+                    continue;
+                }
                 region attempt(round_r) {
                     if analyze_vec_promote_loop(var attempt, module, blocks, preds, tree, defs, h, budget) |plan| {
-                        apply_vec_promote_plan(var r, var attempt, var module, function, blocks, defs, plan, site);
+                        let slow_hdr = apply_vec_promote_plan(var r, var attempt, var module, function, blocks, defs, plan, site);
+                        let _ = skipped.put(var scratch, name_id(h_name), true);
+                        if !is_empty(slow_hdr) {
+                            let _ = skipped.put(var scratch, name_id(slow_hdr), true);
+                        }
                         site = site + 1;
                         round_changed = true;
                         changed = true;
@@ -380,6 +457,9 @@ fn analyze_vec_promote_loop(
 ) -> ?VecPromotePlan {
     let header_block = blocks.block_at(header);
     let header_name = blocks.name_at(header);
+    if is_vec_promote_block_name(module, header_name) {
+        return null;
+    }
     let header_term = module.block_terminator(header_block);
     if header_term.op != TermOp::Branch or same_name(header_term.target, header_term.else_target) or !has_phi(module, header_block) {
         return null;
@@ -406,6 +486,9 @@ fn analyze_vec_promote_loop(
         }
     }
     if preheader < 0 or latch < 0 or latch == header {
+        return null;
+    }
+    if is_vec_promote_alias_name(module, blocks.name_at(preheader)) {
         return null;
     }
     let pre_term = module.block_terminator(blocks.block_at(preheader));
@@ -723,7 +806,7 @@ fn analyze_vec_promote_loop(
                 if same_name(slice.name, target_slice.name) {
                     return null;
                 }
-                if slice_elem_size(module, slice.type_name) <= 0 {
+                if strict_slice_elem_size(module, slice.type_name) <= 0 {
                     return null;
                 }
                 add_other_slice(var r, var other_slices, slice);
@@ -750,7 +833,7 @@ fn analyze_vec_promote_loop(
                     }
                     slot_read[si] = true;
                 } else {
-                    if slice_elem_size(module, slice.type_name) <= 0 {
+                    if strict_slice_elem_size(module, slice.type_name) <= 0 {
                         return null;
                     }
                     add_other_slice(var r, var other_slices, slice);
@@ -926,7 +1009,7 @@ fn apply_vec_promote_plan(
     defs: map::Map<i64, Instr>,
     plan: VecPromotePlan,
     site: i64
-) -> void {
+) -> Name {
     var prefix_str = string::from_bytes(var scratch, "vp");
     append_i64(var scratch, var prefix_str, site);
     prefix_str.append_byte(var scratch, '.');
@@ -969,7 +1052,7 @@ fn apply_vec_promote_plan(
         var oi = 0;
         while plan.other_slices.get(oi) |other| {
             oi = oi + 1;
-            let o_elem = slice_elem_size(module, other.type_name);
+            let o_elem = strict_slice_elem_size(module, other.type_name);
             let o_range = ctx.emit_slice_byte_range(var r, var module, alias_block, other, o_elem);
             let c_before = ctx.fresh(var r, var module, "cb", "bool");
             add_new_instr(var r, var module, alias_block, c_before, Op::Binary, le_op, empty_name(), 2, c_range.end, o_range.base);
@@ -1318,5 +1401,8 @@ fn apply_vec_promote_plan(
         ordered.push(var scratch, sb);
     }
     set_function_blocks(var r, var module, function, ordered);
-    return;
+    if need_alias {
+        return slow_header_name;
+    }
+    return empty_name();
 }
