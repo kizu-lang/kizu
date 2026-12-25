@@ -1,0 +1,261 @@
+import compiler::internal::buildcache;
+import compiler::internal::buildplan;
+import compiler::internal::project;
+import compiler::internal::sha256;
+import std::array;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn raw32_of(var r: mem::Region, text: []u8) -> string::String {
+    let raw = sha256::blake3_bytes(text);
+    return string::from_bytes(var r, raw.as_bytes());
+}
+
+fn raw16_of(var r: mem::Region, text: []u8) -> string::String {
+    let raw = sha256::blake3_bytes(text);
+    let view = raw.as_bytes();
+    return string::from_bytes(var r, view[0..16]);
+}
+
+test "zstd test cache blob round-trips entries and noop snapshot" {
+    region r(mem::page_backing()) {
+        var entries = array::new<TestCacheEntry>(var r);
+        let id_a = raw16_of(var r, "test-a");
+        let dig_a = raw32_of(var r, "digest-a");
+        entries.push(var r, TestCacheEntry {
+            id_hash: move id_a,
+            digest: move dig_a
+        });
+        let id_b = raw16_of(var r, "test-b");
+        let dig_b = raw32_of(var r, "digest-b");
+        entries.push(var r, TestCacheEntry {
+            id_hash: move id_b,
+            digest: move dig_b
+        });
+        var snap = buildplan::empty_snapshot(var r);
+        let fp_a = string::from_bytes(var r, "/app/src/a.kizu");
+        let fd_a = raw32_of(var r, "file-a");
+        snap.files.push(var r, buildplan::SnapshotFile {
+            path: move fp_a,
+            digest: move fd_a,
+            has_stamp: true,
+            stamp: buildcache::FileStamp {
+                dev: 1,
+                ino: 99,
+                mode: 33188,
+                size: 256,
+                mtime_sec: 1700000000,
+                mtime_nsec: 100,
+                ctime_sec: 1700000000,
+                ctime_nsec: 100
+            }
+        });
+        let dp_src = string::from_bytes(var r, "/app/src");
+        let dd_src = raw32_of(var r, "dir-src");
+        snap.dirs.push(var r, buildplan::SnapshotDigest {
+            path: move dp_src,
+            digest: move dd_src
+        });
+        let pp_app = string::from_bytes(var r, "/app");
+        let pd_app = raw32_of(var r, "path-app");
+        snap.paths.push(var r, buildplan::SnapshotDigest {
+            path: move pp_app,
+            digest: move pd_app
+        });
+        let data = TestCacheData {
+            context_digest: raw32_of(var r, "ctx-1"),
+            entries: move entries,
+            has_noop: true,
+            noop_cached_count: 2,
+            noop_total_count: 2,
+            snapshot: move snap
+        };
+        var blob = string::new(var r);
+        testing::expect(encode_test_cache_blob(var r, data, var blob));
+        let blob_bytes = blob.as_bytes();
+        testing::expect(mem::starts_with(blob_bytes, test_cache_magic()));
+        if decode_test_cache_blob(var r, blob_bytes) |decoded| {
+            testing::expect(decoded.entries.len() == 2);
+            testing::expect(decoded.has_noop);
+            testing::expect(decoded.noop_cached_count == 2);
+            testing::expect(decoded.noop_total_count == 2);
+            testing::expect(decoded.snapshot.files.len() == 1);
+            testing::expect(decoded.snapshot.dirs.len() == 1);
+            testing::expect(decoded.snapshot.paths.len() == 1);
+            if decoded.entries.at(0) |e0| {
+                let want_id = raw16_of(var r, "test-a");
+                let want_dig = raw32_of(var r, "digest-a");
+                testing::expect_equal<[]u8>(want_id.as_bytes(), e0.id_hash.as_bytes());
+                testing::expect_equal<[]u8>(want_dig.as_bytes(), e0.digest.as_bytes());
+            }
+        } else {
+            testing::fail("expected valid test cache blob to decode");
+        }
+    }
+}
+
+test "corrupted, truncated, and oversized-count test cache blobs are safely rejected" {
+    region r(mem::page_backing()) {
+        var entries = array::new<TestCacheEntry>(var r);
+        let id_1 = raw16_of(var r, "t1");
+        let dig_1 = raw32_of(var r, "d1");
+        entries.push(var r, TestCacheEntry {
+            id_hash: move id_1,
+            digest: move dig_1
+        });
+        let data = TestCacheData {
+            context_digest: raw32_of(var r, "ctx-2"),
+            entries: move entries,
+            has_noop: false,
+            noop_cached_count: 0,
+            noop_total_count: 0,
+            snapshot: buildplan::empty_snapshot(var r)
+        };
+        var blob = string::new(var r);
+        testing::expect(encode_test_cache_blob(var r, data, var blob));
+        let bytes = blob.as_bytes();
+
+        var flipped = string::new(var r);
+        flipped.append_bytes(var r, bytes[0..10]);
+        flipped.append_byte(var r, bytes[10] ^ 1);
+        flipped.append_bytes(var r, bytes[11..mem::len(bytes)]);
+        if decode_test_cache_blob(var r, flipped.as_bytes()) |_| {
+            testing::fail("flipped byte should fail checksum");
+        }
+        if decode_test_cache_blob(var r, bytes[0..mem::len(bytes) - 1]) |_| {
+            testing::fail("truncated blob should fail");
+        }
+        if decode_test_cache_blob(var r, "not a cache") |_| {
+            testing::fail("garbage should fail");
+        }
+
+        var crafted_raw = string::new(var r);
+        let ctx = raw32_of(var r, "ctx-oom");
+        crafted_raw.append_bytes(var r, ctx.as_bytes());
+        project::pack_put_uvarint(var r, var crafted_raw, 100000);
+        crafted_raw.append_byte(var r, 0);
+        var crafted = string::from_bytes(var r, test_cache_magic());
+        project::pack_put_u32_le(var r, var crafted, 0);
+        project::pack_put_u64_le(var r, var crafted, crafted_raw.len());
+        project::pack_put_u64_le(var r, var crafted, crafted_raw.len());
+        crafted.append_bytes(var r, crafted_raw.as_bytes());
+        let sum = sha256::blake3_bytes(crafted.as_bytes());
+        crafted.append_bytes(var r, sum.as_bytes());
+        if decode_test_cache_blob(var r, crafted.as_bytes()) |_| {
+            testing::fail("oversized entry_count exceeding remaining bytes should be rejected before allocation");
+        }
+    }
+}
+
+test "overflow clen, empty noop snapshot, relative snapshot path, and >16MiB payload are rejected" {
+    region r(mem::page_backing()) {
+        let empty_noop_data = TestCacheData {
+            context_digest: raw32_of(var r, "ctx-empty-noop"),
+            entries: array::new<TestCacheEntry>(var r),
+            has_noop: true,
+            noop_cached_count: 1,
+            noop_total_count: 1,
+            snapshot: buildplan::empty_snapshot(var r)
+        };
+        var out_blob = string::new(var r);
+        testing::expect(!encode_test_cache_blob(var r, empty_noop_data, var out_blob));
+
+        var rel_snap = buildplan::empty_snapshot(var r);
+        let rel_path = string::from_bytes(var r, "src/rel.kizu");
+        let rel_dig = raw32_of(var r, "rel-file");
+        rel_snap.files.push(var r, buildplan::SnapshotFile {
+            path: move rel_path,
+            digest: move rel_dig,
+            has_stamp: false,
+            stamp: buildcache::FileStamp {
+                dev: 0,
+                ino: 0,
+                mode: 0,
+                size: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                ctime_sec: 0,
+                ctime_nsec: 0
+            }
+        });
+        let rel_data = TestCacheData {
+            context_digest: raw32_of(var r, "ctx-rel"),
+            entries: array::new<TestCacheEntry>(var r),
+            has_noop: true,
+            noop_cached_count: 1,
+            noop_total_count: 1,
+            snapshot: move rel_snap
+        };
+        out_blob.clear();
+        testing::expect(!encode_test_cache_blob(var r, rel_data, var out_blob));
+
+        var overflow_blob = string::from_bytes(var r, test_cache_magic());
+        project::pack_put_u32_le(var r, var overflow_blob, 0);
+        project::pack_put_u64_le(var r, var overflow_blob, 34);
+        project::pack_put_u64_le(var r, var overflow_blob, 9223372036854775807);
+        overflow_blob.append_bytes(var r, "0123456789012345678901234567890123");
+        let ov_sum = sha256::blake3_bytes(overflow_blob.as_bytes());
+        overflow_blob.append_bytes(var r, ov_sum.as_bytes());
+        if decode_test_cache_blob(var r, overflow_blob.as_bytes()) |_| {
+            testing::fail("i64::MAX clen must be rejected without overflow");
+        }
+
+        var over_limit_blob = string::from_bytes(var r, test_cache_magic());
+        project::pack_put_u32_le(var r, var over_limit_blob, 1);
+        project::pack_put_u64_le(var r, var over_limit_blob, 16777157);
+        project::pack_put_u64_le(var r, var over_limit_blob, 4);
+        over_limit_blob.append_bytes(var r, "1234");
+        let ol_sum = sha256::blake3_bytes(over_limit_blob.as_bytes());
+        over_limit_blob.append_bytes(var r, ol_sum.as_bytes());
+        if decode_test_cache_blob(var r, over_limit_blob.as_bytes()) |_| {
+            testing::fail("ulen above 16MiB-60 payload limit must be rejected");
+        }
+
+        var raw_empty_noop = string::new(var r);
+        let ctx_e = raw32_of(var r, "ctx-raw-empty");
+        raw_empty_noop.append_bytes(var r, ctx_e.as_bytes());
+        project::pack_put_uvarint(var r, var raw_empty_noop, 0);
+        raw_empty_noop.append_byte(var r, 1);
+        project::pack_put_uvarint(var r, var raw_empty_noop, 1);
+        project::pack_put_uvarint(var r, var raw_empty_noop, 1);
+        project::pack_put_uvarint(var r, var raw_empty_noop, 0);
+        project::pack_put_uvarint(var r, var raw_empty_noop, 0);
+        project::pack_put_uvarint(var r, var raw_empty_noop, 0);
+        var crafted_empty = string::from_bytes(var r, test_cache_magic());
+        project::pack_put_u32_le(var r, var crafted_empty, 0);
+        project::pack_put_u64_le(var r, var crafted_empty, raw_empty_noop.len());
+        project::pack_put_u64_le(var r, var crafted_empty, raw_empty_noop.len());
+        crafted_empty.append_bytes(var r, raw_empty_noop.as_bytes());
+        let ce_sum = sha256::blake3_bytes(crafted_empty.as_bytes());
+        crafted_empty.append_bytes(var r, ce_sum.as_bytes());
+        if decode_test_cache_blob(var r, crafted_empty.as_bytes()) |_| {
+            testing::fail("has_noop == 1 with 0 files must be rejected");
+        }
+
+        var raw_rel_noop = string::new(var r);
+        let ctx_r = raw32_of(var r, "ctx-raw-rel");
+        raw_rel_noop.append_bytes(var r, ctx_r.as_bytes());
+        project::pack_put_uvarint(var r, var raw_rel_noop, 0);
+        raw_rel_noop.append_byte(var r, 1);
+        project::pack_put_uvarint(var r, var raw_rel_noop, 1);
+        project::pack_put_uvarint(var r, var raw_rel_noop, 1);
+        project::pack_put_uvarint(var r, var raw_rel_noop, 1);
+        project::pack_put_bytes(var r, var raw_rel_noop, "src/rel.kizu");
+        let fdig_r = raw32_of(var r, "rel-dig");
+        raw_rel_noop.append_bytes(var r, fdig_r.as_bytes());
+        raw_rel_noop.append_byte(var r, 0);
+        project::pack_put_uvarint(var r, var raw_rel_noop, 0);
+        project::pack_put_uvarint(var r, var raw_rel_noop, 0);
+        var crafted_rel = string::from_bytes(var r, test_cache_magic());
+        project::pack_put_u32_le(var r, var crafted_rel, 0);
+        project::pack_put_u64_le(var r, var crafted_rel, raw_rel_noop.len());
+        project::pack_put_u64_le(var r, var crafted_rel, raw_rel_noop.len());
+        crafted_rel.append_bytes(var r, raw_rel_noop.as_bytes());
+        let cr_sum = sha256::blake3_bytes(crafted_rel.as_bytes());
+        crafted_rel.append_bytes(var r, cr_sum.as_bytes());
+        if decode_test_cache_blob(var r, crafted_rel.as_bytes()) |_| {
+            testing::fail("has_noop == 1 with relative snapshot path must be rejected");
+        }
+    }
+}

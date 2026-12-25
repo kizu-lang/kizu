@@ -1,0 +1,534 @@
+import compiler::internal::buildcache;
+import compiler::internal::buildplan;
+import compiler::internal::fsutil;
+import compiler::internal::ir;
+import compiler::internal::project;
+import compiler::internal::sha256;
+import compiler::internal::stdfmt;
+import std::array;
+import std::compress;
+import std::fs;
+import std::map;
+import std::mem;
+import std::path;
+import std::string;
+
+const max_test_cache_blob_bytes = 16777216;
+const max_test_cache_payload_bytes = 16777156;
+
+pub fn test_cache_magic() -> []u8 {
+    return "KZTCK001";
+}
+
+pub struct TestCacheIdentity {
+    pub compiler: []u8,
+    pub target: []u8,
+    pub cpu: []u8,
+    pub opt: []u8,
+    pub debug_info: bool,
+    pub lib_dir: []u8,
+    pub packages: []u8,
+    pub root: []u8,
+    pub filter_set: bool,
+    pub filter: []u8,
+    pub seed_set: bool,
+    pub seed: i64,
+}
+
+pub struct TestCacheEntry {
+    pub id_hash: string::String,
+    pub digest: string::String,
+}
+
+pub struct TestCacheData {
+    pub context_digest: string::String,
+    pub entries: array::Array<TestCacheEntry>,
+    pub has_noop: bool,
+    pub noop_cached_count: i64,
+    pub noop_total_count: i64,
+    pub snapshot: buildplan::InputSnapshot,
+}
+
+pub struct TestCacheSession {
+    pub enabled: bool,
+    context_digest: string::String,
+    dir: string::String,
+    key: string::String,
+    record_path: string::String,
+    passed: map::Map<[]u8, string::String>,
+    pub has_noop: bool,
+    pub noop_cached_count: i64,
+    pub noop_total_count: i64,
+    snapshot: buildplan::InputSnapshot,
+}
+
+fn append_test_slot(var r: mem::Region, id: TestCacheIdentity, var out: string::String) -> bool {
+    out.append_bytes(var r, "kizu-test-cache-slot-v1\n");
+    if has_line_break(id.target) or
+        has_line_break(id.cpu) or
+        has_line_break(id.opt) or
+        has_line_break(id.lib_dir) or
+        has_line_break(id.root) {
+        return false;
+    }
+    out.append_bytes(var r, id.target);
+    out.append_byte(var r, '\n');
+    out.append_bytes(var r, id.cpu);
+    out.append_byte(var r, '\n');
+    out.append_bytes(var r, id.opt);
+    out.append_byte(var r, '\n');
+    out.append_bytes(var r, if id.debug_info { "1\n" } else { "0\n" });
+    out.append_bytes(var r, id.lib_dir);
+    out.append_byte(var r, '\n');
+    out.append_bytes(var r, id.root);
+    out.append_byte(var r, '\n');
+    out.append_bytes(var r, "packages\n");
+    out.append_bytes(var r, id.packages);
+    out.append_bytes(var r, "filter\n");
+    if id.filter_set {
+        out.append_bytes(var r, "1:");
+        stdfmt::append_i64(var r, var out, mem::len(id.filter));
+        out.append_byte(var r, ':');
+        out.append_bytes(var r, id.filter);
+        out.append_byte(var r, '\n');
+    } else {
+        out.append_bytes(var r, "0\n");
+    }
+    if id.seed_set {
+        out.append_bytes(var r, "seed:");
+        stdfmt::append_i64(var r, var out, id.seed);
+        out.append_byte(var r, '\n');
+    } else {
+        out.append_bytes(var r, "seed:none\n");
+    }
+    return true;
+}
+
+pub fn open_test_cache_session(
+    io: Io,
+    var r: mem::Region,
+    id: TestCacheIdentity,
+    load_existing: bool
+) -> TestCacheSession {
+    var cache_dir = string::new(var r);
+    var key = string::new(var r);
+    var context_digest = string::new(var r);
+    var enabled = mem::len(id.compiler) > 0;
+    if enabled {
+        buildcache::append_cache_dir_best_effort(io, var r, var cache_dir);
+        enabled = cache_dir.len() > 0;
+    }
+    if enabled {
+        region scratch(r) {
+            var slot = string::new(var scratch);
+            if append_test_slot(var scratch, id, var slot) {
+                let slot_bytes = slot.as_bytes();
+                sha256::append_blake3_hex_digest_in(var r, slot_bytes, var key);
+                var ctx = string::from_bytes(var scratch, slot_bytes);
+                ctx.append_bytes(var scratch, "compiler\n");
+                ctx.append_bytes(var scratch, id.compiler);
+                ctx.append_byte(var scratch, '\n');
+                let raw_ctx = sha256::blake3_bytes(ctx.as_bytes());
+                context_digest.append_bytes(var r, raw_ctx.as_bytes());
+            } else {
+                enabled = false;
+            }
+        }
+    }
+    let dir = fsutil::path_join(var r, cache_dir.as_bytes(), "test-v1");
+    var fname = string::from_bytes(var r, "test-cache-");
+    fname.append_string(var r, key);
+    fname.append_bytes(var r, ".v1");
+    let record_path = fsutil::path_join(var r, dir.as_bytes(), fname.as_bytes());
+
+    var passed = map::new<[]u8, string::String>(var r);
+    var has_noop = false;
+    var noop_cached_count = 0;
+    var noop_total_count = 0;
+    var snapshot = buildplan::empty_snapshot(var r);
+
+    if enabled and load_existing {
+        region load_r(r) {
+            let path_bytes = record_path.as_bytes();
+            if fsutil::read_file(io, var load_r, path_bytes, mem::Limit::Bytes(max_test_cache_blob_bytes)) |raw| {
+                if decode_test_cache_blob(var r, raw.as_bytes()) |data| {
+                    if mem::equal_bytes(data.context_digest.as_bytes(), context_digest.as_bytes()) {
+                        var ei = 0;
+                        while data.entries.at(ei) |entry| {
+                            ei = ei + 1;
+                            let dig_copy = string::from_bytes(var r, entry.digest.as_bytes());
+                            let _ = passed.put(var r, entry.id_hash.as_bytes(), move dig_copy);
+                        }
+                        has_noop = data.has_noop;
+                        noop_cached_count = data.noop_cached_count;
+                        noop_total_count = data.noop_total_count;
+                        snapshot = move data.snapshot;
+                    } else {
+                        let _ = move data.snapshot;
+                    }
+                }
+            } else |_| {}
+        }
+    }
+
+    return TestCacheSession {
+        enabled: enabled and key.len() > 0,
+        context_digest: move context_digest,
+        dir: move dir,
+        key: move key,
+        record_path: move record_path,
+        passed: move passed,
+        has_noop: has_noop,
+        noop_cached_count: noop_cached_count,
+        noop_total_count: noop_total_count,
+        snapshot: move snapshot
+    };
+}
+
+pub fn (self: TestCacheSession) try_noop_hit(io: Io, var r: mem::Region) -> bool {
+    if !self.enabled or !self.has_noop or self.noop_cached_count <= 0 or self.snapshot.files.len() == 0 {
+        return false;
+    }
+    return buildplan::verify_snapshot(io, var r, self.snapshot);
+}
+
+pub fn (self: TestCacheSession) has_passed(id_hash: []u8, digest: []u8) -> bool {
+    if !self.enabled or mem::len(id_hash) != 16 or mem::len(digest) != 32 {
+        return false;
+    }
+    if self.passed.at(id_hash) |recorded| {
+        return mem::equal_bytes(recorded.as_bytes(), digest);
+    }
+    return false;
+}
+
+pub fn (self: TestCacheSession) save(
+    io: Io,
+    var r: mem::Region,
+    analyses: array::Array<ir::TestAnalysis>,
+    has_noop: bool,
+    noop_cached_count: i64,
+    noop_total_count: i64,
+    inputs: buildplan::InputLog
+) -> bool {
+    if !self.enabled {
+        return false;
+    }
+    region scratch(r) {
+        var entries = array::new<TestCacheEntry>(var scratch);
+        var ai = 0;
+        while analyses.at(ai) |item| {
+            ai = ai + 1;
+            if item.pure and item.id_hash.len() == 16 and item.digest.len() == 32 {
+                let id_copy = string::from_bytes(var scratch, item.id_hash.as_bytes());
+                let dig_copy = string::from_bytes(var scratch, item.digest.as_bytes());
+                entries.push(var scratch, TestCacheEntry {
+                    id_hash: move id_copy,
+                    digest: move dig_copy
+                });
+            }
+        }
+        var snap = buildplan::empty_snapshot(var scratch);
+        var save_noop = has_noop;
+        if save_noop {
+            if !inputs.export_snapshot(io, var scratch, var snap) {
+                save_noop = false;
+            }
+        }
+        let data = TestCacheData {
+            context_digest: string::from_bytes(var scratch, self.context_digest.as_bytes()),
+            entries: move entries,
+            has_noop: save_noop,
+            noop_cached_count: if save_noop { noop_cached_count } else { 0 },
+            noop_total_count: if save_noop { noop_total_count } else { 0 },
+            snapshot: move snap
+        };
+        var blob = string::new(var scratch);
+        if !encode_test_cache_blob(var scratch, data, var blob) {
+            return false;
+        }
+        let dir_bytes = self.dir.as_bytes();
+        if fs::create_dir_all(io, dir_bytes) {
+            buildcache::write_sidecar_atomic(
+                io, var scratch, dir_bytes, ".tcache-", self.key.as_bytes(),
+                self.record_path.as_bytes(), blob.as_bytes()
+            );
+            return true;
+        } else |_| {}
+    }
+    return false;
+}
+
+pub fn encode_test_cache_blob(
+    var r: mem::Region,
+    data: TestCacheData,
+    var out: string::String
+) -> bool {
+    if data.context_digest.len() != 32 {
+        return false;
+    }
+    region scratch(r) {
+        var raw = string::new(var scratch);
+        raw.append_bytes(var scratch, data.context_digest.as_bytes());
+        project::pack_put_uvarint(var scratch, var raw, data.entries.len());
+        var ei = 0;
+        while data.entries.at(ei) |entry| {
+            ei = ei + 1;
+            if entry.id_hash.len() != 16 or entry.digest.len() != 32 {
+                return false;
+            }
+            raw.append_bytes(var scratch, entry.id_hash.as_bytes());
+            raw.append_bytes(var scratch, entry.digest.as_bytes());
+        }
+        if data.has_noop {
+            if data.snapshot.files.len() == 0 or data.noop_cached_count <= 0 or data.noop_cached_count > data.noop_total_count {
+                return false;
+            }
+            raw.append_byte(var scratch, 1);
+            project::pack_put_uvarint(var scratch, var raw, data.noop_cached_count);
+            project::pack_put_uvarint(var scratch, var raw, data.noop_total_count);
+            project::pack_put_uvarint(var scratch, var raw, data.snapshot.files.len());
+            var fi = 0;
+            while data.snapshot.files.at(fi) |f| {
+                fi = fi + 1;
+                let fp = f.path.as_bytes();
+                if !path::is_abs(fp) or f.digest.len() != 32 {
+                    return false;
+                }
+                project::pack_put_bytes(var scratch, var raw, fp);
+                raw.append_bytes(var scratch, f.digest.as_bytes());
+                if f.has_stamp {
+                    raw.append_byte(var scratch, 1);
+                    project::pack_put_stamp(var scratch, var raw, f.stamp);
+                } else {
+                    raw.append_byte(var scratch, 0);
+                }
+            }
+            project::pack_put_uvarint(var scratch, var raw, data.snapshot.dirs.len());
+            var di = 0;
+            while data.snapshot.dirs.at(di) |d| {
+                di = di + 1;
+                let dp = d.path.as_bytes();
+                if !path::is_abs(dp) or d.digest.len() != 32 {
+                    return false;
+                }
+                project::pack_put_bytes(var scratch, var raw, dp);
+                raw.append_bytes(var scratch, d.digest.as_bytes());
+            }
+            project::pack_put_uvarint(var scratch, var raw, data.snapshot.paths.len());
+            var pi = 0;
+            while data.snapshot.paths.at(pi) |p| {
+                pi = pi + 1;
+                let pp = p.path.as_bytes();
+                if !path::is_abs(pp) or p.digest.len() != 32 {
+                    return false;
+                }
+                project::pack_put_bytes(var scratch, var raw, pp);
+                raw.append_bytes(var scratch, p.digest.as_bytes());
+            }
+        } else {
+            raw.append_byte(var scratch, 0);
+        }
+        let raw_bytes = raw.as_bytes();
+        let ulen = mem::len(raw_bytes);
+        if ulen > max_test_cache_payload_bytes {
+            return false;
+        }
+        let comp = compress::zstd_compress(var scratch, raw_bytes);
+        let comp_bytes = comp.as_bytes();
+        let use_zstd = mem::len(comp_bytes) < ulen;
+        let payload = if use_zstd { comp_bytes } else { raw_bytes };
+        let flags = if use_zstd { 1 } else { 0 };
+        var container = string::from_bytes(var scratch, test_cache_magic());
+        project::pack_put_u32_le(var scratch, var container, flags);
+        project::pack_put_u64_le(var scratch, var container, ulen);
+        project::pack_put_u64_le(var scratch, var container, mem::len(payload));
+        container.append_bytes(var scratch, payload);
+        let checksum = sha256::blake3_bytes(container.as_bytes());
+        container.append_bytes(var scratch, checksum.as_bytes());
+        let container_bytes = container.as_bytes();
+        if mem::len(container_bytes) > max_test_cache_blob_bytes {
+            return false;
+        }
+        out.append_bytes(var r, container_bytes);
+    }
+    return true;
+}
+
+pub fn decode_test_cache_blob(var r: mem::Region, bytes: []u8) -> ?TestCacheData {
+    let total = mem::len(bytes);
+    if total < 60 or total > max_test_cache_blob_bytes {
+        return null;
+    }
+    if !mem::equal_bytes(bytes[0..8], test_cache_magic()) {
+        return null;
+    }
+    let body_end = total - 32;
+    let expected = sha256::blake3_bytes(bytes[0..body_end]);
+    if !mem::equal_bytes(expected.as_bytes(), bytes[body_end..total]) {
+        return null;
+    }
+    var hdr_at = 8;
+    let flags = project::pack_get_u32_le(bytes, var hdr_at) orelse return null;
+    let ulen = project::pack_get_u64_le(bytes, var hdr_at) orelse return null;
+    let clen = project::pack_get_u64_le(bytes, var hdr_at) orelse return null;
+    if flags < 0 or flags > 1 or ulen < 34 or ulen > max_test_cache_payload_bytes or body_end < 28 or clen < 0 or clen != body_end - 28 {
+        return null;
+    }
+    region scratch(r) {
+        let payload_slice = bytes[28..body_end];
+        var raw_owned = string::new(var scratch);
+        if (flags & 1) != 0 {
+            let dec = compress::zstd_decompress(var scratch, payload_slice, mem::Limit::Bytes(max_test_cache_payload_bytes)) catch return null;
+            if dec.len() != ulen {
+                return null;
+            }
+            raw_owned = move dec;
+        } else {
+            if clen != ulen {
+                return null;
+            }
+            raw_owned.append_bytes(var scratch, payload_slice);
+        }
+        let raw = raw_owned.as_bytes();
+        var at = 0;
+        if ulen < 32 {
+            return null;
+        }
+        let context_digest = string::from_bytes(var r, raw[0..32]);
+        at = 32;
+        let entry_count = project::pack_get_uvarint(raw, var at) orelse return null;
+        if entry_count < 0 or entry_count > 262144 or entry_count * 48 > ulen - at {
+            return null;
+        }
+        var entries = array::with_capacity<TestCacheEntry>(var r, entry_count);
+        for 0..entry_count |_| {
+            if at + 48 > ulen {
+                return null;
+            }
+            let id_hash = string::from_bytes(var r, raw[at..at + 16]);
+            let digest = string::from_bytes(var r, raw[at + 16..at + 48]);
+            at = at + 48;
+            entries.push(var r, TestCacheEntry {
+                id_hash: move id_hash,
+                digest: move digest
+            });
+        }
+        if at >= ulen {
+            return null;
+        }
+        let has_noop_byte = raw[at];
+        at = at + 1;
+        if has_noop_byte != 0 and has_noop_byte != 1 {
+            return null;
+        }
+        var has_noop = has_noop_byte == 1;
+        var noop_cached_count = 0;
+        var noop_total_count = 0;
+        var snap = buildplan::empty_snapshot(var r);
+        if has_noop {
+            noop_cached_count = project::pack_get_uvarint(raw, var at) orelse return null;
+            noop_total_count = project::pack_get_uvarint(raw, var at) orelse return null;
+            if noop_cached_count <= 0 or noop_total_count <= 0 or noop_cached_count > noop_total_count {
+                return null;
+            }
+            let file_count = project::pack_get_uvarint(raw, var at) orelse return null;
+            if file_count <= 0 or file_count > 65536 or file_count * 34 > ulen - at {
+                return null;
+            }
+            snap.files = array::with_capacity<buildplan::SnapshotFile>(var r, file_count);
+            for 0..file_count |_| {
+                let pslice = project::pack_get_bytes(raw, var at) orelse return null;
+                let pbytes = raw[pslice.start..pslice.end];
+                if !path::is_abs(pbytes) {
+                    return null;
+                }
+                if at + 33 > ulen {
+                    return null;
+                }
+                let fdig = string::from_bytes(var r, raw[at..at + 32]);
+                at = at + 32;
+                let has_st_byte = raw[at];
+                at = at + 1;
+                if has_st_byte != 0 and has_st_byte != 1 {
+                    return null;
+                }
+                var stamp = buildcache::FileStamp {
+                    dev: 0,
+                    ino: 0,
+                    mode: 0,
+                    size: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    ctime_sec: 0,
+                    ctime_nsec: 0
+                };
+                if has_st_byte == 1 {
+                    stamp = project::pack_get_stamp(raw, var at) orelse return null;
+                }
+                let pcopy = string::from_bytes(var r, pbytes);
+                snap.files.push(var r, buildplan::SnapshotFile {
+                    path: move pcopy,
+                    digest: move fdig,
+                    has_stamp: has_st_byte == 1,
+                    stamp: stamp
+                });
+            }
+            let dir_count = project::pack_get_uvarint(raw, var at) orelse return null;
+            if dir_count < 0 or dir_count > 65536 or dir_count * 33 > ulen - at {
+                return null;
+            }
+            snap.dirs = array::with_capacity<buildplan::SnapshotDigest>(var r, dir_count);
+            for 0..dir_count |_| {
+                let pslice = project::pack_get_bytes(raw, var at) orelse return null;
+                let pbytes = raw[pslice.start..pslice.end];
+                if !path::is_abs(pbytes) {
+                    return null;
+                }
+                if at + 32 > ulen {
+                    return null;
+                }
+                let ddig = string::from_bytes(var r, raw[at..at + 32]);
+                at = at + 32;
+                let pcopy = string::from_bytes(var r, pbytes);
+                snap.dirs.push(var r, buildplan::SnapshotDigest {
+                    path: move pcopy,
+                    digest: move ddig
+                });
+            }
+            let path_count = project::pack_get_uvarint(raw, var at) orelse return null;
+            if path_count < 0 or path_count > 65536 or path_count * 33 > ulen - at {
+                return null;
+            }
+            snap.paths = array::with_capacity<buildplan::SnapshotDigest>(var r, path_count);
+            for 0..path_count |_| {
+                let pslice = project::pack_get_bytes(raw, var at) orelse return null;
+                let pbytes = raw[pslice.start..pslice.end];
+                if !path::is_abs(pbytes) {
+                    return null;
+                }
+                if at + 32 > ulen {
+                    return null;
+                }
+                let pdig = string::from_bytes(var r, raw[at..at + 32]);
+                at = at + 32;
+                let pcopy = string::from_bytes(var r, pbytes);
+                snap.paths.push(var r, buildplan::SnapshotDigest {
+                    path: move pcopy,
+                    digest: move pdig
+                });
+            }
+        }
+        if at != ulen {
+            return null;
+        }
+        return TestCacheData {
+            context_digest: move context_digest,
+            entries: move entries,
+            has_noop: has_noop,
+            noop_cached_count: noop_cached_count,
+            noop_total_count: noop_total_count,
+            snapshot: move snap
+        };
+    }
+}

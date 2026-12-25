@@ -1,0 +1,1503 @@
+import compiler::internal::sha256;
+import std::array;
+import std::map;
+import std::mem;
+import std::sort;
+import std::string;
+
+pub struct TestAnalysis {
+    pub symbol: Name,
+    pub pure: bool,
+    pub id_hash: string::String,
+    pub digest: string::String,
+}
+
+enum TypeKind {
+    Struct,
+    Enum,
+    ErrorSet,
+    Union,
+    Constraint,
+}
+
+struct TypeNodeMeta {
+    kind: TypeKind,
+    key: string::String,
+    constraint_idx: i64,
+}
+
+struct NameScanCache {
+    scanned: bool,
+    has_impure_cap: bool,
+    has_raw_ptr: bool,
+    deps_start: i64,
+    deps_len: i64,
+}
+
+struct NodeInfo {
+    computed: bool,
+    local_pure: bool,
+    edges_start: i64,
+    edges_len: i64,
+}
+
+struct TarjanFrame {
+    node: i64,
+    edge_pos: i64,
+}
+
+struct GraphState {
+    fn_count: i64,
+    total_nodes: i64,
+    fn_by_id: map::Map<i64, i64>,
+    test_root_ids: map::Map<i64, bool>,
+    type_by_key: map::Map<[]u8, i64>,
+    constraint_by_id: map::Map<i64, i64>,
+    type_metas: array::Array<TypeNodeMeta>,
+    name_cache: array::Array<NameScanCache>,
+    name_dep_nodes: array::Array<i64>,
+    nodes: array::Array<NodeInfo>,
+    all_edges: array::Array<i64>,
+    edge_dedup_gen: array::Array<i64>,
+    dedup_clock: i64,
+    pool: NamePoolEncoder,
+    body_buf: string::String,
+    full_buf: string::String,
+}
+
+fn matches_module_prefix(bytes: []u8, prefix: []u8) -> bool {
+    let plen = mem::len(prefix);
+    let blen = mem::len(bytes);
+    if blen < plen or !mem::starts_with(bytes, prefix) {
+        return false;
+    }
+    if blen == plen {
+        return true;
+    }
+    return blen >= plen + 2 and bytes[plen] == ':' and bytes[plen + 1] == ':';
+}
+
+fn is_impure_module_prefix(bytes: []u8) -> bool {
+    if !mem::starts_with(bytes, "std::") {
+        return false;
+    }
+    if matches_module_prefix(bytes, "std::io") or
+        matches_module_prefix(bytes, "std::fs") or
+        matches_module_prefix(bytes, "std::net") or
+        matches_module_prefix(bytes, "std::process") or
+        matches_module_prefix(bytes, "std::time") or
+        matches_module_prefix(bytes, "std::env") or
+        matches_module_prefix(bytes, "std::thread") or
+        matches_module_prefix(bytes, "std::sync") or
+        matches_module_prefix(bytes, "std::rand") or
+        matches_module_prefix(bytes, "std::http") or
+        matches_module_prefix(bytes, "std::quic") or
+        matches_module_prefix(bytes, "std::tls") or
+        matches_module_prefix(bytes, "std::gpu") or
+        matches_module_prefix(bytes, "std::aarch64") or
+        matches_module_prefix(bytes, "std::coro") {
+        return true;
+    }
+    return false;
+}
+
+fn is_trusted_mem_std(fn_name: []u8) -> bool {
+    if mem::equal_bytes(fn_name, "std::mem::allocator_from.std_3a_3amem_3a_3aRegion") or
+        mem::equal_bytes(fn_name, "std::mem::allocator_from.std_3a_3amem_3a_3aBoundedRegion") or
+        mem::equal_bytes(fn_name, "std::mem::page_backing") or
+        mem::equal_bytes(fn_name, "std::mem::allocator_backing") or
+        mem::equal_bytes(fn_name, "std::mem::backing_is_fixed") or
+        mem::equal_bytes(fn_name, "std::mem::backing_copy") or
+        mem::equal_bytes(fn_name, "std::mem::fixed_header_data") or
+        mem::equal_bytes(fn_name, "std::mem::fixed_header_cap") or
+        mem::equal_bytes(fn_name, "std::mem::fixed_header_offset") or
+        mem::equal_bytes(fn_name, "std::mem::fixed_header_set_offset") or
+        mem::equal_bytes(fn_name, "std::mem::fixed_available") or
+        mem::equal_bytes(fn_name, "std::mem::fixed_alloc_raw") or
+        mem::equal_bytes(fn_name, "std::mem::fixed_free_raw") or
+        mem::equal_bytes(fn_name, "std::mem::region") or
+        mem::equal_bytes(fn_name, "std::mem::Region.child") or
+        mem::equal_bytes(fn_name, "std::mem::Region.chunk_count") or
+        mem::equal_bytes(fn_name, "std::mem::Region.large_block_count") or
+        mem::equal_bytes(fn_name, "std::mem::Region.bytes_reserved") or
+        mem::equal_bytes(fn_name, "std::mem::Region.recycled_count") or
+        mem::equal_bytes(fn_name, "std::mem::Region.deinit") or
+        mem::equal_bytes(fn_name, "std::mem::region_allocator") or
+        mem::equal_bytes(fn_name, "std::mem::region_try_allocator") or
+        mem::equal_bytes(fn_name, "std::mem::storage_base_addr") or
+        mem::equal_bytes(fn_name, "std::mem::region_push_free") or
+        mem::equal_bytes(fn_name, "std::mem::region_recycle_tail") or
+        mem::equal_bytes(fn_name, "std::mem::region_grow_chunk") or
+        mem::equal_bytes(fn_name, "std::mem::region_alloc_large") or
+        mem::equal_bytes(fn_name, "std::mem::region_free_large") or
+        mem::equal_bytes(fn_name, "std::mem::region_try_alloc_raw") or
+        mem::equal_bytes(fn_name, "std::mem::region_free_raw") or
+        mem::equal_bytes(fn_name, "std::mem::region_alloc_trap_cb") or
+        mem::equal_bytes(fn_name, "std::mem::region_alloc_try_cb") or
+        mem::equal_bytes(fn_name, "std::mem::region_free_cb") or
+        mem::equal_bytes(fn_name, "std::mem::bounded_region") or
+        mem::equal_bytes(fn_name, "std::mem::BoundedRegion.deinit") or
+        mem::equal_bytes(fn_name, "std::mem::bounded_region_try_allocator") or
+        mem::equal_bytes(fn_name, "std::mem::bounded_region_try_alloc_raw") or
+        mem::equal_bytes(fn_name, "std::mem::bounded_region_free_raw") or
+        mem::equal_bytes(fn_name, "std::mem::bounded_region_alloc_cb") or
+        mem::equal_bytes(fn_name, "std::mem::bounded_region_free_cb") {
+        return true;
+    }
+    if mem::starts_with(fn_name, "std::mem::release_block_entry.") or
+        mem::starts_with(fn_name, "std::mem::release_buffer.") or
+        mem::starts_with(fn_name, "std::array::ResourceArray.") {
+        return true;
+    }
+    return false;
+}
+
+fn is_trusted_mem_type(kb: []u8) -> bool {
+    if mem::equal_bytes(kb, "std::mem::Region") or
+        mem::equal_bytes(kb, "std::mem::BoundedRegion") or
+        mem::equal_bytes(kb, "std::mem::Backing") or
+        mem::equal_bytes(kb, "std::mem::AllocatorHeader") or
+        mem::equal_bytes(kb, "std::mem::Heap") {
+        return true;
+    }
+    return mem::starts_with(kb, "std::mem::Box<") or
+        mem::starts_with(kb, "std::array::Array<") or
+        mem::starts_with(kb, "std::array::ResourceArray<");
+}
+
+fn is_trusted_unicode_std(fn_name: []u8) -> bool {
+    return mem::equal_bytes(fn_name, "std::unicode::decode") or
+        mem::equal_bytes(fn_name, "std::unicode::decode_tail");
+}
+
+fn is_trusted_ct_std(fn_name: []u8) -> bool {
+    return mem::starts_with(fn_name, "std::crypto::wipe_elements");
+}
+
+fn is_pure_runtime_builtin(callee: []u8, trusted_mem_std: bool) -> bool {
+    if mem::equal_bytes(callee, "std::internal::builtin::mem_size_of") or
+        mem::equal_bytes(callee, "std::internal::builtin::mem_page_allocator") or
+        mem::equal_bytes(callee, "std::internal::builtin::mem_len") or
+        mem::equal_bytes(callee, "std::internal::builtin::mem_compare") {
+        return true;
+    }
+    if trusted_mem_std {
+        if mem::equal_bytes(callee, "std::internal::builtin::mem_allocator_from") or
+            mem::equal_bytes(callee, "std::internal::builtin::sync_address") or
+            mem::equal_bytes(callee, "std::internal::builtin::sync_borrow") or
+            mem::equal_bytes(callee, "std::internal::builtin::sync_borrow_mut") {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn is_impure_op(op: Op, trusted_mem_std: bool, trusted_ct_std: bool) -> bool {
+    return match op {
+        Const => false,
+        Phi => false,
+        StructNew => false,
+        CondFail => false,
+        Id => false,
+        Call => false,
+        FuncAddr => false,
+        CallIndirect => true,
+        Field => false,
+        FieldRef => false,
+        FieldSet => false,
+        FieldRefSet => false,
+        FieldAddr => false,
+        Unary => false,
+        Binary => false,
+        RefLoad => false,
+        RefStore => false,
+        VolatileLoad => !trusted_ct_std,
+        VolatileStore => !trusted_ct_std,
+        AtomicLoad => true,
+        AtomicStore => true,
+        AtomicRmw => true,
+        AtomicCas => true,
+        AtomicFence => true,
+        LocalSlot => false,
+        SliceLen => false,
+        SlicePtr => !(trusted_mem_std or trusted_ct_std),
+        SliceFromPtr => !trusted_mem_std,
+        PtrOffset => !(trusted_mem_std or trusted_ct_std),
+        PtrHas => !trusted_mem_std,
+        PtrValue => !trusted_mem_std,
+        SliceIndex => false,
+        FloatBits => false,
+        FloatFromBits => false,
+        FloatSqrt => false,
+        FloatAbs => false,
+        FloatFloor => false,
+        FloatCeil => false,
+        FloatTrunc => false,
+        FloatFma => false,
+        TableGet => false,
+        SliceSlice => false,
+        SliceStore => false,
+        SliceFill => false,
+        SliceCompare => false,
+        ErrorOk => false,
+        ErrorError => false,
+        ErrorTry => false,
+        ErrorHas => false,
+        ErrorValue => false,
+        ErrorCode => false,
+        OptNull => false,
+        OptSome => false,
+        OptValue => false,
+        OptHas => false,
+        Cast => false,
+        BufferNew => false,
+        BufferAsBytes => false,
+        BufferAddr => false,
+        VectorNew => false,
+        VectorLane => false,
+        VectorLoad => false,
+        VectorStore => false,
+        VectorTbl16 => false,
+        VectorLookupNibble => false,
+        VectorShr4 => false,
+        VectorSdot => false,
+        VectorCompare => false,
+        VectorSelect => false,
+        VectorAny => false,
+        VectorAll => false,
+        VectorConvert => false,
+        IntPopcount => false,
+        IntCtz => false,
+        IntClz => false,
+        IntBswap => false,
+        IntMulWide => false,
+        IntAddCarry => false,
+        IntSubBorrow => false,
+        GpuIndex => true,
+        GpuBarrier => true,
+        GpuShuffleXor => true,
+        GpuShuffle => true,
+        GpuSimdMax => true,
+        GpuSimdSum => true,
+        GpuSimdMatrixZeroF32 => true,
+        GpuSimdMatrixLoadF16 => true,
+        GpuSimdMatrixMmaF16 => true,
+        GpuSimdMatrixStoreF32 => true,
+        GpuWarpMma => true,
+        GpuMath => true,
+        GpuGroupArray => true,
+        GpuLoadPacked => true,
+        GpuStorePacked => true,
+        GpuCpAsync => true,
+        GpuCpAsyncSync => true,
+        GpuPrefetch => true,
+        GpuGridDepControl => true,
+        GpuSimdReduceInt => true,
+        GpuStMatrix => true,
+        GpuLdMatrix => true,
+        GpuMbarrier => true,
+        Aarch64Sys => true,
+        Aarch64Mrs => true,
+        Aarch64Msr => true,
+        Aarch64Call => true,
+        TestFail => false,
+        PanicFail => false,
+        PrintLine => true,
+        TestExpectEqual => false,
+        TestBegin => false,
+        TestMark => false,
+        ArenaNew => false,
+        ArenaAdd => false,
+        ArenaAt => false,
+        ArenaAtMut => false,
+        ArenaDeinit => false,
+        ArenaLen => false,
+        ArenaPopOrPanic => false,
+        ArrayNew => false,
+        ArrayAppend => false,
+        ArrayAppendBytes => false,
+        ArrayAsBytes => false,
+        ArrayAt => false,
+        ArrayAtMut => false,
+        ArrayCapacity => false,
+        ArrayClear => false,
+        ArrayDeinit => false,
+        ArrayGet => false,
+        ArrayGetOrPanic => false,
+        ArrayLen => false,
+        ArrayPop => false,
+        ArrayPopOrPanic => false,
+        ArrayReplace => false,
+        ArrayReserve => false,
+        ArraySet => false,
+        ArraySwap => false,
+        ArrayTruncate => false,
+        MapNew => false,
+        MapAt => false,
+        MapAtMut => false,
+        MapContains => false,
+        MapDeinit => false,
+        MapGet => false,
+        MapInsert => false,
+        MapKeyAt => false,
+        MapRemove => false,
+        MapReplace => false,
+        MapLen => false,
+        MapTakeValueAt => false,
+        BoxNew => false,
+        BoxBorrow => false,
+        BoxBorrowMut => false,
+        BoxDeinit => false,
+        BoxTake => false,
+        UnionNew => false,
+        UnionTag => false,
+        UnionLoad => false,
+        UnionPayload => false,
+        UnionPayloadRef => false,
+        VectorPair => false,
+        VectorBitmask => false,
+        VectorReduceAdd => false,
+        CtSecret => false,
+        CtDeclassify => false,
+    };
+}
+
+fn is_ident_token_byte(byte: u8) -> bool {
+    if byte == '_' or byte == ':' {
+        return true;
+    }
+    if byte >= '0' and byte <= '9' {
+        return true;
+    }
+    if byte >= 'a' and byte <= 'z' {
+        return true;
+    }
+    return byte >= 'A' and byte <= 'Z';
+}
+
+fn new_graph_state(var r: mem::Region, module: Module) -> GraphState {
+    let fn_count = module.functions.len();
+    var fn_by_id = map::new<i64, i64>(var r);
+    for 0..fn_count |fi| {
+        let f = module.functions.get_or_panic(fi);
+        let name = module.function_name(f);
+        let _ = fn_by_id.put(var r, name_id(name), fi);
+    }
+    var test_root_ids = map::new<i64, bool>(var r);
+    var tei = 0;
+    while module.test_entries.get(tei) |tentry| {
+        tei = tei + 1;
+        let _ = test_root_ids.put(var r, name_id(tentry.symbol), true);
+    }
+    var type_by_key = map::new<[]u8, i64>(var r);
+    var constraint_by_id = map::new<i64, i64>(var r);
+    var type_metas = array::new<TypeNodeMeta>(var r);
+    var next_id = fn_count;
+
+    var idx = 0;
+    while module.structs.key_at(idx) |k| {
+        idx = idx + 1;
+        if !type_by_key.contains(k) {
+            let _ = type_by_key.put(var r, k, next_id);
+            let kcopy = string::from_bytes(var r, k);
+            type_metas.push(var r, TypeNodeMeta { kind: TypeKind::Struct, key: move kcopy, constraint_idx: -1 });
+            next_id = next_id + 1;
+        }
+    }
+    idx = 0;
+    while module.unions.key_at(idx) |k| {
+        idx = idx + 1;
+        if !type_by_key.contains(k) {
+            let _ = type_by_key.put(var r, k, next_id);
+            let kcopy = string::from_bytes(var r, k);
+            type_metas.push(var r, TypeNodeMeta { kind: TypeKind::Union, key: move kcopy, constraint_idx: -1 });
+            next_id = next_id + 1;
+        }
+    }
+    idx = 0;
+    while module.enums.key_at(idx) |k| {
+        idx = idx + 1;
+        if !type_by_key.contains(k) {
+            let _ = type_by_key.put(var r, k, next_id);
+            let kcopy = string::from_bytes(var r, k);
+            type_metas.push(var r, TypeNodeMeta { kind: TypeKind::Enum, key: move kcopy, constraint_idx: -1 });
+            next_id = next_id + 1;
+        }
+    }
+    idx = 0;
+    while module.error_sets.key_at(idx) |k| {
+        idx = idx + 1;
+        if !type_by_key.contains(k) {
+            let _ = type_by_key.put(var r, k, next_id);
+            let kcopy = string::from_bytes(var r, k);
+            type_metas.push(var r, TypeNodeMeta { kind: TypeKind::ErrorSet, key: move kcopy, constraint_idx: -1 });
+            next_id = next_id + 1;
+        }
+    }
+    if module.has_constrained_types {
+        for 0..module.constraints.len() |ci| {
+            let ct = module.constraints.get_or_panic(ci);
+            let cid = name_id(ct.name);
+            if !constraint_by_id.contains(cid) {
+                let _ = constraint_by_id.put(var r, cid, next_id);
+                let ctext = name_text(module.names, ct.name);
+                let cbytes = ctext.as_bytes();
+                if !type_by_key.contains(cbytes) {
+                    let _ = type_by_key.put(var r, cbytes, next_id);
+                }
+                let kcopy = string::from_bytes(var r, cbytes);
+                type_metas.push(var r, TypeNodeMeta { kind: TypeKind::Constraint, key: move kcopy, constraint_idx: ci });
+                next_id = next_id + 1;
+            }
+        }
+    }
+
+    let total_nodes = next_id;
+    let name_limit = module.names.id_limit();
+    var name_cache = array::with_capacity<NameScanCache>(var r, name_limit);
+    for 0..name_limit |_| {
+        name_cache.push(var r, NameScanCache {
+            scanned: false,
+            has_impure_cap: false,
+            has_raw_ptr: false,
+            deps_start: 0,
+            deps_len: 0
+        });
+    }
+    var nodes = array::with_capacity<NodeInfo>(var r, total_nodes);
+    var edge_dedup_gen = array::with_capacity<i64>(var r, total_nodes);
+    for 0..total_nodes |_| {
+        nodes.push(var r, NodeInfo {
+            computed: false,
+            local_pure: false,
+            edges_start: 0,
+            edges_len: 0
+        });
+        edge_dedup_gen.push(var r, 0);
+    }
+
+    return GraphState {
+        fn_count: fn_count,
+        total_nodes: total_nodes,
+        fn_by_id: move fn_by_id,
+        test_root_ids: move test_root_ids,
+        type_by_key: move type_by_key,
+        constraint_by_id: move constraint_by_id,
+        type_metas: move type_metas,
+        name_cache: move name_cache,
+        name_dep_nodes: array::new<i64>(var r),
+        nodes: move nodes,
+        all_edges: array::new<i64>(var r),
+        edge_dedup_gen: move edge_dedup_gen,
+        dedup_clock: 0,
+        pool: new_name_pool_encoder_sized(var r, name_limit),
+        body_buf: string::new(var r),
+        full_buf: string::new(var r)
+    };
+}
+
+fn find_balanced_angle_end(bytes: []u8, open_pos: i64) -> i64 {
+    let length = mem::len(bytes);
+    if open_pos < 0 or open_pos >= length or bytes[open_pos] != '<' {
+        return -1;
+    }
+    var depth = 0;
+    var pos = open_pos;
+    while pos < length {
+        let byte = bytes[pos];
+        if byte == '<' {
+            depth = depth + 1;
+        } else if byte == '>' and (pos == 0 or bytes[pos - 1] != '-') {
+            depth = depth - 1;
+            if depth == 0 {
+                return pos + 1;
+            }
+        }
+        pos = pos + 1;
+    }
+    return -1;
+}
+
+fn scan_type_name(var r: mem::Region, module: Module, typ: Name, var gs: GraphState) -> NameScanCache {
+    if is_empty(typ) {
+        return NameScanCache { scanned: true, has_impure_cap: false, has_raw_ptr: false, deps_start: 0, deps_len: 0 };
+    }
+    let id = name_id(typ);
+    if id < 0 or id >= gs.name_cache.len() {
+        return NameScanCache { scanned: true, has_impure_cap: false, has_raw_ptr: false, deps_start: 0, deps_len: 0 };
+    }
+    let cached = gs.name_cache.get_or_panic(id);
+    if cached.scanned {
+        return cached;
+    }
+    let retained = name_text(module.names, typ);
+    let bytes = retained.as_bytes();
+    let deps_start = gs.name_dep_nodes.len();
+    var has_impure_cap = false;
+    var has_raw_ptr = false;
+
+    if gs.constraint_by_id.get(id) |cn_node| {
+        gs.name_dep_nodes.push(var r, cn_node);
+    }
+    if gs.type_by_key.get(bytes) |full_node| {
+        gs.name_dep_nodes.push(var r, full_node);
+    }
+
+    let length = mem::len(bytes);
+    var start = 0;
+    var index = 0;
+    while index <= length {
+        var boundary = index == length;
+        if !boundary {
+            boundary = !is_ident_token_byte(bytes[index]);
+        }
+        if boundary {
+            if index > start {
+                let token = bytes[start..index];
+                if mem::equal_bytes(token, "Io") or is_impure_module_prefix(token) {
+                    has_impure_cap = true;
+                }
+                if mem::equal_bytes(token, "ptr") and index < length and bytes[index] == '<' {
+                    has_raw_ptr = true;
+                }
+                if !(start == 0 and index == length) {
+                    if gs.type_by_key.get(token) |tnode| {
+                        gs.name_dep_nodes.push(var r, tnode);
+                    }
+                }
+                if index < length and bytes[index] == '<' {
+                    let close_end = find_balanced_angle_end(bytes, index);
+                    if close_end > index and !(start == 0 and close_end == length) {
+                        let applied = bytes[start..close_end];
+                        if gs.type_by_key.get(applied) |anode| {
+                            gs.name_dep_nodes.push(var r, anode);
+                        }
+                    }
+                }
+            }
+            start = index + 1;
+        }
+        index = index + 1;
+    }
+    let entry = NameScanCache {
+        scanned: true,
+        has_impure_cap: has_impure_cap,
+        has_raw_ptr: has_raw_ptr,
+        deps_start: deps_start,
+        deps_len: gs.name_dep_nodes.len() - deps_start
+    };
+    gs.name_cache[id] = entry;
+    return entry;
+}
+
+fn add_edge_dedup(var r: mem::Region, var gs: GraphState, target: i64, clock: i64) -> void {
+    if target < 0 or target >= gs.total_nodes {
+        return;
+    }
+    if gs.edge_dedup_gen.get_or_panic(target) == clock {
+        return;
+    }
+    gs.edge_dedup_gen[target] = clock;
+    gs.all_edges.push(var r, target);
+    return;
+}
+
+fn record_type_edges(
+    var r: mem::Region,
+    module: Module,
+    typ: Name,
+    allow_raw_ptr: bool,
+    clock: i64,
+    var gs: GraphState,
+    var pure: bool
+) -> void {
+    if is_empty(typ) {
+        return;
+    }
+    let scan = scan_type_name(var r, module, typ, var gs);
+    if scan.has_impure_cap or (!allow_raw_ptr and scan.has_raw_ptr) {
+        pure = false;
+        return;
+    }
+    for 0..scan.deps_len |i| {
+        let dep = gs.name_dep_nodes.get_or_panic(scan.deps_start + i);
+        add_edge_dedup(var r, var gs, dep, clock);
+    }
+    return;
+}
+
+fn ensure_node_info(var r: mem::Region, module: Module, node_id: i64, var gs: GraphState) -> NodeInfo {
+    let existing = gs.nodes.get_or_panic(node_id);
+    if existing.computed {
+        return existing;
+    }
+    gs.dedup_clock = gs.dedup_clock + 1;
+    let clock = gs.dedup_clock;
+    let edges_start = gs.all_edges.len();
+    var pure = true;
+
+    if node_id < gs.fn_count {
+        let function = module.functions.get_or_panic(node_id);
+        let fnode = module.function_nodes.at(function.node);
+        let fn_id = name_id(fnode.name);
+        let fn_text = name_text(module.names, fnode.name);
+        let fn_bytes = fn_text.as_bytes();
+        let mod_text = name_text(module.names, fnode.module);
+        let mod_bytes = mod_text.as_bytes();
+        let is_test_root = gs.test_root_ids.contains(fn_id);
+        let trusted_mem_std = !is_test_root and is_trusted_mem_std(fn_bytes);
+        let trusted_unicode_std = !is_test_root and is_trusted_unicode_std(fn_bytes);
+        let trusted_ct_std = !is_test_root and is_trusted_ct_std(fn_bytes);
+        let allow_raw_ptr = trusted_mem_std or trusted_ct_std;
+
+        if is_impure_module_prefix(fn_bytes) or is_impure_module_prefix(mod_bytes) {
+            pure = false;
+        }
+        if pure and module.unsafe_functions.contains(fn_id) and !trusted_mem_std and !trusted_unicode_std and !trusted_ct_std {
+            pure = false;
+        }
+        if pure {
+            var pi = 0;
+            while fnode.params.get(pi) |param| {
+                if !pure {
+                    break;
+                }
+                pi = pi + 1;
+                record_type_edges(var r, module, param.type_name, allow_raw_ptr, clock, var gs, var pure);
+            }
+            if pure {
+                record_type_edges(var r, module, fnode.return_type, allow_raw_ptr, clock, var gs, var pure);
+            }
+        }
+        if pure {
+            var bi = 0;
+            while fnode.blocks.get(bi) |block| {
+                if !pure {
+                    break;
+                }
+                bi = bi + 1;
+                let bnode = module.blocks.at(block.node);
+                var ii = 0;
+                while bnode.instrs.get(ii) |instr| {
+                    if !pure {
+                        break;
+                    }
+                    ii = ii + 1;
+                    let inode = module.instrs.at(instr.node);
+                    if !is_empty(inode.extern_abi) {
+                        pure = false;
+                        break;
+                    }
+                    if is_impure_op(inode.op, trusted_mem_std, trusted_ct_std) {
+                        pure = false;
+                        break;
+                    }
+                    record_type_edges(var r, module, inode.result.type_name, allow_raw_ptr, clock, var gs, var pure);
+                    if !pure {
+                        break;
+                    }
+                    var ai = 0;
+                    while inode.args.get(ai) |arg| {
+                        if !pure {
+                            break;
+                        }
+                        ai = ai + 1;
+                        record_type_edges(var r, module, arg.type_name, allow_raw_ptr, clock, var gs, var pure);
+                    }
+                    var cpi = 0;
+                    while inode.call_params.get(cpi) |cp| {
+                        if !pure {
+                            break;
+                        }
+                        cpi = cpi + 1;
+                        record_type_edges(var r, module, cp.type_name, allow_raw_ptr, clock, var gs, var pure);
+                    }
+                    if !pure {
+                        break;
+                    }
+                    if inode.op == Op::Call or inode.op == Op::FuncAddr or (inode.op == Op::FloatFma and !is_empty(inode.operand)) {
+                        let callee = inode.operand;
+                        if gs.fn_by_id.get(name_id(callee)) |target_fi| {
+                            add_edge_dedup(var r, var gs, target_fi, clock);
+                        } else if inode.op == Op::Call {
+                            let ctext = name_text(module.names, callee);
+                            if !is_pure_runtime_builtin(ctext.as_bytes(), trusted_mem_std) {
+                                pure = false;
+                                break;
+                            }
+                        } else {
+                            pure = false;
+                            break;
+                        }
+                    }
+                    if inode.op != Op::Const and !is_empty(inode.immediate) {
+                        record_type_edges(var r, module, inode.immediate, allow_raw_ptr, clock, var gs, var pure);
+                        if !pure {
+                            break;
+                        }
+                    }
+                    var ffi = 0;
+                    while inode.fields.get(ffi) |fld| {
+                        if !pure {
+                            break;
+                        }
+                        ffi = ffi + 1;
+                        record_type_edges(var r, module, fld.value.type_name, allow_raw_ptr, clock, var gs, var pure);
+                    }
+                    if !pure {
+                        break;
+                    }
+                    var ini = 0;
+                    while inode.incoming.get(ini) |inc| {
+                        if !pure {
+                            break;
+                        }
+                        ini = ini + 1;
+                        record_type_edges(var r, module, inc.value.type_name, allow_raw_ptr, clock, var gs, var pure);
+                    }
+                    if !pure {
+                        break;
+                    }
+                    var cli = 0;
+                    while inode.cleanups.get(cli) |cl| {
+                        if !pure {
+                            break;
+                        }
+                        cli = cli + 1;
+                        if !is_empty(cl.extern_abi) or is_impure_op(cl.op, trusted_mem_std, trusted_ct_std) {
+                            pure = false;
+                            break;
+                        }
+                        for 0..cl.args_len |cai| {
+                            if !pure {
+                                break;
+                            }
+                            let carg = module.cleanup_args.get_or_panic(cl.args_start + cai);
+                            record_type_edges(var r, module, carg.type_name, allow_raw_ptr, clock, var gs, var pure);
+                        }
+                        for 0..cl.params_len |cpi2| {
+                            if !pure {
+                                break;
+                            }
+                            let cparam = module.cleanup_params.get_or_panic(cl.params_start + cpi2);
+                            record_type_edges(var r, module, cparam.type_name, allow_raw_ptr, clock, var gs, var pure);
+                        }
+                        if !pure {
+                            break;
+                        }
+                        if cl.op == Op::Call or cl.op == Op::FuncAddr {
+                            if direct_callee(cl.op, cl.operand) |callee| {
+                                if gs.fn_by_id.get(name_id(callee)) |target_fi| {
+                                    add_edge_dedup(var r, var gs, target_fi, clock);
+                                } else if cl.op == Op::Call {
+                                    let ctext = name_text(module.names, callee);
+                                    if !is_pure_runtime_builtin(ctext.as_bytes(), trusted_mem_std) {
+                                        pure = false;
+                                        break;
+                                    }
+                                } else {
+                                    pure = false;
+                                    break;
+                                }
+                            } else {
+                                pure = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if pure {
+                    record_type_edges(var r, module, bnode.terminator.value.type_name, allow_raw_ptr, clock, var gs, var pure);
+                    record_type_edges(var r, module, bnode.terminator.cond.type_name, allow_raw_ptr, clock, var gs, var pure);
+                }
+            }
+        }
+    } else {
+        let meta_idx = node_id - gs.fn_count;
+        var key_copy = string::new(var r);
+        var kind = TypeKind::Enum;
+        var cidx = -1;
+        if gs.type_metas.at(meta_idx) |meta| {
+            key_copy.append_bytes(var r, meta.key.as_bytes());
+            kind = meta.kind;
+            cidx = meta.constraint_idx;
+        }
+        let kb = key_copy.as_bytes();
+        let trusted_type = is_trusted_mem_type(kb);
+        if is_impure_module_prefix(kb) or mem::equal_bytes(kb, "Io") {
+            pure = false;
+        }
+        if pure {
+            match kind {
+                Struct => {
+                    if module.structs.at(kb) |declared| {
+                        var fi = 0;
+                        while declared.fields.get(fi) |fld| {
+                            if !pure {
+                                break;
+                            }
+                            fi = fi + 1;
+                            record_type_edges(var r, module, fld.type_name, trusted_type, clock, var gs, var pure);
+                        }
+                    }
+                },
+                Union => {
+                    if module.unions.at(kb) |declared| {
+                        var vi = 0;
+                        while declared.variants.key_at(vi) |vk| {
+                            if !pure {
+                                break;
+                            }
+                            vi = vi + 1;
+                            if declared.variants.get(vk) |variant| {
+                                record_type_edges(var r, module, variant.payload, trusted_type, clock, var gs, var pure);
+                            }
+                        }
+                    }
+                },
+                ErrorSet => {
+                    if module.error_sets.at(kb) |declared| {
+                        var oi = 0;
+                        while declared.origins.get(oi) |orig| {
+                            if !pure {
+                                break;
+                            }
+                            oi = oi + 1;
+                            record_type_edges(var r, module, orig, true, clock, var gs, var pure);
+                        }
+                    }
+                },
+                Constraint => {
+                    if cidx >= 0 and cidx < module.constraints.len() {
+                        let ct = module.constraints.get_or_panic(cidx);
+                        record_type_edges(var r, module, ct.direct_base, trusted_type, clock, var gs, var pure);
+                        if pure {
+                            record_type_edges(var r, module, ct.scalar_base, trusted_type, clock, var gs, var pure);
+                        }
+                        if pure and !is_empty(ct.predicate) {
+                            if gs.fn_by_id.get(name_id(ct.predicate)) |pred_fi| {
+                                add_edge_dedup(var r, var gs, pred_fi, clock);
+                            } else {
+                                pure = false;
+                            }
+                        }
+                    } else {
+                        pure = false;
+                    }
+                },
+                Enum => {},
+            }
+        }
+    }
+
+    let info = NodeInfo {
+        computed: true,
+        local_pure: pure,
+        edges_start: edges_start,
+        edges_len: gs.all_edges.len() - edges_start
+    };
+    gs.nodes[node_id] = info;
+    return info;
+}
+
+fn encode_function_body_for_test_digest(
+    var r: mem::Region,
+    module: Module,
+    function: Function,
+    is_test_root: bool,
+    var pool: NamePoolEncoder,
+    var out: string::String
+) -> void {
+    let fnode = module.function_nodes.at(function.node);
+    if is_test_root {
+        put_varint(var r, var out, 1);
+    } else {
+        put_varint(var r, var out, 0);
+        put_name(var r, var pool, var out, fnode.name);
+    }
+    put_varint(var r, var out, fnode.params.len());
+    for 0..fnode.params.len() |pi| {
+        encode_param(var r, var pool, fnode.params.get_or_panic(pi), var out);
+    }
+    put_name(var r, var pool, var out, fnode.return_type);
+    put_name(var r, var pool, var out, fnode.export_abi);
+    put_name(var r, var pool, var out, fnode.export_name);
+    put_varint(var r, var out, fnode.workgroup_x);
+    put_varint(var r, var out, fnode.workgroup_y);
+    put_varint(var r, var out, fnode.workgroup_z);
+    put_varint(var r, var out, cast<i64>(fnode.var_params));
+    put_name(var r, var pool, var out, fnode.module);
+    put_varint(var r, var out, if fnode.instance { 1 } else { 0 });
+    put_varint(var r, var out, cpu_to_code(fnode.cpu));
+    put_varint(var r, var out, fnode.blocks.len());
+    for 0..fnode.blocks.len() |bi| {
+        let block = fnode.blocks.get_or_panic(bi);
+        let bnode = module.blocks.at(block.node);
+        put_name(var r, var pool, var out, bnode.name);
+        var kept_count = 0;
+        for 0..bnode.instrs.len() |ii| {
+            let instr = bnode.instrs.get_or_panic(ii);
+            let inode = module.instrs.at(instr.node);
+            if inode.op != Op::TestMark or module.debug_info {
+                kept_count = kept_count + 1;
+            }
+        }
+        put_varint(var r, var out, kept_count);
+        for 0..bnode.instrs.len() |ii| {
+            let instr = bnode.instrs.get_or_panic(ii);
+            let inode = module.instrs.at(instr.node);
+            if inode.op == Op::TestMark and !module.debug_info {
+                continue;
+            }
+            encode_value(var r, var pool, inode.result, var out);
+            put_varint(var r, var out, op_to_code(inode.op));
+            put_name(var r, var pool, var out, inode.operand);
+            var mask = 0;
+            if inode.args.len() > 0 { mask = mask | 1; }
+            if !is_empty(inode.extern_abi) or !is_empty(inode.extern_name) or inode.call_params.len() > 0 or inode.variadic_fixed != 0 { mask = mask | 2; }
+            if !is_empty(inode.immediate) { mask = mask | 4; }
+            if inode.fields.len() > 0 { mask = mask | 8; }
+            if inode.incoming.len() > 0 { mask = mask | 16; }
+            if inode.cleanups.len() > 0 { mask = mask | 32; }
+            let has_span = module.debug_info and (inode.span.start.line != 0 or inode.span.start.column != 0 or inode.span.end.line != 0 or inode.span.end.column != 0);
+            if has_span { mask = mask | 64; }
+            if inode.check_flags != 0 { mask = mask | 128; }
+            out.append_byte(var r, cast<u8>(mask));
+            if (mask & 1) != 0 {
+                put_varint(var r, var out, inode.args.len());
+                for 0..inode.args.len() |ai| {
+                    encode_value(var r, var pool, inode.args.get_or_panic(ai), var out);
+                }
+            }
+            if (mask & 2) != 0 {
+                put_name(var r, var pool, var out, inode.extern_abi);
+                put_name(var r, var pool, var out, inode.extern_name);
+                put_varint(var r, var out, inode.call_params.len());
+                for 0..inode.call_params.len() |ci| {
+                    encode_param(var r, var pool, inode.call_params.get_or_panic(ci), var out);
+                }
+                put_varint(var r, var out, inode.variadic_fixed);
+            }
+            if (mask & 4) != 0 {
+                put_name(var r, var pool, var out, inode.immediate);
+            }
+            if (mask & 8) != 0 {
+                put_varint(var r, var out, inode.fields.len());
+                for 0..inode.fields.len() |fi| {
+                    let fld = inode.fields.get_or_panic(fi);
+                    put_name(var r, var pool, var out, fld.name);
+                    encode_value(var r, var pool, fld.value, var out);
+                }
+            }
+            if (mask & 16) != 0 {
+                put_varint(var r, var out, inode.incoming.len());
+                for 0..inode.incoming.len() |ini| {
+                    let inc = inode.incoming.get_or_panic(ini);
+                    put_name(var r, var pool, var out, inc.block);
+                    encode_value(var r, var pool, inc.value, var out);
+                }
+            }
+            if (mask & 32) != 0 {
+                put_varint(var r, var out, inode.cleanups.len());
+                for 0..inode.cleanups.len() |cli| {
+                    let cl = inode.cleanups.get_or_panic(cli);
+                    put_varint(var r, var out, op_to_code(cl.op));
+                    put_name(var r, var pool, var out, cl.operand);
+                    put_varint(var r, var out, cl.args_len);
+                    for 0..cl.args_len |cai| {
+                        encode_value(var r, var pool, module.cleanup_args.get_or_panic(cl.args_start + cai), var out);
+                    }
+                    put_varint(var r, var out, cl.loads);
+                    put_name(var r, var pool, var out, cl.extern_abi);
+                    put_name(var r, var pool, var out, cl.extern_name);
+                    put_varint(var r, var out, cl.params_len);
+                    for 0..cl.params_len |cpi| {
+                        encode_param(var r, var pool, module.cleanup_params.get_or_panic(cl.params_start + cpi), var out);
+                    }
+                    put_varint(var r, var out, cl.variadic_fixed);
+                    put_varint(var r, var out, if cl.on_error { 1 } else { 0 });
+                }
+            }
+            if (mask & 64) != 0 {
+                put_varint(var r, var out, inode.span.start.line);
+                put_varint(var r, var out, inode.span.start.column);
+                put_varint(var r, var out, inode.span.end.line);
+                put_varint(var r, var out, inode.span.end.column);
+            }
+            if (mask & 128) != 0 {
+                put_varint(var r, var out, cast<i64>(inode.check_flags));
+            }
+        }
+        if module.debug_info {
+            encode_span(var r, bnode.terminator.span, var out);
+        }
+        put_varint(var r, var out, term_to_code(bnode.terminator.op));
+        encode_value(var r, var pool, bnode.terminator.value, var out);
+        encode_value(var r, var pool, bnode.terminator.cond, var out);
+        put_name(var r, var pool, var out, bnode.terminator.target);
+        put_name(var r, var pool, var out, bnode.terminator.else_target);
+    }
+    return;
+}
+
+fn append_enum_entry(var r: mem::Region, module: Module, declared: Enum, var out: string::String) -> bool {
+    region scratch(r) {
+        var tkeys = array::new<string::String>(var scratch);
+        var ti = 0;
+        while declared.tags.key_at(ti) |tk| {
+            ti = ti + 1;
+            let item = string::from_bytes(var scratch, tk);
+            tkeys.push(var scratch, move item);
+        }
+        if sort::strings(var tkeys) {} else |_| {
+            return false;
+        }
+        put_varint(var r, var out, tkeys.len());
+        for 0..tkeys.len() |j| {
+            if tkeys.at(j) |tk| {
+                let tkb = tk.as_bytes();
+                append_bytes_len(var r, var out, tkb);
+                let tag = declared.tags.get(tkb) orelse -1;
+                put_varint(var r, var out, tag);
+            }
+        }
+        var okeys = array::new<string::String>(var scratch);
+        var oi = 0;
+        while declared.origins.get(oi) |orig| {
+            oi = oi + 1;
+            let ot = name_text(module.names, orig);
+            let item = string::from_bytes(var scratch, ot.as_bytes());
+            okeys.push(var scratch, move item);
+        }
+        if sort::strings(var okeys) {} else |_| {
+            return false;
+        }
+        put_varint(var r, var out, okeys.len());
+        for 0..okeys.len() |j| {
+            if okeys.at(j) |ok| {
+                append_bytes_len(var r, var out, ok.as_bytes());
+            }
+        }
+    }
+    return true;
+}
+
+fn encode_node_canonical_entry(
+    var gs_r: mem::Region,
+    var r: mem::Region,
+    module: Module,
+    node_id: i64,
+    var gs: GraphState in gs_r,
+    var out: string::String in r
+) -> bool {
+    if node_id < gs.fn_count {
+        let function = module.functions.get_or_panic(node_id);
+        let fname = module.function_name(function);
+        let ftext = name_text(module.names, fname);
+        let fbytes = ftext.as_bytes();
+        let is_test_root = gs.test_root_ids.contains(name_id(fname));
+        out.append_bytes(var r, "F:");
+        if is_test_root {
+            append_bytes_len(var r, var out, "<test-root>");
+        } else {
+            append_bytes_len(var r, var out, fbytes);
+        }
+        gs.pool.reset();
+        gs.body_buf.clear();
+        gs.full_buf.clear();
+        encode_function_body_for_test_digest(var gs_r, module, function, is_test_root, var gs.pool, var gs.body_buf);
+        gs.full_buf.append_bytes(var gs_r, "kizu-test-fn-v1\n");
+        encode_name_pool(var gs_r, module, gs.pool, var gs.full_buf);
+        let body_bytes = gs.body_buf.as_bytes();
+        gs.full_buf.append_bytes(var gs_r, body_bytes);
+        let raw = sha256::blake3_bytes(gs.full_buf.as_bytes());
+        out.append_bytes(var r, raw.as_bytes());
+        return true;
+    }
+    let meta_idx = node_id - gs.fn_count;
+    region t_r(r) {
+        var key_copy = string::new(var t_r);
+        var kind = TypeKind::Enum;
+        var cidx = -1;
+        if gs.type_metas.at(meta_idx) |meta| {
+            key_copy.append_bytes(var t_r, meta.key.as_bytes());
+            kind = meta.kind;
+            cidx = meta.constraint_idx;
+        }
+        let kb = key_copy.as_bytes();
+        var buf = string::new(var t_r);
+        match kind {
+            Struct => {
+                out.append_bytes(var r, "S:");
+                buf.append_bytes(var t_r, "S:");
+                append_bytes_len(var t_r, var buf, kb);
+                if module.structs.at(kb) |declared| {
+                    put_varint(var t_r, var buf, declared.fields.len());
+                    for 0..declared.fields.len() |fi| {
+                        let fld = declared.fields.get_or_panic(fi);
+                        append_name_raw(var t_r, module.names, fld.name, var buf);
+                        append_name_raw(var t_r, module.names, fld.type_name, var buf);
+                    }
+                }
+            },
+            Enum => {
+                out.append_bytes(var r, "E:");
+                buf.append_bytes(var t_r, "E:");
+                append_bytes_len(var t_r, var buf, kb);
+                if module.enums.at(kb) |declared| {
+                    if !append_enum_entry(var t_r, module, declared, var buf) {
+                        return false;
+                    }
+                }
+            },
+            ErrorSet => {
+                out.append_bytes(var r, "R:");
+                buf.append_bytes(var t_r, "R:");
+                append_bytes_len(var t_r, var buf, kb);
+                if module.error_sets.at(kb) |declared| {
+                    if !append_enum_entry(var t_r, module, declared, var buf) {
+                        return false;
+                    }
+                }
+            },
+            Union => {
+                out.append_bytes(var r, "U:");
+                buf.append_bytes(var t_r, "U:");
+                append_bytes_len(var t_r, var buf, kb);
+                if module.unions.at(kb) |declared| {
+                    var vkeys = array::new<string::String>(var t_r);
+                    var vi = 0;
+                    while declared.variants.key_at(vi) |vk| {
+                        vi = vi + 1;
+                        let vitem = string::from_bytes(var t_r, vk);
+                        vkeys.push(var t_r, move vitem);
+                    }
+                    if sort::strings(var vkeys) {} else |_| {
+                        return false;
+                    }
+                    put_varint(var t_r, var buf, vkeys.len());
+                    for 0..vkeys.len() |vj| {
+                        if vkeys.at(vj) |vk| {
+                            let vkb = vk.as_bytes();
+                            append_bytes_len(var t_r, var buf, vkb);
+                            if declared.variants.get(vkb) |variant| {
+                                put_varint(var t_r, var buf, variant.index);
+                                append_name_raw(var t_r, module.names, variant.payload, var buf);
+                            }
+                        }
+                    }
+                }
+            },
+            Constraint => {
+                out.append_bytes(var r, "C:");
+                buf.append_bytes(var t_r, "C:");
+                append_bytes_len(var t_r, var buf, kb);
+                if cidx >= 0 and cidx < module.constraints.len() {
+                    let ct = module.constraints.get_or_panic(cidx);
+                    append_name_raw(var t_r, module.names, ct.direct_base, var buf);
+                    append_name_raw(var t_r, module.names, ct.scalar_base, var buf);
+                    let dk = match ct.domain.kind {
+                        Signed => 0,
+                        Unsigned => 1,
+                        Float => 2,
+                    };
+                    put_varint(var t_r, var buf, dk);
+                    put_varint(var t_r, var buf, ct.domain.width);
+                    put_varint(var t_r, var buf, if ct.domain.pointer_sized { 1 } else { 0 });
+                    put_varint(var t_r, var buf, ct.intervals.count);
+                    for 0..ct.intervals.count |ii| {
+                        let iv = ct.intervals.intervals[ii];
+                        put_varint(var t_r, var buf, cast<i64>(iv.lower));
+                        put_varint(var t_r, var buf, cast<i64>(iv.upper));
+                    }
+                    var cflags = 0;
+                    if ct.has_where { cflags = cflags | 1; }
+                    if ct.admits_nan { cflags = cflags | 2; }
+                    if ct.has_interval { cflags = cflags | 4; }
+                    if ct.has_zero_niche { cflags = cflags | 8; }
+                    put_varint(var t_r, var buf, cflags);
+                    append_name_raw(var t_r, module.names, ct.predicate, var buf);
+                }
+            },
+        }
+        append_bytes_len(var r, var out, kb);
+        let raw = sha256::blake3_bytes(buf.as_bytes());
+        out.append_bytes(var r, raw.as_bytes());
+    }
+    return true;
+}
+
+fn compute_test_id_hashes(
+    var r: mem::Region,
+    module: Module,
+    var id_by_symbol: map::Map<i64, string::String>
+) -> void {
+    region scratch(r) {
+        var dup_counts = map::new<[]u8, i64>(var scratch);
+        var buf = string::new(var scratch);
+        var ti = 0;
+        while module.test_entries.get(ti) |entry| {
+            ti = ti + 1;
+            let mod_text = name_text(module.names, entry.module);
+            let disp_text = name_text(module.names, entry.display_name);
+            let mod_bytes = mod_text.as_bytes();
+            let disp_bytes = disp_text.as_bytes();
+            var key = string::new(var scratch);
+            append_bytes_len(var scratch, var key, mod_bytes);
+            append_bytes_len(var scratch, var key, disp_bytes);
+            let key_bytes = key.as_bytes();
+            let dup = dup_counts.get(key_bytes) orelse 0;
+            let _ = dup_counts.put(var scratch, key_bytes, dup + 1);
+            buf.clear();
+            append_bytes_len(var scratch, var buf, "kizu-test-id-v1");
+            append_bytes_len(var scratch, var buf, mod_bytes);
+            append_bytes_len(var scratch, var buf, disp_bytes);
+            put_varint(var scratch, var buf, dup);
+            let raw = sha256::blake3_bytes(buf.as_bytes());
+            let view = raw.as_bytes();
+            let hash16 = string::from_bytes(var r, view[0..16]);
+            let _ = id_by_symbol.put(var r, name_id(entry.symbol), move hash16);
+        }
+    }
+    return;
+}
+
+pub fn analyze_tests(
+    var r: mem::Region,
+    module: Module,
+    selected_tests: array::Array<Name>,
+    env_salt: []u8,
+    var out: array::Array<TestAnalysis>
+) -> void {
+    region work_r(r) {
+        var id_by_symbol = map::new<i64, string::String>(var work_r);
+        compute_test_id_hashes(var work_r, module, var id_by_symbol);
+        var gs = new_graph_state(var work_r, module);
+        let n = gs.total_nodes;
+
+        var disc = array::with_capacity<i64>(var work_r, n);
+        var low = array::with_capacity<i64>(var work_r, n);
+        var on_stack = array::with_capacity<bool>(var work_r, n);
+        var scc_of = array::with_capacity<i64>(var work_r, n);
+        for 0..n |_| {
+            disc.push(var work_r, 0);
+            low.push(var work_r, 0);
+            on_stack.push(var work_r, false);
+            scc_of.push(var work_r, -1);
+        }
+
+        var tarjan_stack = array::new<i64>(var work_r);
+        var call_stack = array::new<TarjanFrame>(var work_r);
+        var scc_pure = array::new<bool>(var work_r);
+        var scc_digest_start = array::new<i64>(var work_r);
+        var scc_digests = string::new(var work_r);
+        var scc_dep_gen = array::new<i64>(var work_r);
+        var scc_dep_clock = 0;
+        var timer = 0;
+
+        var si = 0;
+        while selected_tests.get(si) |test_sym| {
+            si = si + 1;
+            var root_fi = -1;
+            if gs.fn_by_id.get(name_id(test_sym)) |found_fi| {
+                root_fi = found_fi;
+            }
+            if root_fi < 0 or disc.get_or_panic(root_fi) != 0 {
+                continue;
+            }
+            let _ = ensure_node_info(var work_r, module, root_fi, var gs);
+            timer = timer + 1;
+            disc[root_fi] = timer;
+            low[root_fi] = timer;
+            tarjan_stack.push(var work_r, root_fi);
+            on_stack[root_fi] = true;
+            call_stack.push(var work_r, TarjanFrame { node: root_fi, edge_pos: 0 });
+
+            while call_stack.len() > 0 {
+                let top_idx = call_stack.len() - 1;
+                let frame = call_stack.get_or_panic(top_idx);
+                let u = frame.node;
+                let u_info = gs.nodes.get_or_panic(u);
+                if frame.edge_pos < u_info.edges_len {
+                    let v = gs.all_edges.get_or_panic(u_info.edges_start + frame.edge_pos);
+                    call_stack[top_idx] = TarjanFrame { node: u, edge_pos: frame.edge_pos + 1 };
+                    let v_disc = disc.get_or_panic(v);
+                    if v_disc == 0 {
+                        let _ = ensure_node_info(var work_r, module, v, var gs);
+                        timer = timer + 1;
+                        disc[v] = timer;
+                        low[v] = timer;
+                        tarjan_stack.push(var work_r, v);
+                        on_stack[v] = true;
+                        call_stack.push(var work_r, TarjanFrame { node: v, edge_pos: 0 });
+                    } else if on_stack.get_or_panic(v) {
+                        if v_disc < low.get_or_panic(u) {
+                            low[u] = v_disc;
+                        }
+                    }
+                } else {
+                    let _ = call_stack.pop();
+                    if call_stack.len() > 0 {
+                        let p_idx = call_stack.len() - 1;
+                        let p_node = call_stack.get_or_panic(p_idx).node;
+                        if low.get_or_panic(u) < low.get_or_panic(p_node) {
+                            low[p_node] = low.get_or_panic(u);
+                        }
+                    }
+                    if low.get_or_panic(u) == disc.get_or_panic(u) {
+                        let scc_id = scc_pure.len();
+                        region scc_r(work_r) {
+                            var members = array::new<i64>(var scc_r);
+                            var is_pure = true;
+                            while tarjan_stack.pop() |w| {
+                                on_stack[w] = false;
+                                scc_of[w] = scc_id;
+                                members.push(var scc_r, w);
+                                if !gs.nodes.get_or_panic(w).local_pure {
+                                    is_pure = false;
+                                }
+                                if w == u {
+                                    break;
+                                }
+                            }
+                            scc_dep_clock = scc_dep_clock + 1;
+                            let dclock = scc_dep_clock;
+                            var dep_sccs = array::new<i64>(var scc_r);
+                            for 0..members.len() |mi| {
+                                if !is_pure {
+                                    break;
+                                }
+                                let m = members.get_or_panic(mi);
+                                let minfo = gs.nodes.get_or_panic(m);
+                                for 0..minfo.edges_len |ei| {
+                                    let dst = gs.all_edges.get_or_panic(minfo.edges_start + ei);
+                                    let dst_scc = scc_of.get_or_panic(dst);
+                                    if dst_scc >= 0 and dst_scc != scc_id {
+                                        if !scc_pure.get_or_panic(dst_scc) {
+                                            is_pure = false;
+                                            break;
+                                        }
+                                        if scc_dep_gen.get_or_panic(dst_scc) != dclock {
+                                            scc_dep_gen[dst_scc] = dclock;
+                                            dep_sccs.push(var scc_r, dst_scc);
+                                        }
+                                    }
+                                }
+                            }
+                            scc_pure.push(var work_r, is_pure);
+                            scc_dep_gen.push(var work_r, 0);
+                            if is_pure {
+                                var scc_ok = true;
+                                var node_entries = array::with_capacity<string::String>(var scc_r, members.len());
+                                for 0..members.len() |mi| {
+                                    var entry = string::new(var scc_r);
+                                    if !encode_node_canonical_entry(var work_r, var scc_r, module, members.get_or_panic(mi), var gs, var entry) {
+                                        scc_ok = false;
+                                        break;
+                                    }
+                                    node_entries.push(var scc_r, move entry);
+                                }
+                                if scc_ok and node_entries.len() > 1 {
+                                    if sort::strings(var node_entries) {} else |_| {
+                                        scc_ok = false;
+                                    }
+                                }
+                                var dep_digs = array::with_capacity<string::String>(var scc_r, dep_sccs.len());
+                                if scc_ok {
+                                    with scc_digests.as_bytes() |all_scc_bytes| {
+                                        for 0..dep_sccs.len() |di| {
+                                            let ds = dep_sccs.get_or_panic(di);
+                                            let off = scc_digest_start.get_or_panic(ds);
+                                            let dcopy = string::from_bytes(var scc_r, all_scc_bytes[off..off + 32]);
+                                            dep_digs.push(var scc_r, move dcopy);
+                                        }
+                                    }
+                                    if dep_digs.len() > 1 {
+                                        if sort::strings(var dep_digs) {} else |_| {
+                                            scc_ok = false;
+                                        }
+                                    }
+                                }
+                                if scc_ok {
+                                    var sbuf = string::from_bytes(var scc_r, "kizu-scc-v1\n");
+                                    put_varint(var scc_r, var sbuf, node_entries.len());
+                                    for 0..node_entries.len() |ni| {
+                                        if node_entries.at(ni) |ne| {
+                                            append_bytes_len(var scc_r, var sbuf, ne.as_bytes());
+                                        }
+                                    }
+                                    put_varint(var scc_r, var sbuf, dep_digs.len());
+                                    for 0..dep_digs.len() |di| {
+                                        if dep_digs.at(di) |dd| {
+                                            sbuf.append_bytes(var scc_r, dd.as_bytes());
+                                        }
+                                    }
+                                    let sraw = sha256::blake3_bytes(sbuf.as_bytes());
+                                    scc_digest_start.push(var work_r, scc_digests.len());
+                                    scc_digests.append_bytes(var work_r, sraw.as_bytes());
+                                } else {
+                                    scc_pure[scc_id] = false;
+                                    scc_digest_start.push(var work_r, -1);
+                                }
+                            } else {
+                                scc_digest_start.push(var work_r, -1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let all_scc_bytes = scc_digests.as_bytes();
+        si = 0;
+        while selected_tests.get(si) |test_sym| {
+            si = si + 1;
+            var id_hash = string::new(var r);
+            if id_by_symbol.at(name_id(test_sym)) |found_id| {
+                id_hash.append_bytes(var r, found_id.as_bytes());
+            } else {
+                let sym_text = name_text(module.names, test_sym);
+                let fallback = sha256::blake3_bytes(sym_text.as_bytes());
+                let view = fallback.as_bytes();
+                id_hash.append_bytes(var r, view[0..16]);
+            }
+            var root_fi = -1;
+            if gs.fn_by_id.get(name_id(test_sym)) |found_fi| {
+                root_fi = found_fi;
+            }
+            var is_pure = false;
+            var scc_off = -1;
+            if root_fi >= 0 {
+                let cid = scc_of.get_or_panic(root_fi);
+                if cid >= 0 and scc_pure.get_or_panic(cid) {
+                    is_pure = true;
+                    scc_off = scc_digest_start.get_or_panic(cid);
+                }
+            }
+            if !is_pure or scc_off < 0 {
+                let empty_dig = string::new(var r);
+                out.push(var r, TestAnalysis {
+                    symbol: test_sym,
+                    pure: false,
+                    id_hash: move id_hash,
+                    digest: move empty_dig
+                });
+            } else {
+                region fin_r(work_r) {
+                    var fbuf = string::from_bytes(var fin_r, "kizu-test-digest-v1\n");
+                    append_bytes_len(var fin_r, var fbuf, env_salt);
+                    fbuf.append_bytes(var fin_r, all_scc_bytes[scc_off..scc_off + 32]);
+                    let fraw = sha256::blake3_bytes(fbuf.as_bytes());
+                    let fdig = string::from_bytes(var r, fraw.as_bytes());
+                    out.push(var r, TestAnalysis {
+                        symbol: test_sym,
+                        pure: true,
+                        id_hash: move id_hash,
+                        digest: move fdig
+                    });
+                }
+            }
+        }
+    }
+    return;
+}
