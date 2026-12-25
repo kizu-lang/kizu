@@ -1,0 +1,187 @@
+import std::array;
+import std::mem;
+import std::simd;
+import std::testing;
+
+extern "c" fn malloc(size: usize) -> ptr<u8>
+extern "c" fn free(p: ptr<u8>) -> void
+extern "c" fn fork() -> i32
+extern "c" fn waitpid(pid: i32, status: ptr<i32>, options: i32) -> i32
+extern "c" fn _exit(code: i32) -> void
+extern "c" fn close(fd: i32) -> i32
+fn gemm_tile_simd(a: []f64, b: []f64, var c: []f64, n: i64, ii: i64, kk: i64, jj: i64, k_len: i64) -> void {
+    let bs: i64 = 32;
+    let c_base = ii * n + jj;
+    let a_base = ii * n;
+    var k = kk;
+    while k < kk + k_len {
+        let va = simd::splat_f64x8(a[a_base + k]);
+        let b_base = k * n + jj;
+        var j: i64 = 0;
+        while j < bs {
+            let vc = simd::load_f64x8(c, c_base + j);
+            let vb = simd::load_f64x8(b, b_base + j);
+            simd::store_f64x8(var c, c_base + j, simd::fma_f64x8(va, vb, vc));
+            j = j + 8;
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+fn gemm_tile_scalar(a: []f64, b: []f64, var c: []f64, n: i64, ii: i64, kk: i64, jj: i64, k_len: i64) -> void {
+    let bs: i64 = 32;
+    let c_base = ii * n + jj;
+    let a_base = ii * n;
+    var k = kk;
+    while k < kk + k_len {
+        let av = a[a_base + k];
+        let b_base = k * n + jj;
+        var j: i64 = 0;
+        while j < bs {
+            c[c_base + j] = simd::fma_f64(av, b[b_base + j], c[c_base + j]);
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+fn trigger_simd_oob_case(kind: i64) -> void {
+    region r(mem::page_backing()) {
+        var arr = array::with_capacity<f64>(var r, 16);
+        for 0..16 |i| {
+            arr.push(var r, cast<f64>(i));
+        }
+        let s = arr.as_mut_slice();
+        let max_m2: i64 = 9223372036854775805;
+        let min_i64: i64 = 0 - 9223372036854775807 - 1;
+        let z = simd::splat_f64x8(1.0);
+        if kind == 0 {
+            let v = simd::load_f64x8(s, -1);
+            testing::expect(v[0] == 0.0);
+        } else if kind == 1 {
+            let v = simd::load_f64x8(s, min_i64);
+            testing::expect(v[0] == 0.0);
+        } else if kind == 2 {
+            let v = simd::load_f64x8(s, max_m2);
+            testing::expect(v[0] == 0.0);
+        } else if kind == 3 {
+            let v = simd::load_f64x8(s, 9);
+            testing::expect(v[0] == 0.0);
+        } else if kind == 4 {
+            simd::store_f64x8(var s, -1, z);
+        } else if kind == 5 {
+            simd::store_f64x8(var s, max_m2, z);
+        } else if kind == 6 {
+            simd::store_f64x8(var s, 9, z);
+        }
+    }
+    return;
+}
+
+fn expect_traps_in_child(kind: i64) -> void {
+    comptime if std::target::is_darwin() or std::target::is_linux() {
+        let pid = unsafe fork();
+        if pid == 0 {
+            let _ = unsafe close(2);
+            trigger_simd_oob_case(kind);
+            unsafe _exit(0);
+        }
+        testing::expect(pid > 0);
+        let status_raw = unsafe malloc(cast<usize>(4));
+        let status_ptr = unsafe cast<ptr<i32>>(status_raw);
+        let status_view = unsafe mut_view_from_ptr(status_ptr, 1);
+        status_view[0] = 0;
+        let waited = unsafe waitpid(pid, status_ptr, 0);
+        let status = status_view[0];
+        unsafe free(status_raw);
+        testing::expect_equal<i32>(pid, waited);
+        testing::expect(status != 0);
+    }
+    return;
+}
+
+test "simd load_f64x8 and store_f64x8 trap on negative, overflow, and short-tail offsets" {
+    for 0..7 |kind| {
+        expect_traps_in_child(kind);
+    }
+    region r(mem::page_backing()) {
+        var arr = array::with_capacity<f64>(var r, 16);
+        for 0..16 |i| {
+            arr.push(var r, cast<f64>(i + 1));
+        }
+        let s = arr.as_mut_slice();
+        let tail = simd::load_f64x8(s, 8);
+        testing::expect(tail[0] == 9.0 and tail[7] == 16.0);
+        simd::store_f64x8(var s, 8, tail + simd::splat_f64x8(1.0));
+        testing::expect(s[8] == 10.0 and s[15] == 17.0);
+    }
+}
+
+test "gemm tile vector promotion matches scalar on disjoint, aliased, overlapping, and zero-trip calls" {
+    region r(mem::page_backing()) {
+        let n: i64 = 64;
+        let total = n * n;
+        var a_arr = array::with_capacity<f64>(var r, total);
+        var b_arr = array::with_capacity<f64>(var r, total);
+        var c_simd_arr = array::with_capacity<f64>(var r, total);
+        var c_ref_arr = array::with_capacity<f64>(var r, total);
+        for 0..total |i| {
+            let av = cast<f64>((i * 7 + 3) % 19 - 9) * 0.25;
+            let bv = cast<f64>((i * 11 + 5) % 17 - 8) * 0.25;
+            let cv = cast<f64>((i * 3 + 1) % 13 - 6) * 0.125;
+            a_arr.push(var r, av);
+            b_arr.push(var r, bv);
+            c_simd_arr.push(var r, cv);
+            c_ref_arr.push(var r, cv);
+        }
+        let a = a_arr.as_slice();
+        let b = b_arr.as_slice();
+        var c_simd = c_simd_arr.as_mut_slice();
+        var c_ref = c_ref_arr.as_mut_slice();
+
+        for 0..8 |ii| {
+            gemm_tile_simd(a, b, var c_simd, n, ii, 0, 0, 32);
+            gemm_tile_scalar(a, b, var c_ref, n, ii, 0, 0, 32);
+            gemm_tile_simd(a, b, var c_simd, n, ii, 32, 32, 32);
+            gemm_tile_scalar(a, b, var c_ref, n, ii, 32, 32, 32);
+        }
+        for 0..total |i| {
+            testing::expect(c_simd[i] == c_ref[i]);
+        }
+
+        gemm_tile_simd(a, b, var c_simd, n, 1000, 0, 0, 0);
+
+        let simd_raw = unsafe malloc(cast<usize>(total * 8));
+        let ref_raw = unsafe malloc(cast<usize>(total * 8));
+        defer unsafe free(simd_raw);
+        defer unsafe free(ref_raw);
+        let simd_ptr = unsafe cast<ptr<f64>>(simd_raw);
+        let ref_ptr = unsafe cast<ptr<f64>>(ref_raw);
+        var alias_c_simd = unsafe mut_view_from_ptr(simd_ptr, total);
+        let alias_b_simd = unsafe view_from_ptr(simd_ptr, total);
+        var alias_c_ref = unsafe mut_view_from_ptr(ref_ptr, total);
+        let alias_b_ref = unsafe view_from_ptr(ref_ptr, total);
+        for 0..total |i| {
+            let v = cast<f64>((i * 5 + 2) % 15 - 7) * 0.25;
+            alias_c_simd[i] = v;
+            alias_c_ref[i] = v;
+        }
+        gemm_tile_simd(a, alias_b_simd, var alias_c_simd, n, 0, 0, 0, 32);
+        gemm_tile_scalar(a, alias_b_ref, var alias_c_ref, n, 0, 0, 0, 32);
+        for 0..total |i| {
+            testing::expect(alias_c_simd[i] == alias_c_ref[i]);
+        }
+
+        let ov_b_simd_ptr = unsafe cast<ptr<f64>>(unsafe ptr_offset(simd_raw, 64));
+        let ov_b_ref_ptr = unsafe cast<ptr<f64>>(unsafe ptr_offset(ref_raw, 64));
+        let ov_b_simd = unsafe view_from_ptr(ov_b_simd_ptr, total - 8);
+        let ov_b_ref = unsafe view_from_ptr(ov_b_ref_ptr, total - 8);
+        gemm_tile_simd(a, ov_b_simd, var alias_c_simd, n, 0, 0, 0, 16);
+        gemm_tile_scalar(a, ov_b_ref, var alias_c_ref, n, 0, 0, 0, 16);
+        for 0..total |i| {
+            testing::expect(alias_c_simd[i] == alias_c_ref[i]);
+        }
+    }
+}

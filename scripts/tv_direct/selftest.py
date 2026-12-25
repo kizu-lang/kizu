@@ -64,6 +64,19 @@ def signed_condition(data, insns, arm):
     return False
 
 
+def vzeroupper_before_ret(data, insns, arm):
+    want = bytes.fromhex("c5f877")
+    for idx, (at, size, insn) in enumerate(insns):
+        if data[at:at + size] != want:
+            continue
+        for _, _, later in insns[idx + 1:idx + 6]:
+            if later.op == "ret":
+                return nop_x86(data, at, size)
+            if later.op in ("call", "jmp", "ud2"):
+                break
+    return False
+
+
 def nop_x86(data, at, size):
     data[at:at + size] = bytes([0x90] * size)
     return True
@@ -370,8 +383,8 @@ SELF_TESTS = [
         obj_bug("aarch64-linux", "pressure", last(arm_frame_release, release_more_arm)),
     ]),
     ("vzeroupper dropped before ret", [
-        obj_bug("x86_64-linux", "nibble32", last(bytes_are("c5f877"), nop_insn), "simd_wide", "x86-64-v3"),
-        obj_bug("x86_64-linux", "spaces32", last(bytes_are("c5f877"), nop_insn), "simd_wide", "x86-64-v3"),
+        obj_bug("x86_64-linux", "nibble32", vzeroupper_before_ret, "simd_wide", "x86-64-v3"),
+        obj_bug("x86_64-linux", "spaces32", vzeroupper_before_ret, "simd_wide", "x86-64-v3"),
     ]),
     ("pshufb/tbl index mask corrupted", [
         obj_bug("x86_64-linux", "nibble32", first(bytes_are("c44135dbc0"), nop_insn), "simd_wide", "x86-64-v3"),
