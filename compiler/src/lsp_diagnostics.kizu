@@ -32,59 +32,59 @@ fn gpu_kernel(tree: ast::Ast, program: ast::Program) -> ast::Span {
 }
 
 fn check_editor_target(
-    var r: mem::Region, var tree: ast::Ast, program: ast::Program, var loader: project::Loader,
-    file: []u8, kernel: ast::Span, target: stdtarget::Target, var problems: array::Array<Problem>,
+    var work_r: mem::Region, var out_r: mem::Region, var tree: ast::Ast in work_r, program: ast::Program, var loader: project::Loader in work_r,
+    file: []u8, kernel: ast::Span, target: stdtarget::Target, var problems: array::Array<Problem> in out_r,
     unchanged: map::Map<i64, bool>
 ) -> CliError!void {
     if kernel.is_zero() {
-        if ownership::check_changed_in_region(var r, target, var tree, program, unchanged) |failed| {
-            add_problem(var r, loader.sources, file, failed, var problems);
+        if ownership::check_changed_in_region(var work_r, target, var tree, program, unchanged) |failed| {
+            add_problem(var out_r, loader.sources, file, failed, var problems);
         }
         return;
     }
-    var checker = ownership::new_checker_for_target(var r, tree, program, target, stdtarget::Cpu::Baseline);
-    if checker.check_changed(var r, var tree, program, unchanged) |failed| {
-        add_problem(var r, loader.sources, file, failed, var problems);
+    var checker = ownership::new_checker_for_target(var work_r, tree, program, target, stdtarget::Cpu::Baseline);
+    if checker.check_changed(var work_r, var tree, program, unchanged) |failed| {
+        add_problem(var out_r, loader.sources, file, failed, var problems);
         return;
     }
-    let result = try loader.std_error_codes(var r);
+    let result = try loader.std_error_codes(var work_r);
     match result {
         Error(failed) => {
-            add_problem(var r, loader.sources, file, failed, var problems);
+            add_problem(var out_r, loader.sources, file, failed, var problems);
             return;
         },
         Codes(codes) => {
-            var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, stdtarget::Cpu::Baseline);
-            if lowerer.lower(var r, var tree, program, codes, loader.sources) |var failed| {
+            var lowerer = ir::new_lowerer_for_target(var work_r, tree, program, checker, target, stdtarget::Cpu::Baseline);
+            if lowerer.lower(var work_r, var tree, program, codes, loader.sources) |var failed| {
                 if failed.span.is_zero() {
                     failed.span = kernel;
                 }
-                add_problem(var r, loader.sources, file, failed, var problems);
+                add_problem(var out_r, loader.sources, file, failed, var problems);
                 return;
             }
-            keep_gpu_roots(var r, var lowerer.module);
-            return check_gpu_backends(var r, lowerer.module, loader.sources, file, kernel, var problems);
+            keep_gpu_roots(var work_r, var lowerer.module);
+            return check_gpu_backends(var work_r, var out_r, lowerer.module, loader.sources, file, kernel, var problems);
         },
     }
 }
 
 fn check_gpu_backends(
-    var r: mem::Region, module: ir::Module, sources: source::SourceMap, file: []u8,
-    kernel: ast::Span, var problems: array::Array<Problem>
+    var work_r: mem::Region, var out_r: mem::Region, module: ir::Module, sources: source::SourceMap, file: []u8,
+    kernel: ast::Span, var problems: array::Array<Problem> in out_r
 ) -> CliError!void {
-    var output = string::new(var r);
-    if msl::emit_in_region(var r, module, var output) |var failed| {
+    var output = string::new(var work_r);
+    if msl::emit_in_region(var work_r, module, var output) |var failed| {
         if failed.span.is_zero() {
             failed.span = kernel;
         }
-        add_problem(var r, sources, file, failed, var problems);
+        add_problem(var out_r, sources, file, failed, var problems);
     }
     output.clear();
-    if spirv::emit_in_region(var r, module, var output) |var failed| {
+    if spirv::emit_in_region(var work_r, module, var output) |var failed| {
         if failed.span.is_zero() {
             failed.span = kernel;
         }
-        add_problem(var r, sources, file, failed, var problems);
+        add_problem(var out_r, sources, file, failed, var problems);
     }
     return;
 }
@@ -106,7 +106,8 @@ fn requests_quick_fixes(message: json::Value) -> bool {
                     match kind {
                         Str(name) => {
                             let bytes = name.as_bytes();
-                            if mem::equal_bytes(bytes, "quickfix") {
+                            if mem::len(bytes) == 0 or mem::equal_bytes(bytes, "quickfix") or
+                                mem::starts_with(bytes, "quickfix.") {
                                 return true;
                             }
                         },
@@ -159,12 +160,12 @@ fn write_quick_fix(
         try encoder.write_bytes_field("kind", "quickfix");
         try encoder.write_bool_field("isPreferred", true);
         try encoder.begin_array_field("diagnostics");
-        try write_problem(var r, var encoder, snapshot.sources, problem);
+        try write_problem(var r, var encoder, snapshot, problem);
         try encoder.end_array();
         try encoder.begin_object_field("edit");
         try encoder.begin_object_field("changes");
         try encoder.begin_array_field(uri_bytes);
-        try write_edit(var encoder, snapshot.sources, fix.span, new_text);
+        try write_edit(var encoder, snapshot, fix.span, new_text);
         try encoder.end_array();
         try encoder.end_object();
         try encoder.end_object();
@@ -184,8 +185,8 @@ fn write_ownership_action(
         lsp::uri_of_path(var r, file, var uri);
         let uri_bytes = uri.as_bytes();
         let text = entry.text.as_bytes();
-        let line = origin.span.start.line - 1;
-        let column = lsp::utf16_column(text, line, origin.span.start.column - 1);
+        let line = lsp::clamp_line(origin.span.start.line - 1);
+        let column = snapshot.utf16_column(id, text, line, origin.span.start.column - 1);
         var title = "Go to move to adjust the hand-off";
         if mem::equal_bytes(code, "ownership.active_borrow") {
             title = "Go to borrow to narrow its scope";
@@ -194,7 +195,7 @@ fn write_ownership_action(
         try encoder.write_bytes_field("title", title);
         try encoder.write_bytes_field("kind", "quickfix");
         try encoder.begin_array_field("diagnostics");
-        try write_problem(var r, var encoder, snapshot.sources, problem);
+        try write_problem(var r, var encoder, snapshot, problem);
         try encoder.end_array();
         try encoder.begin_object_field("command");
         try encoder.write_bytes_field("title", title);

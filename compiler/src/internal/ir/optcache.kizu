@@ -14,6 +14,7 @@ struct LoadedOptEntry {
     final_digest_start: i64,
     threaded: bool,
     pure_candidate: bool,
+    is_unsafe: bool,
     call_start: i64,
     call_len: i64,
     ref_start: i64,
@@ -387,6 +388,7 @@ fn opt_parse_shard(var r: mem::Region, raw_bytes: []u8, want_ctx: []u8, var chec
             final_digest_start: final_digest_start,
             threaded: (flags & 1) != 0,
             pure_candidate: (flags & 2) != 0,
+            is_unsafe: (flags & 4) != 0,
             call_start: call_start,
             call_len: call_len,
             ref_start: ref_start,
@@ -507,8 +509,9 @@ fn opt_compute_stage_a_key(
     let fnode = module.function_nodes.at(function.node);
     let self_id = name_id(fnode.name);
     buf.clear();
-    buf.append_bytes(var r, "kizu-opt-sa-v1\n");
+    buf.append_bytes(var r, "kizu-opt-sa-v2\n");
     append_bytes_len(var r, var buf, ctx_digest);
+    put_varint(var r, var buf, if module.unsafe_functions.contains(self_id) { 1 } else { 0 });
     var used_cached = false;
     if module.cached_ir_digests.at(self_id) |dig| {
         if dig.len() == 64 {
@@ -544,6 +547,7 @@ fn opt_compute_stage_a_key(
                         let callee = module.functions.get_or_panic(cidx);
                         opt_append_fn_header(var r, module, callee, var buf);
                         put_varint(var r, var buf, if read_only_flags.get_or_panic(cidx) { 1 } else { 0 });
+                        put_varint(var r, var buf, if module.unsafe_functions.contains(cgid) { 1 } else { 0 });
                     } else {
                         put_varint(var r, var buf, 0);
                         append_name_raw(var r, module.names, inode.operand, var buf);
@@ -562,6 +566,7 @@ fn opt_compute_stage_a_key(
                             let callee = module.functions.get_or_panic(cidx);
                             opt_append_fn_header(var r, module, callee, var buf);
                             put_varint(var r, var buf, if read_only_flags.get_or_panic(cidx) { 1 } else { 0 });
+                            put_varint(var r, var buf, if module.unsafe_functions.contains(cgid) { 1 } else { 0 });
                         } else {
                             put_varint(var r, var buf, 0);
                             append_name_raw(var r, module.names, cl.operand, var buf);
@@ -1379,6 +1384,11 @@ fn opt_run_fn_direct(
         let fhandle = local_module.function_nodes.add(var fn_r, move loc_fnode);
         let main_fn = Function { node: fhandle };
         local_module.functions.push(var fn_r, main_fn);
+        if header_src.unsafe_functions.contains(self_gid) {
+            if global_to_local.get(self_gid) |loc_self| {
+                let _ = local_module.unsafe_functions.put(var fn_r, name_id(loc_self), true);
+            }
+        }
         if stage_b {
             if self_gid > 0 and self_gid < pure_flags.len() and pure_flags.get_or_panic(self_gid) {
                 if global_to_local.get(self_gid) |loc_self| {
@@ -1436,6 +1446,9 @@ fn opt_run_fn_direct(
                         cblocks.push(var fn_r, Block { node: sbhandle });
                     }
                     let loc_cname = direct_map_name(var fn_r, body_src.names, cnode_src.name, var local_module, var global_to_local, var local_to_global);
+                    if header_src.unsafe_functions.contains(cgid) {
+                        let _ = local_module.unsafe_functions.put(var fn_r, name_id(loc_cname), true);
+                    }
                     if stage_b {
                         if cgid < pure_flags.len() and pure_flags.get_or_panic(cgid) {
                             let _ = local_pure.put(var fn_r, name_id(loc_cname), true);
@@ -1536,6 +1549,7 @@ fn opt_serialize_module_shard(
             var flags = 0;
             if threaded_flags.get_or_panic(fi) { flags = flags | 1; }
             if pure_cand_flags.get_or_panic(fi) { flags = flags | 2; }
+            if out_module.unsafe_functions.contains(name_id(fnode.name)) { flags = flags | 4; }
             put_varint(var ser_r, var entries, flags);
             let cs = call_starts.get_or_panic(fi);
             let cl = call_lens.get_or_panic(fi);
@@ -2082,9 +2096,13 @@ pub fn optcache_stage_a(
                             var out_r, sraw, entry.body_start, entry.body_end,
                             shard.names_start, shard.names_len, var shard.interned, var out_module
                         ) |decoded_fn| {
+                            let decoded_id = name_id(out_module.function_name(decoded_fn));
+                            if entry.is_unsafe {
+                                let _ = out_module.unsafe_functions.put(var out_r, decoded_id, true);
+                            }
                             let fd_slice = sraw[entry.final_digest_start..entry.final_digest_start + 64];
                             let fd_out = string::from_bytes(var out_r, fd_slice);
-                            let _ = out_module.cached_ir_digests.put(var out_r, name_id(out_module.function_name(decoded_fn)), move fd_out);
+                            let _ = out_module.cached_ir_digests.put(var out_r, decoded_id, move fd_out);
                             let fd_cache = string::from_bytes(var cache_r, fd_slice);
                             cache.final_digests.push(var cache_r, move fd_cache);
                             cache.skip_verify[fi] = true;
@@ -2301,7 +2319,7 @@ pub fn optcache_finish_and_verify(
             rebuilt_recursive.push(var out_r, out_module.functions.get_or_panic(idx));
             cache.skip_verify[idx] = false;
         }
-        pack_recursive_parameters(var out_r, var out_module, rebuilt_recursive);
+        pack_recursive_parameters(var out_r, var out_module, rebuilt_recursive, recursive_arg_reg_limit(target, arm64));
     }
     if needs_full_verify {
         return verify_in_region(var out_r, out_module);

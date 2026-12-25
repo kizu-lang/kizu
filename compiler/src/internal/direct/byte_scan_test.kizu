@@ -1,6 +1,9 @@
+import compiler::internal::ir;
 import compiler::internal::stdtarget;
 import std::array;
+import std::map;
 import std::mem;
+import std::string;
 import std::testing;
 
 fn encode_scan_mask_and_ctz(var mem_r: mem::Region, arch: Arch, cpu: stdtarget::Cpu) -> array::Array<u8> {
@@ -136,5 +139,525 @@ test "packed mask test mode 2 encodes pmovmskb+bsf on sse2 and vpmovmskb+tzcnt o
         let tzcnt_rex = [4]u8{ 0xF3, 0x45, 0x0F, 0xBC };
         let has_tzcnt = contains_bytes(avx2_bytes, tzcnt_pref.as_bytes()) or contains_bytes(avx2_bytes, tzcnt_rex.as_bytes()) or contains_bytes(avx2_bytes, bsf_op.as_bytes());
         testing::expect_equal<bool>(true, has_tzcnt);
+    }
+}
+
+test "emit_int_reduce handles AVX2 unroll == 1 with single and multiple accumulators" {
+    for 1..3 |acc_count| {
+        region r(mem::page_backing()) {
+            var module = ir::new_module(var r);
+            module.optimized = true;
+            let k_name = module.names.intern(var r, "%k");
+            let n_name = module.names.intern(var r, "%n");
+            let s_name = module.names.intern(var r, "%a");
+            let phi0_name = module.names.intern(var r, "%acc0");
+            let phi1_name = module.names.intern(var r, "%acc1");
+            let i64_ty = module.names.intern(var r, "i64");
+            let i32_ty = module.names.intern(var r, "i32");
+            let slice_ty = module.names.intern(var r, "[]i32");
+
+            var sel = new_selector(var r, Arch::Amd64);
+            sel.cpu = stdtarget::Cpu::X86_64V3;
+            let entry = sel.func.add_block(var r);
+            let header = sel.func.add_block(var r);
+            let exit_b = sel.func.add_block(var r);
+            sel.start_block(entry);
+
+            let k_reg = sel.func.new_vreg();
+            let ptr_reg = sel.func.new_vreg();
+            let len_reg = sel.func.new_vreg();
+            let acc0_reg = sel.func.new_vreg();
+            let acc1_reg = sel.func.new_vreg();
+            sel.set_val(var r, k_name, reg_val(k_reg));
+            sel.set_val(var r, n_name, const_val(8));
+            var slice_val = reg_val(ptr_reg);
+            slice_val.reg2 = len_reg;
+            sel.set_val(var r, s_name, slice_val);
+            sel.set_val(var r, phi0_name, reg_val(acc0_reg));
+            sel.set_val(var r, phi1_name, reg_val(acc1_reg));
+
+            var plan = IMapPlan {
+                header: header,
+                const_k0: 0,
+                const_n: 8,
+                has_const_bounds: true,
+                latch: ir::empty_name(),
+                k: k_name,
+                n: ir::Value { name: n_name, type_name: i64_ty },
+                inc: ir::empty_name(),
+                mode: IVecMode::Reduce,
+                width: 4,
+                signed: true,
+                is_float: false,
+                widening: false,
+                narrow_store: false,
+                elem_width: 4,
+                elem_signed: true,
+                store_val: -1,
+                has_store: false,
+                dst: empty_isource(),
+                scan_two: false,
+                scan_break_eq: false,
+                scan_target: ir::empty_name(),
+                scan_exit: -1,
+                loop_exit: exit_b,
+                scan_pred_root: -1,
+                bool_count: false,
+                count_invert: false,
+                count_target: ir::empty_name(),
+                acc_phi: phi0_name,
+                acc_type: i32_ty,
+                acc_width: 4,
+                acc_signed: true
+            };
+            var sources = array::new<ISource>(var r);
+            sources.push(var r, ISource {
+                kind: ISourceKind::Slice,
+                source: ir::Value { name: s_name, type_name: slice_ty },
+                elem: 4,
+                signed: true,
+                is_float: false,
+                buf_len: 0,
+                base: ir::empty_name(),
+                offset: 0,
+                ptr_group: 0,
+                byte_packed: false,
+                byte_off: 0
+            });
+            var groups = array::new<IPtrGroup>(var r);
+            groups.push(var r, IPtrGroup {
+                kind: ISourceKind::Slice,
+                source: ir::Value { name: s_name, type_name: slice_ty },
+                elem: 4,
+                buf_len: 0,
+                base: ir::empty_name(),
+                min_off: 0,
+                max_off: 0,
+                is_src: true,
+                byte_packed: false,
+                byte_off: 0
+            });
+            var ops = array::new<IVecOp>(var r);
+            ops.push(var r, IVecOp {
+                kind: IVecOpKind::Load,
+                sub: 0,
+                aux: 0,
+                a: -1,
+                b: -1,
+                c: -1,
+                is_float: false,
+                name: ir::empty_name()
+            });
+            var accs = array::new<IVecAcc>(var r);
+            accs.push(var r, IVecAcc { phi: phi0_name, kind: AccKind::Add, val_id: 0, update: ir::empty_name() });
+            if acc_count == 2 {
+                accs.push(var r, IVecAcc { phi: phi1_name, kind: AccKind::Xor, val_id: 0, update: ir::empty_name() });
+            }
+            var tables = IVecTables {
+                body: array::new<i64>(var r),
+                dead: map::new<i64, bool>(var r),
+                sources: move sources,
+                groups: move groups,
+                ops: move ops,
+                val_of: map::new<i64, i64>(var r),
+                accs: move accs,
+                buf_addrs: map::new<i64, ISource>(var r),
+                scan_preds: array::new<ScanPred>(var r)
+            };
+            sel.emit_int_reduce(var r, module, plan, tables);
+            var reduce_ops = 0;
+            for 0..sel.func.blocks.len() |bi| {
+                if sel.func.blocks.at(bi) |blk| {
+                    for 0..blk.insts.len() |ii| {
+                        if blk.insts.get_or_panic(ii).op == MOp::PackedReduce {
+                            reduce_ops = reduce_ops + 1;
+                        }
+                    }
+                }
+            }
+            testing::expect_equal<i64>(acc_count, reduce_ops);
+        }
+    }
+}
+
+test "emit_int_scan peel path checks k >= 0 and slice bounds before LoadIdx and emit_ivec_guards checks k < n before Sub" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let k_name = module.names.intern(var r, "%k");
+        let n_name = module.names.intern(var r, "%n");
+        let a_name = module.names.intern(var r, "%a");
+        let b_name = module.names.intern(var r, "%b");
+        let i64_ty = module.names.intern(var r, "i64");
+        let slice_ty = module.names.intern(var r, "[]u8");
+
+        var sel = new_selector(var r, Arch::Arm64);
+        let entry = sel.func.add_block(var r);
+        let header = sel.func.add_block(var r);
+        let scan_exit = sel.func.add_block(var r);
+        let loop_exit = sel.func.add_block(var r);
+        sel.start_block(entry);
+
+        let k_reg = sel.func.new_vreg();
+        let n_reg = sel.func.new_vreg();
+        let a_ptr = sel.func.new_vreg();
+        let a_len = sel.func.new_vreg();
+        let b_ptr = sel.func.new_vreg();
+        let b_len = sel.func.new_vreg();
+        sel.set_val(var r, k_name, reg_val(k_reg));
+        sel.set_val(var r, n_name, reg_val(n_reg));
+        var a_val = reg_val(a_ptr);
+        a_val.reg2 = a_len;
+        var b_val = reg_val(b_ptr);
+        b_val.reg2 = b_len;
+        sel.set_val(var r, a_name, a_val);
+        sel.set_val(var r, b_name, b_val);
+
+        var plan = IMapPlan {
+            header: header,
+            const_k0: 0,
+            const_n: 0,
+            has_const_bounds: false,
+            latch: ir::empty_name(),
+            k: k_name,
+            n: ir::Value { name: n_name, type_name: i64_ty },
+            inc: ir::empty_name(),
+            mode: IVecMode::Scan,
+            width: 1,
+            signed: false,
+            is_float: false,
+            widening: false,
+            narrow_store: false,
+            elem_width: 1,
+            elem_signed: false,
+            store_val: -1,
+            has_store: false,
+            dst: empty_isource(),
+            scan_two: true,
+            scan_break_eq: false,
+            scan_target: ir::empty_name(),
+            scan_exit: scan_exit,
+            loop_exit: loop_exit,
+            scan_pred_root: -1,
+            bool_count: false,
+            count_invert: false,
+            count_target: ir::empty_name(),
+            acc_phi: ir::empty_name(),
+            acc_type: ir::empty_name(),
+            acc_width: 0,
+            acc_signed: false
+        };
+        var sources = array::new<ISource>(var r);
+        sources.push(var r, ISource {
+            kind: ISourceKind::Slice,
+            source: ir::Value { name: a_name, type_name: slice_ty },
+            elem: 1,
+            signed: false,
+            is_float: false,
+            buf_len: 0,
+            base: ir::empty_name(),
+            offset: 0,
+            ptr_group: 0,
+            byte_packed: false,
+            byte_off: 0
+        });
+        sources.push(var r, ISource {
+            kind: ISourceKind::Slice,
+            source: ir::Value { name: b_name, type_name: slice_ty },
+            elem: 1,
+            signed: false,
+            is_float: false,
+            buf_len: 0,
+            base: ir::empty_name(),
+            offset: 0,
+            ptr_group: 1,
+            byte_packed: false,
+            byte_off: 0
+        });
+        var tables = IVecTables {
+            body: array::new<i64>(var r),
+            dead: map::new<i64, bool>(var r),
+            sources: move sources,
+            groups: array::new<IPtrGroup>(var r),
+            ops: array::new<IVecOp>(var r),
+            val_of: map::new<i64, i64>(var r),
+            accs: array::new<IVecAcc>(var r),
+            buf_addrs: map::new<i64, ISource>(var r),
+            scan_preds: array::new<ScanPred>(var r)
+        };
+        sel.emit_int_scan(var r, module, plan, tables);
+        var guard_to_header_before_load = 0;
+        var saw_load = false;
+        var saw_cmp_kn_before_sub = false;
+        var saw_sub_nk = false;
+        for 0..sel.func.blocks.len() |bi| {
+            if sel.func.blocks.at(bi) |blk| {
+                for 0..blk.insts.len() |ii| {
+                    let inst = blk.insts.get_or_panic(ii);
+                    if inst.op == MOp::LoadIdx {
+                        saw_load = true;
+                    }
+                    if saw_load and inst.op == MOp::Cmp and inst.rn == k_reg and inst.rm == n_reg and !saw_sub_nk {
+                        saw_cmp_kn_before_sub = true;
+                    }
+                    if saw_load and inst.op == MOp::Sub and inst.rn == n_reg and inst.rm == k_reg {
+                        saw_sub_nk = true;
+                    }
+                }
+                if !saw_load and blk.term == Term::Flags and blk.succ0 == header {
+                    guard_to_header_before_load = guard_to_header_before_load + 1;
+                }
+            }
+        }
+        testing::expect(saw_load);
+        testing::expect_equal<i64>(3, guard_to_header_before_load);
+        testing::expect(saw_cmp_kn_before_sub);
+        testing::expect(saw_sub_nk);
+    }
+}
+
+test "reuse op_code is unique and function_key tracks extended_args and division flags" {
+    testing::expect(op_code(MOp::PackedFMAddBcast) != op_code(MOp::Aarch64Sys));
+    testing::expect(op_code(MOp::PackedUDot) != op_code(MOp::Aarch64Mrs));
+    region r(mem::page_backing()) {
+        var syms = new_sym_table(var r);
+        let sym = syms.intern(var r, "_kz_div_test");
+        var f_base = new_function(var r);
+        let b0 = f_base.add_block(var r);
+        var div_i = blank(MOp::SDiv);
+        div_i.rd = f_base.new_vreg();
+        div_i.rn = 0;
+        div_i.rm = 1;
+        f_base.emit(var r, b0, div_i);
+        f_base.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var k_base = string::new(var r);
+        function_key(var r, f_base, sym, empty_sym(), syms, Arch::Amd64, Format::Elf, stdtarget::Cpu::Baseline, true, false, "salt", var k_base);
+
+        f_base.extended_args = true;
+        var k_ext = string::new(var r);
+        function_key(var r, f_base, sym, empty_sym(), syms, Arch::Amd64, Format::Elf, stdtarget::Cpu::Baseline, true, false, "salt", var k_ext);
+        testing::expect(!mem::equal_bytes(k_base.as_bytes(), k_ext.as_bytes()));
+
+        f_base.extended_args = false;
+        if f_base.blocks.at_mut(b0) |blk| {
+            if blk.insts.at_mut(0) |inst| {
+                inst.division_no_overflow = true;
+            }
+        }
+        var k_no_ovf = string::new(var r);
+        function_key(var r, f_base, sym, empty_sym(), syms, Arch::Amd64, Format::Elf, stdtarget::Cpu::Baseline, true, false, "salt", var k_no_ovf);
+        testing::expect(!mem::equal_bytes(k_base.as_bytes(), k_no_ovf.as_bytes()));
+
+        if f_base.blocks.at_mut(b0) |blk| {
+            if blk.insts.at_mut(0) |inst| {
+                inst.division_no_overflow = false;
+                inst.division_may_trap = true;
+            }
+        }
+        var k_trap = string::new(var r);
+        function_key(var r, f_base, sym, empty_sym(), syms, Arch::Amd64, Format::Elf, stdtarget::Cpu::Baseline, true, false, "salt", var k_trap);
+        testing::expect(!mem::equal_bytes(k_base.as_bytes(), k_trap.as_bytes()));
+        testing::expect(!mem::equal_bytes(k_no_ovf.as_bytes(), k_trap.as_bytes()));
+    }
+}
+
+test "atomic 16-bit and narrow signed CAS encodings on ARM64 and x86_64" {
+    testing::expect_equal<i64>(1 << 30, arm_atomic_width(2));
+    testing::expect_equal<i64>(0x48DFFC20, enc_arm_atomic_access(2, true, false, true, 0, 1, 0));
+    testing::expect_equal<i64>(0x489FFC20, enc_arm_atomic_access(2, false, false, true, 0, 1, 0));
+    testing::expect_equal<i64>(0x485FFC20, enc_arm_atomic_access(2, true, true, true, 0, 1, 0));
+    testing::expect_equal<i64>(0x4802FC20, enc_arm_atomic_access(2, false, true, true, 0, 1, 2));
+
+    region r(mem::page_backing()) {
+        for 0..2 |w_idx| {
+            let width = if w_idx == 0 { 1 } else { 2 };
+            var syms = new_sym_table(var r);
+            var out = new_out(var r, Format::MachO);
+            out.obj.enter(var r, var syms, SectionKind::Text);
+            var inst = blank(MOp::Atomic);
+            inst.imm = atomic_kind_code(AtomicKind::Strong);
+            inst.disp = 7;
+            inst.width = width;
+            inst.signed = true;
+            inst.rn = 0;
+            inst.rm = 1;
+            inst.ra = 2;
+            inst.rd = 0;
+            print_arm_atomic(var r, var out, inst);
+            if out.obj.sections.at(0) |sec| {
+                let b = sec.bytes.as_bytes();
+                let w0 = cast<i64>(b[0]) | (cast<i64>(b[1]) << 8) | (cast<i64>(b[2]) << 16) | (cast<i64>(b[3]) << 24);
+                let w1 = cast<i64>(b[4]) | (cast<i64>(b[5]) << 8) | (cast<i64>(b[6]) << 16) | (cast<i64>(b[7]) << 24);
+                let w2 = cast<i64>(b[8]) | (cast<i64>(b[9]) << 8) | (cast<i64>(b[10]) << 16) | (cast<i64>(b[11]) << 24);
+                let want_mask = if width == 1 { 0x53001C2F } else { 0x53003C2F };
+                testing::expect_equal<i64>(want_mask, w0);
+                let want_ldaxr = enc_arm_atomic_access(width, true, true, true, scratch0(), 0, 0);
+                testing::expect_equal<i64>(want_ldaxr, w1);
+                testing::expect_equal<i64>(0x6B00001F | (scratch_addr() << 16) | (scratch0() << 5), w2);
+            } else {
+                testing::expect(false);
+            }
+        }
+    }
+
+    region r(mem::page_backing()) {
+        var syms = new_sym_table(var r);
+        var out = new_out(var r, Format::Elf);
+        out.obj.x86 = true;
+        out.obj.enter(var r, var syms, SectionKind::Text);
+        let amd = Amd {
+            format: Format::Elf,
+            windows: false,
+            avx2: false,
+            avx512: false,
+            avx512_vnni: false,
+            uses_ymm: false,
+            ymm_dirty: false,
+            rdx: 0,
+            rcx: 0,
+            shadow: 0,
+            labels: 0,
+            pushed: 0,
+            frame_size: 0,
+            saved: 0,
+            xmm_saved: 0,
+            xmm_area: 0,
+            needed: false,
+            frame_pointer: false,
+            local_call_frame: false,
+            live: 0,
+            zf: 0,
+            fcmp: 0,
+            orient: 0,
+            float_zero: 0,
+            xmm15_zero: false,
+            flags_live: false
+        };
+        var swap16 = blank(MOp::Atomic);
+        swap16.imm = atomic_kind_code(AtomicKind::Swap);
+        swap16.disp = 7;
+        swap16.width = 2;
+        swap16.rn = 0;
+        swap16.rm = 1;
+        swap16.rd = 8;
+        amd.print_atomic(var r, var out, swap16);
+
+        var add16 = blank(MOp::Atomic);
+        add16.imm = atomic_kind_code(AtomicKind::Add);
+        add16.disp = 7;
+        add16.width = 2;
+        add16.rn = 0;
+        add16.rm = 1;
+        add16.rd = 8;
+        amd.print_atomic(var r, var out, add16);
+
+        var cas16 = blank(MOp::Atomic);
+        cas16.imm = atomic_kind_code(AtomicKind::Strong);
+        cas16.disp = 7;
+        cas16.width = 2;
+        cas16.rn = 0;
+        cas16.rm = 1;
+        cas16.ra = 2;
+        cas16.rd = 8;
+        amd.print_atomic(var r, var out, cas16);
+
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+        if out.obj.sections.at(0) |sec| {
+            let bytes = sec.bytes.as_bytes();
+            let xchg16 = [3]u8{ 0x66, 0x87, 0x07 };
+            let xadd16 = [5]u8{ 0x66, 0xF0, 0x0F, 0xC1, 0x07 };
+            let cmpxchg16 = [5]u8{ 0x66, 0xF0, 0x0F, 0xB1, 0x17 };
+            testing::expect(contains_bytes(bytes, xchg16.as_bytes()));
+            testing::expect(contains_bytes(bytes, xadd16.as_bytes()));
+            testing::expect(contains_bytes(bytes, cmpxchg16.as_bytes()));
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "cg_stitch_loaded_entry_fast rejects unresolvable tag 6 reloc before mutating Obj" {
+    region r(mem::page_backing()) {
+        region cg_r(r) {
+            region sc_r(cg_r) {
+                var cg = new_cg_cache(var cg_r);
+                var sc = new_cg_scratch(var sc_r, 64);
+                var module = ir::new_module(var r);
+                var sel = new_selector(var r, Arch::Arm64);
+                var out = new_out(var r, Format::MachO);
+                out.obj.enter(var r, var sel.syms, SectionKind::Text);
+
+                var payload = string::new(var cg_r);
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 4);
+                cg_put_int(var cg_r, var payload, 4);
+                payload.append_byte(var cg_r, 0xC0);
+                payload.append_byte(var cg_r, 0x03);
+                payload.append_byte(var cg_r, 0x5F);
+                payload.append_byte(var cg_r, 0xD6);
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 1);
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, reloc_page21());
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 6);
+                cg_put_bytes(var cg_r, var payload, "_missing_owner");
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 1);
+                cg_put_int(var cg_r, var payload, 2);
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 0);
+                cg_put_int(var cg_r, var payload, 0);
+
+                let plen = payload.len();
+                var entries = array::new<LoadedCgEntry>(var cg_r);
+                entries.push(var cg_r, LoadedCgEntry {
+                    entry_start: 0,
+                    entry_end: plen,
+                    input_digest_start: 0,
+                    obs_digest_start: 0,
+                    obs_start: 0,
+                    obs_len: 0,
+                    inlinable_kind: 0,
+                    fn_cpu: stdtarget::Cpu::Baseline,
+                    inline_digest_start: 0,
+                    inline_digest_len: 0,
+                    payload_start: 0,
+                    payload_end: plen
+                });
+                let mod_str = string::from_bytes(var cg_r, "m");
+                let obs_starts = array::new<i64>(var cg_r);
+                let obs_lens = array::new<i64>(var cg_r);
+                let shard = LoadedCgShard {
+                    module_name: move mod_str,
+                    raw: move payload,
+                    entries: move entries,
+                    obs_starts: move obs_starts,
+                    obs_lens: move obs_lens
+                };
+                cg.shards.push(var cg_r, move shard);
+
+                let fn_sym = sel.syms.intern(var r, "_kz_bad_stitch");
+                var payload_buf = string::new(var sc_r);
+                let ok = cg_stitch_loaded_entry_fast(
+                    var r, var cg_r, var sc_r, 0, 0, 0, stdtarget::Cpu::Baseline,
+                    fn_sym, empty_sym(), empty_sym(), empty_sym(), "m",
+                    module, var payload_buf, var sc, var sel, var out, var cg
+                );
+                testing::expect(!ok);
+                testing::expect_equal<i64>(0, out.obj.here());
+                let sym_idx = out.obj.symbol_of(var r, sel.syms, fn_sym);
+                testing::expect(out.obj.symbols.get_or_panic(sym_idx).section < 0);
+                out.obj.define(var r, sel.syms, fn_sym);
+                out.obj.word(var r, enc_ret(), "ret");
+                testing::expect_equal<i64>(0, out.obj.failure.len());
+            }
+        }
     }
 }

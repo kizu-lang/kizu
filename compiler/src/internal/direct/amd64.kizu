@@ -517,7 +517,7 @@ fn plan_byte_branches(var mem_r: mem::Region, func: MFunction, live_in: array::A
                 continue;
             }
             let load = block.insts.get(block.insts.len() - 2) orelse continue;
-            if (load.op != MOp::Load and load.op != MOp::LoadIdx) or load.width != 1 or load.signed or is_float_reg(load.rd) or
+            if load.volatile or (load.op != MOp::Load and load.op != MOp::LoadIdx) or load.width != 1 or load.signed or is_float_reg(load.rd) or
                 frame_operand(load.rn, 0) or frame_operand(load.rm, 0) {
                 continue;
             }
@@ -784,7 +784,7 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             self.xmm15_zero = false;
         }
         if out.optimized and !out.obj.debug_active and !wrapped and
-            inst.op == MOp::Load and inst.rn == reg_frame() and inst.slot >= 0 and
+            inst.op == MOp::Load and !inst.volatile and inst.rn == reg_frame() and inst.slot >= 0 and
             inst.rd >= 0 and inst.rd < 30 and inst.rd != reg_sp() and inst.rd != 29 and
             (self.live & reg_bit(inst.rd)) == 0 {
             continue;
@@ -868,8 +868,7 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
                 if !out.obj.debug_active and inst.op == MOp::Call and next.op == MOp::Mov and
                     next.rn == 0 and next.rd != 0 and !is_float_reg(next.rd) and
                     (after.get_or_panic(inst_index) & reg_bit(0)) == 0 {
-                    let bytes = sym_text(syms, inst.sym);
-                    if !mem::starts_with(bytes, "_kz") {
+                    if inst.signed {
                         self.realign_bare(var mem_r, var out);
                         self.vzeroupper_if_needed(var mem_r, var out);
                         self.call(var mem_r, var out, syms, inst.sym);
@@ -2344,8 +2343,7 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
             self.vzeroupper_if_needed(var mem_r, var out);
             self.call(var mem_r, var out, syms, inst.sym);
             self.restore_call_frame(var mem_r, var out);
-            let bytes = sym_text(syms, inst.sym);
-            if mem::starts_with(bytes, "_kz") or (out.optimized and (self.live & reg_bit(0)) == 0) {
+            if !inst.signed or (out.optimized and (self.live & reg_bit(0)) == 0) {
                 return;
             }
             return self.rr(var mem_r, var out, "movq", 8, 0, 8);
@@ -3042,20 +3040,20 @@ fn (self: Amd) add_imm(var mem_r: mem::Region, var out: Out, rd: i64, rn: i64, v
 }
 
 fn (var self: Amd) copy_word_pair(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, index: i64, first: MInst, after: array::Array<i64>) -> bool {
-    if first.width != 8 or first.rn != reg_frame() or is_float_reg(first.rd) {
+    if first.volatile or first.width != 8 or first.rn != reg_frame() or is_float_reg(first.rd) {
         return false;
     }
     let store = block.insts.get(index + 1) orelse return false;
-    if !store.is_fresh_store() or store.rd != first.rd or store.width != 8 {
+    if store.volatile or !store.is_fresh_store() or store.rd != first.rd or store.width != 8 {
         return false;
     }
     let second = block.insts.get(index + 2) orelse return false;
-    if second.op != MOp::Load or second.width != 8 or second.rn != reg_frame() or is_float_reg(second.rd) {
+    if second.volatile or second.op != MOp::Load or second.width != 8 or second.rn != reg_frame() or is_float_reg(second.rd) {
         return false;
     }
     let next = block.insts.get(index + 3) orelse return false;
     let temps = reg_bit(first.rd) | reg_bit(second.rd);
-    if next.op != MOp::Store or next.width != 8 or next.rd != second.rd or
+    if next.volatile or next.op != MOp::Store or next.width != 8 or next.rd != second.rd or
         ((reg_bit(store.rn) | reg_bit(next.rn) | after.get_or_panic(index + 3)) & temps) != 0 {
         return false;
     }
@@ -3082,7 +3080,7 @@ fn (var self: Amd) fold_memory_update(var mem_r: mem::Region, var out: Out, func
     let store = block.insts.get_or_panic(index + 2);
     var at = self.mem(func, load.rn, load.imm, load.slot);
     if load.op == MOp::LoadIdx {
-        if load.rd == load.rm or load.imm < 0 or load.imm > 3 or !fits_i32(load.disp) or
+        if load.volatile or store.volatile or load.rd == load.rm or load.imm < 0 or load.imm > 3 or !fits_i32(load.disp) or
             store.op != MOp::StoreIdx or store.rd != update.rd or update.rd == load.rn or update.rd == load.rm or
             store.rn != load.rn or store.rm != load.rm or store.imm != load.imm or store.disp != load.disp or
             store.width != 8 {
@@ -3190,6 +3188,9 @@ fn fold_memory_pair_store(
 }
 
 fn fold_memory_pair(var mem_r: mem::Region, var amd: Amd, var out: Out, func: MFunction, block: MBlock, index: i64, load: MInst, user: MInst, restore: array::Array<i64>, live_after: i64) -> bool {
+    if load.volatile {
+        return false;
+    }
     if (live_after & reg_bit(load.rd)) != 0 and !(writes_rd(user.op) and user.rd == load.rd) {
         return false;
     }
@@ -3319,7 +3320,7 @@ fn memory_compare_gap(var mem_r: mem::Region, block: MBlock, copies: array::Arra
     let inputs = operand | reg_bit(cmp.rn) | reg_bit(cmp.rm);
     for load_index + 1..compare_index |index| {
         let inst = block.insts.get_or_panic(index);
-        if clobbers_flags(inst) or sets_flags(inst.op) or reads_flags(inst.op) or
+        if inst.volatile or is_mem_barrier(inst) or clobbers_flags(inst) or sets_flags(inst.op) or reads_flags(inst.op) or
             (machine_defs(inst) & inputs) != 0 or (machine_uses(var mem_r, inst, copies, var reads_buf) & operand) != 0 {
             return false;
         }
@@ -3328,7 +3329,7 @@ fn memory_compare_gap(var mem_r: mem::Region, block: MBlock, copies: array::Arra
 }
 
 fn (var self: Amd) branch_mem_compare(var mem_r: mem::Region, var out: Out, func: MFunction, load: MInst, cmp: MInst, cond: Cond) -> bool {
-    if (load.op != MOp::Load and load.op != MOp::LoadIdx) or load.rd < 0 or load.rd >= 30 {
+    if load.volatile or (load.op != MOp::Load and load.op != MOp::LoadIdx) or load.rd < 0 or load.rd >= 30 {
         return false;
     }
     let memory_on_left = cmp.rn == load.rd;
@@ -4950,13 +4951,36 @@ fn (var self: Amd) packed_udot(var mem_r: mem::Region, var out: Out, func: MFunc
             }
             let s15 = self.xmm_number(15);
             let s14 = self.xmm_number(14);
-            let tmp = if s15 != a and s15 != acc { s15 } else { s14 };
+            var tmp = s15;
+            var save_tmp = false;
+            if tmp == a or tmp == acc {
+                tmp = s14;
+            }
+            if tmp == a or tmp == acc {
+                tmp = self.sse2_spare_xmm(dst, a, acc, 0 - 1);
+                save_tmp = true;
+            }
+            var disp = at.disp;
+            if save_tmp {
+                self.ir(var mem_r, var out, "subq", 64, reg_sp(), 8);
+                self.invalidate_flags();
+                out.obj.x86_evex_packed_store(var mem_r, tmp, self.number(reg_sp()), 0 - 1, 0, 0);
+                if at.base == reg_sp() {
+                    disp = disp + 64;
+                }
+            }
             out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, tmp, 0, acc, "vmovdqu64");
             out.obj.x86_evex_vpdpbusd_mx(
                 var mem_r, ll, tmp, a,
-                self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp
+                self.number_or_none(at.base), self.number_or_none(at.index), at.shift, disp
             );
-            return out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, dst, 0, tmp, "vmovdqu64");
+            out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, dst, 0, tmp, "vmovdqu64");
+            if save_tmp {
+                out.obj.x86_evex_packed_load(var mem_r, self.number(reg_sp()), 0 - 1, 0, 0, tmp);
+                self.ir(var mem_r, var out, "addq", 64, reg_sp(), 8);
+                self.invalidate_flags();
+            }
+            return;
         }
         let b = self.xmm_number(self.xmm_of(inst.rm));
         if dst == acc {
@@ -4968,10 +4992,29 @@ fn (var self: Amd) packed_udot(var mem_r: mem::Region, var out: Out, func: MFunc
         }
         let s15 = self.xmm_number(15);
         let s14 = self.xmm_number(14);
-        let tmp = if s15 != a and s15 != b and s15 != acc { s15 } else { s14 };
+        var tmp = s15;
+        var save_tmp = false;
+        if tmp == a or tmp == b or tmp == acc {
+            tmp = s14;
+        }
+        if tmp == a or tmp == b or tmp == acc {
+            tmp = self.sse2_spare_xmm(dst, a, b, acc);
+            save_tmp = true;
+        }
+        if save_tmp {
+            self.ir(var mem_r, var out, "subq", 64, reg_sp(), 8);
+            self.invalidate_flags();
+            out.obj.x86_evex_packed_store(var mem_r, tmp, self.number(reg_sp()), 0 - 1, 0, 0);
+        }
         out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, tmp, 0, acc, "vmovdqu64");
         out.obj.x86_evex_vpdpbusd_rr(var mem_r, ll, tmp, a, b);
-        return out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, dst, 0, tmp, "vmovdqu64");
+        out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, dst, 0, tmp, "vmovdqu64");
+        if save_tmp {
+            out.obj.x86_evex_packed_load(var mem_r, self.number(reg_sp()), 0 - 1, 0, 0, tmp);
+            self.ir(var mem_r, var out, "addq", 64, reg_sp(), 8);
+            self.invalidate_flags();
+        }
+        return;
     }
     if !self.avx2 {
         return self.fail(var mem_r, var out, "amd64: PackedUDot requires x86-64-v3");

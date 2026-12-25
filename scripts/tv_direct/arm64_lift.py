@@ -242,9 +242,12 @@ def decode_register(word, addr):
     if top == 0b01010:
         opc = field(word, 30, 29)
         negate = field(word, 21, 21)
+        amount = field(word, 15, 10)
+        if width == 32 and amount >= 32:
+            raise Undecodable(f"{word:#010x} at {addr:#x}")
         name = [["and", "bic"], ["orr", "orn"], ["eor", "eon"], ["ands", "bics"]][opc][negate]
         return Insn(addr, word, "logic", (gpr(rd, False), gpr(rn, False), gpr(rm, False), field(word, 23, 22),
-                                          field(word, 15, 10), name, width))
+                                          amount, name, width))
     if top == 0b01011:
         op = field(word, 30, 30)
         setflags = field(word, 29, 29)

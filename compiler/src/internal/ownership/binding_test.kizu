@@ -1,3 +1,5 @@
+import compiler::internal::ast;
+import compiler::internal::stdtarget;
 import std::array;
 import std::mem;
 import std::string;
@@ -56,7 +58,7 @@ test "checkpoint undo restores scalar, borrow, and field state" {
         store.apply_branch_delta(var r, deltas, 0, deltas.len(), delta_fields);
         testing::expect(store.binding_moved(handle));
         testing::expect(store.binding_deinitialized(handle));
-        testing::expect(store.field_deinit(handle, field_a));
+        testing::expect(!store.field_deinit(handle, field_a));
         testing::expect(store.field_deinit(handle, field_b));
     }
 }
@@ -235,5 +237,324 @@ test "undo checkpoint preserves outer borrow_targets handles across branches" {
         testing::expect(store.borrows_target(ref_handle, user));
         testing::expect(store.has_borrow_targets(ref_handle));
         testing::expect(store.has_any_borrow(user));
+    }
+}
+
+test "branch deltas track bidirectional reinit and field clears" {
+    region r(mem::page_backing()) {
+        var store = new_scope_store(var r);
+        var names = new_name_table(var r);
+        let pair_name = names.intern(var r, "pair");
+        let field_a = names.intern(var r, "a");
+        let root = store.new_scope(var r, null);
+        let b = store.new_binding(pair_name, pair_name);
+        let h = store.define(var r, root, "pair", b);
+        store.set_moved(var r, h, true);
+        store.set_deinitialized(var r, h, true);
+        store.mark_field_deinit(var r, h, field_a);
+
+        let cp = store.begin_checkpoint(var r);
+        store.reset_assigned_binding(var r, h);
+        testing::expect(!store.binding_moved(h));
+        testing::expect(!store.binding_deinitialized(h));
+        testing::expect(!store.field_deinit(h, field_a));
+
+        var deltas = array::new<BindingDelta>(var r);
+        var delta_fields = array::new<FieldFlagEntry>(var r);
+        store.extract_branch_delta(var r, cp, var deltas, var delta_fields);
+        testing::expect_equal<i64>(1, deltas.len());
+        let delta = deltas.get_or_panic(0);
+        testing::expect(same_binding(delta.handle, h));
+        testing::expect(delta.moved_changed);
+        testing::expect(!delta.moved);
+        testing::expect(delta.deinit_changed);
+        testing::expect(!delta.deinitialized);
+        testing::expect(delta.field_changed);
+        testing::expect(!delta_has_field(delta, delta_fields, field_a));
+
+        store.undo_checkpoint(var r, cp);
+        testing::expect(store.binding_moved(h));
+        testing::expect(store.binding_deinitialized(h));
+        testing::expect(store.field_deinit(h, field_a));
+
+        store.apply_branch_delta(var r, deltas, 0, deltas.len(), delta_fields);
+        testing::expect(!store.binding_moved(h));
+        testing::expect(!store.binding_deinitialized(h));
+        testing::expect(!store.field_deinit(h, field_a));
+    }
+}
+
+test "compact_scope_borrowers preserves outer borrowers inside active checkpoint" {
+    region r(mem::page_backing()) {
+        var store = new_scope_store(var r);
+        var names = new_name_table(var r);
+        let guard_name = names.intern(var r, "guard");
+        let payload_name = names.intern(var r, "payload");
+        let root = store.new_scope(var r, null);
+        let guard_b = store.new_binding(guard_name, guard_name);
+        let guard = store.define(var r, root, "guard", guard_b);
+        let payload_b = store.new_binding(payload_name, payload_name);
+        let payload = store.define(var r, root, "payload", payload_b);
+        store.activate_borrow(var r, guard, empty_name(), true);
+        store.append_borrow_target(var r, payload, BorrowSource { target: guard, field: empty_name() });
+        store.register_scope_borrower(var r, root, payload);
+        testing::expect(store.scope_has_borrowers(root));
+        testing::expect_equal<i64>(1, store.binding_active_mut_borrows(guard));
+
+        let cp = store.begin_checkpoint(var r);
+        store.release_borrow_source(var r, true, guard, empty_name());
+        store.clear_borrow_targets(var r, payload);
+        store.compact_scope_borrowers(root, names);
+        testing::expect_equal<i64>(0, store.binding_active_mut_borrows(guard));
+
+        store.undo_checkpoint(var r, cp);
+        testing::expect(store.scope_has_borrowers(root));
+        testing::expect_equal<i64>(1, store.binding_active_mut_borrows(guard));
+        testing::expect(store.borrows_target(payload, guard));
+    }
+}
+
+test "enter_function and restore_function isolate returned_views, call_views, and call metadata" {
+    region r(mem::page_backing()) {
+        var tree = ast::new(var r);
+        let program = ast::new_program(var r);
+        var engine = new_engine(var r, tree, program, stdtarget::host(), stdtarget::Cpu::Baseline);
+        let outer_name = engine.names.intern(var r, "outer");
+        let inner_name = engine.names.intern(var r, "inner");
+        let void_name = engine.common.void_name;
+        let outer_sp = array::new<StaticParamInfo>(var r);
+        let outer_p = array::new<ParamInfo>(var r);
+        let outer_info = engine.compute_function_info(
+            var r, outer_name, empty_name(), false, false, false, false, false, false,
+            move outer_sp, move outer_p, void_name, null
+        );
+        let outer_fn = engine.add_function_info(var r, move outer_info);
+        let inner_sp = array::new<StaticParamInfo>(var r);
+        let inner_p = array::new<ParamInfo>(var r);
+        let inner_info = engine.compute_function_info(
+            var r, inner_name, empty_name(), false, false, false, false, false, false,
+            move inner_sp, move inner_p, void_name, null
+        );
+        let inner_fn = engine.add_function_info(var r, move inner_info);
+        let text_a = tree.add_text_from_bytes(var r, "1");
+        let text_b = tree.add_text_from_bytes(var r, "2");
+        let expr_a = tree.add_expression(var r, ast::ExpressionNode::Int(ast::IntExpr {
+            value: text_a
+        }));
+        let expr_b = tree.add_expression(var r, ast::ExpressionNode::Int(ast::IntExpr {
+            value: text_b
+        }));
+
+        let outer_restore = engine.enter_function_plain(outer_fn);
+        engine.returned_views.push(var r, expr_a);
+        engine.call_views.push(var r, CallView { argument: expr_a, type_name: engine.common.i64_name, mutable: false });
+        engine.call_view_producer = expr_a;
+        engine.view_capture_call = expr_a;
+        engine.method_call = expr_a;
+        engine.method_call_key = 42;
+        engine.deref_target = expr_a;
+        engine.deref_target_mutable = true;
+        engine.checking_defer_expr = true;
+
+        let inner_restore = engine.enter_function_plain(inner_fn);
+        testing::expect(!engine.returned_view(expr_a));
+        testing::expect(engine.call_view(expr_a) == null);
+        testing::expect(engine.call_view_producer == null);
+        testing::expect(engine.view_capture_call == null);
+        testing::expect(engine.method_call == null);
+        testing::expect_equal<i64>(0, engine.method_call_key);
+        testing::expect(engine.deref_target == null);
+        testing::expect(!engine.deref_target_mutable);
+        testing::expect(!engine.checking_defer_expr);
+
+        engine.returned_views.push(var r, expr_b);
+        engine.call_views.push(var r, CallView { argument: expr_b, type_name: engine.common.i64_name, mutable: true });
+        testing::expect(engine.returned_view(expr_b));
+        testing::expect(engine.call_view(expr_b) != null);
+        engine.clear_returned_views();
+        testing::expect(!engine.returned_view(expr_b));
+
+        engine.restore_function(inner_restore);
+        testing::expect(engine.returned_view(expr_a));
+        testing::expect(engine.call_view(expr_a) != null);
+        testing::expect(engine.call_view(expr_b) == null);
+        testing::expect(engine.call_view_producer != null);
+        testing::expect(engine.view_capture_call != null);
+        testing::expect(engine.method_call != null);
+        testing::expect_equal<i64>(42, engine.method_call_key);
+        testing::expect(engine.deref_target != null);
+        testing::expect(engine.deref_target_mutable);
+        testing::expect(engine.checking_defer_expr);
+
+        engine.restore_function(outer_restore);
+    }
+}
+
+test "dispatch_method_call evaluates deref receiver once and enforces ptr mutability" {
+    region r(mem::page_backing()) {
+        var tree = ast::new(var r);
+        let program = ast::new_program(var r);
+        var engine = new_engine(var r, tree, program, stdtarget::host(), stdtarget::Cpu::Baseline);
+        let counter_type = engine.names.intern(var r, "Counter");
+        let token_type = engine.names.intern(var r, "Token");
+        let const_ptr_type = engine.names.intern(var r, "ptr<const Counter>");
+        let mut_ptr_type = engine.names.intern(var r, "ptr<Counter>");
+        let try_ptr_type = engine.names.intern(var r, "E!ptr<Counter>");
+        let bump_name = engine.names.intern(var r, "bump");
+        let bump_full = engine.names.intern(var r, "Counter.bump");
+        let self_name = engine.names.intern(var r, "self");
+        let take_name = engine.names.intern(var r, "take_and_ptr");
+        let get_name = engine.names.intern(var r, "get_ptr");
+        let t_param_name = engine.names.intern(var r, "t");
+        let p_param_name = engine.names.intern(var r, "p");
+        let void_name = engine.common.void_name;
+
+        var bump_params = array::new<ParamInfo>(var r);
+        bump_params.push(var r, ParamInfo {
+            name: self_name,
+            type_name: counter_type,
+            borrow: true,
+            mut_borrow: true,
+            mode: ast::ParamMode::Default,
+            region: empty_name()
+        });
+        let bump_sp = array::new<StaticParamInfo>(var r);
+        let bump_info = engine.compute_function_info(
+            var r, bump_full, empty_name(), true, false, false, false, false, false,
+            move bump_sp, move bump_params, void_name, null
+        );
+        let bump_fn = engine.add_function_info(var r, move bump_info);
+        engine.register_method(var r, counter_type, bump_name, bump_fn);
+
+        var take_params = array::new<ParamInfo>(var r);
+        take_params.push(var r, ParamInfo {
+            name: t_param_name,
+            type_name: token_type,
+            borrow: false,
+            mut_borrow: false,
+            mode: ast::ParamMode::Move,
+            region: empty_name()
+        });
+        take_params.push(var r, ParamInfo {
+            name: p_param_name,
+            type_name: mut_ptr_type,
+            borrow: false,
+            mut_borrow: false,
+            mode: ast::ParamMode::Default,
+            region: empty_name()
+        });
+        let take_sp = array::new<StaticParamInfo>(var r);
+        let take_info = engine.compute_function_info(
+            var r, take_name, empty_name(), false, false, false, false, false, false,
+            move take_sp, move take_params, mut_ptr_type, null
+        );
+        let take_fn = engine.add_function_info(var r, move take_info);
+        let take_text = tree.add_text_from_bytes(var r, "take_and_ptr");
+        engine.register_function(var r, tree, take_text, take_name, take_fn);
+
+        let get_sp = array::new<StaticParamInfo>(var r);
+        let get_params = array::new<ParamInfo>(var r);
+        let get_info = engine.compute_function_info(
+            var r, get_name, empty_name(), false, false, false, false, false, false,
+            move get_sp, move get_params, try_ptr_type, null
+        );
+        let get_fn = engine.add_function_info(var r, move get_info);
+        let get_text = tree.add_text_from_bytes(var r, "get_ptr");
+        engine.register_function(var r, tree, get_text, get_name, get_fn);
+
+        let scope = engine.store.new_scope(var r, null);
+        let cp_name = engine.names.intern(var r, "cp");
+        let mp_name = engine.names.intern(var r, "mp");
+        let cp_binding = engine.store.new_binding(cp_name, const_ptr_type);
+        let _ = engine.define(var r, scope, cp_binding);
+        let mp_binding = engine.store.new_binding(mp_name, mut_ptr_type);
+        let _ = engine.define(var r, scope, mp_binding);
+        let tok_binding = engine.store.new_binding(t_param_name, token_type);
+        let tok_handle = engine.define(var r, scope, tok_binding);
+
+        let bump_text = tree.add_text_from_bytes(var r, "bump");
+        let cp_text = tree.add_text_from_bytes(var r, "cp");
+        let mp_text = tree.add_text_from_bytes(var r, "mp");
+        let t_text = tree.add_text_from_bytes(var r, "t");
+        let empty_args = tree.add_empty_expression_list(var r);
+
+        let cp_ident = tree.add_expression(var r, ast::ExpressionNode::Ident(ast::IdentExpr {
+            name: cp_text, span: ast::zero_span()
+        }));
+        let cp_deref = tree.add_expression(var r, ast::ExpressionNode::Deref(ast::DerefExpr {
+            receiver: cp_ident, operator_span: ast::zero_span()
+        }));
+        let cp_unsafe = tree.add_expression(var r, ast::ExpressionNode::Unsafe(ast::UnsafeExpr {
+            value: cp_deref, span: ast::zero_span()
+        }));
+        let cp_field = ast::FieldExpr {
+            receiver: cp_unsafe, name: bump_text, namespace: false, span: ast::zero_span()
+        };
+        var out = empty_name();
+        testing::expect(engine.dispatch_method_call(var r, tree, scope, cp_field, empty_args, var out));
+        engine.clear_failure(var r);
+
+        let mp_ident = tree.add_expression(var r, ast::ExpressionNode::Ident(ast::IdentExpr {
+            name: mp_text, span: ast::zero_span()
+        }));
+        let mp_deref = tree.add_expression(var r, ast::ExpressionNode::Deref(ast::DerefExpr {
+            receiver: mp_ident, operator_span: ast::zero_span()
+        }));
+        let mp_unsafe = tree.add_expression(var r, ast::ExpressionNode::Unsafe(ast::UnsafeExpr {
+            value: mp_deref, span: ast::zero_span()
+        }));
+        let mp_field = ast::FieldExpr {
+            receiver: mp_unsafe, name: bump_text, namespace: false, span: ast::zero_span()
+        };
+        testing::expect(!engine.dispatch_method_call(var r, tree, scope, mp_field, empty_args, var out));
+
+        let take_callee = tree.add_expression(var r, ast::ExpressionNode::Ident(ast::IdentExpr {
+            name: take_text, span: ast::zero_span()
+        }));
+        let t_ident = tree.add_expression(var r, ast::ExpressionNode::Ident(ast::IdentExpr {
+            name: t_text, span: ast::zero_span()
+        }));
+        let move_t = tree.add_expression(var r, ast::ExpressionNode::Move(ast::MoveExpr {
+            value: t_ident, span: ast::zero_span()
+        }));
+        var take_arg_items = array::new<ast::Expression>(var r);
+        take_arg_items.push(var r, move_t);
+        take_arg_items.push(var r, mp_ident);
+        let take_args = tree.add_expression_list(var r, move take_arg_items);
+        let take_call = tree.add_expression(var r, ast::ExpressionNode::Call(ast::CallExpr {
+            callee: take_callee, args: take_args
+        }));
+        let take_deref = tree.add_expression(var r, ast::ExpressionNode::Deref(ast::DerefExpr {
+            receiver: take_call, operator_span: ast::zero_span()
+        }));
+        let take_unsafe = tree.add_expression(var r, ast::ExpressionNode::Unsafe(ast::UnsafeExpr {
+            value: take_deref, span: ast::zero_span()
+        }));
+        let take_field = ast::FieldExpr {
+            receiver: take_unsafe, name: bump_text, namespace: false, span: ast::zero_span()
+        };
+        testing::expect(!engine.dispatch_method_call(var r, tree, scope, take_field, empty_args, var out));
+        testing::expect(engine.store.binding_moved(tok_handle));
+
+        let get_callee = tree.add_expression(var r, ast::ExpressionNode::Ident(ast::IdentExpr {
+            name: get_text, span: ast::zero_span()
+        }));
+        let get_call = tree.add_expression(var r, ast::ExpressionNode::Call(ast::CallExpr {
+            callee: get_callee, args: empty_args
+        }));
+        let try_get = tree.add_expression(var r, ast::ExpressionNode::Try(ast::TryExpr {
+            value: get_call
+        }));
+        let try_deref = tree.add_expression(var r, ast::ExpressionNode::Deref(ast::DerefExpr {
+            receiver: try_get, operator_span: ast::zero_span()
+        }));
+        let try_unsafe = tree.add_expression(var r, ast::ExpressionNode::Unsafe(ast::UnsafeExpr {
+            value: try_deref, span: ast::zero_span()
+        }));
+        let try_field = ast::FieldExpr {
+            receiver: try_unsafe, name: bump_text, namespace: false, span: ast::zero_span()
+        };
+        testing::expect(!engine.dispatch_method_call(var r, tree, scope, try_field, empty_args, var out));
+        testing::expect_equal<i64>(1, engine.result.try_retired_err_defers.len());
     }
 }

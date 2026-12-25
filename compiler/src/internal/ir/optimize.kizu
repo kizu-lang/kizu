@@ -121,7 +121,7 @@ fn optimize_with_verify(
         }
         if speed or (is_gpu and level == OptLevel::Speed) {
             maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
-            unroll_short_loops(var r, var module, target, is_gpu);
+            unroll_short_loops(var r, var module, target, arm64, is_gpu);
             if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "unroll_short_loops", fp, var dirty) |failed| {
                 return move failed;
             }
@@ -322,6 +322,25 @@ fn optimize_with_verify(
                         }
                     }
                 }
+                if speed {
+                    while dirty.len() > 0 {
+                        let _ = dirty.pop();
+                    }
+                    var vp_index = 0;
+                    while module.functions.get(vp_index) |function| {
+                        vp_index = vp_index + 1;
+                        var vp_changed = false;
+                        region function_r(pass_r) {
+                            vp_changed = promote_vector_accumulators_in(var r, var function_r, var module, function, target, arm64);
+                        }
+                        if vp_changed and is_changed_only(verify) {
+                            dirty.push(var vscratch, function);
+                        }
+                    }
+                    if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "promote_vector_accumulators", dirty) |failed| {
+                        return move failed;
+                    }
+                }
             }
         }
         maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
@@ -363,6 +382,21 @@ fn optimize_with_verify(
                 }
             }
             if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "constant_fold", dirty) |failed| {
+                return move failed;
+            }
+            while dirty.len() > 0 {
+                let _ = dirty.pop();
+            }
+            var pow2_index = 0;
+            while module.functions.get(pow2_index) |function| {
+                pow2_index = pow2_index + 1;
+                if simplify_pow2_divrem_in(var r, var module, function, fold_types) {
+                    if is_changed_only(verify) {
+                        dirty.push(var vscratch, function);
+                    }
+                }
+            }
+            if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "simplify_pow2_divrem", dirty) |failed| {
                 return move failed;
             }
         }
@@ -424,7 +458,7 @@ fn optimize_with_verify(
                 return move failed;
             }
         }
-        pack_recursive_parameters(var r, var module, recursive);
+        pack_recursive_parameters(var r, var module, recursive, recursive_arg_reg_limit(target, arm64));
         if verify_changed_with_scratch(var r, var vscratch, var verifier, module, var verify, "pack_recursive_parameters", recursive) |failed| {
             return move failed;
         }
@@ -514,7 +548,7 @@ fn reshape_for_target_with_scratch(
         }
     }
     maybe_snapshot_fingerprints(var vscratch, module, verify, var fp);
-    constant_fold_with_ptr_bits(var r, var module, 32);
+    constant_fold_with_ptr_bits(var r, var module, ptr_bits);
     if verify_fingerprinted_pass(var r, var vscratch, var verifier, module, var verify, "reshape: constant_fold", fp, var dirty) |failed| {
         return move failed;
     }
@@ -1152,7 +1186,7 @@ fn optimize_function_stage_a(
     let const_types = constant_types_with_ptr_bits(module, ptr_bits);
     propagate_constants_in(var r, var module, function, const_types);
     if speed or (is_gpu and level == OptLevel::Speed) {
-        unroll_short_loops_in(var r, var module, function, ptr_bits, is_gpu);
+        unroll_short_loops_in(var r, var module, function, target, arm64, is_gpu);
     }
     fold_constant_tables_in(var r, var module, function);
     forward_slot_reads_in(var r, var module, function, is_gpu);
@@ -1240,6 +1274,11 @@ fn optimize_function_stage_a(
                     promote_packed_loop(var r, var function_r, var module, function, arm64);
                 }
             }
+            if speed {
+                region function_r(pass_r) {
+                    let _ = promote_vector_accumulators_in(var r, var function_r, var module, function, target, arm64);
+                }
+            }
         }
     }
     remove_empty_loops_in(var r, var module, function);
@@ -1294,7 +1333,7 @@ fn optimize_function_stage_a_verified(
         return move failed;
     }
     if speed or (is_gpu and level == OptLevel::Speed) {
-        unroll_short_loops_in(var r, var module, function, ptr_bits, is_gpu);
+        unroll_short_loops_in(var r, var module, function, target, arm64, is_gpu);
         if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "unroll_short_loops") |failed| {
             return move failed;
         }
@@ -1414,6 +1453,14 @@ fn optimize_function_stage_a_verified(
                     return move failed;
                 }
             }
+            if speed {
+                region function_r(pass_r) {
+                    let _ = promote_vector_accumulators_in(var r, var function_r, var module, function, target, arm64);
+                }
+                if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "promote_vector_accumulators") |failed| {
+                    return move failed;
+                }
+            }
         }
     }
     remove_empty_loops_in(var r, var module, function);
@@ -1456,6 +1503,7 @@ fn optimize_function_stage_b(
         if fold_constants_in_mode(var r, var module, function, types, true) {
             let _ = simplify_branches_in(var r, var module, function);
         }
+        let _ = simplify_pow2_divrem_in(var r, var module, function, types);
     }
     region dce_r(r) {
         var used = empty_live_values(var dce_r);
@@ -1499,6 +1547,12 @@ fn optimize_function_stage_b_verified(
             let _ = simplify_branches_in(var r, var module, function);
             fp = function_shape_fingerprint(module, function);
             if verifier.verify_function_after_pass(var r, module, function, "constant_fold") |failed| {
+                return move failed;
+            }
+        }
+        if simplify_pow2_divrem_in(var r, var module, function, types) {
+            fp = function_shape_fingerprint(module, function);
+            if verifier.verify_function_after_pass(var r, module, function, "simplify_pow2_divrem") |failed| {
                 return move failed;
             }
         }

@@ -1505,6 +1505,18 @@ fn build_vec_plan(
                 }
             }
         }
+        if op.kind == VecOpKind::Cast and vf == 4 {
+            let src_t = op.a.type_name;
+            let dst_t = op.result.type_name;
+            let src_32 = module.names.is(src_t, "i32") or module.names.is(src_t, "u32");
+            let dst_narrow = module.names.is(dst_t, "u8") or module.names.is(dst_t, "i8") or
+                module.names.is(dst_t, "u16") or module.names.is(dst_t, "i16");
+            if src_32 and dst_narrow {
+                if !vec_narrow_cast_only_stores(module, groups, ops, op.result.name, dst_t) {
+                    return null;
+                }
+            }
+        }
     }
     var ri = 0;
     while loop.reductions.get(ri) |red| {
@@ -1583,6 +1595,27 @@ fn vec_narrow_store_from_i32(module: Module, ops: array::Array<VecOp>, name: Nam
     return false;
 }
 
+fn vec_narrow_cast_only_stores(
+    module: Module, groups: array::Array<AddrGroup>, ops: array::Array<VecOp>, name: Name, dst_t: Name
+) -> bool {
+    let want_bytes = vec_elem_bytes(module, dst_t);
+    var seen = false;
+    var i = 0;
+    while ops.get(i) |op| {
+        i = i + 1;
+        if same_name(op.a.name, name) or same_name(op.b.name, name) or same_name(op.c.name, name) {
+            if op.kind != VecOpKind::Store or !same_name(op.a.name, name) {
+                return false;
+            }
+            if groups.get_or_panic(op.group).elem_bytes != want_bytes {
+                return false;
+            }
+            seen = true;
+        }
+    }
+    return seen;
+}
+
 fn vec_ptr_type(var r: mem::Region, var module: Module, elem: Name) -> Name {
     return module.names.wrapped(var r, "ptr<", elem, ">");
 }
@@ -1610,25 +1643,103 @@ fn vec_emit_splat(var r: mem::Region, var module: Module, block: Block, var emit
     return res;
 }
 
+fn vec_lane_scalar_bytes(module: Module, vec_type: Name) -> []u8 {
+    if module.names.is(vec_type, "u8x16") { return "u8"; }
+    if module.names.is(vec_type, "i8x16") { return "i8"; }
+    if module.names.is(vec_type, "u32x4") { return "u32"; }
+    if module.names.is(vec_type, "i64x2") { return "i64"; }
+    if module.names.is(vec_type, "f32x4") { return "f32"; }
+    if module.names.is(vec_type, "f64x2") { return "f64"; }
+    return "i32";
+}
+
+fn vec_emit_const_splat_cached(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, preheader: Block,
+    var emitter: VecEmitter in r,
+    vec_type: Name,
+    lit_bytes: []u8,
+    var cache: map::Map<i64, Value> in scratch
+) -> Value {
+    let key = name_id(vec_type);
+    if cache.get(key) |known| {
+        return known;
+    }
+    let lane_t = module.names.intern(var r, vec_lane_scalar_bytes(module, vec_type));
+    let lit = module.names.intern(var r, lit_bytes);
+    let scalar = emitter.fresh(var r, var module, lane_t);
+    let _ = module.emit_instr0(var r, preheader, scalar, Op::Const, empty_name(), lit);
+    let res = emitter.fresh(var r, var module, vec_type);
+    let _ = module.emit_instr1(var r, preheader, res, Op::VectorNew, empty_name(), empty_name(), scalar);
+    let _ = cache.put(var scratch, key, res);
+    return res;
+}
+
+fn vec_emit_bool_to_mask(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, preheader: Block, target: Block,
+    var emitter: VecEmitter in r,
+    val: Value,
+    var zero_cache: map::Map<i64, Value> in scratch
+) -> Value {
+    let zero = vec_emit_const_splat_cached(
+        var r, var scratch, var module, preheader, var emitter, val.type_name, "0", var zero_cache
+    );
+    let ne_op = module.names.intern(var r, "!=");
+    let mask_t = if module.names.is(val.type_name, "i8x16") {
+        module.names.intern(var r, "u8x16")
+    } else {
+        val.type_name
+    };
+    let res = emitter.fresh(var r, var module, mask_t);
+    let _ = module.emit_instr2(var r, target, res, Op::VectorCompare, ne_op, empty_name(), val, zero);
+    return res;
+}
+
+fn vec_emit_mask_to_bool(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, preheader: Block, target: Block,
+    var emitter: VecEmitter in r,
+    val: Value,
+    var one_cache: map::Map<i64, Value> in scratch
+) -> Value {
+    let one = vec_emit_const_splat_cached(
+        var r, var scratch, var module, preheader, var emitter, val.type_name, "1", var one_cache
+    );
+    let and_op = module.names.intern(var r, "&");
+    let res = emitter.fresh(var r, var module, val.type_name);
+    let _ = module.emit_instr2(var r, target, res, Op::Binary, and_op, empty_name(), val, one);
+    return res;
+}
+
 fn vec_emit_scalar_splat_cached(
     var r: mem::Region, var scratch: mem::Region, var module: Module in r, preheader: Block,
     var emitter: VecEmitter in r,
     scalar: Value,
     vec_type_bytes: []u8,
-    var cache: map::Map<i64, Value> in scratch
+    var cache: map::Map<i64, Value> in scratch,
+    var zero_cache: map::Map<i64, Value> in scratch
 ) -> Value {
-    var actual = scalar;
-    if module.names.is(scalar.type_name, "bool") and mem::equal_bytes(vec_type_bytes, "u8x16") {
-        let u8_t = module.names.intern(var r, "u8");
-        let casted = emitter.fresh(var r, var module, u8_t);
-        let _ = module.emit_instr1(var r, preheader, casted, Op::Cast, empty_name(), empty_name(), scalar);
-        actual = casted;
-    }
     let key = name_id(scalar.name);
     if cache.get(key) |known| {
         return known;
     }
-    let splatted = vec_emit_splat(var r, var module, preheader, var emitter, actual, vec_type_bytes);
+    let vec_t = module.names.intern(var r, vec_type_bytes);
+    let lane_t = module.names.intern(var r, vec_lane_scalar_bytes(module, vec_t));
+    if module.names.is(scalar.type_name, "bool") {
+        let casted = emitter.fresh(var r, var module, lane_t);
+        let _ = module.emit_instr1(var r, preheader, casted, Op::Cast, empty_name(), empty_name(), scalar);
+        let splatted = vec_emit_splat(var r, var module, preheader, var emitter, casted, vec_type_bytes);
+        let masked = vec_emit_bool_to_mask(
+            var r, var scratch, var module, preheader, preheader, var emitter, splatted, var zero_cache
+        );
+        let _ = cache.put(var scratch, key, masked);
+        return masked;
+    }
+    var splat_scalar = scalar;
+    if !same_name(scalar.type_name, lane_t) {
+        let casted = emitter.fresh(var r, var module, lane_t);
+        let _ = module.emit_instr1(var r, preheader, casted, Op::Cast, empty_name(), empty_name(), scalar);
+        splat_scalar = casted;
+    }
+    let splatted = vec_emit_splat(var r, var module, preheader, var emitter, splat_scalar, vec_type_bytes);
     let _ = cache.put(var scratch, key, splatted);
     return splatted;
 }
@@ -1639,18 +1750,23 @@ fn vec_resolve_val(
     val: Value,
     vf: i64,
     vmap: map::Map<i64, VecPairVal>,
-    var splat_cache: map::Map<i64, Value> in scratch
+    var splat_cache: map::Map<i64, Value> in scratch,
+    var zero_cache: map::Map<i64, Value> in scratch
 ) -> VecPairVal {
     if vmap.get(name_id(val.name)) |mapped| {
         return mapped;
     }
     if vf == 4 and module.names.is(val.type_name, "f64") {
-        let splat = vec_emit_scalar_splat_cached(var r, var scratch, var module, preheader, var emitter, val, "f64x2", var splat_cache);
+        let splat = vec_emit_scalar_splat_cached(
+            var r, var scratch, var module, preheader, var emitter, val, "f64x2", var splat_cache, var zero_cache
+        );
         return VecPairVal { lo: splat, hi: splat, is_pair: true };
     }
     let shape = vec_shape_for(module, val.type_name, vf);
     let vt = vec_shape_bytes(shape);
-    let splat = vec_emit_scalar_splat_cached(var r, var scratch, var module, preheader, var emitter, val, vt, var splat_cache);
+    let splat = vec_emit_scalar_splat_cached(
+        var r, var scratch, var module, preheader, var emitter, val, vt, var splat_cache, var zero_cache
+    );
     return VecPairVal { lo: splat, hi: empty_value(), is_pair: false };
 }
 
@@ -1927,7 +2043,8 @@ fn emit_vectorized_loop(
     module.set_terminator(vec_hdr, branch_terminator(v_cond, vec_body_name, vec_exit_name));
 
     var splat_cache = map::new<i64, Value>(var scratch);
-    var zero_u8_vec = empty_value();
+    var zero_vec_cache = map::new<i64, Value>(var scratch);
+    var one_vec_cache = map::new<i64, Value>(var scratch);
     var cur_reds = array::new<Value>(var scratch);
     ri = 0;
     while red_phis.get(ri) |rp| {
@@ -1955,14 +2072,28 @@ fn emit_vectorized_loop(
                     let res = emitter.fresh(var r, var module, vt);
                     let _ = module.emit_instr2(var r, vec_body, res, Op::VectorLoad, empty_name(), empty_name(),
                         ptr_phis.get_or_panic(op.group), off_c);
-                    let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                    var loaded = res;
+                    if module.names.is(g.elem_type, "bool") {
+                        loaded = vec_emit_bool_to_mask(
+                            var r, var scratch, var module, vec_pre, vec_body, var emitter, res, var zero_vec_cache
+                        );
+                    }
+                    let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: loaded, hi: empty_value(), is_pair: false });
                 },
                 Store => {
                     var val = empty_value();
                     if is_empty(op.a.name) {
                         val = last_sel;
                     } else {
-                        val = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache).lo;
+                        val = vec_resolve_val(
+                            var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                        ).lo;
+                    }
+                    let g = plan.groups.get_or_panic(op.group);
+                    if module.names.is(g.elem_type, "bool") {
+                        val = vec_emit_mask_to_bool(
+                            var r, var scratch, var module, vec_pre, vec_body, var emitter, val, var one_vec_cache
+                        );
                     }
                     let off_c = vec_emit_const_i64(var r, var module, vec_body, var emitter, op.rel_off + u * plan.vf);
                     let void_t = module.names.intern(var r, "void");
@@ -1977,23 +2108,35 @@ fn emit_vectorized_loop(
                             lo: known, hi: if is_p { known } else { empty_value() }, is_pair: is_p
                         });
                     } else {
-                        let c_scalar = emitter.fresh(var r, var module, op.result.type_name);
-                        let _ = module.emit_instr0(var r, vec_pre, c_scalar, Op::Const, empty_name(), op.immediate);
                         let mapped = if plan.vf == 4 and module.names.is(op.result.type_name, "f64") {
+                            let c_scalar = emitter.fresh(var r, var module, op.result.type_name);
+                            let _ = module.emit_instr0(var r, vec_pre, c_scalar, Op::Const, empty_name(), op.immediate);
                             let s = vec_emit_splat(var r, var module, vec_pre, var emitter, c_scalar, "f64x2");
                             let _ = splat_cache.put(var scratch, key, s);
                             VecPairVal { lo: s, hi: s, is_pair: true }
-                        } else {
-                            var sc = c_scalar;
+                        } else if module.names.is(op.result.type_name, "bool") {
                             let c_shape = vec_shape_for(module, op.result.type_name, plan.vf);
                             let vt = vec_shape_bytes(c_shape);
-                            if module.names.is(op.result.type_name, "bool") and mem::equal_bytes(vt, "u8x16") {
-                                let u8_t = module.names.intern(var r, "u8");
-                                let casted = emitter.fresh(var r, var module, u8_t);
-                                let _ = module.emit_instr1(var r, vec_pre, casted, Op::Cast, empty_name(), empty_name(), c_scalar);
-                                sc = casted;
-                            }
-                            let s = vec_emit_splat(var r, var module, vec_pre, var emitter, sc, vt);
+                            let vec_t = module.names.intern(var r, vt);
+                            let lane_t = module.names.intern(var r, vec_lane_scalar_bytes(module, vec_t));
+                            let is_true = module.names.is(op.immediate, "true");
+                            let lit_bytes = if is_true {
+                                if mem::equal_bytes(vt, "u8x16") { "255" } else { "-1" }
+                            } else {
+                                "0"
+                            };
+                            let lit = module.names.intern(var r, lit_bytes);
+                            let c_lane = emitter.fresh(var r, var module, lane_t);
+                            let _ = module.emit_instr0(var r, vec_pre, c_lane, Op::Const, empty_name(), lit);
+                            let s = vec_emit_splat(var r, var module, vec_pre, var emitter, c_lane, vt);
+                            let _ = splat_cache.put(var scratch, key, s);
+                            VecPairVal { lo: s, hi: empty_value(), is_pair: false }
+                        } else {
+                            let c_scalar = emitter.fresh(var r, var module, op.result.type_name);
+                            let _ = module.emit_instr0(var r, vec_pre, c_scalar, Op::Const, empty_name(), op.immediate);
+                            let c_shape = vec_shape_for(module, op.result.type_name, plan.vf);
+                            let vt = vec_shape_bytes(c_shape);
+                            let s = vec_emit_splat(var r, var module, vec_pre, var emitter, c_scalar, vt);
                             let _ = splat_cache.put(var scratch, key, s);
                             VecPairVal { lo: s, hi: empty_value(), is_pair: false }
                         };
@@ -2001,20 +2144,28 @@ fn emit_vectorized_loop(
                     }
                 },
                 Id => {
-                    let src = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                    let src = vec_resolve_val(
+                        var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                    );
                     let _ = vmap.put(var scratch, name_id(op.result.name), src);
                 },
                 Binary => {
                     if module.names.is(op.operand, "<<") or module.names.is(op.operand, ">>") {
-                        let lhs = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                        let lhs = vec_resolve_val(
+                            var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                        );
                         let shift_k = vec_const_i64(module, defs, op.b) orelse 0;
                         let shift_c = vec_emit_const_i64(var r, var module, vec_body, var emitter, shift_k);
                         let res = emitter.fresh(var r, var module, lhs.lo.type_name);
                         let _ = module.emit_instr2(var r, vec_body, res, Op::Binary, op.operand, empty_name(), lhs.lo, shift_c);
                         let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
                     } else {
-                        let lhs = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
-                        let rhs = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.b, plan.vf, vmap, var splat_cache);
+                        let lhs = vec_resolve_val(
+                            var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                        );
+                        let rhs = vec_resolve_val(
+                            var r, var scratch, var module, vec_pre, var emitter, op.b, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                        );
                         if lhs.is_pair {
                             let r_lo = emitter.fresh(var r, var module, lhs.lo.type_name);
                             let _ = module.emit_instr2(var r, vec_body, r_lo, Op::Binary, op.operand, empty_name(), lhs.lo, rhs.lo);
@@ -2029,7 +2180,9 @@ fn emit_vectorized_loop(
                     }
                 },
                 Unary => {
-                    let src = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                    let src = vec_resolve_val(
+                        var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                    );
                     let u_op = if module.names.is(op.operand, "!") { module.names.intern(var r, "~") } else { op.operand };
                     if src.is_pair {
                         let r_lo = emitter.fresh(var r, var module, src.lo.type_name);
@@ -2044,7 +2197,9 @@ fn emit_vectorized_loop(
                     }
                 },
                 FloatUnary => {
-                    let src = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                    let src = vec_resolve_val(
+                        var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                    );
                     if src.is_pair {
                         let r_lo = emitter.fresh(var r, var module, src.lo.type_name);
                         let _ = module.emit_instr1(var r, vec_body, r_lo, op.op, empty_name(), empty_name(), src.lo);
@@ -2058,8 +2213,12 @@ fn emit_vectorized_loop(
                     }
                 },
                 Compare => {
-                    let lhs = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
-                    let rhs = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.b, plan.vf, vmap, var splat_cache);
+                    let lhs = vec_resolve_val(
+                        var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                    );
+                    let rhs = vec_resolve_val(
+                        var r, var scratch, var module, vec_pre, var emitter, op.b, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                    );
                     let mask_shape = vec_shape_for(module, bool_t, plan.vf);
                     let mask_t = module.names.intern(var r, vec_shape_bytes(mask_shape));
                     let res = emitter.fresh(var r, var module, mask_t);
@@ -2067,8 +2226,12 @@ fn emit_vectorized_loop(
                     let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
                 },
                 Select => {
-                    let vt_val = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.b, plan.vf, vmap, var splat_cache);
-                    let vf_val = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.c, plan.vf, vmap, var splat_cache);
+                    let vt_val = vec_resolve_val(
+                        var r, var scratch, var module, vec_pre, var emitter, op.b, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                    );
+                    let vf_val = vec_resolve_val(
+                        var r, var scratch, var module, vec_pre, var emitter, op.c, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                    );
                     let res = emitter.fresh(var r, var module, vt_val.lo.type_name);
                     if op.select_hint != VecSelectHint::None {
                         let hint_name = match op.select_hint {
@@ -2081,7 +2244,9 @@ fn emit_vectorized_loop(
                         let _ = module.emit_instr2(var r, vec_body, res, Op::VectorSelect, hint_name, empty_name(),
                             vt_val.lo, vf_val.lo);
                     } else {
-                        let mask = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                        let mask = vec_resolve_val(
+                            var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                        );
                         let mask_imm = module.names.intern(var r, "mask");
                         let _ = module.emit_instr3(var r, vec_body, res, Op::VectorSelect, empty_name(), mask_imm,
                             mask.lo, vt_val.lo, vf_val.lo);
@@ -2095,12 +2260,22 @@ fn emit_vectorized_loop(
                 Cast => {
                     let src_t = op.a.type_name;
                     let dst_t = op.result.type_name;
-                    let src = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                    let src = vec_resolve_val(
+                        var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                    );
                     if plan.vf == 4 and
                         (module.names.is(src_t, "u8") or module.names.is(src_t, "i8") or
                         module.names.is(src_t, "u16") or module.names.is(src_t, "i16")) and
                         (module.names.is(dst_t, "i32") or module.names.is(dst_t, "u32")) {
-                        let _ = vmap.put(var scratch, name_id(op.result.name), src);
+                        let dst_shape = vec_shape_for(module, dst_t, plan.vf);
+                        let dst_vt = module.names.intern(var r, vec_shape_bytes(dst_shape));
+                        if same_name(src.lo.type_name, dst_vt) {
+                            let _ = vmap.put(var scratch, name_id(op.result.name), src);
+                        } else {
+                            let res = emitter.fresh(var r, var module, dst_vt);
+                            let _ = module.emit_instr1(var r, vec_body, res, Op::VectorConvert, empty_name(), empty_name(), src.lo);
+                            let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                        }
                     } else if plan.vf == 4 and
                         (module.names.is(src_t, "i32") or module.names.is(src_t, "u32")) and
                         (module.names.is(dst_t, "u8") or module.names.is(dst_t, "i8") or
@@ -2121,6 +2296,24 @@ fn emit_vectorized_loop(
                         let res = emitter.fresh(var r, var module, dst_vt);
                         let _ = module.emit_instr2(var r, vec_body, res, Op::VectorConvert, empty_name(), empty_name(), src.lo, src.hi);
                         let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                    } else if module.names.is(src_t, "bool") and !module.names.is(dst_t, "bool") {
+                        let normalized = vec_emit_mask_to_bool(
+                            var r, var scratch, var module, vec_pre, vec_body, var emitter, src.lo, var one_vec_cache
+                        );
+                        let dst_shape = vec_shape_for(module, dst_t, plan.vf);
+                        let dst_vt = module.names.intern(var r, vec_shape_bytes(dst_shape));
+                        if same_name(normalized.type_name, dst_vt) {
+                            let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: normalized, hi: empty_value(), is_pair: false });
+                        } else {
+                            let res = emitter.fresh(var r, var module, dst_vt);
+                            let _ = module.emit_instr1(var r, vec_body, res, Op::VectorConvert, empty_name(), empty_name(), normalized);
+                            let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                        }
+                    } else if !module.names.is(src_t, "bool") and module.names.is(dst_t, "bool") {
+                        let masked = vec_emit_bool_to_mask(
+                            var r, var scratch, var module, vec_pre, vec_body, var emitter, src.lo, var zero_vec_cache
+                        );
+                        let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: masked, hi: empty_value(), is_pair: false });
                     } else {
                         let dst_shape = vec_shape_for(module, dst_t, plan.vf);
                         let dst_vt = module.names.intern(var r, vec_shape_bytes(dst_shape));
@@ -2142,25 +2335,11 @@ fn emit_vectorized_loop(
             let cur_acc = cur_reds.get_or_panic(r_idx);
             let is_last_u = u + 1 == plan.unroll;
             if red.kind == VecRedKind::CountIf or red.kind == VecRedKind::CountIfNot {
-                let cond_v = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, red.cond_val, plan.vf, vmap, var splat_cache).lo;
+                let cond_v = vec_resolve_val(
+                    var r, var scratch, var module, vec_pre, var emitter, red.cond_val, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                ).lo;
                 var mask_v = cond_v;
-                if plan.vf == 16 and module.names.is(red.cond_val.type_name, "bool") {
-                    if is_empty(zero_u8_vec.name) {
-                        let u8_t = module.names.intern(var r, "u8");
-                        let zero_lit = module.names.intern(var r, "0");
-                        let zero_b = emitter.fresh(var r, var module, u8_t);
-                        let _ = module.emit_instr0(var r, vec_pre, zero_b, Op::Const, empty_name(), zero_lit);
-                        zero_u8_vec = vec_emit_splat(var r, var module, vec_pre, var emitter, zero_b, "u8x16");
-                    }
-                    let cmp_op = if red.kind == VecRedKind::CountIf {
-                        module.names.intern(var r, "!=")
-                    } else {
-                        module.names.intern(var r, "==")
-                    };
-                    let cmp_v = emitter.fresh(var r, var module, cond_v.type_name);
-                    let _ = module.emit_instr2(var r, vec_body, cmp_v, Op::VectorCompare, cmp_op, empty_name(), cond_v, zero_u8_vec);
-                    mask_v = cmp_v;
-                } else if red.kind == VecRedKind::CountIfNot {
+                if red.kind == VecRedKind::CountIfNot {
                     let not_op = module.names.intern(var r, "~");
                     let inv = emitter.fresh(var r, var module, cond_v.type_name);
                     let _ = module.emit_instr1(var r, vec_body, inv, Op::Unary, not_op, empty_name(), cond_v);
@@ -2176,7 +2355,9 @@ fn emit_vectorized_loop(
                 let _ = module.emit_instr2(var r, vec_body, dst, Op::Binary, add_op, empty_name(), cur_acc, cnt_w);
                 cur_reds[r_idx] = dst;
             } else {
-                let term_v = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, red.term_val, plan.vf, vmap, var splat_cache).lo;
+                let term_v = vec_resolve_val(
+                    var r, var scratch, var module, vec_pre, var emitter, red.term_val, plan.vf, vmap, var splat_cache, var zero_vec_cache
+                ).lo;
                 let op_name = match red.kind {
                     Add => add_op,
                     Xor => module.names.intern(var r, "^"),

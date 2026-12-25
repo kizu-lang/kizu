@@ -330,7 +330,7 @@ fn promote_packed_loop(var r: mem::Region, var scratch: mem::Region, var module:
             var iteration = trace_packed_iteration(var attempt, module, blocks, preds, defs, retired, loop) orelse continue;
             let exit_name = module.block_terminator(blocks.block_at(header)).else_target;
             let exit = blocks.position_of(exit_name) orelse continue;
-            if !packed_slot_uses(var attempt, module, blocks, tree, exit, iteration.trace.local) {
+            if !packed_slot_uses(var attempt, module, blocks, tree, loop.inside, exit, iteration.trace.local) {
                 continue;
             }
             if !arm64 {
@@ -466,9 +466,11 @@ fn packed_borrow(module: Module, node: InstrNode, position: i64) -> bool {
 }
 
 fn packed_slot_uses(
-    var r: mem::Region, module: Module, blocks: BlockIndex, tree: DominatorTree, exit: i64, local: Value
+    var r: mem::Region, module: Module, blocks: BlockIndex, tree: DominatorTree,
+    inside: map::Map<i64, bool>, exit: i64, local: Value
 ) -> bool {
     var places = map::new<i64, bool>(var r);
+    var readonly_casts = map::new<i64, bool>(var r);
     for 0..blocks.len() |position| {
         var index = 0;
         while block_instr_at(module, blocks.block_at(position), index) |instr| {
@@ -476,6 +478,16 @@ fn packed_slot_uses(
             if buffer_element(module, instr) |element| {
                 if same_value(element.base, local) {
                     let _ = places.put(var r, name_id(element.reference.name), true);
+                }
+            } else if !inside.contains(position) and tree.dominates(exit, position) {
+                let node = module.instrs.at(instr.node);
+                if node.op == Op::Cast and node.args.len() == 1 and node.cleanups.len() == 0 and
+                    same_value(node.args.get_or_panic(0), local) and
+                    module.names.is_reference_type(node.result.type_name) and
+                    !module.names.is_mutable_reference_type(node.result.type_name) {
+                    let cast_id = name_id(node.result.name);
+                    let _ = places.put(var r, cast_id, true);
+                    let _ = readonly_casts.put(var r, cast_id, true);
                 }
             }
         }
@@ -487,6 +499,7 @@ fn packed_slot_uses(
         if places.contains(name_id(term.value.name)) {
             return false;
         }
+        let after_exit = !inside.contains(position) and tree.dominates(exit, position);
         var index = 0;
         while block_instr_at(module, block, index) |instr| {
             index = index + 1;
@@ -495,11 +508,18 @@ fn packed_slot_uses(
             while node.args.get(arg_index) |arg| {
                 let at = arg_index;
                 arg_index = arg_index + 1;
-                if !places.contains(name_id(arg.name)) {
+                let arg_id = name_id(arg.name);
+                if !places.contains(arg_id) {
                     continue;
                 }
                 if same_value(arg, local) {
-                    if (at == 0 and node.op == Op::BufferAddr) or (tree.dominates(exit, position) and packed_borrow(module, node, at)) {
+                    if (at == 0 and node.op == Op::BufferAddr) or
+                        (after_exit and (packed_borrow(module, node, at) or (at == 0 and node.op == Op::RefLoad) or
+                        (at == 0 and node.op == Op::Cast and readonly_casts.contains(name_id(node.result.name))))) {
+                        continue;
+                    }
+                } else if readonly_casts.contains(arg_id) {
+                    if after_exit and (packed_borrow(module, node, at) or (at == 0 and node.op == Op::RefLoad)) {
                         continue;
                     }
                 } else if at == 0 and (node.op == Op::FieldRef or node.op == Op::FieldRefSet or node.op == Op::RefLoad) {

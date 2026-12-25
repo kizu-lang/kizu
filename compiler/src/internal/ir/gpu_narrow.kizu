@@ -388,10 +388,71 @@ fn branch_lower_bound_on(
             }
         }
     }
+    if same_name(right.name, tested_name) {
+        let bound = constant_value(module, left, defs) orelse return null;
+        if taken_true {
+            if module.names.is(cmp.operand, "<") {
+                return checked_add_i64(bound, 1);
+            }
+            if module.names.is(cmp.operand, "<=") {
+                return bound;
+            }
+        } else {
+            if module.names.is(cmp.operand, ">=") {
+                return checked_add_i64(bound, 1);
+            }
+            if module.names.is(cmp.operand, ">") {
+                return bound;
+            }
+        }
+    }
     return null;
 }
 
+fn gpu_block_reaches_without(
+    var scratch: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    start: i64,
+    goal: i64,
+    blocked: i64
+) -> bool {
+    if start == blocked {
+        return false;
+    }
+    if start == goal {
+        return true;
+    }
+    var visited = array::with_capacity<bool>(var scratch, blocks.len());
+    var idx = 0;
+    while idx < blocks.len() {
+        visited.push(var scratch, false);
+        idx = idx + 1;
+    }
+    visited[blocked] = true;
+    visited[start] = true;
+    var work = array::new<i64>(var scratch);
+    work.push(var scratch, start);
+    while work.pop() |pos| {
+        let term = module.block_terminator(blocks.block_at(pos));
+        var si = 0;
+        while term.successor(si) |succ_name| {
+            si = si + 1;
+            let succ = blocks.position_of(succ_name) orelse continue;
+            if succ == goal {
+                return true;
+            }
+            if !visited.get_or_panic(succ) {
+                visited[succ] = true;
+                work.push(var scratch, succ);
+            }
+        }
+    }
+    return false;
+}
+
 fn counted_loop_phi_interval(
+    var scratch: mem::Region,
     module: Module,
     blocks: BlockIndex,
     defs: map::Map<i64, Instr>,
@@ -419,18 +480,34 @@ fn counted_loop_phi_interval(
             let latch_block = blocks.block_at(latch_pos);
             if branch_upper_bound_on(module, defs, latch_block, next_inc.value.name, phi_block_name) |max_back| {
                 let hi = if init_iv.hi > max_back { init_iv.hi } else { max_back };
-                return GpuInterval { lo: init_iv.lo, hi: hi, known: true };
+                if checked_add_i64(hi, step) |_| {
+                    return GpuInterval { lo: init_iv.lo, hi: hi, known: true };
+                }
             }
-            let term = module.block_terminator(phi_block);
-            if term.op == TermOp::Branch and !same_name(term.target, term.else_target) {
-                for 0..2 |arm| {
-                    let target = if arm == 0 { term.target } else { term.else_target };
-                    if branch_upper_bound_on(module, defs, phi_block, node.result.name, target) |max_body| {
-                        let target_pos = blocks.position_of(target) orelse continue;
-                        if target_pos != phi_block_pos {
-                            let max_after = checked_add_i64(max_body, step) orelse continue;
-                            let hi = if init_iv.hi > max_after { init_iv.hi } else { max_after };
-                            return GpuInterval { lo: init_iv.lo, hi: hi, known: true };
+            if latch_pos != phi_block_pos {
+                let term = module.block_terminator(phi_block);
+                if term.op == TermOp::Branch and !same_name(term.target, term.else_target) {
+                    for 0..2 |arm| {
+                        let target = if arm == 0 { term.target } else { term.else_target };
+                        let other = if arm == 0 { term.else_target } else { term.target };
+                        if branch_upper_bound_on(module, defs, phi_block, node.result.name, target) |max_body| {
+                            let target_pos = blocks.position_of(target) orelse continue;
+                            let other_pos = blocks.position_of(other) orelse continue;
+                            if target_pos != phi_block_pos and other_pos != phi_block_pos {
+                                var guards_latch = false;
+                                region reach_r(scratch) {
+                                    guards_latch = gpu_block_reaches_without(
+                                        var reach_r, module, blocks, target_pos, latch_pos, phi_block_pos
+                                    ) and !gpu_block_reaches_without(
+                                        var reach_r, module, blocks, other_pos, latch_pos, phi_block_pos
+                                    );
+                                }
+                                if guards_latch {
+                                    let max_after = checked_add_i64(max_body, step) orelse continue;
+                                    let hi = if init_iv.hi > max_after { init_iv.hi } else { max_after };
+                                    return GpuInterval { lo: init_iv.lo, hi: hi, known: true };
+                                }
+                            }
                         }
                     }
                 }
@@ -440,16 +517,35 @@ fn counted_loop_phi_interval(
             let latch_block = blocks.block_at(latch_pos);
             if branch_lower_bound_on(module, defs, latch_block, next_inc.value.name, phi_block_name) |min_back| {
                 let lo = if init_iv.lo < min_back { init_iv.lo } else { min_back };
-                return GpuInterval { lo: lo, hi: init_iv.hi, known: true };
+                if checked_add_i64(lo, step) |_| {
+                    return GpuInterval { lo: lo, hi: init_iv.hi, known: true };
+                }
             }
-            let term = module.block_terminator(phi_block);
-            if term.op == TermOp::Branch and !same_name(term.target, term.else_target) {
-                for 0..2 |arm| {
-                    let target = if arm == 0 { term.target } else { term.else_target };
-                    if branch_lower_bound_on(module, defs, phi_block, node.result.name, target) |min_body| {
-                        let min_after = checked_add_i64(min_body, step) orelse continue;
-                        let lo = if init_iv.lo < min_after { init_iv.lo } else { min_after };
-                        return GpuInterval { lo: lo, hi: init_iv.hi, known: true };
+            if latch_pos != phi_block_pos {
+                let term = module.block_terminator(phi_block);
+                if term.op == TermOp::Branch and !same_name(term.target, term.else_target) {
+                    for 0..2 |arm| {
+                        let target = if arm == 0 { term.target } else { term.else_target };
+                        let other = if arm == 0 { term.else_target } else { term.target };
+                        if branch_lower_bound_on(module, defs, phi_block, node.result.name, target) |min_body| {
+                            let target_pos = blocks.position_of(target) orelse continue;
+                            let other_pos = blocks.position_of(other) orelse continue;
+                            if target_pos != phi_block_pos and other_pos != phi_block_pos {
+                                var guards_latch = false;
+                                region reach_r(scratch) {
+                                    guards_latch = gpu_block_reaches_without(
+                                        var reach_r, module, blocks, target_pos, latch_pos, phi_block_pos
+                                    ) and !gpu_block_reaches_without(
+                                        var reach_r, module, blocks, other_pos, latch_pos, phi_block_pos
+                                    );
+                                }
+                                if guards_latch {
+                                    let min_after = checked_add_i64(min_body, step) orelse continue;
+                                    let lo = if init_iv.lo < min_after { init_iv.lo } else { min_after };
+                                    return GpuInterval { lo: lo, hi: init_iv.hi, known: true };
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -662,7 +758,7 @@ fn compute_gpu_intervals(
                         }
                     },
                     Phi => {
-                        iv = counted_loop_phi_interval(module, blocks, defs, intervals, bpos, node);
+                        iv = counted_loop_phi_interval(var scratch, module, blocks, defs, intervals, bpos, node);
                         if !iv.known and node.incoming.len() > 0 {
                             var all_earlier = true;
                             var all_known = true;

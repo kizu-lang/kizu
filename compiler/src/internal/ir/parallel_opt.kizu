@@ -137,6 +137,7 @@ pub struct SharedIrMeta {
     func_by_name_id: array::Array<i64>,
     header_params: array::Array<Param>,
     pure_flags: array::Array<bool>,
+    unsafe_flags: array::Array<bool>,
     return_fields: array::Array<ReturnFieldFact>,
     threaded_flags: array::Array<bool>,
     target: stdtarget::Target,
@@ -489,9 +490,11 @@ fn build_ir_meta(
     }
     var func_by_name_id = array::with_capacity<i64>(var r, limit);
     var pure_flags = array::with_capacity<bool>(var r, limit);
+    var unsafe_flags = array::with_capacity<bool>(var r, limit);
     for 0..limit |id| {
         func_by_name_id.push(var r, 0 - 1);
         pure_flags.push(var r, pure.get(id) orelse false);
+        unsafe_flags.push(var r, module.unsafe_functions.contains(id));
     }
     var headers = array::with_capacity<FlatFuncHeader>(var r, module.functions.len());
     var header_params = array::new<Param>(var r);
@@ -563,6 +566,7 @@ fn build_ir_meta(
         func_by_name_id: move func_by_name_id,
         header_params: move header_params,
         pure_flags: move pure_flags,
+        unsafe_flags: move unsafe_flags,
         return_fields: move return_fields,
         threaded_flags: threaded_flags.clone(var r),
         target: target,
@@ -1066,6 +1070,7 @@ fn hydrate_step_into(
     var h: MiniBatchHydrator
 ) -> Function {
     h.module.functions = array::new<Function>(var r);
+    h.module.unsafe_functions = map::new<i64, bool>(var r);
     h.local_pure = map::new<i64, bool>(var r);
     h.local_return_fields = array::new<ReturnFieldFact>(var r);
     var type_queue = array::new<Name>(var r);
@@ -1223,8 +1228,13 @@ fn hydrate_step_into(
     let fhandle = h.module.function_nodes.add(var r, move fnode);
     let main_fn = Function { node: fhandle };
     h.module.functions.push(var r, main_fn);
+    let self_gid = name_id(hdr.name);
+    if self_gid > 0 and self_gid < ctx.meta.unsafe_flags.len() and ctx.meta.unsafe_flags.get_or_panic(self_gid) {
+        if h.global_to_local.get(self_gid) |loc_self| {
+            let _ = h.module.unsafe_functions.put(var r, name_id(loc_self), true);
+        }
+    }
     if include_pure {
-        let self_gid = name_id(hdr.name);
         if self_gid > 0 and self_gid < ctx.meta.pure_flags.len() and ctx.meta.pure_flags.get_or_panic(self_gid) {
             if h.global_to_local.get(self_gid) |loc_self| {
                 let _ = h.local_pure.put(var r, name_id(loc_self), true);
@@ -1279,6 +1289,9 @@ fn hydrate_step_into(
                     cblocks.push(var r, Block { node: sbhandle });
                 }
                 let loc_cname = map_snap_name(var r, ctx.meta, callee.name, var h.module, var h.global_to_local, var h.local_to_global);
+                if cgid < ctx.meta.unsafe_flags.len() and ctx.meta.unsafe_flags.get_or_panic(cgid) {
+                    let _ = h.module.unsafe_functions.put(var r, name_id(loc_cname), true);
+                }
                 if include_pure {
                     if cgid < ctx.meta.pure_flags.len() and ctx.meta.pure_flags.get_or_panic(cgid) {
                         let _ = h.local_pure.put(var r, name_id(loc_cname), true);
@@ -1922,6 +1935,14 @@ fn clone_module_shell_for_stage(var r: mem::Region, source: Module) -> Module {
             let _ = function_spans.put(var r, key, span);
         }
     }
+    var unsafe_functions = map::new<i64, bool>(var r);
+    index = 0;
+    while source.unsafe_functions.key_at(index) |key| {
+        index = index + 1;
+        if source.unsafe_functions.get(key) |flag| {
+            let _ = unsafe_functions.put(var r, key, flag);
+        }
+    }
     return Module {
         names: source.names.clone_into(var r),
         has_constrained_types: source.has_constrained_types,
@@ -1930,6 +1951,10 @@ fn clone_module_shell_for_stage(var r: mem::Region, source: Module) -> Module {
         structs: move structs,
         has_atomic_cells: source.has_atomic_cells,
         has_ct_secrets: source.has_ct_secrets,
+        ct_hit_stubbed_callee: source.ct_hit_stubbed_callee,
+        stubbed_ct_callees: map::new<i64, bool>(var r),
+        ct_secret_modules: source.ct_secret_modules.clone(var r),
+        ct_escaping_modules: source.ct_escaping_modules.clone(var r),
         enums: move enums,
         error_sets: move error_sets,
         unions: move unions,
@@ -1947,6 +1972,8 @@ fn clone_module_shell_for_stage(var r: mem::Region, source: Module) -> Module {
         debug_span: source.debug_span,
         function_spans: move function_spans,
         cached_ir_digests: map::new<i64, string::String>(var r),
+        unsafe_functions: move unsafe_functions,
+        test_entries: source.test_entries.clone(var r),
         lazy_store: new_lazy_fn_store(var r)
     };
 }
@@ -2182,7 +2209,7 @@ pub fn optimize_at_level_with_pool(
                     let idx = recursive_indices.get_or_panic(ri);
                     rebuilt_recursive.push(var r, module.functions.get_or_panic(idx));
                 }
-                pack_recursive_parameters(var r, var module, rebuilt_recursive);
+                pack_recursive_parameters(var r, var module, rebuilt_recursive, recursive_arg_reg_limit(target, arm64));
                 if verify_changed_with_scratch(var r, var post_verify_r, var verifier, module, var verify, "pack_recursive_parameters", rebuilt_recursive) |failed| {
                     return move failed;
                 }

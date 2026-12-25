@@ -1,0 +1,888 @@
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+struct Pow2Fresh {
+    next: i64,
+}
+
+struct KnownZeroFact {
+    val_id: i64,
+    mask: u64,
+}
+
+struct KnownZeroUndo {
+    val_id: i64,
+    prev: u64,
+}
+
+struct DomWalkFrame {
+    rpo: i64,
+    child_idx: i64,
+    undo_mark: i64,
+}
+
+fn type_bit_mask(bits: i64) -> u64 {
+    if bits >= 64 {
+        return u64::MAX;
+    }
+    return (cast<u64>(1) << cast<u64>(bits)) - 1;
+}
+
+fn low_bit_mask(count: i64) -> u64 {
+    if count <= 0 {
+        return 0;
+    }
+    if count >= 64 {
+        return u64::MAX;
+    }
+    return (cast<u64>(1) << cast<u64>(count)) - 1;
+}
+
+fn trailing_one_bits(mask: u64, bits: i64) -> i64 {
+    var count = 0;
+    var cur = mask;
+    while count < bits and (cur & 1) == 1 {
+        count = count + 1;
+        cur = cur >> 1;
+    }
+    return count;
+}
+
+fn pow2_plain_int_kind(module: Module, types: ConstantTypes, type_name: Name) -> ?IntKind {
+    if !same_name(type_name, module.scalar_type(type_name)) {
+        return null;
+    }
+    return int_kind_of(types, type_name);
+}
+
+fn pow2_rem_mask(value: i64, kind: IntKind) -> ?i64 {
+    if !kind.signed {
+        let u = cast<u64>(value);
+        if u < 2 or (u & (u - 1)) != 0 {
+            return null;
+        }
+        if kind.bits < 64 and u >= (cast<u64>(1) << cast<u64>(kind.bits)) {
+            return null;
+        }
+        return cast<i64>(u - 1);
+    }
+    if value >= 2 and (value & (value - 1)) == 0 {
+        return value - 1;
+    }
+    if value < 0 {
+        let u = cast<u64>(0) - cast<u64>(value);
+        if u >= 2 and (u & (u - 1)) == 0 {
+            if kind.bits < 64 and u > (cast<u64>(1) << cast<u64>(kind.bits - 1)) {
+                return null;
+            }
+            return cast<i64>(u - 1);
+        }
+    }
+    return null;
+}
+
+fn pow2_div_shift(value: i64, kind: IntKind) -> ?i64 {
+    if !kind.signed or value < 2 or (value & (value - 1)) != 0 {
+        return null;
+    }
+    var shift = 0;
+    var cur = cast<u64>(value);
+    while cur > 1 {
+        cur = cur >> 1;
+        shift = shift + 1;
+    }
+    if shift < 1 or shift >= kind.bits - 1 {
+        return null;
+    }
+    return shift;
+}
+
+fn (var self: Pow2Fresh) fresh_value(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module in r,
+    var used_names: map::Map<i64, bool> in scratch,
+    role: []u8,
+    type_name: Name
+) -> Value {
+    while true {
+        self.next = self.next + 1;
+        var name = empty_name();
+        region tmp(scratch) {
+            var out = string::from_bytes(var tmp, "%pow2.");
+            out.append_bytes(var tmp, role);
+            out.append_byte(var tmp, '.');
+            append_i64(var tmp, var out, self.next);
+            let bytes = out.as_bytes();
+            name = module.names.intern(var r, bytes);
+        }
+        let id = name_id(name);
+        if !used_names.contains(id) {
+            let _ = used_names.put(var scratch, id, true);
+            return Value { name: name, type_name: type_name };
+        }
+    }
+    return empty_value();
+}
+
+fn function_has_int_divrem(module: Module, types: ConstantTypes, function: Function) -> bool {
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Binary and node.args.len() == 2 and node.cleanups.len() == 0 {
+                if module.names.is(node.operand, "%") or module.names.is(node.operand, "/") {
+                    if pow2_plain_int_kind(module, types, node.result.type_name) |_| {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn pow2_inc_use(var scratch: mem::Region, var counts: map::Map<i64, i64> in scratch, name: Name) -> void {
+    if is_empty(name) {
+        return;
+    }
+    let id = name_id(name);
+    let prev = counts.get(id) orelse 0;
+    let _ = counts.put(var scratch, id, prev + 1);
+    return;
+}
+
+fn pow2_is_zero_const(consts: map::Map<i64, i64>, val: Value) -> bool {
+    if consts.get(name_id(val.name)) |c| {
+        return c == 0;
+    }
+    return false;
+}
+
+fn pow2_resolve_id(module: Module, defs: map::Map<i64, Instr>, value: Value) -> Value {
+    var cur = value;
+    for 0..8 |_| {
+        let def = defs.get(name_id(cur.name)) orelse break;
+        let node = module.instrs.at(def.node);
+        if node.op != Op::Id or node.args.len() != 1 {
+            break;
+        }
+        cur = node.args.get_or_panic(0);
+    }
+    return cur;
+}
+
+fn pow2_emit_const(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module in r,
+    var fresh: Pow2Fresh,
+    var used_names: map::Map<i64, bool> in scratch,
+    var consts: map::Map<i64, i64> in scratch,
+    var defs: map::Map<i64, Instr> in scratch,
+    role: []u8,
+    type_name: Name,
+    value: i64,
+    kind: IntKind
+) -> Instr {
+    let val = fresh.fresh_value(var r, var scratch, var module, var used_names, role, type_name);
+    let lit = intern_int_constant(var r, var module.names, value, kind);
+    let node = blank_instr_in(var r, val, Op::Const, empty_name(), lit);
+    let instr = Instr { node: module.instrs.add(var r, move node) };
+    let _ = consts.put(var scratch, name_id(val.name), value);
+    let _ = defs.put(var scratch, name_id(val.name), instr);
+    return instr;
+}
+
+fn pow2_emit_binary(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module in r,
+    var fresh: Pow2Fresh,
+    var used_names: map::Map<i64, bool> in scratch,
+    var defs: map::Map<i64, Instr> in scratch,
+    role: []u8,
+    op: Name,
+    lhs: Value,
+    rhs: Value
+) -> Instr {
+    let val = fresh.fresh_value(var r, var scratch, var module, var used_names, role, lhs.type_name);
+    var node = blank_instr_in(var r, val, Op::Binary, op, empty_name());
+    node.args.push(var r, lhs);
+    node.args.push(var r, rhs);
+    let instr = Instr { node: module.instrs.add(var r, move node) };
+    let _ = defs.put(var scratch, name_id(val.name), instr);
+    return instr;
+}
+
+fn pow2_push_known_zero(
+    var scratch: mem::Region,
+    var known_zeros: map::Map<i64, u64> in scratch,
+    var undo_stack: array::Array<KnownZeroUndo> in scratch,
+    val_id: i64,
+    mask: u64
+) -> void {
+    if mask == 0 {
+        return;
+    }
+    let prev = known_zeros.get(val_id) orelse cast<u64>(0);
+    let next = prev | mask;
+    if next != prev {
+        undo_stack.push(var scratch, KnownZeroUndo { val_id: val_id, prev: prev });
+        let _ = known_zeros.put(var scratch, val_id, next);
+    }
+    return;
+}
+
+fn pow2_extract_edge_fact(
+    module: Module,
+    types: ConstantTypes,
+    defs: map::Map<i64, Instr>,
+    consts: map::Map<i64, i64>,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    block_pos: i64
+) -> ?KnownZeroFact {
+    var pred = -1;
+    if preds.at(block_pos) |incoming| {
+        if incoming.len() != 1 {
+            return null;
+        }
+        pred = incoming.get_or_panic(0);
+    }
+    if pred < 0 {
+        return null;
+    }
+    let term = module.block_terminator(blocks.block_at(pred));
+    if term.op != TermOp::Branch or same_name(term.target, term.else_target) {
+        return null;
+    }
+    let cur_name = blocks.name_at(block_pos);
+    var taken = false;
+    if same_name(term.target, cur_name) {
+        taken = true;
+    } else if !same_name(term.else_target, cur_name) {
+        return null;
+    }
+    var cond_val = term.cond;
+    for 0..8 |_| {
+        let def = defs.get(name_id(cond_val.name)) orelse break;
+        let node = module.instrs.at(def.node);
+        if node.cleanups.len() != 0 {
+            return null;
+        }
+        if node.op == Op::Id and node.args.len() == 1 {
+            cond_val = node.args.get_or_panic(0);
+            continue;
+        }
+        if node.op == Op::Unary and module.names.is(node.operand, "!") and node.args.len() == 1 {
+            taken = !taken;
+            cond_val = node.args.get_or_panic(0);
+            continue;
+        }
+        break;
+    }
+    let cond_def = defs.get(name_id(cond_val.name)) orelse return null;
+    let cnode = module.instrs.at(cond_def.node);
+    if cnode.op != Op::Binary or cnode.args.len() != 2 or cnode.cleanups.len() != 0 {
+        return null;
+    }
+    let is_eq = (taken and module.names.is(cnode.operand, "==")) or
+        (!taken and module.names.is(cnode.operand, "!="));
+    if !is_eq {
+        return null;
+    }
+    let a0 = cnode.args.get_or_panic(0);
+    let a1 = cnode.args.get_or_panic(1);
+    if !same_name(a0.type_name, a1.type_name) {
+        return null;
+    }
+    let kind = pow2_plain_int_kind(module, types, a0.type_name) orelse return null;
+    var tested = empty_value();
+    if pow2_is_zero_const(consts, a1) {
+        tested = a0;
+    } else if pow2_is_zero_const(consts, a0) {
+        tested = a1;
+    } else {
+        return null;
+    }
+    let resolved = pow2_resolve_id(module, defs, tested);
+    let width_mask = type_bit_mask(kind.bits);
+    if defs.get(name_id(resolved.name)) |tdef| {
+        let tnode = module.instrs.at(tdef.node);
+        if tnode.op == Op::Binary and tnode.args.len() == 2 and tnode.cleanups.len() == 0 and
+            same_name(tnode.result.type_name, a0.type_name) {
+            let x0 = tnode.args.get_or_panic(0);
+            let x1 = tnode.args.get_or_panic(1);
+            if same_name(x0.type_name, x1.type_name) and same_name(x0.type_name, a0.type_name) {
+                if module.names.is(tnode.operand, "&") {
+                    if consts.get(name_id(x1.name)) |m| {
+                        return KnownZeroFact { val_id: name_id(x0.name), mask: cast<u64>(m) & width_mask };
+                    }
+                    if consts.get(name_id(x0.name)) |m| {
+                        return KnownZeroFact { val_id: name_id(x1.name), mask: cast<u64>(m) & width_mask };
+                    }
+                } else if module.names.is(tnode.operand, "%") {
+                    if consts.get(name_id(x1.name)) |d| {
+                        if pow2_rem_mask(d, kind) |mask| {
+                            return KnownZeroFact { val_id: name_id(x0.name), mask: cast<u64>(mask) & width_mask };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return KnownZeroFact { val_id: name_id(resolved.name), mask: width_mask };
+}
+
+fn pow2_compute_known_zeros(
+    module: Module,
+    types: ConstantTypes,
+    consts: map::Map<i64, i64>,
+    known_zeros: map::Map<i64, u64>,
+    instr: Instr
+) -> u64 {
+    let node = module.instrs.at(instr.node);
+    if is_empty(node.result.name) or node.cleanups.len() != 0 {
+        return 0;
+    }
+    let kind = pow2_plain_int_kind(module, types, node.result.type_name) orelse return 0;
+    let width_mask = type_bit_mask(kind.bits);
+    if node.op == Op::Const {
+        if consts.get(name_id(node.result.name)) |c| {
+            return (u64::MAX ^ cast<u64>(c)) & width_mask;
+        }
+        return 0;
+    }
+    if node.op == Op::Id and node.args.len() == 1 {
+        let a0 = node.args.get_or_panic(0);
+        return (known_zeros.get(name_id(a0.name)) orelse cast<u64>(0)) & width_mask;
+    }
+    if node.op == Op::Unary and node.args.len() == 1 and module.names.is(node.operand, "-") {
+        let a0 = node.args.get_or_panic(0);
+        if same_name(a0.type_name, node.result.type_name) {
+            let kz0 = known_zeros.get(name_id(a0.name)) orelse cast<u64>(0);
+            let tz = trailing_one_bits(kz0, kind.bits);
+            return low_bit_mask(tz) & width_mask;
+        }
+        return 0;
+    }
+    if node.op == Op::Cast and node.args.len() == 1 {
+        let src = node.args.get_or_panic(0);
+        let src_kind = pow2_plain_int_kind(module, types, src.type_name) orelse return 0;
+        let kz_src = known_zeros.get(name_id(src.name)) orelse cast<u64>(0);
+        let common_bits = if src_kind.bits < kind.bits { src_kind.bits } else { kind.bits };
+        var res = kz_src & type_bit_mask(common_bits);
+        if kind.bits > src_kind.bits and !src_kind.signed {
+            res = res | (width_mask ^ type_bit_mask(src_kind.bits));
+        }
+        return res;
+    }
+    if node.op == Op::Binary and node.args.len() == 2 {
+        let a0 = node.args.get_or_panic(0);
+        let a1 = node.args.get_or_panic(1);
+        if !same_name(a0.type_name, node.result.type_name) {
+            return 0;
+        }
+        let kz0 = known_zeros.get(name_id(a0.name)) orelse cast<u64>(0);
+        if module.names.is(node.operand, "<<") or module.names.is(node.operand, ">>") {
+            let rkind = pow2_plain_int_kind(module, types, a1.type_name) orelse return 0;
+            let k = consts.get(name_id(a1.name)) orelse return 0;
+            if rkind.signed and k < 0 {
+                return 0;
+            }
+            let uk = cast<u64>(k);
+            if uk >= cast<u64>(kind.bits) {
+                return 0;
+            }
+            if module.names.is(node.operand, "<<") {
+                return ((kz0 << uk) | low_bit_mask(cast<i64>(uk))) & width_mask;
+            }
+            var shifted = (kz0 & width_mask) >> uk;
+            if !kind.signed and uk > 0 {
+                shifted = shifted | (width_mask ^ type_bit_mask(kind.bits - cast<i64>(uk)));
+            }
+            return shifted & width_mask;
+        }
+        if !same_name(a1.type_name, node.result.type_name) {
+            return 0;
+        }
+        let kz1 = known_zeros.get(name_id(a1.name)) orelse cast<u64>(0);
+        if module.names.is(node.operand, "&") {
+            return (kz0 | kz1) & width_mask;
+        }
+        if module.names.is(node.operand, "|") or module.names.is(node.operand, "^") {
+            return (kz0 & kz1) & width_mask;
+        }
+        if module.names.is(node.operand, "+") or module.names.is(node.operand, "-") {
+            let tz0 = trailing_one_bits(kz0, kind.bits);
+            let tz1 = trailing_one_bits(kz1, kind.bits);
+            let min_tz = if tz0 < tz1 { tz0 } else { tz1 };
+            return low_bit_mask(min_tz) & width_mask;
+        }
+        if module.names.is(node.operand, "*") {
+            let tz0 = trailing_one_bits(kz0, kind.bits);
+            let tz1 = trailing_one_bits(kz1, kind.bits);
+            var sum_tz = tz0 + tz1;
+            if sum_tz > kind.bits {
+                sum_tz = kind.bits;
+            }
+            return low_bit_mask(sum_tz) & width_mask;
+        }
+    }
+    return 0;
+}
+
+fn simplify_pow2_divrem_in(var r: mem::Region, var module: Module, function: Function, types: ConstantTypes) -> bool {
+    if function_block_count(module, function) == 0 {
+        return false;
+    }
+    if !function_has_int_divrem(module, types, function) {
+        return false;
+    }
+    var changed = false;
+    region scratch(r) {
+        var consts = map::new<i64, i64>(var scratch);
+        var defs = map::new<i64, Instr>(var scratch);
+        var used_names = map::new<i64, bool>(var scratch);
+        var total_uses = map::new<i64, i64>(var scratch);
+        var zero_cmp_uses = map::new<i64, i64>(var scratch);
+        var rem_masks = map::new<i64, i64>(var scratch);
+        var fresh = Pow2Fresh { next: 0 };
+
+        var pi = 0;
+        while module.function_param(function, pi) |param| {
+            pi = pi + 1;
+            let _ = used_names.put(var scratch, name_id(param.name), true);
+        }
+
+        var bi = 0;
+        while function_block_at(module, function, bi) |block| {
+            bi = bi + 1;
+            let block_node = module.blocks.at(block.node);
+            var ii = 0;
+            while block_node.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                if !is_empty(node.result.name) {
+                    let id = name_id(node.result.name);
+                    let _ = defs.put(var scratch, id, instr);
+                    let _ = used_names.put(var scratch, id, true);
+                    if node.op == Op::Const {
+                        if pow2_plain_int_kind(module, types, node.result.type_name) |kind| {
+                            record_int_literal(var scratch, module.names, node.result.name, node.immediate, kind, var consts);
+                        }
+                    }
+                }
+                var ai = 0;
+                while node.args.get(ai) |arg| {
+                    ai = ai + 1;
+                    pow2_inc_use(var scratch, var total_uses, arg.name);
+                }
+                ai = 0;
+                while node.incoming.get(ai) |inc| {
+                    ai = ai + 1;
+                    pow2_inc_use(var scratch, var total_uses, inc.value.name);
+                }
+                ai = 0;
+                while node.fields.get(ai) |field| {
+                    ai = ai + 1;
+                    pow2_inc_use(var scratch, var total_uses, field.value.name);
+                }
+                ai = 0;
+                while node.cleanups.get(ai) |cleanup| {
+                    ai = ai + 1;
+                    var ci = 0;
+                    while module.cleanup_arg(cleanup, ci) |arg| {
+                        ci = ci + 1;
+                        pow2_inc_use(var scratch, var total_uses, arg.name);
+                    }
+                }
+            }
+            pow2_inc_use(var scratch, var total_uses, block_node.terminator.cond.name);
+            pow2_inc_use(var scratch, var total_uses, block_node.terminator.value.name);
+        }
+
+        bi = 0;
+        while function_block_at(module, function, bi) |block| {
+            bi = bi + 1;
+            var ii = 0;
+            while block_instr_at(module, block, ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                if node.op == Op::Binary and node.args.len() == 2 and node.cleanups.len() == 0 and
+                    module.names.is(node.operand, "%") {
+                    let a0 = node.args.get_or_panic(0);
+                    let a1 = node.args.get_or_panic(1);
+                    if same_name(a0.type_name, a1.type_name) and same_name(node.result.type_name, a0.type_name) {
+                        if pow2_plain_int_kind(module, types, a0.type_name) |kind| {
+                            if consts.get(name_id(a1.name)) |d| {
+                                if pow2_rem_mask(d, kind) |mask| {
+                                    let _ = rem_masks.put(var scratch, name_id(node.result.name), mask);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if rem_masks.len() > 0 {
+            bi = 0;
+            while function_block_at(module, function, bi) |block| {
+                bi = bi + 1;
+                var ii = 0;
+                while block_instr_at(module, block, ii) |instr| {
+                    ii = ii + 1;
+                    let node = module.instrs.at(instr.node);
+                    if node.op != Op::Binary or node.args.len() != 2 or node.cleanups.len() != 0 {
+                        continue;
+                    }
+                    if !module.names.is(node.operand, "==") and !module.names.is(node.operand, "!=") {
+                        continue;
+                    }
+                    let a0 = node.args.get_or_panic(0);
+                    let a1 = node.args.get_or_panic(1);
+                    if !same_name(a0.type_name, a1.type_name) {
+                        continue;
+                    }
+                    if pow2_is_zero_const(consts, a1) and rem_masks.contains(name_id(a0.name)) {
+                        pow2_inc_use(var scratch, var zero_cmp_uses, a0.name);
+                    } else if pow2_is_zero_const(consts, a0) and rem_masks.contains(name_id(a1.name)) {
+                        pow2_inc_use(var scratch, var zero_cmp_uses, a1.name);
+                    }
+                }
+            }
+        }
+
+        var in_place_rems = map::new<i64, bool>(var scratch);
+        if rem_masks.len() > 0 {
+            bi = 0;
+            while function_block_at(module, function, bi) |block| {
+                bi = bi + 1;
+                var ii = 0;
+                while block_instr_at(module, block, ii) |instr| {
+                    ii = ii + 1;
+                    let res_name = module.instr_result(instr).name;
+                    if is_empty(res_name) {
+                        continue;
+                    }
+                    let id = name_id(res_name);
+                    if rem_masks.contains(id) {
+                        let zc = zero_cmp_uses.get(id) orelse 0;
+                        let tc = total_uses.get(id) orelse 0;
+                        if zc > 0 and zc == tc {
+                            let _ = in_place_rems.put(var scratch, id, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        let and_op = module.names.intern(var r, "&");
+        bi = 0;
+        while function_block_at(module, function, bi) |block| {
+            bi = bi + 1;
+            var block_rebuilt = false;
+            var kept = array::new<Instr>(var scratch);
+            var ii = 0;
+            while block_instr_at(module, block, ii) |instr| {
+                ii = ii + 1;
+                var res = empty_value();
+                var op = Op::Const;
+                var operand = empty_name();
+                var arg_count = 0;
+                var cleanups_count = 0;
+                var a0 = empty_value();
+                var a1 = empty_value();
+                with module.instrs |instrs| {
+                    let node = instrs.at(instr.node);
+                    res = node.result;
+                    op = node.op;
+                    operand = node.operand;
+                    arg_count = node.args.len();
+                    cleanups_count = node.cleanups.len();
+                    if arg_count >= 2 {
+                        a0 = node.args.get_or_panic(0);
+                        a1 = node.args.get_or_panic(1);
+                    }
+                }
+                if op == Op::Binary and arg_count == 2 and cleanups_count == 0 {
+                    let res_id = name_id(res.name);
+                    if !is_empty(res.name) and in_place_rems.contains(res_id) {
+                        if rem_masks.get(res_id) |mask| {
+                            if pow2_plain_int_kind(module, types, a0.type_name) |kind| {
+                                let mask_instr = pow2_emit_const(
+                                    var r, var scratch, var module, var fresh, var used_names,
+                                    var consts, var defs, "mask", a0.type_name, mask, kind
+                                );
+                                let mask_val = module.instr_result(mask_instr);
+                                if module.instrs.at_mut(instr.node) |mut_node| {
+                                    mut_node.operand = and_op;
+                                    mut_node.args[1] = mask_val;
+                                }
+                                kept.push(var scratch, mask_instr);
+                                kept.push(var scratch, instr);
+                                block_rebuilt = true;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    } else if module.names.is(operand, "&") and same_name(a0.type_name, a1.type_name) and
+                        same_name(res.type_name, a0.type_name) {
+                        if consts.contains(name_id(a0.name)) and !consts.contains(name_id(a1.name)) {
+                            if module.instrs.at_mut(instr.node) |mut_node| {
+                                mut_node.args[0] = a1;
+                                mut_node.args[1] = a0;
+                            }
+                            changed = true;
+                        }
+                    } else if (module.names.is(operand, "==") or module.names.is(operand, "!=")) and
+                        same_name(a0.type_name, a1.type_name) {
+                        let a0_zero = pow2_is_zero_const(consts, a0);
+                        let a1_zero = pow2_is_zero_const(consts, a1);
+                        if a0_zero and !a1_zero {
+                            let rhs_id = name_id(a1.name);
+                            if in_place_rems.contains(rhs_id) {
+                                if module.instrs.at_mut(instr.node) |mut_node| {
+                                    mut_node.args[0] = a1;
+                                    mut_node.args[1] = a0;
+                                }
+                                changed = true;
+                            } else if rem_masks.get(rhs_id) |mask| {
+                                if defs.get(rhs_id) |rem_def| {
+                                    var rem_lhs = empty_value();
+                                    with module.instrs |instrs| {
+                                        let rem_node = instrs.at(rem_def.node);
+                                        rem_lhs = rem_node.args.get_or_panic(0);
+                                    }
+                                    if pow2_plain_int_kind(module, types, rem_lhs.type_name) |kind| {
+                                        let mask_instr = pow2_emit_const(
+                                            var r, var scratch, var module, var fresh, var used_names,
+                                            var consts, var defs, "mask", rem_lhs.type_name, mask, kind
+                                        );
+                                        let mask_val = module.instr_result(mask_instr);
+                                        let and_instr = pow2_emit_binary(
+                                            var r, var scratch, var module, var fresh, var used_names,
+                                            var defs, "and", and_op, rem_lhs, mask_val
+                                        );
+                                        let and_val = module.instr_result(and_instr);
+                                        if module.instrs.at_mut(instr.node) |mut_node| {
+                                            mut_node.args[0] = and_val;
+                                            mut_node.args[1] = a0;
+                                        }
+                                        kept.push(var scratch, mask_instr);
+                                        kept.push(var scratch, and_instr);
+                                        kept.push(var scratch, instr);
+                                        block_rebuilt = true;
+                                        changed = true;
+                                        continue;
+                                    }
+                                }
+                            } else if defs.get(rhs_id) |rhs_def| {
+                                var is_and = false;
+                                with module.instrs |instrs| {
+                                    let rhs_node = instrs.at(rhs_def.node);
+                                    is_and = rhs_node.op == Op::Binary and module.names.is(rhs_node.operand, "&");
+                                }
+                                if is_and {
+                                    if module.instrs.at_mut(instr.node) |mut_node| {
+                                        mut_node.args[0] = a1;
+                                        mut_node.args[1] = a0;
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        } else if a1_zero and !a0_zero {
+                            let lhs_id = name_id(a0.name);
+                            if !in_place_rems.contains(lhs_id) {
+                                if rem_masks.get(lhs_id) |mask| {
+                                    if defs.get(lhs_id) |rem_def| {
+                                        var rem_lhs = empty_value();
+                                        with module.instrs |instrs| {
+                                            let rem_node = instrs.at(rem_def.node);
+                                            rem_lhs = rem_node.args.get_or_panic(0);
+                                        }
+                                        if pow2_plain_int_kind(module, types, rem_lhs.type_name) |kind| {
+                                            let mask_instr = pow2_emit_const(
+                                                var r, var scratch, var module, var fresh, var used_names,
+                                                var consts, var defs, "mask", rem_lhs.type_name, mask, kind
+                                            );
+                                            let mask_val = module.instr_result(mask_instr);
+                                            let and_instr = pow2_emit_binary(
+                                                var r, var scratch, var module, var fresh, var used_names,
+                                                var defs, "and", and_op, rem_lhs, mask_val
+                                            );
+                                            let and_val = module.instr_result(and_instr);
+                                            if module.instrs.at_mut(instr.node) |mut_node| {
+                                                mut_node.args[0] = and_val;
+                                                mut_node.args[1] = a1;
+                                            }
+                                            kept.push(var scratch, mask_instr);
+                                            kept.push(var scratch, and_instr);
+                                            kept.push(var scratch, instr);
+                                            block_rebuilt = true;
+                                            changed = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                kept.push(var scratch, instr);
+            }
+            if block_rebuilt {
+                set_block_instrs(var r, var module, block, kept);
+            }
+        }
+
+        let blocks = block_index(var scratch, module, function);
+        let preds = block_predecessors(var scratch, module, function, blocks);
+        let order = reverse_postorder(var scratch, module, function, blocks);
+        if order.len() == 0 {
+            return changed;
+        }
+        let dom = build_dominator_tree_from_order(var scratch, blocks.len(), order, preds);
+        var children = array::with_capacity<array::Array<i64>>(var scratch, order.len());
+        for 0..order.len() |_i| {
+            let empty = array::new<i64>(var scratch);
+            children.push(var scratch, move empty);
+        }
+        for 1..order.len() |rpo| {
+            let parent = dom.idom.get_or_panic(rpo);
+            if parent >= 0 and parent < order.len() {
+                if children.at_mut(parent) |list| {
+                    list.push(var scratch, rpo);
+                }
+            }
+        }
+
+        let shr_op = module.names.intern(var r, ">>");
+        var known_zeros = map::new<i64, u64>(var scratch);
+        var undo_stack = array::new<KnownZeroUndo>(var scratch);
+        var stack = array::new<DomWalkFrame>(var scratch);
+        stack.push(var scratch, DomWalkFrame { rpo: 0, child_idx: -1, undo_mark: 0 });
+
+        while stack.len() > 0 {
+            let top_idx = stack.len() - 1;
+            var frame = stack.get_or_panic(top_idx);
+            if frame.child_idx < 0 {
+                frame.undo_mark = undo_stack.len();
+                let block_pos = order.get_or_panic(frame.rpo);
+                if frame.rpo > 0 {
+                    if pow2_extract_edge_fact(module, types, defs, consts, blocks, preds, block_pos) |fact| {
+                        pow2_push_known_zero(var scratch, var known_zeros, var undo_stack, fact.val_id, fact.mask);
+                    }
+                }
+                let block = blocks.block_at(block_pos);
+                var block_rebuilt = false;
+                var kept = array::new<Instr>(var scratch);
+                var ii = 0;
+                while block_instr_at(module, block, ii) |instr| {
+                    ii = ii + 1;
+                    var res = empty_value();
+                    var op = Op::Const;
+                    var operand = empty_name();
+                    var arg_count = 0;
+                    var cleanups_count = 0;
+                    var a0 = empty_value();
+                    var a1 = empty_value();
+                    with module.instrs |instrs| {
+                        let node = instrs.at(instr.node);
+                        res = node.result;
+                        op = node.op;
+                        operand = node.operand;
+                        arg_count = node.args.len();
+                        cleanups_count = node.cleanups.len();
+                        if arg_count >= 2 {
+                            a0 = node.args.get_or_panic(0);
+                            a1 = node.args.get_or_panic(1);
+                        }
+                    }
+                    if op == Op::Binary and arg_count == 2 and cleanups_count == 0 and
+                        same_name(a0.type_name, a1.type_name) and same_name(res.type_name, a0.type_name) {
+                        if pow2_plain_int_kind(module, types, a0.type_name) |kind| {
+                            if kind.signed {
+                                if consts.get(name_id(a1.name)) |d| {
+                                    let kz = known_zeros.get(name_id(a0.name)) orelse cast<u64>(0);
+                                    if module.names.is(operand, "/") {
+                                        if pow2_div_shift(d, kind) |shift| {
+                                            let req = low_bit_mask(shift);
+                                            if (kz & req) == req {
+                                                let shift_instr = pow2_emit_const(
+                                                    var r, var scratch, var module, var fresh, var used_names,
+                                                    var consts, var defs, "shift", a0.type_name, shift, kind
+                                                );
+                                                let shift_val = module.instr_result(shift_instr);
+                                                if module.instrs.at_mut(instr.node) |mut_node| {
+                                                    mut_node.operand = shr_op;
+                                                    mut_node.args[1] = shift_val;
+                                                }
+                                                kept.push(var scratch, shift_instr);
+                                                block_rebuilt = true;
+                                                changed = true;
+                                            }
+                                        }
+                                    } else if module.names.is(operand, "%") {
+                                        if pow2_rem_mask(d, kind) |mask| {
+                                            let req = cast<u64>(mask);
+                                            if (kz & req) == req {
+                                                let zero_lit = intern_int_constant(var r, var module.names, 0, kind);
+                                                if module.instrs.at_mut(instr.node) |mut_node| {
+                                                    mut_node.op = Op::Const;
+                                                    mut_node.operand = empty_name();
+                                                    mut_node.immediate = zero_lit;
+                                                    while mut_node.args.pop() |_| {}
+                                                }
+                                                if !is_empty(res.name) {
+                                                    let _ = consts.put(var scratch, name_id(res.name), 0);
+                                                }
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    kept.push(var scratch, instr);
+                    let kz_res = pow2_compute_known_zeros(module, types, consts, known_zeros, instr);
+                    if kz_res != 0 and !is_empty(res.name) {
+                        pow2_push_known_zero(var scratch, var known_zeros, var undo_stack, name_id(res.name), kz_res);
+                    }
+                }
+                if block_rebuilt {
+                    set_block_instrs(var r, var module, block, kept);
+                }
+                frame.child_idx = 0;
+                stack[top_idx] = frame;
+            }
+            var next_child = -1;
+            if children.at(frame.rpo) |list| {
+                if frame.child_idx < list.len() {
+                    next_child = list.get_or_panic(frame.child_idx);
+                }
+            }
+            if next_child >= 0 {
+                frame.child_idx = frame.child_idx + 1;
+                stack[top_idx] = frame;
+                stack.push(var scratch, DomWalkFrame { rpo: next_child, child_idx: -1, undo_mark: 0 });
+            } else {
+                while undo_stack.len() > frame.undo_mark {
+                    if undo_stack.pop() |undo| {
+                        let _ = known_zeros.put(var scratch, undo.val_id, undo.prev);
+                    }
+                }
+                let _ = stack.pop();
+            }
+        }
+    }
+    return changed;
+}

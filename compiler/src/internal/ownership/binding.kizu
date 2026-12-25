@@ -143,8 +143,10 @@ struct Checkpoint {
 
 pub struct BindingDelta {
     pub handle: BindingHandle,
+    pub moved_changed: bool,
     pub moved: bool,
     pub moved_at: ?ast::Expression,
+    pub deinit_changed: bool,
     pub deinitialized: bool,
     pub gained_may_be_region: bool,
     pub gained_may_be_alloc: bool,
@@ -1006,7 +1008,7 @@ fn (var self: ScopeStore) reset_assigned_binding(var r: mem::Region, handle: Bin
     var clean = true;
     if self.bindings.at(handle.index) |value| {
         if value.moved or value.deinitialized or value.arena_id != 0 or
-            value.handle_arena_id != 0 or value.alloc_mixed {
+            value.handle_arena_id != 0 or value.alloc_mixed or value.field_state_idx >= 0 {
             clean = false;
         }
     }
@@ -1015,12 +1017,13 @@ fn (var self: ScopeStore) reset_assigned_binding(var r: mem::Region, handle: Bin
         if self.bindings.at_mut(handle.index) |value| {
             value.moved = false;
             value.deinitialized = false;
+            value.moved_at = null;
             value.arena_id = 0;
             value.handle_arena_id = 0;
             value.alloc_mixed = false;
+            value.field_state_idx = -1;
         }
     }
-    self.clear_borrow_targets(var r, handle);
     return;
 }
 
@@ -1335,6 +1338,9 @@ fn (self: ScopeStore) scope_borrower_at(scope: ScopeHandle, index: i64) -> ?Bind
 }
 
 fn (var self: ScopeStore) compact_scope_borrowers(scope: ScopeHandle, names: NameTable) -> void {
+    if self.active_checkpoint >= 0 {
+        return;
+    }
     var b_idx = -1;
     if self.scopes.at(scope.index) |retained| {
         b_idx = retained.borrowers_idx;
@@ -2047,6 +2053,16 @@ fn (self: ScopeStore) field_deinit_states_equal(saved_fs: i64, after_fs: i64) ->
     return true;
 }
 
+fn (self: ScopeStore) field_deinit_in_state(fs_idx: i64, field: Name) -> bool {
+    if fs_idx < 0 {
+        return false;
+    }
+    if self.field_states.at(fs_idx) |state| {
+        return get_flag_entry(state.field_deinit, field);
+    }
+    return false;
+}
+
 fn (self: ScopeStore) extract_branch_delta(var r: mem::Region, cp_idx: i64, var deltas: array::Array<BindingDelta>, var delta_fields: array::Array<FieldFlagEntry>) -> void {
     let cp = self.checkpoints.get_or_panic(cp_idx);
     var index = cp.undo_start;
@@ -2070,28 +2086,120 @@ fn (self: ScopeStore) extract_branch_delta(var r: mem::Region, cp_idx: i64, var 
             continue;
         }
         let fields_start = delta_fields.len();
-        if after.field_state_idx >= 0 {
-            if self.field_states.at(after.field_state_idx) |state| {
-                var fi = 0;
-                while state.field_deinit.get(fi) |fe| {
-                    if fe.flag {
-                        delta_fields.push(var r, fe);
+        if field_changed {
+            if after.field_state_idx >= 0 {
+                if self.field_states.at(after.field_state_idx) |state| {
+                    var fi = 0;
+                    while state.field_deinit.get(fi) |fe| {
+                        if fe.flag {
+                            delta_fields.push(var r, fe);
+                        }
+                        fi = fi + 1;
                     }
-                    fi = fi + 1;
+                }
+            }
+            if entry.saved.field_state_idx >= 0 {
+                if self.field_states.at(entry.saved.field_state_idx) |saved_state| {
+                    var fi = 0;
+                    while saved_state.field_deinit.get(fi) |fe| {
+                        if fe.flag and !self.field_deinit_in_state(after.field_state_idx, fe.field) {
+                            delta_fields.push(var r, FieldFlagEntry { field: fe.field, flag: false });
+                        }
+                        fi = fi + 1;
+                    }
                 }
             }
         }
         let fields_len = delta_fields.len() - fields_start;
         deltas.push(var r, BindingDelta {
             handle: entry.handle,
+            moved_changed: moved_changed,
             moved: after.moved,
             moved_at: after.moved_at,
+            deinit_changed: deinit_changed,
             deinitialized: after.deinitialized,
             gained_may_be_region: gained_may_be_region,
             gained_may_be_alloc: gained_may_be_alloc,
             lost_param_origin: lost_param_origin,
             alloc_reassigned: alloc_reassigned,
             region_changed: region_changed,
+            val_region_depth: after.val_region_depth,
+            region_root: after.region_root,
+            field_changed: field_changed,
+            fields_start: fields_start,
+            fields_len: fields_len
+        });
+    }
+    return;
+}
+
+fn (self: ScopeStore) extract_outer_delta_since(var r: mem::Region, cp_idx: i64, var deltas: array::Array<BindingDelta>, var delta_fields: array::Array<FieldFlagEntry>) -> void {
+    let cp = self.checkpoints.get_or_panic(cp_idx);
+    var index = cp.undo_start;
+    let total = self.undo_log.len();
+    while index < total {
+        let entry = self.undo_log.get_or_panic(index);
+        index = index + 1;
+        if entry.handle.index >= cp.binding_limit {
+            continue;
+        }
+        var seen = false;
+        var prev = cp.undo_start;
+        while prev < index - 1 {
+            if same_binding(self.undo_log.get_or_panic(prev).handle, entry.handle) {
+                seen = true;
+                break;
+            }
+            prev = prev + 1;
+        }
+        if seen {
+            continue;
+        }
+        let after = self.bindings.get_or_panic(entry.handle.index);
+        let moved_changed = after.moved != entry.saved.moved;
+        let deinit_changed = after.deinitialized != entry.saved.deinitialized;
+        let field_changed = !self.field_deinit_states_equal(entry.saved.field_state_idx, after.field_state_idx);
+        if !moved_changed and !deinit_changed and !field_changed {
+            continue;
+        }
+        let fields_start = delta_fields.len();
+        if field_changed {
+            if after.field_state_idx >= 0 {
+                if self.field_states.at(after.field_state_idx) |state| {
+                    var fi = 0;
+                    while state.field_deinit.get(fi) |fe| {
+                        if fe.flag and !self.field_deinit_in_state(entry.saved.field_state_idx, fe.field) {
+                            delta_fields.push(var r, FieldFlagEntry { field: fe.field, flag: true });
+                        }
+                        fi = fi + 1;
+                    }
+                }
+            }
+            if entry.saved.field_state_idx >= 0 {
+                if self.field_states.at(entry.saved.field_state_idx) |saved_state| {
+                    var fi = 0;
+                    while saved_state.field_deinit.get(fi) |fe| {
+                        if fe.flag and !self.field_deinit_in_state(after.field_state_idx, fe.field) {
+                            delta_fields.push(var r, FieldFlagEntry { field: fe.field, flag: false });
+                        }
+                        fi = fi + 1;
+                    }
+                }
+            }
+        }
+        let fields_len = delta_fields.len() - fields_start;
+        deltas.push(var r, BindingDelta {
+            handle: entry.handle,
+            moved_changed: moved_changed,
+            moved: after.moved,
+            moved_at: after.moved_at,
+            deinit_changed: deinit_changed,
+            deinitialized: after.deinitialized,
+            gained_may_be_region: false,
+            gained_may_be_alloc: false,
+            lost_param_origin: false,
+            alloc_reassigned: false,
+            region_changed: false,
             val_region_depth: after.val_region_depth,
             region_root: after.region_root,
             field_changed: field_changed,
@@ -2149,54 +2257,68 @@ fn (var self: ScopeStore) apply_branch_delta(var r: mem::Region, deltas: array::
     return;
 }
 
+fn (var self: ScopeStore) apply_branch_delta_provenance(var r: mem::Region, delta: BindingDelta) -> bool {
+    var widened = false;
+    if delta.gained_may_be_region and !self.binding_may_be_region(delta.handle) {
+        self.set_may_be_region(var r, delta.handle, true);
+        widened = true;
+    }
+    if delta.gained_may_be_alloc and !self.binding_may_be_alloc(delta.handle) {
+        self.set_may_be_alloc(var r, delta.handle, true);
+        widened = true;
+    }
+    if delta.lost_param_origin and self.binding_param_origin(delta.handle) {
+        self.set_param_origin(var r, delta.handle, false);
+        widened = true;
+    }
+    if delta.alloc_reassigned and !self.binding_alloc_mixed(delta.handle) {
+        self.set_alloc_mixed(var r, delta.handle, true);
+        widened = true;
+    }
+    if (delta.gained_may_be_region or delta.region_changed) and delta.val_region_depth > 0 {
+        let cur_d = self.binding_val_region_depth(delta.handle);
+        let cur_r = self.binding_region_root(delta.handle);
+        let next_d = if delta.val_region_depth > cur_d { delta.val_region_depth } else { cur_d };
+        let next_r = combine_region_root(cur_d, cur_r, delta.val_region_depth, delta.region_root);
+        if next_d != cur_d or next_r != cur_r {
+            self.set_val_region_depth_root(var r, delta.handle, next_d, next_r);
+            widened = true;
+        }
+    }
+    return widened;
+}
+
 fn (var self: ScopeStore) apply_branch_delta_track(var r: mem::Region, deltas: array::Array<BindingDelta>, start: i64, len: i64, delta_fields: array::Array<FieldFlagEntry>) -> bool {
     var widened = false;
     var index = 0;
     while index < len {
         let delta = deltas.get_or_panic(start + index);
         index = index + 1;
-        if delta.moved {
-            self.set_moved(var r, delta.handle, true);
-            if self.binding_moved_at(delta.handle) |_| {} else if delta.moved_at |place| {
-                self.set_moved_at(var r, delta.handle, place);
+        if delta.moved_changed {
+            self.set_moved(var r, delta.handle, delta.moved);
+            if delta.moved {
+                if self.binding_moved_at(delta.handle) |_| {} else if delta.moved_at |place| {
+                    self.set_moved_at(var r, delta.handle, place);
+                }
             }
         }
-        if delta.deinitialized {
-            self.set_deinitialized(var r, delta.handle, true);
+        if delta.deinit_changed {
+            self.set_deinitialized(var r, delta.handle, delta.deinitialized);
         }
-        if delta.gained_may_be_region and !self.binding_may_be_region(delta.handle) {
-            self.set_may_be_region(var r, delta.handle, true);
+        if self.apply_branch_delta_provenance(var r, delta) {
             widened = true;
         }
-        if delta.gained_may_be_alloc and !self.binding_may_be_alloc(delta.handle) {
-            self.set_may_be_alloc(var r, delta.handle, true);
-            widened = true;
-        }
-        if delta.lost_param_origin and self.binding_param_origin(delta.handle) {
-            self.set_param_origin(var r, delta.handle, false);
-            widened = true;
-        }
-        if delta.alloc_reassigned and !self.binding_alloc_mixed(delta.handle) {
-            self.set_alloc_mixed(var r, delta.handle, true);
-            widened = true;
-        }
-        if (delta.gained_may_be_region or delta.region_changed) and delta.val_region_depth > 0 {
-            let cur_d = self.binding_val_region_depth(delta.handle);
-            let cur_r = self.binding_region_root(delta.handle);
-            let next_d = if delta.val_region_depth > cur_d { delta.val_region_depth } else { cur_d };
-            let next_r = combine_region_root(cur_d, cur_r, delta.val_region_depth, delta.region_root);
-            if next_d != cur_d or next_r != cur_r {
-                self.set_val_region_depth_root(var r, delta.handle, next_d, next_r);
-                widened = true;
+        if delta.field_changed {
+            var fi = 0;
+            while fi < delta.fields_len {
+                let fe = delta_fields.get_or_panic(delta.fields_start + fi);
+                if fe.flag {
+                    self.mark_field_deinit(var r, delta.handle, fe.field);
+                } else {
+                    self.clear_field_deinit(var r, delta.handle, fe.field);
+                }
+                fi = fi + 1;
             }
-        }
-        var fi = 0;
-        while fi < delta.fields_len {
-            let fe = delta_fields.get_or_panic(delta.fields_start + fi);
-            if fe.flag {
-                self.mark_field_deinit(var r, delta.handle, fe.field);
-            }
-            fi = fi + 1;
         }
     }
     return widened;

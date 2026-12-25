@@ -1516,3 +1516,254 @@ test "gpu ptx rejects ops newer than --gpu-arch with the arch they need" {
         testing::expect(!try ptx_failure(var r, half_source, "sm_80", var half_ok));
     }
 }
+
+fn gpu_function_branch_count(module: ir::Module, fn_name: []u8) -> i64 {
+    var fi = 0;
+    while module.functions.get(fi) |function| {
+        fi = fi + 1;
+        if !module.names.is(module.function_name(function), fn_name) {
+            continue;
+        }
+        let fnode = module.function_nodes.at(function.node);
+        var branches: i64 = 0;
+        var bi = 0;
+        while fnode.blocks.get(bi) |block| {
+            bi = bi + 1;
+            if module.block_terminator(block).op == ir::TermOp::Branch {
+                branches = branches + 1;
+            }
+        }
+        return branches;
+    }
+    return -1;
+}
+
+test "gpu index narrowing refuses exit-arm loop bounds and preserves 64-bit counters" {
+    region r(mem::page_backing()) {
+        let up_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn count_past_i32_max(var out: []i64) -> void {
+            \\    let tx = gpu::local_index_x();
+            \\    var i: i64 = 10;
+            \\    while i >= 10 {
+            \\        if i == 3000000000 {
+            \\            break;
+            \\        }
+            \\        i = i + 1;
+            \\    }
+            \\    if tx == 0 {
+            \\        out[0] = i;
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let down_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn count_past_i32_min(var out: []i64) -> void {
+            \\    let tx = gpu::local_index_x();
+            \\    var i: i64 = 10;
+            \\    while i <= 10 {
+            \\        if i == -3000000000 {
+            \\            break;
+            \\        }
+            \\        i = i - 1;
+            \\    }
+            \\    if tx == 0 {
+            \\        out[0] = i;
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let up_mod = try compile_gpu_ir(io::blocking(), var r, up_source, stdtarget::Target::GpuPtx);
+        var up_ptx = string::new(var r);
+        if ptx::emit_in_region_opt(var r, up_mod, var up_ptx, true, "sm_89") |_| {
+            testing::fail("ptx emit failed for count_past_i32_max");
+        }
+        testing::expect(gpu_opt_contains_bytes(up_ptx.as_bytes(), "add.s64 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(up_ptx.as_bytes(), "add.s32 "));
+
+        let down_mod = try compile_gpu_ir(io::blocking(), var r, down_source, stdtarget::Target::GpuPtx);
+        var down_ptx = string::new(var r);
+        if ptx::emit_in_region_opt(var r, down_mod, var down_ptx, true, "sm_89") |_| {
+            testing::fail("ptx emit failed for count_past_i32_min");
+        }
+        testing::expect(gpu_opt_contains_bytes(down_ptx.as_bytes(), "sub.s64 ") or gpu_opt_contains_bytes(down_ptx.as_bytes(), "add.s64 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(down_ptx.as_bytes(), "add.s32 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(down_ptx.as_bytes(), "sub.s32 "));
+    }
+}
+
+test "gpu short loop unrolling rejects i64 wraparound near i64::MAX while unrolling safe stepped loops" {
+    region r(mem::page_backing()) {
+        let wrap_le_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn wrap_le_loop(var out: []i64) -> void {
+            \\    let tx = gpu::local_index_x();
+            \\    var acc = [4]i64{};
+            \\    var i: i64 = 9223372036854775805;
+            \\    while i <= 9223372036854775807 {
+            \\        acc[0] = acc[0] + 1;
+            \\        i = i + 2;
+            \\    }
+            \\    if tx == 0 {
+            \\        out[0] = acc[0];
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let wrap_lt_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn wrap_lt_loop(var out: []i64) -> void {
+            \\    let tx = gpu::local_index_x();
+            \\    var acc = [4]i64{};
+            \\    var i: i64 = 9223372036854775806;
+            \\    while i < 9223372036854775807 {
+            \\        acc[0] = acc[0] + 1;
+            \\        i = i + 2;
+            \\    }
+            \\    if tx == 0 {
+            \\        out[0] = acc[0];
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let safe_le_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn safe_le_loop(var out: []f32) -> void {
+            \\    let tx = gpu::local_index_x();
+            \\    var acc = [4]f32{};
+            \\    var i: i64 = 0;
+            \\    while i <= 6 {
+            \\        acc[i >> 1] = cast<f32>(i);
+            \\        i = i + 2;
+            \\    }
+            \\    if tx == 0 {
+            \\        out[0] = acc[0] + acc[1] + acc[2] + acc[3];
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let wrap_le_mod = try compile_gpu_ir(io::blocking(), var r, wrap_le_source, stdtarget::Target::GpuSpirv);
+        testing::expect(gpu_function_branch_count(wrap_le_mod, "wrap_le_loop") >= 2);
+
+        let wrap_lt_mod = try compile_gpu_ir(io::blocking(), var r, wrap_lt_source, stdtarget::Target::GpuSpirv);
+        testing::expect(gpu_function_branch_count(wrap_lt_mod, "wrap_lt_loop") >= 2);
+
+        let safe_le_mod = try compile_gpu_ir(io::blocking(), var r, safe_le_source, stdtarget::Target::GpuSpirv);
+        var safe_spv = string::new(var r);
+        if spirv::emit_in_region(var r, safe_le_mod, var safe_spv) |_| {
+            testing::fail("spirv emit failed for safe_le_loop");
+        }
+        testing::expect_equal<i64>(0, spirv_count_local_vars(safe_spv.as_bytes()));
+    }
+}
+
+test "gpu index narrowing handles reversed lower-bound comparisons on countdown loops" {
+    region r(mem::page_backing()) {
+        let rev_lt_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn countdown_rev_lt(var out: []f32) -> void {
+            \\    var sh = gpu::group_array<[64]f32>();
+            \\    let tx = gpu::local_index_x();
+            \\    sh[tx] = cast<f32>(tx);
+            \\    gpu::barrier();
+            \\    var acc: f32 = 0.0;
+            \\    var k: i64 = 16;
+            \\    while 0 < k {
+            \\        acc = acc + sh[k - 1];
+            \\        k = k - 1;
+            \\    }
+            \\    if tx == 0 {
+            \\        out[0] = acc;
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let rev_le_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn countdown_rev_le(var out: []f32) -> void {
+            \\    var sh = gpu::group_array<[64]f32>();
+            \\    let tx = gpu::local_index_x();
+            \\    sh[tx] = cast<f32>(tx);
+            \\    gpu::barrier();
+            \\    var acc: f32 = 0.0;
+            \\    var k: i64 = 15;
+            \\    while 0 <= k {
+            \\        acc = acc + sh[k];
+            \\        k = k - 1;
+            \\    }
+            \\    if tx == 0 {
+            \\        out[0] = acc;
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let rev_unbounded_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn countdown_rev_unbounded(var out: []i64) -> void {
+            \\    let tx = gpu::local_index_x();
+            \\    var i: i64 = 10;
+            \\    while 10 >= i {
+            \\        if i == -3000000000 {
+            \\            break;
+            \\        }
+            \\        i = i - 1;
+            \\    }
+            \\    if tx == 0 {
+            \\        out[0] = i;
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let lt_mod = try compile_gpu_ir(io::blocking(), var r, rev_lt_source, stdtarget::Target::GpuPtx);
+        var lt_ptx = string::new(var r);
+        if ptx::emit_in_region_opt(var r, lt_mod, var lt_ptx, true, "sm_89") |_| {
+            testing::fail("ptx emit failed for countdown_rev_lt");
+        }
+        testing::expect(gpu_opt_contains_bytes(lt_ptx.as_bytes(), "sub.s32 ") or gpu_opt_contains_bytes(lt_ptx.as_bytes(), "add.s32 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(lt_ptx.as_bytes(), "sub.s64 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(lt_ptx.as_bytes(), "add.s64 "));
+
+        let le_mod = try compile_gpu_ir(io::blocking(), var r, rev_le_source, stdtarget::Target::GpuPtx);
+        var le_ptx = string::new(var r);
+        if ptx::emit_in_region_opt(var r, le_mod, var le_ptx, true, "sm_89") |_| {
+            testing::fail("ptx emit failed for countdown_rev_le");
+        }
+        testing::expect(gpu_opt_contains_bytes(le_ptx.as_bytes(), "sub.s32 ") or gpu_opt_contains_bytes(le_ptx.as_bytes(), "add.s32 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(le_ptx.as_bytes(), "sub.s64 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(le_ptx.as_bytes(), "add.s64 "));
+
+        let unb_mod = try compile_gpu_ir(io::blocking(), var r, rev_unbounded_source, stdtarget::Target::GpuPtx);
+        var unb_ptx = string::new(var r);
+        if ptx::emit_in_region_opt(var r, unb_mod, var unb_ptx, true, "sm_89") |_| {
+            testing::fail("ptx emit failed for countdown_rev_unbounded");
+        }
+        testing::expect(gpu_opt_contains_bytes(unb_ptx.as_bytes(), "sub.s64 ") or gpu_opt_contains_bytes(unb_ptx.as_bytes(), "add.s64 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(unb_ptx.as_bytes(), "sub.s32 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(unb_ptx.as_bytes(), "add.s32 "));
+    }
+}

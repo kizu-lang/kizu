@@ -80,8 +80,20 @@ fn (var self: Engine) dispatch_method_call(var r: mem::Region, tree: ast::Ast, e
         return false;
     }
     let source = unwrap_expression_markers(tree, field.receiver);
+    let deref_expr = deref_place_expr(tree, field.receiver);
+    let saved_deref_target = self.deref_target;
+    let saved_deref_mut = self.deref_target_mutable;
+    self.deref_target = deref_expr;
+    self.deref_target_mutable = false;
     var receiver_type = empty_name();
-    if self.read_expr(var r, tree, env, field.receiver, var receiver_type) {
+    let read_failed = self.read_expr(var r, tree, env, field.receiver, var receiver_type);
+    let deref_mut = self.deref_target_mutable;
+    self.deref_target = saved_deref_target;
+    self.deref_target_mutable = saved_deref_mut;
+    if read_failed {
+        if deref_expr |_| {
+            return true;
+        }
         if call_expr(tree, source) |_| {
             return true;
         }
@@ -113,7 +125,56 @@ fn (var self: Engine) dispatch_method_call(var r: mem::Region, tree: ast::Ast, e
     if handled {
         return false;
     }
+    if deref_expr |_| {
+        return self.check_deref_receiver_method(var r, tree, env, field, receiver_type, deref_mut, args, var out);
+    }
     return self.check_local_receiver_method(var r, tree, env, field, args, var out);
+}
+
+fn deref_place_expr(tree: ast::Ast, expression: ast::Expression) -> ?ast::Expression {
+    var current = unwrap_expression_markers(tree, expression);
+    while true {
+        match tree.expressions.at(current.node) {
+            Deref(_) => return current,
+            Field(field) => {
+                if field.namespace {
+                    return null;
+                }
+                current = unwrap_expression_markers(tree, field.receiver);
+            },
+            _ => return null,
+        }
+    }
+    return null;
+}
+
+fn (var self: Engine) check_deref_receiver_method(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, receiver_type: Name, is_mut: bool, args: ast::ExpressionList, var out: Name) -> bool {
+    let method = self.names.intern_text(var r, tree, field.name);
+    let elem = self.names.borrowed_value(var r, receiver_type);
+    let receiver_name = self.names.intern_expression(var r, tree, field.receiver);
+    let base = self.names.generic_base_or_self(var r, elem);
+    if self.impl_method(base, method) |mfn| {
+        if self.function_consumes_receiver(mfn) {
+            let label = self.names.after_last_path_separator(var r, base);
+            return self.fail4(var r, tree, field.span, "move error: `%s.%s` requires owned %s receiver; `%s` is a borrow", Arg::Str(label), Arg::Text(field.name), Arg::Str(label), Arg::Str(receiver_name));
+        }
+        if self.param_at(mfn, 0) |first| {
+            if first.mut_borrow and !is_mut {
+                let label = self.names.after_last_path_separator(var r, base);
+                return self.fail4(var r, tree, field.span, "borrow error: `%s.%s` requires mutable %s receiver; `%s` is read-only", Arg::Str(label), Arg::Text(field.name), Arg::Str(label), Arg::Str(receiver_name));
+            }
+        }
+    } else if same_name(method, self.common.deinit_name) and self.value_type_needs_consume(var r, elem) {
+        let label = self.names.after_last_path_separator(var r, base);
+        return self.fail4(var r, tree, field.span, "move error: `%s.%s` requires owned %s receiver; `%s` is a borrow", Arg::Str(label), Arg::Text(field.name), Arg::Str(label), Arg::Str(receiver_name));
+    }
+    var value = self.store.new_binding(receiver_name, elem);
+    value.borrowed_param = true;
+    value.local_borrow = true;
+    value.mut_borrow = is_mut;
+    value.mutable = is_mut;
+    let receiver = self.store.retain(var r, value);
+    return self.check_non_arena_method(var r, tree, env, receiver, method, args, var out);
 }
 
 fn (var self: Engine) check_temporary_receiver_method(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, receiver_type: Name, args: ast::ExpressionList, var out: Name) -> bool {
@@ -175,6 +236,7 @@ fn (var self: Engine) check_arena_at_receiver_method(var r: mem::Region, tree: a
     }
     self.activate_borrow(var r, target, source.field, false);
     let borrow = TemporaryBorrow { value: target, field: source.field, mutable: false };
+    self.active_reservations_buf.push(var r, borrow);
     let receiver_name = self.names.intern_expression(var r, tree, field.receiver);
     var value = self.store.new_binding(receiver_name, source.elem);
     value.borrowed_param = true;
@@ -190,9 +252,11 @@ fn (var self: Engine) check_arena_at_receiver_method(var r: mem::Region, tree: a
     let receiver = self.store.retain(var r, value);
     let method = self.names.intern_text(var r, tree, field.name);
     if self.check_non_arena_method(var r, tree, env, receiver, method, args, var out) {
+        let _ = self.active_reservations_buf.pop();
         self.release_temporary_borrow(var r, borrow);
         return true;
     }
+    let _ = self.active_reservations_buf.pop();
     self.release_temporary_borrow(var r, borrow);
     return false;
 }
@@ -471,6 +535,7 @@ fn (var self: Engine) check_indexed_atomic_receiver_method(
     }
     self.activate_borrow(var r, owner, place.field, false);
     let borrow = TemporaryBorrow { value: owner, field: place.field, mutable: false };
+    self.active_reservations_buf.push(var r, borrow);
     let elem = self.names.borrowed_value(var r, receiver_type);
     let receiver_name = self.names.intern_expression(var r, tree, field.receiver);
     var value = self.store.new_binding(receiver_name, elem);
@@ -478,9 +543,11 @@ fn (var self: Engine) check_indexed_atomic_receiver_method(
     value.local_borrow = true;
     let receiver = self.store.retain(var r, value);
     if self.check_non_arena_method(var r, tree, env, receiver, method, args, var out) {
+        let _ = self.active_reservations_buf.pop();
         self.release_temporary_borrow(var r, borrow);
         return true;
     }
+    let _ = self.active_reservations_buf.pop();
     self.release_temporary_borrow(var r, borrow);
     return false;
 }

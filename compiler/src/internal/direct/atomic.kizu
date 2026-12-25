@@ -158,9 +158,21 @@ fn (var self: Selector) select_atomic(var r: mem::Region, module: ir::Module, no
 
 fn atomic_x86_form(code: i64, length: i64, width: i64, reg: i64, base: i64, locked: bool) -> X86 {
     var op = x86_mem_form(code, length, width == 8, reg, base, reg_none(), 0, 0);
-    if locked { op.prefix = 0xF0; }
+    if locked {
+        op.prefix = 0xF0;
+    } else if width == 2 {
+        op.prefix = 0x66;
+    }
     op.reg_byte = width == 1;
     return op;
+}
+
+fn emit_atomic_x86(var r: mem::Region, var out: Out, code: i64, length: i64, width: i64, reg: i64, base: i64, locked: bool, what: []u8) -> void {
+    if width == 2 and locked {
+        out.obj.byte(var r, 0x66);
+    }
+    let form = atomic_x86_form(code, length, width, reg, base, locked);
+    return out.obj.x86(var r, form, what);
 }
 
 fn (self: Amd) print_atomic(var r: mem::Region, var out: Out, inst: MInst) -> void {
@@ -193,22 +205,19 @@ fn (self: Amd) print_atomic(var r: mem::Region, var out: Out, inst: MInst) -> vo
     let input = self.number(inst.rm);
     if kind == AtomicKind::Swap or kind == AtomicKind::Store {
         self.rr(var r, var out, "movq", inst.rm, 8, 8);
-        let form = atomic_x86_form(if width == 1 { 0x86 } else { 0x87 }, 1, width, 0, base, false);
-        return out.obj.x86(var r, form, "xchg");
+        return emit_atomic_x86(var r, var out, if width == 1 { 0x86 } else { 0x87 }, 1, width, 0, base, false, "xchg");
     }
     if kind == AtomicKind::Add or kind == AtomicKind::Sub {
         self.rr(var r, var out, "movq", inst.rm, 8, 8);
         if kind == AtomicKind::Sub {
             out.obj.x86_r1(var r, "negq", 0, 8);
         }
-        let form = atomic_x86_form(if width == 1 { 0x0FC0 } else { 0x0FC1 }, 2, width, 0, base, true);
-        return out.obj.x86(var r, form, "lock xadd");
+        return emit_atomic_x86(var r, var out, if width == 1 { 0x0FC0 } else { 0x0FC1 }, 2, width, 0, base, true, "lock xadd");
     }
     let cmpxchg = if width == 1 { 0x0FB0 } else { 0x0FB1 };
     if is_atomic_cas(kind) {
         self.rr(var r, var out, "movq", inst.rm, 8, 8);
-        let form = atomic_x86_form(cmpxchg, 2, width, self.number(inst.ra), base, true);
-        out.obj.x86(var r, form, "lock cmpxchg");
+        emit_atomic_x86(var r, var out, cmpxchg, 2, width, self.number(inst.ra), base, true, "lock cmpxchg");
         out.obj.x86_setcc(var r, x86_cc_code("e"), self.number(scratch0()));
         self.rm(var r, var out, store, 8, based(3, 0));
         return self.rm(var r, var out, "movb", scratch0(), based(3, width));
@@ -219,15 +228,17 @@ fn (self: Amd) print_atomic(var r: mem::Region, var out: Out, inst: MInst) -> vo
     self.rr(var r, var out, "movq", 8, tmp, 8);
     let mnemonic = if kind == AtomicKind::And { "andq" } else if kind == AtomicKind::Or { "orq" } else { "xorq" };
     out.obj.x86_rr(var r, mnemonic, input, 8, self.number(tmp), 8);
-    let form = atomic_x86_form(cmpxchg, 2, width, self.number(tmp), base, true);
-    out.obj.x86(var r, form, "lock cmpxchg");
+    emit_atomic_x86(var r, var out, cmpxchg, 2, width, self.number(tmp), base, true, "lock cmpxchg");
     let distance = retry - out.obj.here() - 2;
     out.obj.byte(var r, 0x75);
     return out.obj.byte(var r, distance & 255);
 }
 
 fn arm_atomic_width(width: i64) -> i64 {
-    return if width == 8 { 3 << 30 } else if width == 4 { 2 << 30 } else { 0 };
+    if width == 8 { return 3 << 30; }
+    if width == 4 { return 2 << 30; }
+    if width == 2 { return 1 << 30; }
+    return 0;
 }
 
 fn enc_arm_atomic_access(width: i64, load: bool, exclusive: bool, ordered: bool, data: i64, base: i64, status: i64) -> i64 {
@@ -272,10 +283,16 @@ fn print_arm_atomic(var r: mem::Region, var out: Out, inst: MInst) -> void {
     }
     let old = scratch0();
     let status = scratch1();
+    var expected = inst.rm;
+    if is_atomic_cas(kind) and width < 4 {
+        expected = scratch_addr();
+        let mask_op = if width == 1 { 0x53001C00 } else { 0x53003C00 };
+        out.word(var r, mask_op | (inst.rm << 5) | expected, "uxtb/uxth");
+    }
     out.word(var r, enc_arm_atomic_access(width, true, true, acquire, old, base, 0), "load exclusive");
     if is_atomic_cas(kind) {
         let cmp = if width == 8 { 0xEB00001F } else { 0x6B00001F };
-        out.word(var r, cmp | (inst.rm << 16) | (old << 5), "cmp");
+        out.word(var r, cmp | (expected << 16) | (old << 5), "cmp");
         let strong = kind == AtomicKind::Strong;
         out.word(var r, if strong { 0x540000A1 } else { 0x54000081 }, "b.ne");
         out.word(var r, enc_arm_atomic_access(width, false, true, release, inst.ra, base, status), "store exclusive");

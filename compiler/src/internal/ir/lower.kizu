@@ -153,6 +153,7 @@ pub struct LoopContext {
     pub break_to: Name,
     pub continue_to: Name,
     pub defer_depth: i64,
+    pub saved_bindings_depth: i64,
     pub break_edges: array::Array<LoopEdge>,
     pub continue_edges: array::Array<LoopEdge>,
 }
@@ -165,6 +166,7 @@ pub struct LoopEdge {
 pub struct LoopPhi {
     pub name: Name,
     pub phi: Instr,
+    pub exit_val: Value,
 }
 
 pub struct MetaField {
@@ -303,6 +305,7 @@ pub struct Lowerer {
     index_read: array::Array<Name>,
     read_storage: array::Array<ReadStorage>,
     place_slots: array::Array<Name>,
+    local_slot_values: array::Array<Name>,
     lent_places: array::Array<Name>,
     for_indexes: array::Array<Name>,
     caller_storage_params: array::Array<Name>,
@@ -357,6 +360,7 @@ pub struct ExternDecl {
 pub struct TestFacts {
     pub span: ast::Span,
     pub symbol: Name,
+    pub display_name: Name,
     pub quoted_name: Name,
     pub module: Name,
     pub body: ?ast::Block,
@@ -529,6 +533,7 @@ pub fn new_lowerer_for_target(
         index_read: array::new<Name>(var r),
         read_storage: array::new<ReadStorage>(var r),
         place_slots: array::new<Name>(var r),
+        local_slot_values: array::new<Name>(var r),
         lent_places: array::new<Name>(var r),
         for_indexes: array::new<Name>(var r),
         caller_storage_params: array::new<Name>(var r),
@@ -630,6 +635,7 @@ fn (var self: Lowerer) collect_facts(var r: mem::Region, tree: ast::Ast, program
                 let ordinal = self.tests.len();
                 let symbol = test_function_name(var r, ordinal, name_bytes);
                 let symbol_name = self.module.names.intern_owned(var r, move symbol);
+                let display_name = self.module.names.intern(var r, name_bytes);
                 let quoted_name = self.quoted_bytes(var r, name_bytes);
                 let retained_module = tree.texts.at(test.module.node);
                 let module_bytes = retained_module.as_bytes();
@@ -637,6 +643,7 @@ fn (var self: Lowerer) collect_facts(var r: mem::Region, tree: ast::Ast, program
                 self.tests.push(var r, TestFacts {
                     span: tree.text_span(test.name),
                     symbol: symbol_name,
+                    display_name: display_name,
                     quoted_name: quoted_name,
                     module: module_name,
                     body: test.body
@@ -863,14 +870,19 @@ fn (var self: Lowerer) lower_module(
             var name = empty_name();
             var module_name = empty_name();
             var has_body = false;
+            var skip_stubbed = false;
             with self.decl_facts |decl_facts| {
                 let facts = decl_facts.at(handle.node);
                 has_body = if facts.body |_| { true } else { false };
-                skip = (!is_empty(facts.extern_abi) and !self.module.names.is(facts.extern_abi, "atomic")) or
-                    facts.static_params.len() > 0 or
-                    (self.skip_stubbed_functions and !has_body);
+                let skip_foreign = (!is_empty(facts.extern_abi) and !self.module.names.is(facts.extern_abi, "atomic")) or
+                    facts.static_params.len() > 0;
+                skip_stubbed = !skip_foreign and self.skip_stubbed_functions and !has_body;
+                skip = skip_foreign or skip_stubbed;
                 name = facts.name;
                 module_name = facts.module;
+            }
+            if skip_stubbed {
+                let _ = self.module.stubbed_ct_callees.put(var r, name_id(name), true);
             }
             if skip {
                 continue;
@@ -1100,6 +1112,11 @@ fn (var self: Lowerer) lower_tests(
             module: test.module
         };
         let handle = FactsHandle { node: self.decl_facts.add(var r, move facts) };
+        self.module.test_entries.push(var r, TestEntry {
+            symbol: test.symbol,
+            module: test.module,
+            display_name: test.display_name
+        });
         if self.lower_function_named(var r, var tree, handle, test.symbol) {
             return true;
         }
@@ -2218,6 +2235,9 @@ fn (var self: Lowerer) lower_function_named_inner(
         node: self.module.function_nodes.add(var r, move fn_node)
     };
     self.module.functions.push(var r, self.current);
+    if self.decl_facts.at(decl.node).requires_unsafe {
+        self.mark_current_unsafe(var r);
+    }
     if self.module.debug_info {
         let span = self.decl_facts.at(decl.node).span;
         let _ = self.module.function_spans.put(var r, name_id(name), span);
@@ -2272,6 +2292,7 @@ fn (var self: Lowerer) lower_function_named_inner(
                 if self.envs.get(self.env, slot_name) |value| {
                     let slot_type = self.module.names.prefixed(var r, "&var ", value.type_name);
                     let slot = self.emit1(var r, Op::LocalSlot, slot_type, value);
+                    self.local_slot_values.push(var r, slot.name);
                     self.envs.bind(var r, self.env, slot_name, slot);
                 }
             }
@@ -2321,6 +2342,15 @@ fn (var self: Lowerer) lower_function_named_inner(
         self.terminate(return_terminator(value));
     }
     return false;
+}
+
+fn (var self: Lowerer) mark_current_unsafe(var r: mem::Region) -> void {
+    let fn_name = self.module.function_name(self.current);
+    let id = name_id(fn_name);
+    if id >= 0 {
+        let _ = self.module.unsafe_functions.put(var r, id, true);
+    }
+    return;
 }
 
 fn (var self: Lowerer) lower_param(var r: mem::Region, facts: ParamFacts) -> Param {

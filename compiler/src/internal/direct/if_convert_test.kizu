@@ -1,0 +1,665 @@
+import compiler::internal::ir;
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::testing;
+
+fn ifc_add_function(var r: mem::Region, var module: ir::Module, name: []u8, ret_type: ir::Name) -> ir::Function {
+    let fnode = ir::FunctionNode {
+        name: module.names.intern(var r, name),
+        params: array::new<ir::Param>(var r),
+        return_type: ret_type,
+        blocks: array::new<ir::Block>(var r),
+        export_abi: ir::empty_name(),
+        export_name: ir::empty_name(),
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
+        var_params: 0,
+        module: ir::empty_name(),
+        instance: false,
+        cpu: stdtarget::Cpu::Baseline
+    };
+    let function = ir::Function { node: module.function_nodes.add(var r, move fnode) };
+    module.functions.push(var r, function);
+    return function;
+}
+
+fn ifc_add_param(var r: mem::Region, var module: ir::Module, function: ir::Function, name: []u8, type_name: ir::Name) -> ir::Value {
+    let v = ir::Value { name: module.names.intern(var r, name), type_name: type_name };
+    if module.function_nodes.at_mut(function.node) |fn_mut| {
+        fn_mut.params.push(var r, ir::Param { name: v.name, type_name: v.type_name, passing: ir::Passing::Value });
+    }
+    return v;
+}
+
+fn ifc_val(var r: mem::Region, var module: ir::Module, name: []u8, type_name: ir::Name) -> ir::Value {
+    return ir::Value { name: module.names.intern(var r, name), type_name: type_name };
+}
+
+fn ifc_count_op(func: MFunction, op: MOp) -> i64 {
+    var count = 0;
+    for 0..func.blocks.len() |bid| {
+        if func.blocks.at(bid) |blk| {
+            for 0..blk.insts.len() |ii| {
+                if blk.insts.get_or_panic(ii).op == op {
+                    count = count + 1;
+                }
+            }
+        }
+    }
+    return count;
+}
+
+fn ifc_count_cond_branches(func: MFunction) -> i64 {
+    var count = 0;
+    for 0..func.blocks.len() |bid| {
+        if func.blocks.at(bid) |blk| {
+            if blk.term == Term::Flags or blk.term == Term::Zero or blk.term == Term::NonZero {
+                count = count + 1;
+            }
+        }
+    }
+    return count;
+}
+
+fn build_lower_bound_ir(var r: mem::Region, var module: ir::Module) -> ir::Function {
+    let i64_ty = module.names.intern(var r, "i64");
+    let slice_ty = module.names.intern(var r, "[]i64");
+    let bool_ty = module.names.intern(var r, "bool");
+    let function = ifc_add_function(var r, var module, "lower_bound_test", i64_ty);
+    let p_a = ifc_add_param(var r, var module, function, "%a", slice_ty);
+    let p_n = ifc_add_param(var r, var module, function, "%n", i64_ty);
+    let p_target = ifc_add_param(var r, var module, function, "%target", i64_ty);
+
+    let entry_n = module.names.intern(var r, "entry");
+    let header_n = module.names.intern(var r, "while.header");
+    let body_n = module.names.intern(var r, "while.body");
+    let then_n = module.names.intern(var r, "if.then");
+    let else_n = module.names.intern(var r, "if.else");
+    let join_n = module.names.intern(var r, "if.end");
+    let exit_n = module.names.intern(var r, "while.end");
+
+    let entry = module.add_block(var r, function, entry_n);
+    let header = module.add_block(var r, function, header_n);
+    let body = module.add_block(var r, function, body_n);
+    let then_b = module.add_block(var r, function, then_n);
+    let else_b = module.add_block(var r, function, else_n);
+    let join_b = module.add_block(var r, function, join_n);
+    let exit_b = module.add_block(var r, function, exit_n);
+
+    let zero = ifc_val(var r, var module, "%zero", i64_ty);
+    let lit0 = module.names.intern(var r, "0");
+    let lit1 = module.names.intern(var r, "1");
+    let op_sub = module.names.intern(var r, "-");
+    let op_shr = module.names.intern(var r, ">>");
+    let op_add = module.names.intern(var r, "+");
+    let _ = module.emit_instr0(var r, entry, zero, ir::Op::Const, ir::empty_name(), lit0);
+    module.set_terminator(entry, ir::jump_terminator(header_n));
+
+    let lo = ifc_val(var r, var module, "%lo", i64_ty);
+    let hi = ifc_val(var r, var module, "%hi", i64_ty);
+    let lo_next = ifc_val(var r, var module, "%lo_next", i64_ty);
+    let hi_next = ifc_val(var r, var module, "%hi_next", i64_ty);
+    let phi_lo = module.emit_instr0(var r, header, lo, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+    module.add_incoming(var r, phi_lo, entry_n, zero);
+    module.add_incoming(var r, phi_lo, join_n, lo_next);
+    let phi_hi = module.emit_instr0(var r, header, hi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+    module.add_incoming(var r, phi_hi, entry_n, p_n);
+    module.add_incoming(var r, phi_hi, join_n, hi_next);
+    let loop_cond = ifc_val(var r, var module, "%loop_cond", bool_ty);
+    let op_lt = module.names.intern(var r, "<");
+    let _ = module.emit_instr2(var r, header, loop_cond, ir::Op::Binary, op_lt, ir::empty_name(), lo, hi);
+    module.set_terminator(header, ir::branch_terminator(loop_cond, body_n, exit_n));
+
+    let diff = ifc_val(var r, var module, "%diff", i64_ty);
+    let one_s = ifc_val(var r, var module, "%one_s", i64_ty);
+    let half = ifc_val(var r, var module, "%half", i64_ty);
+    let mid = ifc_val(var r, var module, "%mid", i64_ty);
+    let elem = ifc_val(var r, var module, "%elem", i64_ty);
+    let cmp = ifc_val(var r, var module, "%cmp", bool_ty);
+    let _ = module.emit_instr2(var r, body, diff, ir::Op::Binary, op_sub, ir::empty_name(), hi, lo);
+    let _ = module.emit_instr0(var r, body, one_s, ir::Op::Const, ir::empty_name(), lit1);
+    let _ = module.emit_instr2(var r, body, half, ir::Op::Binary, op_shr, ir::empty_name(), diff, one_s);
+    let _ = module.emit_instr2(var r, body, mid, ir::Op::Binary, op_add, ir::empty_name(), lo, half);
+    let _ = module.emit_instr2(var r, body, elem, ir::Op::SliceIndex, ir::empty_name(), ir::empty_name(), p_a, mid);
+    let _ = module.emit_instr2(var r, body, cmp, ir::Op::Binary, op_lt, ir::empty_name(), elem, p_target);
+    module.set_terminator(body, ir::branch_terminator(cmp, then_n, else_n));
+
+    let one_t = ifc_val(var r, var module, "%one_t", i64_ty);
+    let mid1 = ifc_val(var r, var module, "%mid1", i64_ty);
+    let _ = module.emit_instr0(var r, then_b, one_t, ir::Op::Const, ir::empty_name(), lit1);
+    let _ = module.emit_instr2(var r, then_b, mid1, ir::Op::Binary, op_add, ir::empty_name(), mid, one_t);
+    module.set_terminator(then_b, ir::jump_terminator(join_n));
+
+    module.set_terminator(else_b, ir::jump_terminator(join_n));
+
+    let phi_lo_next = module.emit_instr0(var r, join_b, lo_next, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+    module.add_incoming(var r, phi_lo_next, then_n, mid1);
+    module.add_incoming(var r, phi_lo_next, else_n, lo);
+    let phi_hi_next = module.emit_instr0(var r, join_b, hi_next, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+    module.add_incoming(var r, phi_hi_next, then_n, hi);
+    module.add_incoming(var r, phi_hi_next, else_n, mid);
+    module.set_terminator(join_b, ir::jump_terminator(header_n));
+
+    module.set_terminator(exit_b, ir::return_terminator(lo));
+    return function;
+}
+
+test "lower_bound bisection loop if-converts to CSInc and CSel on arm64 and x86-64" {
+    region r(mem::page_backing()) {
+        for 0..2 |arch_i| {
+            let arch = if arch_i == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            let format = if arch_i == 0 { Format::MachO } else { Format::Elf };
+            var module = ir::new_module(var r);
+            module.optimized = true;
+            let function = build_lower_bound_ir(var r, var module);
+            var sel = new_selector(var r, arch);
+            if sel.select_function(var r, module, function) |_| {
+                testing::fail("select_function failed on lower_bound");
+            }
+            testing::expect_equal<i64>(2, ifc_count_op(sel.func, MOp::CSel));
+            testing::expect_equal<i64>(1, ifc_count_cond_branches(sel.func));
+
+            let allocation = allocate(var r, var sel.func, arch);
+            testing::expect_equal<i64>(1, ifc_count_op(sel.func, MOp::CSInc));
+            testing::expect_equal<i64>(1, ifc_count_op(sel.func, MOp::CSel));
+            var saw_branchless_loop = false;
+            for 0..sel.func.blocks.len() |bid| {
+                if sel.func.blocks.at(bid) |blk| {
+                    if blk.succ0 == bid or blk.succ1 == bid {
+                        var has_csinc = false;
+                        var has_csel = false;
+                        for 0..blk.insts.len() |ii| {
+                            let op = blk.insts.get_or_panic(ii).op;
+                            if op == MOp::CSInc {
+                                has_csinc = true;
+                            }
+                            if op == MOp::CSel {
+                                has_csel = true;
+                            }
+                        }
+                        if has_csinc and has_csel {
+                            saw_branchless_loop = true;
+                        }
+                    }
+                }
+            }
+            testing::expect(saw_branchless_loop);
+
+            var out = new_out(var r, format);
+            out.optimized = true;
+            out.obj.x86 = is_x86(arch);
+            out.obj.enter(var r, var sel.syms, SectionKind::Text);
+            let sym = sel.syms.intern(var r, "_test_lower_bound");
+            begin_symbol(var r, var out, sel.func, sym, empty_sym(), sel.syms);
+            if is_x86(arch) {
+                amd64_print_function(var r, var out, var sel.func, allocation, var sel.syms, arch, format);
+            } else {
+                print_function(var r, var out, var sel.func, allocation, var sel.syms);
+            }
+            out.obj.end_function(var r);
+            testing::expect_equal<i64>(0, out.obj.failure.len());
+        }
+    }
+}
+
+test "x86-64 preserves EFLAGS across consecutive CSInc and CSel with intervening MovImm 0" {
+    region r(mem::page_backing()) {
+        var func = new_function(var r);
+        let b0 = func.add_block(var r);
+        var cmp = blank(MOp::Cmp);
+        cmp.rn = 0;
+        cmp.rm = 1;
+        func.emit(var r, b0, cmp);
+        func.emit(var r, b0, csinc_inst(2, 2, 3, Cond::Ge));
+        var zero_remat = blank(MOp::MovImm);
+        zero_remat.rd = 4;
+        zero_remat.imm = 0;
+        func.emit(var r, b0, zero_remat);
+        var csel = blank(MOp::CSel);
+        csel.rd = 5;
+        csel.rn = 5;
+        csel.rm = 3;
+        csel.cond = Cond::Lt;
+        func.emit(var r, b0, csel);
+        func.end(b0, Term::Stop, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+        var order = array::new<i64>(var r);
+        order.push(var r, b0);
+        let allocation = Allocation { order: move order, saved: array::new<i64>(var r), deferred: no_deferred_frame(var r), split_entry: 0 - 1 };
+        var out = new_out(var r, Format::Elf);
+        out.optimized = true;
+        out.obj.x86 = true;
+        var syms = new_sym_table(var r);
+        out.obj.enter(var r, var syms, SectionKind::Text);
+        let name = syms.intern(var r, "_test_csinc_mov0_csel");
+        begin_symbol(var r, var out, func, name, empty_sym(), syms);
+        amd64_print_function(var r, var out, var func, allocation, var syms, Arch::Amd64, Format::Elf);
+        out.obj.end_function(var r);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+
+        var expected = new_out(var r, Format::Elf);
+        expected.obj.x86 = true;
+        expected.obj.enter(var r, var syms, SectionKind::Text);
+        expected.obj.x86_rr(var r, "cmpq", 6, 8, 7, 8);
+        expected.obj.x86_mr(var r, "leaq", 1, 0 - 1, 0, 1, 0);
+        expected.obj.x86_cmov(var r, x86_cc_code("l"), 0, 2);
+        expected.obj.x86_ir(var r, "movl", 0, 8, 4);
+        expected.obj.x86_cmov(var r, x86_cc_code("ge"), 1, 9);
+
+        if out.obj.sections.at(0) |got_sec| {
+            if expected.obj.sections.at(0) |want_sec| {
+                testing::expect(mem::equal_bytes(got_sec.bytes.as_bytes(), want_sec.bytes.as_bytes()));
+            } else {
+                testing::expect(false);
+            }
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+fn check_div_if_convert(var r: mem::Region, arch: Arch, type_text: []u8, op_text: []u8, divisor_text: []u8, in_entry: bool, expect_converted: bool) -> void {
+    var module = ir::new_module(var r);
+    module.optimized = true;
+    let ty = module.names.intern(var r, type_text);
+    let bool_ty = module.names.intern(var r, "bool");
+    let function = ifc_add_function(var r, var module, "div_branch", ty);
+    let p_x = ifc_add_param(var r, var module, function, "%x", ty);
+    let p_take = ifc_add_param(var r, var module, function, "%take", bool_ty);
+
+    let entry_n = module.names.intern(var r, "entry");
+    let then_n = module.names.intern(var r, "then");
+    let else_n = module.names.intern(var r, "else");
+    let join_n = module.names.intern(var r, "join");
+
+    let entry = module.add_block(var r, function, entry_n);
+    let then_b = module.add_block(var r, function, then_n);
+    let else_b = module.add_block(var r, function, else_n);
+    let join_b = module.add_block(var r, function, join_n);
+
+    let divisor = ifc_val(var r, var module, "%d", ty);
+    let lit_d = module.names.intern(var r, divisor_text);
+    if in_entry {
+        let _ = module.emit_instr0(var r, entry, divisor, ir::Op::Const, ir::empty_name(), lit_d);
+    }
+    module.set_terminator(entry, ir::branch_terminator(p_take, then_n, else_n));
+
+    if !in_entry {
+        let _ = module.emit_instr0(var r, then_b, divisor, ir::Op::Const, ir::empty_name(), lit_d);
+    }
+    let quot = ifc_val(var r, var module, "%q", ty);
+    let op_div = module.names.intern(var r, op_text);
+    let _ = module.emit_instr2(var r, then_b, quot, ir::Op::Binary, op_div, ir::empty_name(), p_x, divisor);
+    module.set_terminator(then_b, ir::jump_terminator(join_n));
+
+    module.set_terminator(else_b, ir::jump_terminator(join_n));
+
+    let res = ifc_val(var r, var module, "%res", ty);
+    let phi = module.emit_instr0(var r, join_b, res, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+    module.add_incoming(var r, phi, then_n, quot);
+    module.add_incoming(var r, phi, else_n, p_x);
+    module.set_terminator(join_b, ir::return_terminator(res));
+
+    var sel = new_selector(var r, arch);
+    if sel.select_function(var r, module, function) |_| {
+        testing::fail("select_function failed on div_branch");
+    }
+    if expect_converted {
+        testing::expect_equal<i64>(0, ifc_count_cond_branches(sel.func));
+        testing::expect(ifc_count_op(sel.func, MOp::CSel) >= 1);
+    } else {
+        testing::expect(ifc_count_cond_branches(sel.func) >= 1);
+        testing::expect_equal<i64>(0, ifc_count_op(sel.func, MOp::CSel));
+    }
+    return;
+}
+
+test "signed division and remainder by -1 are never speculated by if_convert" {
+    region r(mem::page_backing()) {
+        for 0..2 |arch_i| {
+            let arch = if arch_i == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            check_div_if_convert(var r, arch, "i64", "/", "-1", false, false);
+            check_div_if_convert(var r, arch, "i64", "/", "-1", true, false);
+            check_div_if_convert(var r, arch, "i64", "%", "-1", false, false);
+            check_div_if_convert(var r, arch, "i32", "/", "-1", false, false);
+            check_div_if_convert(var r, arch, "i64", "/", "0", false, false);
+            check_div_if_convert(var r, arch, "i64", "/", "2", false, true);
+            check_div_if_convert(var r, arch, "u64", "/", "18446744073709551615", false, true);
+        }
+    }
+}
+
+test "non-speculatable cast and cleanup instructions block if_convert" {
+    region r(mem::page_backing()) {
+        for 0..2 |arch_i| {
+            let arch = if arch_i == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            var module = ir::new_module(var r);
+            module.optimized = true;
+            let f64_ty = module.names.intern(var r, "f64");
+            let i64_ty = module.names.intern(var r, "i64");
+            let bool_ty = module.names.intern(var r, "bool");
+            let function = ifc_add_function(var r, var module, "float_cast_branch", i64_ty);
+            let p_f = ifc_add_param(var r, var module, function, "%f", f64_ty);
+            let p_x = ifc_add_param(var r, var module, function, "%x", i64_ty);
+            let p_take = ifc_add_param(var r, var module, function, "%take", bool_ty);
+
+            let entry_n = module.names.intern(var r, "entry");
+            let then_n = module.names.intern(var r, "then");
+            let else_n = module.names.intern(var r, "else");
+            let join_n = module.names.intern(var r, "join");
+            let entry = module.add_block(var r, function, entry_n);
+            let then_b = module.add_block(var r, function, then_n);
+            let else_b = module.add_block(var r, function, else_n);
+            let join_b = module.add_block(var r, function, join_n);
+            module.set_terminator(entry, ir::branch_terminator(p_take, then_n, else_n));
+
+            let casted = ifc_val(var r, var module, "%c", i64_ty);
+            let _ = module.emit_instr1(var r, then_b, casted, ir::Op::Cast, ir::empty_name(), ir::empty_name(), p_f);
+            module.set_terminator(then_b, ir::jump_terminator(join_n));
+            module.set_terminator(else_b, ir::jump_terminator(join_n));
+
+            let res = ifc_val(var r, var module, "%res", i64_ty);
+            let phi = module.emit_instr0(var r, join_b, res, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            module.add_incoming(var r, phi, then_n, casted);
+            module.add_incoming(var r, phi, else_n, p_x);
+            module.set_terminator(join_b, ir::return_terminator(res));
+
+            var sel = new_selector(var r, arch);
+            if sel.select_function(var r, module, function) |_| {
+                testing::fail("select_function failed on float_cast_branch");
+            }
+            testing::expect(ifc_count_cond_branches(sel.func) >= 1);
+            testing::expect_equal<i64>(0, ifc_count_op(sel.func, MOp::CSel));
+        }
+
+        var cmod = ir::new_module(var r);
+        cmod.optimized = true;
+        let i64_ty = cmod.names.intern(var r, "i64");
+        let cfn = ifc_add_function(var r, var cmod, "cleanup_branch", i64_ty);
+        let cx = ifc_add_param(var r, var cmod, cfn, "%x", i64_ty);
+        let ct_n = cmod.names.intern(var r, "then");
+        let ct = cmod.add_block(var r, cfn, ct_n);
+        let one = ifc_val(var r, var cmod, "%one", i64_ty);
+        let inc = ifc_val(var r, var cmod, "%inc", i64_ty);
+        let c_lit1 = cmod.names.intern(var r, "1");
+        let c_op_add = cmod.names.intern(var r, "+");
+        let _ = cmod.emit_instr0(var r, ct, one, ir::Op::Const, ir::empty_name(), c_lit1);
+        let add_h = cmod.emit_instr2(var r, ct, inc, ir::Op::Binary, c_op_add, ir::empty_name(), cx, one);
+        let csel = new_selector(var r, Arch::Arm64);
+        testing::expect_equal<i64>(1, csel.instrs_cost(cmod, cmod.blocks.at(ct.node)));
+        if cmod.instrs.at_mut(add_h.node) |inode| {
+            inode.cleanups.push(var r, ir::Cleanup {
+                op: ir::Op::ArrayDeinit,
+                operand: ir::empty_name(),
+                args_start: 0,
+                args_len: 0,
+                loads: 0,
+                extern_abi: ir::empty_name(),
+                extern_name: ir::empty_name(),
+                params_start: 0,
+                params_len: 0,
+                variadic_fixed: 0,
+                on_error: false,
+                receiver: null
+            });
+        }
+        testing::expect_equal<i64>(0 - 1, csel.instrs_cost(cmod, cmod.blocks.at(ct.node)));
+    }
+}
+
+test "pointer chase and equality probe loops are not if-converted" {
+    region r(mem::page_backing()) {
+        for 0..2 |arch_i| {
+            let arch = if arch_i == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            var module = ir::new_module(var r);
+            module.optimized = true;
+            let i64_ty = module.names.intern(var r, "i64");
+            let slice_ty = module.names.intern(var r, "[]i64");
+            let bool_ty = module.names.intern(var r, "bool");
+            let function = ifc_add_function(var r, var module, "bst_chase", i64_ty);
+            let p_keys = ifc_add_param(var r, var module, function, "%keys", slice_ty);
+            let p_lefts = ifc_add_param(var r, var module, function, "%lefts", slice_ty);
+            let p_rights = ifc_add_param(var r, var module, function, "%rights", slice_ty);
+            let p_root = ifc_add_param(var r, var module, function, "%root", i64_ty);
+            let p_target = ifc_add_param(var r, var module, function, "%target", i64_ty);
+
+            let entry_n = module.names.intern(var r, "entry");
+            let header_n = module.names.intern(var r, "while.header");
+            let body_n = module.names.intern(var r, "while.body");
+            let then_n = module.names.intern(var r, "if.then");
+            let else_n = module.names.intern(var r, "if.else");
+            let join_n = module.names.intern(var r, "if.end");
+            let exit_n = module.names.intern(var r, "while.end");
+
+            let entry = module.add_block(var r, function, entry_n);
+            let header = module.add_block(var r, function, header_n);
+            let body = module.add_block(var r, function, body_n);
+            let then_b = module.add_block(var r, function, then_n);
+            let else_b = module.add_block(var r, function, else_n);
+            let join_b = module.add_block(var r, function, join_n);
+            let exit_b = module.add_block(var r, function, exit_n);
+
+            let zero = ifc_val(var r, var module, "%zero", i64_ty);
+            let b_lit0 = module.names.intern(var r, "0");
+            let b_op_ge = module.names.intern(var r, ">=");
+            let b_op_lt = module.names.intern(var r, "<");
+            let _ = module.emit_instr0(var r, entry, zero, ir::Op::Const, ir::empty_name(), b_lit0);
+            module.set_terminator(entry, ir::jump_terminator(header_n));
+
+            let cur = ifc_val(var r, var module, "%cur", i64_ty);
+            let cur_next = ifc_val(var r, var module, "%cur_next", i64_ty);
+            let phi_cur = module.emit_instr0(var r, header, cur, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            module.add_incoming(var r, phi_cur, entry_n, p_root);
+            module.add_incoming(var r, phi_cur, join_n, cur_next);
+            let loop_cond = ifc_val(var r, var module, "%ge", bool_ty);
+            let _ = module.emit_instr2(var r, header, loop_cond, ir::Op::Binary, b_op_ge, ir::empty_name(), cur, zero);
+            module.set_terminator(header, ir::branch_terminator(loop_cond, body_n, exit_n));
+
+            let key = ifc_val(var r, var module, "%key", i64_ty);
+            let lchild = ifc_val(var r, var module, "%lchild", i64_ty);
+            let rchild = ifc_val(var r, var module, "%rchild", i64_ty);
+            let cmp = ifc_val(var r, var module, "%cmp", bool_ty);
+            let _ = module.emit_instr2(var r, body, key, ir::Op::SliceIndex, ir::empty_name(), ir::empty_name(), p_keys, cur);
+            let _ = module.emit_instr2(var r, body, lchild, ir::Op::SliceIndex, ir::empty_name(), ir::empty_name(), p_lefts, cur);
+            let _ = module.emit_instr2(var r, body, rchild, ir::Op::SliceIndex, ir::empty_name(), ir::empty_name(), p_rights, cur);
+            let _ = module.emit_instr2(var r, body, cmp, ir::Op::Binary, b_op_lt, ir::empty_name(), key, p_target);
+            module.set_terminator(body, ir::branch_terminator(cmp, then_n, else_n));
+
+            module.set_terminator(then_b, ir::jump_terminator(join_n));
+            module.set_terminator(else_b, ir::jump_terminator(join_n));
+
+            let phi_next = module.emit_instr0(var r, join_b, cur_next, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            module.add_incoming(var r, phi_next, then_n, rchild);
+            module.add_incoming(var r, phi_next, else_n, lchild);
+            module.set_terminator(join_b, ir::jump_terminator(header_n));
+            module.set_terminator(exit_b, ir::return_terminator(cur));
+
+            var sel = new_selector(var r, arch);
+            if sel.select_function(var r, module, function) |_| {
+                testing::fail("select_function failed on bst_chase");
+            }
+            testing::expect_equal<i64>(0, ifc_count_op(sel.func, MOp::CSel));
+            testing::expect_equal<i64>(2, ifc_count_cond_branches(sel.func));
+        }
+
+        var eq_mod = ir::new_module(var r);
+        eq_mod.optimized = true;
+        let i64_ty = eq_mod.names.intern(var r, "i64");
+        let slice_ty = eq_mod.names.intern(var r, "[]i64");
+        let bool_ty = eq_mod.names.intern(var r, "bool");
+        let eq_fn = ifc_add_function(var r, var eq_mod, "eq_probe", i64_ty);
+        let p_a = ifc_add_param(var r, var eq_mod, eq_fn, "%a", slice_ty);
+        let p_n = ifc_add_param(var r, var eq_mod, eq_fn, "%n", i64_ty);
+        let p_t = ifc_add_param(var r, var eq_mod, eq_fn, "%t", i64_ty);
+        let en = eq_mod.names.intern(var r, "entry");
+        let hn = eq_mod.names.intern(var r, "header");
+        let bn = eq_mod.names.intern(var r, "body");
+        let tn = eq_mod.names.intern(var r, "then");
+        let fn_b = eq_mod.names.intern(var r, "else");
+        let jn = eq_mod.names.intern(var r, "join");
+        let xn = eq_mod.names.intern(var r, "exit");
+        let eb = eq_mod.add_block(var r, eq_fn, en);
+        let hb = eq_mod.add_block(var r, eq_fn, hn);
+        let bb = eq_mod.add_block(var r, eq_fn, bn);
+        let tb = eq_mod.add_block(var r, eq_fn, tn);
+        let fb = eq_mod.add_block(var r, eq_fn, fn_b);
+        let jb = eq_mod.add_block(var r, eq_fn, jn);
+        let xb = eq_mod.add_block(var r, eq_fn, xn);
+        let z = ifc_val(var r, var eq_mod, "%z", i64_ty);
+        let eq_lit0 = eq_mod.names.intern(var r, "0");
+        let eq_lit1 = eq_mod.names.intern(var r, "1");
+        let eq_op_lt = eq_mod.names.intern(var r, "<");
+        let eq_op_eq = eq_mod.names.intern(var r, "==");
+        let eq_op_add = eq_mod.names.intern(var r, "+");
+        let _ = eq_mod.emit_instr0(var r, eb, z, ir::Op::Const, ir::empty_name(), eq_lit0);
+        eq_mod.set_terminator(eb, ir::jump_terminator(hn));
+        let idx = ifc_val(var r, var eq_mod, "%idx", i64_ty);
+        let idx_next = ifc_val(var r, var eq_mod, "%idx_next", i64_ty);
+        let p_idx = eq_mod.emit_instr0(var r, hb, idx, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        eq_mod.add_incoming(var r, p_idx, en, z);
+        eq_mod.add_incoming(var r, p_idx, jn, idx_next);
+        let lcond = ifc_val(var r, var eq_mod, "%lcond", bool_ty);
+        let _ = eq_mod.emit_instr2(var r, hb, lcond, ir::Op::Binary, eq_op_lt, ir::empty_name(), idx, p_n);
+        eq_mod.set_terminator(hb, ir::branch_terminator(lcond, bn, xn));
+        let elem = ifc_val(var r, var eq_mod, "%elem", i64_ty);
+        let is_eq = ifc_val(var r, var eq_mod, "%is_eq", bool_ty);
+        let _ = eq_mod.emit_instr2(var r, bb, elem, ir::Op::SliceIndex, ir::empty_name(), ir::empty_name(), p_a, idx);
+        let _ = eq_mod.emit_instr2(var r, bb, is_eq, ir::Op::Binary, eq_op_eq, ir::empty_name(), elem, p_t);
+        eq_mod.set_terminator(bb, ir::branch_terminator(is_eq, tn, fn_b));
+        let one = ifc_val(var r, var eq_mod, "%one", i64_ty);
+        let inc = ifc_val(var r, var eq_mod, "%inc", i64_ty);
+        let _ = eq_mod.emit_instr0(var r, fb, one, ir::Op::Const, ir::empty_name(), eq_lit1);
+        let _ = eq_mod.emit_instr2(var r, fb, inc, ir::Op::Binary, eq_op_add, ir::empty_name(), idx, one);
+        eq_mod.set_terminator(tb, ir::jump_terminator(jn));
+        eq_mod.set_terminator(fb, ir::jump_terminator(jn));
+        let p_next = eq_mod.emit_instr0(var r, jb, idx_next, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        eq_mod.add_incoming(var r, p_next, tn, p_n);
+        eq_mod.add_incoming(var r, p_next, fn_b, inc);
+        eq_mod.set_terminator(jb, ir::jump_terminator(hn));
+        eq_mod.set_terminator(xb, ir::return_terminator(idx));
+
+        var eq_sel = new_selector(var r, Arch::Arm64);
+        if eq_sel.select_function(var r, eq_mod, eq_fn) |_| {
+            testing::fail("select_function failed on eq_probe");
+        }
+        testing::expect_equal<i64>(0, ifc_count_op(eq_sel.func, MOp::CSel));
+        testing::expect_equal<i64>(2, ifc_count_cond_branches(eq_sel.func));
+    }
+}
+
+test "u32 upper_bound if-converts mid+1 to CSInc with Extend on arm64 and x86-64" {
+    region r(mem::page_backing()) {
+        for 0..2 |arch_i| {
+            let arch = if arch_i == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            let format = if arch_i == 0 { Format::MachO } else { Format::Elf };
+            var module = ir::new_module(var r);
+            module.optimized = true;
+            let u32_ty = module.names.intern(var r, "u32");
+            let i64_ty = module.names.intern(var r, "i64");
+            let slice_ty = module.names.intern(var r, "[]u32");
+            let bool_ty = module.names.intern(var r, "bool");
+            let function = ifc_add_function(var r, var module, "u32_upper_bound", u32_ty);
+            let p_a = ifc_add_param(var r, var module, function, "%a", slice_ty);
+            let p_n = ifc_add_param(var r, var module, function, "%n", u32_ty);
+            let p_target = ifc_add_param(var r, var module, function, "%target", u32_ty);
+
+            let entry_n = module.names.intern(var r, "entry");
+            let header_n = module.names.intern(var r, "while.header");
+            let body_n = module.names.intern(var r, "while.body");
+            let then_n = module.names.intern(var r, "if.then");
+            let else_n = module.names.intern(var r, "if.else");
+            let join_n = module.names.intern(var r, "if.end");
+            let exit_n = module.names.intern(var r, "while.end");
+
+            let entry = module.add_block(var r, function, entry_n);
+            let header = module.add_block(var r, function, header_n);
+            let body = module.add_block(var r, function, body_n);
+            let then_b = module.add_block(var r, function, then_n);
+            let else_b = module.add_block(var r, function, else_n);
+            let join_b = module.add_block(var r, function, join_n);
+            let exit_b = module.add_block(var r, function, exit_n);
+
+            let zero = ifc_val(var r, var module, "%zero", u32_ty);
+            let lit0 = module.names.intern(var r, "0");
+            let lit1 = module.names.intern(var r, "1");
+            let op_sub = module.names.intern(var r, "-");
+            let op_shr = module.names.intern(var r, ">>");
+            let op_add = module.names.intern(var r, "+");
+            let op_lt = module.names.intern(var r, "<");
+            let op_le = module.names.intern(var r, "<=");
+            let _ = module.emit_instr0(var r, entry, zero, ir::Op::Const, ir::empty_name(), lit0);
+            module.set_terminator(entry, ir::jump_terminator(header_n));
+
+            let lo = ifc_val(var r, var module, "%lo", u32_ty);
+            let hi = ifc_val(var r, var module, "%hi", u32_ty);
+            let lo_next = ifc_val(var r, var module, "%lo_next", u32_ty);
+            let hi_next = ifc_val(var r, var module, "%hi_next", u32_ty);
+            let phi_lo = module.emit_instr0(var r, header, lo, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            module.add_incoming(var r, phi_lo, entry_n, zero);
+            module.add_incoming(var r, phi_lo, join_n, lo_next);
+            let phi_hi = module.emit_instr0(var r, header, hi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            module.add_incoming(var r, phi_hi, entry_n, p_n);
+            module.add_incoming(var r, phi_hi, join_n, hi_next);
+            let loop_cond = ifc_val(var r, var module, "%loop_cond", bool_ty);
+            let _ = module.emit_instr2(var r, header, loop_cond, ir::Op::Binary, op_lt, ir::empty_name(), lo, hi);
+            module.set_terminator(header, ir::branch_terminator(loop_cond, body_n, exit_n));
+
+            let diff = ifc_val(var r, var module, "%diff", u32_ty);
+            let one_s = ifc_val(var r, var module, "%one_s", u32_ty);
+            let half = ifc_val(var r, var module, "%half", u32_ty);
+            let mid = ifc_val(var r, var module, "%mid", u32_ty);
+            let mid64 = ifc_val(var r, var module, "%mid64", i64_ty);
+            let elem = ifc_val(var r, var module, "%elem", u32_ty);
+            let cmp = ifc_val(var r, var module, "%cmp", bool_ty);
+            let _ = module.emit_instr2(var r, body, diff, ir::Op::Binary, op_sub, ir::empty_name(), hi, lo);
+            let _ = module.emit_instr0(var r, body, one_s, ir::Op::Const, ir::empty_name(), lit1);
+            let _ = module.emit_instr2(var r, body, half, ir::Op::Binary, op_shr, ir::empty_name(), diff, one_s);
+            let _ = module.emit_instr2(var r, body, mid, ir::Op::Binary, op_add, ir::empty_name(), lo, half);
+            let _ = module.emit_instr1(var r, body, mid64, ir::Op::Cast, ir::empty_name(), i64_ty, mid);
+            let _ = module.emit_instr2(var r, body, elem, ir::Op::SliceIndex, ir::empty_name(), ir::empty_name(), p_a, mid64);
+            let _ = module.emit_instr2(var r, body, cmp, ir::Op::Binary, op_le, ir::empty_name(), elem, p_target);
+            module.set_terminator(body, ir::branch_terminator(cmp, then_n, else_n));
+
+            let one_t = ifc_val(var r, var module, "%one_t", u32_ty);
+            let mid1 = ifc_val(var r, var module, "%mid1", u32_ty);
+            let _ = module.emit_instr0(var r, then_b, one_t, ir::Op::Const, ir::empty_name(), lit1);
+            let _ = module.emit_instr2(var r, then_b, mid1, ir::Op::Binary, op_add, ir::empty_name(), mid, one_t);
+            module.set_terminator(then_b, ir::jump_terminator(join_n));
+            module.set_terminator(else_b, ir::jump_terminator(join_n));
+
+            let phi_lo_next = module.emit_instr0(var r, join_b, lo_next, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            module.add_incoming(var r, phi_lo_next, then_n, mid1);
+            module.add_incoming(var r, phi_lo_next, else_n, lo);
+            let phi_hi_next = module.emit_instr0(var r, join_b, hi_next, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            module.add_incoming(var r, phi_hi_next, then_n, hi);
+            module.add_incoming(var r, phi_hi_next, else_n, mid);
+            module.set_terminator(join_b, ir::jump_terminator(header_n));
+            module.set_terminator(exit_b, ir::return_terminator(lo));
+
+            var sel = new_selector(var r, arch);
+            if sel.select_function(var r, module, function) |_| {
+                testing::fail("select_function failed on u32_upper_bound");
+            }
+            testing::expect_equal<i64>(1, ifc_count_op(sel.func, MOp::CSInc));
+            testing::expect_equal<i64>(1, ifc_count_op(sel.func, MOp::CSel));
+            testing::expect_equal<i64>(1, ifc_count_cond_branches(sel.func));
+
+            let allocation = allocate(var r, var sel.func, arch);
+            var out = new_out(var r, format);
+            out.optimized = true;
+            out.obj.x86 = is_x86(arch);
+            out.obj.enter(var r, var sel.syms, SectionKind::Text);
+            let sym = sel.syms.intern(var r, "_test_u32_upper_bound");
+            begin_symbol(var r, var out, sel.func, sym, empty_sym(), sel.syms);
+            if is_x86(arch) {
+                amd64_print_function(var r, var out, var sel.func, allocation, var sel.syms, arch, format);
+            } else {
+                print_function(var r, var out, var sel.func, allocation, var sel.syms);
+            }
+            out.obj.end_function(var r);
+            testing::expect_equal<i64>(0, out.obj.failure.len());
+        }
+    }
+}

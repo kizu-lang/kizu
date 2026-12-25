@@ -485,6 +485,23 @@ class MirLifter:
                 value = ctx.add(value, bits(disp, 64))
             self.put(machine, state, rd, value)
             return
+        if op == "EorShift":
+            bw = 32 if width == 4 else 64
+            a = extract(bw - 1, 0, self.reg(state, rn), 64)
+            b = extract(bw - 1, 0, self.reg(state, rm), 64)
+            amount = bits(imm % bw, bw)
+            shift_kind = disp & 3
+            if shift_kind == 0:
+                shifted = op2("bvshl", b, amount, bw)
+            elif shift_kind == 1:
+                shifted = op2("bvlshr", b, amount, bw)
+            elif shift_kind == 2:
+                shifted = op2("bvashr", b, amount, bw)
+            else:
+                shifted = E.rotate_right(b, amount, bw)
+            value = op2("bvxor", a, shifted, bw)
+            self.put(machine, state, rd, zext(value, bw, 64))
+            return
         if op in ("Lsl", "Lsr", "Asr"):
             amount = op2("bvand", self.reg(state, rm), bits(63, 64), 64)
             name = {"Lsl": "bvshl", "Lsr": "bvlshr", "Asr": "bvashr"}[op]

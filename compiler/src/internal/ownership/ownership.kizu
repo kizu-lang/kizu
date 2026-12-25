@@ -149,11 +149,16 @@ pub struct ErrDeferEntry {
     pub id: i64,
     pub reads_start: i64,
     pub reads_len: i64,
+    pub binding_mark: i64,
+    pub order: i64,
+    pub span: ast::Span,
 }
 
 pub struct LoopStart {
     pub label: Name,
     pub since_id: i64,
+    pub cp_idx: i64,
+    pub defer_mark: i64,
 }
 
 pub struct MetaField {
@@ -550,23 +555,35 @@ struct Engine {
     missing_markers: array::Array<ast::Span>,
     current_std: bool,
     type_arg_values: SubstStore,
+    live_defers: array::Array<DeferredStmt>,
+    defer_base: i64,
     live_err_defers: array::Array<ErrDeferEntry>,
+    err_defer_base: i64,
     err_defer_reads: array::Array<ErrDeferRead>,
+    next_cleanup_order: i64,
     local_region_entries: array::Array<LocalRegionEntry>,
     pending_alloc_taints: array::Array<AllocTaint>,
+    taint_base: i64,
     capture_condition: bool,
     view_capture_call: ?ast::Expression,
     borrow_return: bool,
     method_call: ?ast::Expression,
     method_call_key: i64,
+    deref_target: ?ast::Expression,
+    deref_target_mutable: bool,
     lazy_default: Name,
     returned_views: array::Array<ast::Expression>,
+    returned_views_base: i64,
     lazy_std: bool,
     reached_std_by_fn: array::Array<bool>,
     pending_std: array::Array<FunctionHandle>,
     call_views: array::Array<CallView>,
+    call_views_base: i64,
     call_view_producer: ?ast::Expression,
     temp_borrows_buf: array::Array<TemporaryBorrow>,
+    temp_borrows_base: i64,
+    active_reservations_buf: array::Array<TemporaryBorrow>,
+    reservations_base: i64,
     borrow_sources_buf: array::Array<BorrowSource>,
     view_roots_buf: array::Array<BindingHandle>,
     delta_buf: array::Array<BindingDelta>,
@@ -574,6 +591,7 @@ struct Engine {
     qual_buf: string::String,
     func_has_tied_allocator: bool,
     replaying_defer: bool,
+    checking_defer_expr: bool,
     func_uses_regions: bool,
     current_region_depth: i64,
     next_region_root: i64,
@@ -658,23 +676,35 @@ fn new_engine(
         missing_markers: array::new<ast::Span>(var r),
         current_std: false,
         type_arg_values: new_subst_store(var r),
+        live_defers: array::new<DeferredStmt>(var r),
+        defer_base: 0,
         live_err_defers: array::new<ErrDeferEntry>(var r),
+        err_defer_base: 0,
         err_defer_reads: array::new<ErrDeferRead>(var r),
+        next_cleanup_order: 0,
         local_region_entries: array::new<LocalRegionEntry>(var r),
         pending_alloc_taints: array::new<AllocTaint>(var r),
+        taint_base: 0,
         capture_condition: false,
         view_capture_call: null,
         borrow_return: false,
         method_call: null,
         method_call_key: 0,
+        deref_target: null,
+        deref_target_mutable: false,
         lazy_default: empty_name(),
         returned_views: array::new<ast::Expression>(var r),
+        returned_views_base: 0,
         lazy_std: false,
         reached_std_by_fn: array::new<bool>(var r),
         pending_std: array::new<FunctionHandle>(var r),
         call_views: array::new<CallView>(var r),
+        call_views_base: 0,
         call_view_producer: null,
         temp_borrows_buf: array::new<TemporaryBorrow>(var r),
+        temp_borrows_base: 0,
+        active_reservations_buf: array::new<TemporaryBorrow>(var r),
+        reservations_base: 0,
         borrow_sources_buf: array::new<BorrowSource>(var r),
         view_roots_buf: array::new<BindingHandle>(var r),
         delta_buf: array::new<BindingDelta>(var r),
@@ -682,6 +712,7 @@ fn new_engine(
         qual_buf: string::new(var r),
         func_has_tied_allocator: false,
         replaying_defer: false,
+        checking_defer_expr: false,
         func_uses_regions: false,
         current_region_depth: 0,
         next_region_root: 1,
@@ -873,8 +904,18 @@ pub fn missing_move_markers_in_region(
     program: ast::Program,
     var markers: array::Array<ast::Span>
 ) -> ?diagnostic::Diagnostic {
+    return missing_move_markers_for_target_in_region(var r, var tree, program, stdtarget::host(), var markers);
+}
+
+pub fn missing_move_markers_for_target_in_region(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    program: ast::Program,
+    target: stdtarget::Target,
+    var markers: array::Array<ast::Span>
+) -> ?diagnostic::Diagnostic {
     region engine_r(r) {
-        var engine = new_engine(var engine_r, tree, program, stdtarget::host(), stdtarget::Cpu::Baseline);
+        var engine = new_engine(var engine_r, tree, program, target, stdtarget::Cpu::Baseline);
         engine.collect_missing_markers = true;
         if engine.check_program_inner(var engine_r, tree, program) |failed| {
             var index = 0;
@@ -1748,9 +1789,10 @@ fn (var self: Engine) compute_function_info(var r: mem::Region, name: Name, modu
         let dot = self.names.last_index_of(name, '.');
         if dot >= 0 {
             let recv = self.names.intern_slice(var r, name, 0, dot);
-            if self.is_struct(recv) {
+            let recv_base = self.names.generic_base_or_self(var r, recv);
+            if self.is_struct(recv_base) {
                 is_deinit_method = true;
-                deinit_receiver = recv;
+                deinit_receiver = recv_base;
             }
         }
     }
@@ -1853,7 +1895,9 @@ fn (var self: Engine) check_function(var r: mem::Region, tree: ast::Ast, handle:
     if self.define_params(var r, tree, handle, env, false) {
         return true;
     }
-    while self.pending_alloc_taints.pop() |_| {}
+    while self.pending_alloc_taints.len() > self.taint_base {
+        let _ = self.pending_alloc_taints.pop();
+    }
     let previous = self.enter_function_plain(handle);
     if self.check_function_body(var r, tree, handle, env) {
         self.restore_function(previous);
@@ -1868,10 +1912,29 @@ fn (var self: Engine) enter_function_plain(handle: FunctionHandle) -> FunctionRe
         loop_base: self.loop_base,
         temps_base: self.temps_base,
         places_base: self.places_base,
+        defer_base: self.defer_base,
+        err_defer_base: self.err_defer_base,
+        taint_base: self.taint_base,
+        temp_borrows_base: self.temp_borrows_base,
+        reservations_base: self.reservations_base,
+        returned_views_base: self.returned_views_base,
+        call_views_base: self.call_views_base,
+        call_view_producer: self.call_view_producer,
+        view_capture_call: self.view_capture_call,
+        method_call: self.method_call,
+        method_call_key: self.method_call_key,
+        deref_target: self.deref_target,
+        deref_target_mutable: self.deref_target_mutable,
         current_function: self.current_function,
         current_std: self.current_std,
         cpu: self.cpu,
         type_arg_values: self.type_arg_values.current,
+        capture_condition: self.capture_condition,
+        borrow_return: self.borrow_return,
+        lazy_default: self.lazy_default,
+        func_has_tied_allocator: self.func_has_tied_allocator,
+        replaying_defer: self.replaying_defer,
+        checking_defer_expr: self.checking_defer_expr,
         func_uses_regions: self.func_uses_regions,
         current_region_depth: self.current_region_depth,
         fn_return_region_depth: self.fn_return_region_depth,
@@ -1883,10 +1946,29 @@ fn (var self: Engine) enter_function_plain(handle: FunctionHandle) -> FunctionRe
     self.loop_base = self.loop_starts.len();
     self.temps_base = self.pending_owner_temps.len();
     self.places_base = self.pending_moved_places.len();
+    self.defer_base = self.live_defers.len();
+    self.err_defer_base = self.live_err_defers.len();
+    self.taint_base = self.pending_alloc_taints.len();
+    self.temp_borrows_base = self.temp_borrows_buf.len();
+    self.reservations_base = self.active_reservations_buf.len();
+    self.returned_views_base = self.returned_views.len();
+    self.call_views_base = self.call_views.len();
+    self.call_view_producer = null;
+    self.view_capture_call = null;
+    self.method_call = null;
+    self.method_call_key = 0;
+    self.deref_target = null;
+    self.deref_target_mutable = false;
     self.current_function = handle;
     let fn_info = self.functions.at(handle.index);
     self.current_std = fn_info.std;
     self.cpu = stdtarget::effective_cpu(self.target, self.base_cpu, fn_info.target_cpu);
+    self.capture_condition = false;
+    self.borrow_return = false;
+    self.lazy_default = empty_name();
+    self.func_has_tied_allocator = false;
+    self.replaying_defer = false;
+    self.checking_defer_expr = false;
     self.func_uses_regions = false;
     self.current_region_depth = 0;
     self.fn_return_region_depth = 0;
@@ -1901,10 +1983,29 @@ fn (var self: Engine) enter_function(var r: mem::Region, handle: FunctionHandle,
         loop_base: self.loop_base,
         temps_base: self.temps_base,
         places_base: self.places_base,
+        defer_base: self.defer_base,
+        err_defer_base: self.err_defer_base,
+        taint_base: self.taint_base,
+        temp_borrows_base: self.temp_borrows_base,
+        reservations_base: self.reservations_base,
+        returned_views_base: self.returned_views_base,
+        call_views_base: self.call_views_base,
+        call_view_producer: self.call_view_producer,
+        view_capture_call: self.view_capture_call,
+        method_call: self.method_call,
+        method_call_key: self.method_call_key,
+        deref_target: self.deref_target,
+        deref_target_mutable: self.deref_target_mutable,
         current_function: self.current_function,
         current_std: self.current_std,
         cpu: self.cpu,
         type_arg_values: self.type_arg_values.enter(var r, move subst),
+        capture_condition: self.capture_condition,
+        borrow_return: self.borrow_return,
+        lazy_default: self.lazy_default,
+        func_has_tied_allocator: self.func_has_tied_allocator,
+        replaying_defer: self.replaying_defer,
+        checking_defer_expr: self.checking_defer_expr,
         func_uses_regions: self.func_uses_regions,
         current_region_depth: self.current_region_depth,
         fn_return_region_depth: self.fn_return_region_depth,
@@ -1915,10 +2016,29 @@ fn (var self: Engine) enter_function(var r: mem::Region, handle: FunctionHandle,
     self.loop_base = self.loop_starts.len();
     self.temps_base = self.pending_owner_temps.len();
     self.places_base = self.pending_moved_places.len();
+    self.defer_base = self.live_defers.len();
+    self.err_defer_base = self.live_err_defers.len();
+    self.taint_base = self.pending_alloc_taints.len();
+    self.temp_borrows_base = self.temp_borrows_buf.len();
+    self.reservations_base = self.active_reservations_buf.len();
+    self.returned_views_base = self.returned_views.len();
+    self.call_views_base = self.call_views.len();
+    self.call_view_producer = null;
+    self.view_capture_call = null;
+    self.method_call = null;
+    self.method_call_key = 0;
+    self.deref_target = null;
+    self.deref_target_mutable = false;
     self.current_function = handle;
     let fn_info = self.functions.at(handle.index);
     self.current_std = fn_info.std;
     self.cpu = stdtarget::effective_cpu(self.target, self.base_cpu, fn_info.target_cpu);
+    self.capture_condition = false;
+    self.borrow_return = false;
+    self.lazy_default = empty_name();
+    self.func_has_tied_allocator = false;
+    self.replaying_defer = false;
+    self.checking_defer_expr = false;
     self.func_uses_regions = false;
     self.current_region_depth = 0;
     self.fn_return_region_depth = 0;
@@ -1934,12 +2054,44 @@ fn (var self: Engine) restore_function(previous: FunctionRestore) -> void {
     self.truncate_owner_temps(temps_base_arg_1);
     let places_base_arg_2 = self.places_base;
     self.truncate_moved_places(places_base_arg_2);
+    let defer_mark = self.defer_base;
+    self.restore_defers(defer_mark);
+    let err_defer_mark = self.err_defer_base;
+    self.restore_err_defers(err_defer_mark);
+    while self.pending_alloc_taints.len() > self.taint_base {
+        let _ = self.pending_alloc_taints.pop();
+    }
+    while self.returned_views.len() > self.returned_views_base {
+        let _ = self.returned_views.pop();
+    }
+    while self.call_views.len() > self.call_views_base {
+        let _ = self.call_views.pop();
+    }
     self.temps_base = previous.temps_base;
     self.places_base = previous.places_base;
+    self.defer_base = previous.defer_base;
+    self.err_defer_base = previous.err_defer_base;
+    self.taint_base = previous.taint_base;
+    self.temp_borrows_base = previous.temp_borrows_base;
+    self.reservations_base = previous.reservations_base;
+    self.returned_views_base = previous.returned_views_base;
+    self.call_views_base = previous.call_views_base;
+    self.call_view_producer = previous.call_view_producer;
+    self.view_capture_call = previous.view_capture_call;
+    self.method_call = previous.method_call;
+    self.method_call_key = previous.method_call_key;
+    self.deref_target = previous.deref_target;
+    self.deref_target_mutable = previous.deref_target_mutable;
     self.current_function = previous.current_function;
     self.current_std = previous.current_std;
     self.cpu = previous.cpu;
     self.type_arg_values.restore(previous.type_arg_values);
+    self.capture_condition = previous.capture_condition;
+    self.borrow_return = previous.borrow_return;
+    self.lazy_default = previous.lazy_default;
+    self.func_has_tied_allocator = previous.func_has_tied_allocator;
+    self.replaying_defer = previous.replaying_defer;
+    self.checking_defer_expr = previous.checking_defer_expr;
     self.func_uses_regions = previous.func_uses_regions;
     self.current_region_depth = previous.current_region_depth;
     self.fn_return_region_depth = previous.fn_return_region_depth;
@@ -1953,10 +2105,29 @@ struct FunctionRestore {
     loop_base: i64,
     temps_base: i64,
     places_base: i64,
+    defer_base: i64,
+    err_defer_base: i64,
+    taint_base: i64,
+    temp_borrows_base: i64,
+    reservations_base: i64,
+    returned_views_base: i64,
+    call_views_base: i64,
+    call_view_producer: ?ast::Expression,
+    view_capture_call: ?ast::Expression,
+    method_call: ?ast::Expression,
+    method_call_key: i64,
+    deref_target: ?ast::Expression,
+    deref_target_mutable: bool,
     current_function: ?FunctionHandle,
     current_std: bool,
     cpu: stdtarget::Cpu,
     type_arg_values: ?arena::Handle<Subst>,
+    capture_condition: bool,
+    borrow_return: bool,
+    lazy_default: Name,
+    func_has_tied_allocator: bool,
+    replaying_defer: bool,
+    checking_defer_expr: bool,
     func_uses_regions: bool,
     current_region_depth: i64,
     fn_return_region_depth: i64,
@@ -1970,6 +2141,9 @@ fn (var self: Engine) check_function_body(var r: mem::Region, tree: ast::Ast, ha
     self.init_function_regions(var r, handle, env);
     if self.check_block(var r, tree, env, body) {
         return true;
+    }
+    if self.block_terminates(tree, body) {
+        return false;
     }
     let decl_span = self.functions.at(handle.index).decl_span;
     return self.check_deinit_completeness(var r, tree, handle, env, decl_span);
@@ -1991,10 +2165,12 @@ fn (var self: Engine) check_deinit_completeness(var r: mem::Region, tree: ast::A
     }
     var check_resource_close = false;
     let first = first_opt orelse return false;
-    if is_recv and consumes_recv and self.is_union(first.type_name) {
-        let owner = self.lookup_name(env, first.name) orelse return false;
-        if self.binding_needs_consume(var r, owner) {
-            let _ = self.fail_leak_error(var r, tree, owner, plain_exit());
+    let self_binding = self.lookup_name(env, first.name) orelse return false;
+    let recv_type = self.store.binding_type(self_binding);
+    let recv_base = self.names.generic_base_or_self(var r, recv_type);
+    if is_recv and consumes_recv and self.is_union(recv_base) {
+        if self.binding_needs_consume(var r, self_binding) {
+            let _ = self.fail_leak_error(var r, tree, self_binding, plain_exit());
             return self.locate_failure(var r, span);
         }
         return false;
@@ -2003,21 +2179,26 @@ fn (var self: Engine) check_deinit_completeness(var r: mem::Region, tree: ast::A
         if !is_recv or !consumes_recv {
             return false;
         }
-        let recv_base = self.names.generic_base_or_self(var r, first.type_name);
-        if !self.is_resource_type(recv_base) or !self.is_struct(recv_base) {
+        if !self.is_struct(recv_base) {
+            return false;
+        }
+        if !self.is_resource_type(recv_base) and !self.value_type_needs_consume(var r, recv_type) {
             return false;
         }
         receiver = recv_base;
         check_resource_close = true;
+    } else {
+        receiver = recv_base;
     }
-    let self_binding = self.lookup_name(env, first.name) orelse return false;
     if self.store.binding_moved(self_binding) {
         return false;
     }
     var index = 0;
     while self.struct_field_at(receiver, index) |field| {
         index = index + 1;
-        let field_type = self.struct_field_type(receiver, field) orelse continue;
+        let declared_field_type = self.struct_field_type(receiver, field) orelse continue;
+        let substituted = self.substitute_struct_field(var r, recv_type, declared_field_type);
+        let field_type = self.bind_comptime_lengths(var r, substituted);
         if !self.field_type_needs_consume(var r, field_type) or self.owner_field_consumed(var r, self_binding, field_type, field) {
             continue;
         }
@@ -2076,7 +2257,8 @@ fn (var self: Engine) define_params(var r: mem::Region, tree: ast::Ast, handle: 
         if receiver_param and !value.borrowed_param and !value.mut_borrow and !consumes_recv {
             value.borrowed_param = !self.is_plain_data_type(var r, type_name);
         }
-        value.consume_exempt = (receiver_param and !self.is_union(type_name)) or consume_primitive;
+        let type_base = self.names.generic_base_or_self(var r, type_name);
+        value.consume_exempt = (receiver_param and !self.is_union(type_base)) or consume_primitive;
         if self.checks_thread_storage and self.thread_storage_needs_origin(var r, type_name) {
             let _ = self.unknown_thread_storage.put(var r, value.id, true);
         }

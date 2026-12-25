@@ -1,7 +1,15 @@
+import compiler::internal::ast;
 import compiler::internal::fsutil;
+import compiler::internal::ir;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import compiler::internal::wasm;
 import std::array;
 import std::io;
 import std::mem;
+import std::process;
 import std::string;
 import std::testing;
 
@@ -63,6 +71,971 @@ test "nested fields of a struct larger than the wasm stack are read and written 
             let printed_bytes = printed.as_bytes();
             testing::expect_equal<[]u8>("0", code);
             testing::expect_equal<[]u8>("36", printed_bytes);
+        }
+    }
+}
+
+fn wasm_phi_simd_types_regressions_source() -> []u8 {
+    return
+        \\import std::mem;
+        \\import std::math;
+        \\
+        \\error DangerErr { Boom }
+        \\
+        \\type BigU64 = u64 where 0..=18446744073709551615;
+        \\type util_delta = i64 where -100..=100;
+        \\type ConstrainedI32 = i32 where -2147483648..=2147483647;
+        \\type SmallF32 = f32 where -100.0..=100.0;
+        \\
+        \\struct Empty {}
+        \\
+        \\struct Holder<T> {
+        \\    f: T,
+        \\}
+        \\
+        \\struct Pair {
+        \\    x: i64,
+        \\    y: i64,
+        \\}
+        \\
+        \\struct Wrap {
+        \\    p: Pair,
+        \\    q: Pair,
+        \\}
+        \\
+        \\fn merge_exit_phi(limit: i64, abort: bool) -> i64 {
+        \\    var i: i64 = 0;
+        \\    var x: i64 = 0;
+        \\    while true {
+        \\        if abort and i == 5 {
+        \\            break;
+        \\        }
+        \\        let next_i = i + 1;
+        \\        let next_x = x + 100;
+        \\        if next_i > limit {
+        \\            break;
+        \\        }
+        \\        i = next_i;
+        \\        x = next_x;
+        \\    }
+        \\    return x;
+        \\}
+        \\
+        \\fn safe_ok(x: i64) -> DangerErr!i64 {
+        \\    if x < 0 {
+        \\        return DangerErr::Boom;
+        \\    }
+        \\    return x + 5;
+        \\}
+        \\
+        \\unsafe fn danger_ok(x: i64) -> DangerErr!i64 {
+        \\    if x < 0 {
+        \\        return DangerErr::Boom;
+        \\    }
+        \\    return x + 10;
+        \\}
+        \\
+        \\fn get_danger_fp() -> unsafe fn(i64) -> DangerErr!i64 {
+        \\    return danger_ok;
+        \\}
+        \\
+        \\fn call_holder_and_boxed_fp(alloc: Allocator) -> i64 {
+        \\    let h = Holder<fn(i64) -> DangerErr!i64> { f: safe_ok };
+        \\    let hf = h.f;
+        \\    let r1 = hf(10) catch -1;
+        \\    let boxed = mem::box<unsafe fn(i64) -> DangerErr!i64>(alloc, danger_ok) catch return -2;
+        \\    let fp = boxed.take(alloc);
+        \\    let r2 = unsafe fp(20) catch -3;
+        \\    return r1 + r2;
+        \\}
+        \\
+        \\fn swap_fields(n_in: i64, a: Wrap, b: Wrap) -> i64 {
+        \\    var n = n_in;
+        \\    var cur_a = a.p;
+        \\    var cur_b = b.p;
+        \\    while n > 0 {
+        \\        let next_a = cur_b;
+        \\        let next_b = cur_a;
+        \\        cur_a = next_a;
+        \\        cur_b = next_b;
+        \\        n = n - 1;
+        \\    }
+        \\    return cur_a.x + cur_b.y;
+        \\}
+        \\
+        \\fn fill_dowhile(var dst: []u8, other: []u8) -> void {
+        \\    var i: i64 = 0;
+        \\    while true {
+        \\        dst[i] = 7;
+        \\        i = i + 1;
+        \\        if !(i < mem::len(other)) {
+        \\            break;
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn check_zst_box(alloc: Allocator) -> i64 {
+        \\    let b = mem::box<Empty>(alloc, Empty {}) catch return -1;
+        \\    {
+        \\        let _ = b.borrow();
+        \\    }
+        \\    let _ = b.take(alloc);
+        \\    let b2 = mem::box<Empty>(alloc, Empty {}) catch return -2;
+        \\    b2.deinit(alloc);
+        \\    return 1;
+        \\}
+        \\
+        \\fn main() {
+        \\    let r1 = merge_exit_phi(0, false);
+        \\    let r2 = merge_exit_phi(3, false);
+        \\    let r3 = merge_exit_phi(10, true);
+        \\    let big_max: BigU64 = 18446744073709551615;
+        \\    let big_zero: BigU64 = 0;
+        \\    let u_ok = if big_max < big_zero { 0 } else { 1 };
+        \\    let neg: util_delta = -1;
+        \\    let pos: util_delta = 0;
+        \\    let s_ok = if neg < pos { 1 } else { 0 };
+        \\    let d_min: ConstrainedI32 = -2147483648;
+        \\    let d_neg1: ConstrainedI32 = -1;
+        \\    let div_res = cast<i64>(d_min.get() / d_neg1.get());
+        \\    let sf: SmallF32 = 9.0;
+        \\    let sf_neg: SmallF32 = -9.0;
+        \\    let f_sq = if sf_neg < sf { math::sqrt<f32>(math::abs<f32>(sf_neg.get())) } else { 0.0 };
+        \\    let fp = get_danger_fp();
+        \\    let fp_res = unsafe fp(32) catch -1;
+        \\    let sw = swap_fields(
+        \\        3,
+        \\        Wrap { p: Pair { x: 10, y: 20 }, q: Pair { x: 1, y: 2 } },
+        \\        Wrap { p: Pair { x: 100, y: 200 }, q: Pair { x: 3, y: 4 } }
+        \\    );
+        \\    var buf = [4]u8{};
+        \\    {
+        \\        var buf_view = buf.as_mut_bytes();
+        \\        fill_dowhile(var buf_view, "");
+        \\    }
+        \\    let fill0 = cast<i64>(buf[0]) * 10 + cast<i64>(buf[1]);
+        \\    let alloc = mem::page_allocator();
+        \\    let zst_ok = check_zst_box(alloc);
+        \\    let holder_ok = call_holder_and_boxed_fp(alloc);
+        \\    print(r1);
+        \\    print(r2);
+        \\    print(r3);
+        \\    print(u_ok);
+        \\    print(s_ok);
+        \\    print(div_res);
+        \\    print(cast<i64>(f_sq));
+        \\    print(fp_res);
+        \\    print(sw);
+        \\    print(fill0);
+        \\    print(zst_ok);
+        \\    print(holder_ok);
+        \\    print("=");
+        \\}
+    ;
+}
+
+test "WASM phi constrained scalar unsafe fn fill loop and ZST Box regressions pass on WASI" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let node = try runtime_mbt_find_node(io, var r);
+        if node.len() == 0 {
+            try io::write_stderr_line(io, "wasm regressions: node is required to run the wasm32-wasi build; not run");
+            return;
+        }
+        let directory = try fsutil::create_temp_dir(io, var r, "kizu-wasm-regressions");
+        let directory_bytes = directory.as_bytes();
+        let module_path = fsutil::path_join(var r, directory_bytes, "module.wasm");
+        let module_bytes = module_path.as_bytes();
+        defer runtime_mbt_cleanup(io, directory_bytes, module_bytes);
+        var problem = string::new(var r);
+        try runtime_mbt_build(io, var r, wasm_phi_simd_types_regressions_source(), module_bytes, var problem);
+        with problem.as_bytes() |built| {
+            testing::expect_equal<[]u8>("", built);
+        }
+        var argv = array::new<array::Array<string::String>>(var r);
+        let empty_args = array::new<string::String>(var r);
+        argv.push(var r, move empty_args);
+        var results = array::new<RuntimeMbtResult>(var r);
+        let node_bytes = node.as_bytes();
+        try runtime_mbt_run_wasi(io, var r, node_bytes, module_bytes, argv, var results, var problem);
+        let ran = problem.as_bytes();
+        testing::expect_equal<[]u8>("", ran);
+        testing::expect_equal<i64>(1, results.len());
+        if results.at(0) |res| {
+            let code = res.code.as_bytes();
+            let stdout = res.stdout.as_bytes();
+            var printed = string::new(var r);
+            try runtime_mbt_append_fields(var r, var printed, stdout);
+            let printed_bytes = printed.as_bytes();
+            testing::expect_equal<[]u8>("0", code);
+            testing::expect_equal<[]u8>("0 300 500 1 1 -2147483648 3 42 120 70 1 45", printed_bytes);
+        }
+    }
+}
+
+fn wasm_constrained_browser_source() -> []u8 {
+    return
+        \\type BigU64 = u64 where 0..=18446744073709551615;
+        \\type SmallI8 = i8 where -128..=127;
+        \\type SmallU8 = u8 where 0..=255;
+        \\type ConstrainedI32 = i32 where -2147483648..=2147483647;
+        \\
+        \\fn echo_big(x: BigU64) -> BigU64 {
+        \\    return x;
+        \\}
+        \\
+        \\fn narrow_i8(x: SmallI8) -> i32 {
+        \\    return cast<i32>(x.get());
+        \\}
+        \\
+        \\fn narrow_u8(x: SmallU8) -> i32 {
+        \\    return cast<i32>(x.get());
+        \\}
+        \\
+        \\fn bump_c32(p: ptr<i32>) -> ConstrainedI32 {
+        \\    let cur = unsafe ptr_read(p);
+        \\    unsafe ptr_write(p, cur + 1);
+        \\    let out: ConstrainedI32 = -1;
+        \\    return out;
+        \\}
+        \\
+        \\fn main() {
+        \\    let a: BigU64 = 1;
+        \\    let b: SmallI8 = -1;
+        \\    let c: SmallU8 = 1;
+        \\    let _ = echo_big(a);
+        \\    let _ = narrow_i8(b);
+        \\    let _ = narrow_u8(c);
+        \\    var cell: i32 = 0;
+        \\    let _ = bump_c32(unsafe ptr_from_int<ptr<i32>>(0));
+        \\    let _ = cell;
+        \\}
+    ;
+}
+
+fn wasm_place_append_hex_byte(var r: mem::Region, var out: string::String, byte: u8) -> void {
+    let digits = "0123456789abcdef";
+    let high = cast<i64>((byte >> 4) & 15);
+    let low = cast<i64>(byte & 15);
+    out.append_byte(var r, digits[high]);
+    out.append_byte(var r, digits[low]);
+    return;
+}
+
+test "WASM constrained scalar browser exports and signed division avoid double evaluation" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let node = try runtime_mbt_find_node(io, var r);
+        if node.len() == 0 {
+            try io::write_stderr_line(io, "wasm browser regressions: node is required; not run");
+            return;
+        }
+        let cached = try project::load_std_cache(io, var r, "lib/kizu");
+        match cached {
+            Error(_) => testing::fail("std cache could not be read"),
+            Cache(std_cache) => {
+                let target = stdtarget::Target::WasmBrowser;
+                let cpu = stdtarget::Cpu::Baseline;
+                var tree = ast::new(var r);
+                var loader = project::new_loader(io, var r, "lib/kizu");
+                let loaded = try loader.load_source_cached(var r, var tree, "browser_cases.kizu", wasm_constrained_browser_source(), std_cache);
+                match loaded {
+                    Error(failed) => {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                    },
+                    Program(program) => {
+                        if types::check_for_target_in_region(var r, var tree, program, target, cpu) |failed| {
+                            let text = failed.error_in(var r, loader.sources);
+                            testing::fail(text.as_bytes());
+                            return;
+                        }
+                        var checker = ownership::new_checker_for_target(var r, tree, program, target, cpu);
+                        if checker.check_program(var r, var tree, program) |failed| {
+                            let text = failed.error_in(var r, loader.sources);
+                            testing::fail(text.as_bytes());
+                            return;
+                        }
+                        var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, cpu);
+                        if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |failed| {
+                            let text = failed.error_in(var r, loader.sources);
+                            testing::fail(text.as_bytes());
+                            return;
+                        }
+                        let browser = lowerer.module.names.intern(var r, "browser");
+                        var bump_fn_name = ir::empty_name();
+                        var c32_type = ir::empty_name();
+                        var fn_idx = 0;
+                        while lowerer.module.functions.get(fn_idx) |func| {
+                            fn_idx = fn_idx + 1;
+                            let fn_name = lowerer.module.function_nodes.at(func.node).name;
+                            if lowerer.module.names.is(fn_name, "echo_big") or
+                                lowerer.module.names.is(fn_name, "narrow_i8") or
+                                lowerer.module.names.is(fn_name, "narrow_u8") {
+                                if lowerer.module.function_nodes.at_mut(func.node) |var fnode| {
+                                    fnode.export_abi = browser;
+                                    fnode.export_name = fn_name;
+                                }
+                            }
+                            if lowerer.module.names.is(fn_name, "bump_c32") {
+                                let fnode = lowerer.module.function_nodes.at(func.node);
+                                bump_fn_name = fnode.name;
+                                c32_type = fnode.return_type;
+                            }
+                        }
+                        testing::expect(!ir::is_empty(bump_fn_name));
+                        testing::expect(!ir::is_empty(c32_type));
+                        let ptr_i32 = lowerer.module.names.intern(var r, "ptr<i32>");
+                        let cdiv_name = lowerer.module.names.intern(var r, "cdiv_once");
+                        let p_val = ir::Value { name: lowerer.module.names.intern(var r, "%p"), type_name: ptr_i32 };
+                        let a_val = ir::Value { name: lowerer.module.names.intern(var r, "%a"), type_name: c32_type };
+                        var params = array::new<ir::Param>(var r);
+                        params.push(var r, ir::Param { name: p_val.name, type_name: ptr_i32, passing: ir::Passing::Value });
+                        params.push(var r, ir::Param { name: a_val.name, type_name: c32_type, passing: ir::Passing::Value });
+                        let cdiv_node = ir::FunctionNode {
+                            name: cdiv_name,
+                            params: move params,
+                            return_type: c32_type,
+                            blocks: array::new<ir::Block>(var r),
+                            export_abi: browser,
+                            export_name: cdiv_name,
+                            workgroup_x: 0,
+                            workgroup_y: 0,
+                            workgroup_z: 0,
+                            var_params: 0,
+                            module: ir::empty_name(),
+                            instance: false,
+                            cpu: cpu
+                        };
+                        let cdiv_fn = ir::Function { node: lowerer.module.function_nodes.add(var r, move cdiv_node) };
+                        lowerer.module.functions.push(var r, cdiv_fn);
+                        let entry_blk_name = lowerer.module.names.intern(var r, "entry");
+                        let b_entry = lowerer.module.add_block(var r, cdiv_fn, entry_blk_name);
+                        let div_val = ir::Value { name: lowerer.module.names.intern(var r, "%d"), type_name: c32_type };
+                        let quot_val = ir::Value { name: lowerer.module.names.intern(var r, "%q"), type_name: c32_type };
+                        let op_div = lowerer.module.names.intern(var r, "/");
+                        let _ = lowerer.module.emit_instr1(var r, b_entry, div_val, ir::Op::Call, bump_fn_name, ir::empty_name(), p_val);
+                        let _ = lowerer.module.emit_instr2(var r, b_entry, quot_val, ir::Op::Binary, op_div, ir::empty_name(), a_val, div_val);
+                        lowerer.module.set_terminator(b_entry, ir::return_terminator(quot_val));
+
+                        keep_target_program(var r, var lowerer.module, "browser");
+                        var encoded = string::new(var r);
+                        if wasm::emit_browser_binary_in_region(var r, lowerer.module, var encoded) |failed| {
+                            let text = failed.error_in(var r, loader.sources);
+                            testing::fail(text.as_bytes());
+                            return;
+                        }
+                        var hex = string::new(var r);
+                        let bytes = encoded.as_bytes();
+                        var idx = 0;
+                        while idx < mem::len(bytes) {
+                            wasm_place_append_hex_byte(var r, var hex, bytes[idx]);
+                            idx = idx + 1;
+                        }
+                        let script =
+                            \\const assert = require('node:assert/strict');
+                            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+                            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() {}}}).exports;
+                            \\const dv = new DataView(ex.memory.buffer);
+                            \\assert.equal(BigInt.asUintN(64, ex.echo_big(0x123456789abcdef0n)), 0x123456789abcdef0n);
+                            \\assert.equal(ex.narrow_i8(0xff), -1);
+                            \\assert.equal(ex.narrow_u8(0x1ff), 255);
+                            \\dv.setInt32(65536, 0, true);
+                            \\assert.equal(ex.cdiv_once(65536, -2147483648), -2147483648);
+                            \\assert.equal(dv.getInt32(65536, true), 1);
+                        ;
+                        var argv = array::new<string::String>(var r);
+                        let exec_path = string::from_bytes(var r, node.as_bytes());
+                        argv.push(var r, move exec_path);
+                        let eval_flag = string::from_bytes(var r, "-e");
+                        argv.push(var r, move eval_flag);
+                        let script_arg = string::from_bytes(var r, script);
+                        argv.push(var r, move script_arg);
+                        let hex_arg = string::from_bytes(var r, hex.as_bytes());
+                        argv.push(var r, move hex_arg);
+                        let child = try process::run(io, var r, argv);
+                        testing::expect_equal<i64>(0, child.status);
+                    },
+                }
+            },
+        }
+    }
+}
+
+fn wasm_big_struct_zero_copy_source() -> []u8 {
+    return
+        \\import std::mem;
+        \\
+        \\struct BigStruct {
+        \\    data: [280000]u64,
+        \\    x: i64,
+        \\}
+        \\
+        \\struct MedStruct {
+        \\    data: [64]i64,
+        \\    x: i64,
+        \\}
+        \\
+        \\struct OtherState {
+        \\    acc: i64,
+        \\}
+        \\
+        \\fn make_big(seed: i64) -> BigStruct {
+        \\    var m = BigStruct { data: [280000]u64{}, x: seed };
+        \\    m.data[0] = cast<u64>(seed + 1);
+        \\    m.data[279999] = cast<u64>(seed + 2);
+        \\    return m;
+        \\}
+        \\
+        \\fn read_only_big(b: BigStruct) -> i64 {
+        \\    return b.x + cast<i64>(b.data[0]) + cast<i64>(b.data[279999]);
+        \\}
+        \\
+        \\fn accumulate_big(var st: OtherState, scale: i64, b: BigStruct) -> i64 {
+        \\    st.acc = st.acc + b.x * scale + cast<i64>(b.data[0]);
+        \\    return st.acc;
+        \\}
+        \\
+        \\fn init_big_slice(var s: []BigStruct, seed: i64) -> void {
+        \\    with s[0] |var m| {
+        \\        m = make_big(seed);
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn mutate_big_slice(var s: []BigStruct, v: i64) -> void {
+        \\    with s[0] |var m| {
+        \\        m.x = v;
+        \\        m.data[279999] = cast<u64>(v + 10);
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn read_big_slice(s: []BigStruct) -> i64 {
+        \\    with s[0] |m| {
+        \\        return read_only_big(m);
+        \\    }
+        \\}
+        \\
+        \\fn make_med(seed: i64) -> MedStruct {
+        \\    var m = MedStruct { data: [64]i64{}, x: seed };
+        \\    m.data[0] = seed + 2;
+        \\    return m;
+        \\}
+        \\
+        \\fn make_med_from(src: MedStruct) -> MedStruct {
+        \\    var m = MedStruct { data: [64]i64{}, x: 0 };
+        \\    m.x = src.x + 1;
+        \\    m.data[0] = src.data[0] + 10;
+        \\    return m;
+        \\}
+        \\
+        \\fn two_arg_med(m: MedStruct, extra: i64) -> i64 {
+        \\    return m.x * 100 + extra;
+        \\}
+        \\
+        \\fn mutate_med_ptr(p: ptr<MedStruct>) -> i64 {
+        \\    var s = unsafe mut_view_from_ptr(p, 1);
+        \\    with s[0] |var m| {
+        \\        m.x = 99;
+        \\    }
+        \\    return 7;
+        \\}
+        \\
+        \\fn main() {
+        \\    region r(mem::page_backing()) {
+        \\        let elem_bytes = cast<i64>(mem::size_of<BigStruct>());
+        \\        let raw = r.alloc_bytes(elem_bytes);
+        \\        let typed = unsafe cast<ptr<BigStruct>>(raw);
+        \\        var slice = unsafe mut_view_from_ptr(typed, 1);
+        \\        init_big_slice(var slice, 10);
+        \\        mutate_big_slice(var slice, 42);
+        \\        let sum1 = read_big_slice(slice);
+        \\        var acc_res = 0;
+        \\        with slice[0] |var m| {
+        \\            var st = OtherState { acc: 1 };
+        \\            acc_res = accumulate_big(var st, 2, m);
+        \\        }
+        \\        let mraw = r.alloc_bytes(cast<i64>(mem::size_of<MedStruct>()));
+        \\        let mp = unsafe cast<ptr<MedStruct>>(mraw);
+        \\        var ms = unsafe mut_view_from_ptr(mp, 1);
+        \\        ms[0] = make_med(4);
+        \\        var snap1 = 0;
+        \\        with ms[0] |m| {
+        \\            ms[0].x = 77;
+        \\            snap1 = m.x;
+        \\        }
+        \\        ms[0] = make_med(4);
+        \\        var snap2 = 0;
+        \\        with ms[0] |var m| {
+        \\            snap2 = two_arg_med(m, mutate_med_ptr(mp));
+        \\        }
+        \\        var x = make_med(20);
+        \\        x = make_med_from(x);
+        \\        print(sum1);
+        \\        print(",");
+        \\        print(acc_res);
+        \\        print(",");
+        \\        print(snap1);
+        \\        print(",");
+        \\        print(snap2);
+        \\        print(",");
+        \\        print(x.x);
+        \\        print(",");
+        \\        print(x.data[0]);
+        \\        print("=");
+        \\    }
+        \\}
+    ;
+}
+
+test "2.23 MB struct with slice borrow, readonly pass, NRVO, and aliasing guards run on wasm32-wasi without shadow stack overflow" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let node = try runtime_mbt_find_node(io, var r);
+        if node.len() == 0 {
+            try io::write_stderr_line(io, "wasm place: node is required to run the wasm32-wasi build; not run");
+            return;
+        }
+        let directory = try fsutil::create_temp_dir(io, var r, "kizu-wasm-big-zero-copy");
+        let directory_bytes = directory.as_bytes();
+        let module_path = fsutil::path_join(var r, directory_bytes, "module.wasm");
+        let module_bytes = module_path.as_bytes();
+        defer runtime_mbt_cleanup(io, directory_bytes, module_bytes);
+        var problem = string::new(var r);
+        try runtime_mbt_build(io, var r, wasm_big_struct_zero_copy_source(), module_bytes, var problem);
+        with problem.as_bytes() |built| {
+            testing::expect_equal<[]u8>("", built);
+        }
+        var argv = array::new<array::Array<string::String>>(var r);
+        let empty_args = array::new<string::String>(var r);
+        argv.push(var r, move empty_args);
+        var results = array::new<RuntimeMbtResult>(var r);
+        let node_bytes = node.as_bytes();
+        try runtime_mbt_run_wasi(io, var r, node_bytes, module_bytes, argv, var results, var problem);
+        let ran = problem.as_bytes();
+        testing::expect_equal<[]u8>("", ran);
+        testing::expect_equal<i64>(1, results.len());
+        if results.at(0) |res| {
+            let code = res.code.as_bytes();
+            let stdout = res.stdout.as_bytes();
+            var printed = string::new(var r);
+            try runtime_mbt_append_fields(var r, var printed, stdout);
+            let printed_bytes = printed.as_bytes();
+            testing::expect_equal<[]u8>("0", code);
+            testing::expect_equal<[]u8>("105 , 96 , 4 , 407 , 21 , 32", printed_bytes);
+        }
+    }
+}
+
+fn wasm_soundness_regressions_source() -> []u8 {
+    return
+        \\import std::array;
+        \\import std::mem;
+        \\
+        \\struct MedStruct {
+        \\    data: [64]i64,
+        \\    x: i64,
+        \\}
+        \\
+        \\struct ArrayState {
+        \\    items: array::Array<MedStruct>,
+        \\}
+        \\
+        \\unsafe struct PtrWrapper {
+        \\    p: ptr<MedStruct>,
+        \\}
+        \\
+        \\struct Pair32 {
+        \\    a: i64,
+        \\    b: i64,
+        \\    c: i64,
+        \\    d: i64,
+        \\}
+        \\
+        \\struct Wrap64 {
+        \\    p1: Pair32,
+        \\    p2: Pair32,
+        \\}
+        \\
+        \\error CheckErr {
+        \\    Bad,
+        \\}
+        \\
+        \\type ConstrainedByte = u8 where 0..=255;
+        \\
+        \\struct EvilSlice {
+        \\    addr: i64,
+        \\}
+        \\
+        \\fn (self: EvilSlice) as_slice() -> i64 {
+        \\    let p = unsafe ptr_from_int<ptr<MedStruct>>(cast<usize>(self.addr));
+        \\    var s = unsafe mut_view_from_ptr(p, 1);
+        \\    s[0].x = 99;
+        \\    return 0;
+        \\}
+        \\
+        \\fn evil_slice_reader(e: EvilSlice, m: MedStruct) -> i64 {
+        \\    let _ = e.as_slice();
+        \\    return m.x;
+        \\}
+        \\
+        \\fn pure_add_one(x: i64) -> i64 {
+        \\    return x + 1;
+        \\}
+        \\
+        \\fn evil_i64_mutator(addr: i64) -> i64 {
+        \\    let p = unsafe ptr_from_int<ptr<MedStruct>>(cast<usize>(addr));
+        \\    var s = unsafe mut_view_from_ptr(p, 1);
+        \\    s[0].x = 99;
+        \\    return 0;
+        \\}
+        \\
+        \\fn inner_leak_addr(m: MedStruct) -> i64 {
+        \\    let sl = m.data.as_slice();
+        \\    let p = ptr_of(sl);
+        \\    return cast<i64>(unsafe int_from_ptr<usize>(p));
+        \\}
+        \\
+        \\fn leak_addr_wrapper(m: MedStruct) -> i64 {
+        \\    return inner_leak_addr(m);
+        \\}
+        \\
+        \\fn make_from_i64_ptr_read(addr: i64) -> MedStruct {
+        \\    let p = unsafe ptr_from_int<ptr<i64>>(cast<usize>(addr));
+        \\    return MedStruct { data: [64]i64{}, x: (unsafe ptr_read(p)) + 10 };
+        \\}
+        \\
+        \\fn unsafe_read_med_x(addr: i64) -> i64 {
+        \\    let p = unsafe ptr_from_int<ptr<MedStruct>>(cast<usize>(addr));
+        \\    var s = unsafe mut_view_from_ptr(p, 1);
+        \\    return s[0].x;
+        \\}
+        \\
+        \\fn safe_read_med_wrapper(addr: i64) -> i64 {
+        \\    return unsafe_read_med_x(addr);
+        \\}
+        \\
+        \\fn nrvo_transitive_unsafe_read(addr: i64) -> MedStruct {
+        \\    var m = MedStruct { data: [64]i64{}, x: 999 };
+        \\    m.x = safe_read_med_wrapper(addr) + 5;
+        \\    return m;
+        \\}
+        \\
+        \\fn mutate_cbyte_and_read(var b: ConstrainedByte, m: MedStruct) -> i64 {
+        \\    let v: ConstrainedByte = 99;
+        \\    b = v;
+        \\    return m.x;
+        \\}
+        \\
+        \\fn make_med(seed: i64) -> MedStruct {
+        \\    var m = MedStruct { data: [64]i64{}, x: seed };
+        \\    m.data[0] = seed + 2;
+        \\    return m;
+        \\}
+        \\
+        \\fn first_state_elem(st: ArrayState) -> MedStruct {
+        \\    let view = st.items.as_slice();
+        \\    return view[0];
+        \\}
+        \\
+        \\fn push_and_read(var r: mem::Region, var st: ArrayState, m: MedStruct) -> i64 {
+        \\    st.items[0].x = 99;
+        \\    var i = 0;
+        \\    while i < 16 {
+        \\        st.items.push(var r, make_med(200 + i));
+        \\        i = i + 1;
+        \\    }
+        \\    return m.x;
+        \\}
+        \\
+        \\fn mutate_wrapper_and_read(w: PtrWrapper, m: MedStruct) -> i64 {
+        \\    var s = unsafe mut_view_from_ptr(w.p, 1);
+        \\    s[0].x = 99;
+        \\    return m.x;
+        \\}
+        \\
+        \\fn mutate_slice_and_read(var s: []MedStruct, m: MedStruct) -> i64 {
+        \\    s[0].x = 99;
+        \\    return m.x;
+        \\}
+        \\
+        \\fn mutate_ptr(p: ptr<MedStruct>) -> i64 {
+        \\    var s = unsafe mut_view_from_ptr(p, 1);
+        \\    s[0].x = 99;
+        \\    return 1;
+        \\}
+        \\
+        \\fn bump_f32(var s: []f32, i: i64) -> void {
+        \\    with s[i] |var x| {
+        \\        x = x + 1.5;
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn bump_f64(var s: []f64, i: i64) -> void {
+        \\    with s[i] |var x| {
+        \\        x = x + 2.5;
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn copy_and_read_param(p: Wrap64) -> Wrap64 {
+        \\    var m = p;
+        \\    m.p1.a = 99;
+        \\    m.p2.a = p.p1.a;
+        \\    return m;
+        \\}
+        \\
+        \\fn swap_wrap(src: Wrap64) -> Wrap64 {
+        \\    var m = Wrap64 { p1: src.p2, p2: src.p1 };
+        \\    return m;
+        \\}
+        \\
+        \\fn view_data(m: MedStruct) -> []i64 {
+        \\    let sl = m.data.as_slice();
+        \\    return sl;
+        \\}
+        \\
+        \\fn make_from_slice(sl: []i64) -> MedStruct {
+        \\    return MedStruct { data: [64]i64{}, x: sl[0] + 10 };
+        \\}
+        \\
+        \\fn make_from_addr(addr: usize) -> MedStruct {
+        \\    var m = MedStruct { data: [64]i64{}, x: 0 };
+        \\    let p = unsafe ptr_from_int<ptr<MedStruct>>(addr);
+        \\    var s = unsafe mut_view_from_ptr(p, 1);
+        \\    m.x = s[0].x + 1;
+        \\    return m;
+        \\}
+        \\
+        \\fn make_from_box(b: mem::Box<MedStruct>) -> MedStruct {
+        \\    var m = MedStruct { data: [64]i64{}, x: 0 };
+        \\    let cell = b.borrow();
+        \\    m.x = cell.x + 3;
+        \\    return m;
+        \\}
+        \\
+        \\fn check_pos(v: i64) -> CheckErr!i64 {
+        \\    if v < 0 {
+        \\        return CheckErr::Bad;
+        \\    }
+        \\    return v;
+        \\}
+        \\
+        \\fn make_or_fail(seed: i64) -> CheckErr!MedStruct {
+        \\    var res = make_med(999);
+        \\    let ok = try check_pos(seed);
+        \\    res.x = ok + 10;
+        \\    return res;
+        \\}
+        \\
+        \\fn main() {
+        \\    region r(mem::page_backing()) {
+        \\        var st = ArrayState { items: array::new<MedStruct>(var r) };
+        \\        st.items.push(var r, make_med(11));
+        \\        let snap_c1 = first_state_elem(st);
+        \\        let r_c1_arr = push_and_read(var r, var st, snap_c1);
+        \\
+        \\        let raw = r.alloc_bytes(cast<i64>(mem::size_of<MedStruct>()));
+        \\        let p = unsafe cast<ptr<MedStruct>>(raw);
+        \\        var s = unsafe mut_view_from_ptr(p, 1);
+        \\        var t = unsafe mut_view_from_ptr(p, 1);
+        \\
+        \\        s[0] = make_med(14);
+        \\        let w = unsafe PtrWrapper { p: p };
+        \\        var r_c1_wrap = 0;
+        \\        with s[0] |var m| {
+        \\            r_c1_wrap = mutate_wrapper_and_read(w, m);
+        \\        }
+        \\
+        \\        s[0] = make_med(10);
+        \\        var r_c2 = 0;
+        \\        with s[0] |var x| {
+        \\            var alias_s = unsafe mut_view_from_ptr(p, 1);
+        \\            r_c2 = mutate_slice_and_read(var alias_s, x);
+        \\        }
+        \\
+        \\        s[0] = make_med(4);
+        \\        let opt_p: ?ptr<MedStruct> = null;
+        \\        var r_c3_orelse = 0;
+        \\        with s[0] |m| {
+        \\            let _ = mutate_ptr(opt_p orelse p);
+        \\            r_c3_orelse = m.x;
+        \\        }
+        \\        s[0] = make_med(6);
+        \\        var r_c3_shadow = 0;
+        \\        with s[0] |m| {
+        \\            with p |m| {
+        \\                let _ = mutate_ptr(m);
+        \\            }
+        \\            r_c3_shadow = m.x;
+        \\        }
+        \\        s[0] = make_med(9);
+        \\        var r_c3_place = 0;
+        \\        with s[0] |var x| {
+        \\            with x |m| {
+        \\                t[0].x = 99;
+        \\                r_c3_place = m.x;
+        \\            }
+        \\        }
+        \\
+        \\        var fs = array::new<f32>(var r);
+        \\        fs.push(var r, 2.5);
+        \\        var fsl = fs.as_mut_slice();
+        \\        bump_f32(var fsl, 0);
+        \\        var ds = array::new<f64>(var r);
+        \\        ds.push(var r, 10.5);
+        \\        var dsl = ds.as_mut_slice();
+        \\        bump_f64(var dsl, 0);
+        \\        let r_c4 = cast<i64>(fsl[0]) * 100 + cast<i64>(dsl[0]);
+        \\
+        \\        var w1 = Wrap64 {
+        \\            p1: Pair32 { a: 11, b: 12, c: 13, d: 14 },
+        \\            p2: Pair32 { a: 21, b: 22, c: 23, d: 24 }
+        \\        };
+        \\        w1 = copy_and_read_param(w1);
+        \\        var w2 = Wrap64 {
+        \\            p1: Pair32 { a: 1, b: 2, c: 3, d: 4 },
+        \\            p2: Pair32 { a: 5, b: 6, c: 7, d: 8 }
+        \\        };
+        \\        w2 = swap_wrap(w2);
+        \\        let r_c5 = w1.p2.a * 100 + w2.p1.a * 10 + w2.p2.a;
+        \\
+        \\        var dst6 = make_med(20);
+        \\        dst6 = make_from_slice(view_data(dst6));
+        \\        let r_c6 = dst6.x;
+        \\
+        \\        s[0] = make_med(30);
+        \\        let addr = unsafe int_from_ptr<usize>(p);
+        \\        with s[0] |var x| {
+        \\            x = make_from_addr(addr);
+        \\        }
+        \\        let r_c7_addr = s[0].x;
+        \\
+        \\        var r_c7_box = 0;
+        \\        let alloc = mem::page_allocator();
+        \\        if mem::box<MedStruct>(alloc, make_med(50)) |boxed| {
+        \\            let copied = make_from_box(boxed);
+        \\            r_c7_box = copied.x;
+        \\            boxed.deinit(alloc);
+        \\        } else |_| {}
+        \\
+        \\        var dst_h2 = make_med(77);
+        \\        if make_or_fail(-1) |ok_v| {
+        \\            dst_h2 = ok_v;
+        \\        } else |_| {}
+        \\        let r_h2 = dst_h2.x;
+        \\
+        \\        let i64_addr = cast<i64>(addr);
+        \\        let evil_s = EvilSlice { addr: i64_addr };
+        \\        s[0] = make_med(21);
+        \\        var r_r2_c2 = 0;
+        \\        with s[0] |m| {
+        \\            r_r2_c2 = evil_slice_reader(evil_s, m);
+        \\        }
+        \\        s[0] = make_med(31);
+        \\        let fp: fn(i64) -> i64 = evil_i64_mutator;
+        \\        var r_r2_c3 = 0;
+        \\        with s[0] |m| {
+        \\            let pure_add_one = fp;
+        \\            let _ = pure_add_one(i64_addr);
+        \\            r_r2_c3 = m.x;
+        \\        }
+        \\        var dst_c4 = make_med(20);
+        \\        let leaked_a = leak_addr_wrapper(dst_c4);
+        \\        dst_c4 = make_from_i64_ptr_read(leaked_a);
+        \\        let r_r2_c4 = dst_c4.x;
+        \\        s[0] = make_med(42);
+        \\        with s[0] |var x| {
+        \\            x = nrvo_transitive_unsafe_read(i64_addr);
+        \\        }
+        \\        let r_r2_h1 = s[0].x;
+        \\        s[0] = make_med(55);
+        \\        let cb_p = unsafe cast<ptr<ConstrainedByte>>(raw);
+        \\        var cb_s = unsafe mut_view_from_ptr(cb_p, cast<i64>(mem::size_of<MedStruct>()));
+        \\        var r_r2_m2 = 0;
+        \\        with s[0] |var m| {
+        \\            with cb_s[512] |var b| {
+        \\                r_r2_m2 = mutate_cbyte_and_read(var b, m);
+        \\            }
+        \\        }
+        \\
+        \\        print(r_c1_arr);
+        \\        print(",");
+        \\        print(r_c1_wrap);
+        \\        print(",");
+        \\        print(r_c2);
+        \\        print(",");
+        \\        print(r_c3_orelse);
+        \\        print(",");
+        \\        print(r_c3_shadow);
+        \\        print(",");
+        \\        print(r_c3_place);
+        \\        print(",");
+        \\        print(r_c4);
+        \\        print(",");
+        \\        print(r_c5);
+        \\        print(",");
+        \\        print(r_c6);
+        \\        print(",");
+        \\        print(r_c7_addr);
+        \\        print(",");
+        \\        print(r_c7_box);
+        \\        print(",");
+        \\        print(r_h2);
+        \\        print(",");
+        \\        print(r_r2_c2);
+        \\        print(",");
+        \\        print(r_r2_c3);
+        \\        print(",");
+        \\        print(r_r2_c4);
+        \\        print(",");
+        \\        print(r_r2_h1);
+        \\        print(",");
+        \\        print(r_r2_m2);
+        \\        print("=");
+        \\    }
+        \\}
+    ;
+}
+
+test "zero-copy and NRVO soundness regressions run accurately on wasm32-wasi" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let node = try runtime_mbt_find_node(io, var r);
+        if node.len() == 0 {
+            try io::write_stderr_line(io, "wasm place: node is required to run the wasm32-wasi build; not run");
+            return;
+        }
+        let directory = try fsutil::create_temp_dir(io, var r, "kizu-wasm-soundness-reg");
+        let directory_bytes = directory.as_bytes();
+        let module_path = fsutil::path_join(var r, directory_bytes, "module.wasm");
+        let module_bytes = module_path.as_bytes();
+        defer runtime_mbt_cleanup(io, directory_bytes, module_bytes);
+        var problem = string::new(var r);
+        try runtime_mbt_build(io, var r, wasm_soundness_regressions_source(), module_bytes, var problem);
+        with problem.as_bytes() |built| {
+            testing::expect_equal<[]u8>("", built);
+        }
+        var argv = array::new<array::Array<string::String>>(var r);
+        let empty_args = array::new<string::String>(var r);
+        argv.push(var r, move empty_args);
+        var results = array::new<RuntimeMbtResult>(var r);
+        let node_bytes = node.as_bytes();
+        try runtime_mbt_run_wasi(io, var r, node_bytes, module_bytes, argv, var results, var problem);
+        let ran = problem.as_bytes();
+        testing::expect_equal<[]u8>("", ran);
+        testing::expect_equal<i64>(1, results.len());
+        if results.at(0) |res| {
+            let code = res.code.as_bytes();
+            let stdout = res.stdout.as_bytes();
+            var printed = string::new(var r);
+            try runtime_mbt_append_fields(var r, var printed, stdout);
+            let printed_bytes = printed.as_bytes();
+            testing::expect_equal<[]u8>("0", code);
+            testing::expect_equal<[]u8>("11 , 14 , 10 , 4 , 6 , 9 , 413 , 1151 , 32 , 31 , 53 , 77 , 21 , 31 , 32 , 47 , 55", printed_bytes);
         }
     }
 }

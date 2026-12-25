@@ -2810,16 +2810,162 @@ pub fn owner_type(
     owners: map::Map<[]u8, bool>,
     type_name: []u8
 ) -> bool {
-    if typ::optional_elem(type_name) |elem| {
-        return owner_type(owners, elem);
+    return owner_type_depth(owners, type_name, 0);
+}
+
+fn is_non_owning_type_prefix(type_name: []u8) -> bool {
+    return mem::starts_with(type_name, "[]") or
+        mem::starts_with(type_name, "&") or
+        mem::starts_with(type_name, "ptr<") or
+        mem::starts_with(type_name, "?ptr<") or
+        typ::is_func_spelling(type_name);
+}
+
+fn is_owner_param_key(key: []u8) -> bool {
+    return mem::len(key) > 0 and key[0] == 1;
+}
+
+fn owner_param_marked(
+    owners: map::Map<[]u8, bool>,
+    base: []u8,
+    param_idx: i64
+) -> bool {
+    let base_len = mem::len(base);
+    if base_len == 0 or param_idx < 0 or param_idx >= 100 or base_len + 5 > 512 {
+        return false;
     }
-    if typ::buffer_element(type_name) |elem| {
-        if typ::optional_elem(elem) |payload| {
-            return owner_type(owners, payload);
+    var buf = [512]u8{};
+    buf[0] = 1;
+    var i = 0;
+    while i < base_len {
+        buf[1 + i] = base[i];
+        i = i + 1;
+    }
+    buf[1 + base_len] = 1;
+    var key_len = 2 + base_len;
+    if param_idx >= 10 {
+        buf[key_len] = cast<u8>(48 + param_idx / 10);
+        buf[key_len + 1] = cast<u8>(48 + param_idx % 10);
+        key_len = key_len + 2;
+    } else {
+        buf[key_len] = cast<u8>(48 + param_idx);
+        key_len = key_len + 1;
+    }
+    let all = buf.as_bytes();
+    return owners.get(all[0..key_len]) orelse false;
+}
+
+fn add_owner_param_key(
+    var r: mem::Region,
+    var owners: map::Map<[]u8, bool>,
+    base: []u8,
+    param_idx: i64
+) -> bool {
+    let base_len = mem::len(base);
+    if base_len == 0 or param_idx < 0 or param_idx >= 100 or base_len + 5 > 512 {
+        return false;
+    }
+    var buf = [512]u8{};
+    buf[0] = 1;
+    var i = 0;
+    while i < base_len {
+        buf[1 + i] = base[i];
+        i = i + 1;
+    }
+    buf[1 + base_len] = 1;
+    var key_len = 2 + base_len;
+    if param_idx >= 10 {
+        buf[key_len] = cast<u8>(48 + param_idx / 10);
+        buf[key_len + 1] = cast<u8>(48 + param_idx % 10);
+        key_len = key_len + 2;
+    } else {
+        buf[key_len] = cast<u8>(48 + param_idx);
+        key_len = key_len + 1;
+    }
+    let all = buf.as_bytes();
+    let key = all[0..key_len];
+    if owners.contains(key) {
+        return false;
+    }
+    let _ = owners.put(var r, key, true);
+    return true;
+}
+
+fn owner_type_depth(
+    owners: map::Map<[]u8, bool>,
+    type_name: []u8,
+    depth: i64
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let trimmed = mem::trim_ascii(type_name);
+    if mem::len(trimmed) == 0 or is_non_owning_type_prefix(trimmed) {
+        return false;
+    }
+    if typ::optional_elem(trimmed) |elem| {
+        return owner_type_depth(owners, elem, depth + 1);
+    }
+    if typ::buffer_element(trimmed) |elem| {
+        return owner_type_depth(owners, elem, depth + 1);
+    }
+    if depth > 0 {
+        if typ::error_union_success(trimmed) |success| {
+            return owner_type_depth(owners, success, depth + 1);
         }
     }
-    let base = base_type_name(type_name);
-    return owners.get(base) orelse false;
+    let base = base_type_name(trimmed);
+    if owners.get(base) orelse false {
+        return true;
+    }
+    if typ::split_apply(trimmed) |parts| {
+        return generic_args_hold_owner(owners, parts.base, parts.args, depth + 1);
+    }
+    return false;
+}
+
+fn generic_args_hold_owner(
+    owners: map::Map<[]u8, bool>,
+    base: []u8,
+    args: []u8,
+    depth: i64
+) -> bool {
+    var angle = 0;
+    var parens = 0;
+    var brackets = 0;
+    var start = 0;
+    var index = 0;
+    var arg_idx = 0;
+    let total = mem::len(args);
+    while index < total {
+        let byte = args[index];
+        if byte == '<' {
+            angle = angle + 1;
+        } else if byte == '>' and (index == 0 or args[index - 1] != '-') {
+            angle = angle - 1;
+        } else if byte == '(' {
+            parens = parens + 1;
+        } else if byte == ')' {
+            parens = parens - 1;
+        } else if byte == '[' {
+            brackets = brackets + 1;
+        } else if byte == ']' {
+            brackets = brackets - 1;
+        } else if byte == ',' and angle == 0 and parens == 0 and brackets == 0 {
+            let arg = mem::trim_ascii(args[start..index]);
+            if owner_param_marked(owners, base, arg_idx) and owner_type_depth(owners, arg, depth) {
+                return true;
+            }
+            arg_idx = arg_idx + 1;
+            start = index + 1;
+        }
+        index = index + 1;
+    }
+    let last = mem::trim_ascii(args[start..total]);
+    if mem::len(last) > 0 and owner_param_marked(owners, base, arg_idx) and owner_type_depth(owners, last, depth) {
+        return true;
+    }
+    return false;
 }
 
 fn base_type_name(type_name: []u8) -> []u8 {
@@ -2979,49 +3125,157 @@ fn collect_resource_declarations(
     return;
 }
 
-pub fn resource_types(
+fn mark_type_owned_params(
     var r: mem::Region,
     ast: Ast,
-    program: Program
-) -> map::Map<[]u8, bool> {
-    var resources = map::new<[]u8, bool>(var r);
-    collect_resource_declarations(var r, ast, program, var resources);
-    var grew = true;
-    while grew {
-        grew = false;
+    var owners: map::Map<[]u8, bool>,
+    decl_name: []u8,
+    type_params: array::Array<Text>,
+    type_text: []u8,
+    depth: i64
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let trimmed = mem::trim_ascii(type_text);
+    if mem::len(trimmed) == 0 or is_non_owning_type_prefix(trimmed) {
+        return false;
+    }
+    if typ::optional_elem(trimmed) |elem| {
+        return mark_type_owned_params(var r, ast, var owners, decl_name, type_params, elem, depth + 1);
+    }
+    if typ::buffer_element(trimmed) |elem| {
+        return mark_type_owned_params(var r, ast, var owners, decl_name, type_params, elem, depth + 1);
+    }
+    if typ::error_union_success(trimmed) |success| {
+        return mark_type_owned_params(var r, ast, var owners, decl_name, type_params, success, depth + 1);
+    }
+    var p = 0;
+    while type_params.get(p) |param| {
+        let param_retained = ast.texts.at(param.node);
+        if mem::equal_bytes(trimmed, param_retained.as_bytes()) {
+            return add_owner_param_key(var r, var owners, decl_name, p);
+        }
+        p = p + 1;
+    }
+    if typ::split_apply(trimmed) |parts| {
+        var grew = false;
+        var angle = 0;
+        var parens = 0;
+        var brackets = 0;
+        var start = 0;
         var index = 0;
-        while program.declarations.get(index) |declaration| {
-            if declared_holder(var r,
-                ast,
-                resources,
-                declaration
-            ) |name| {
-                if add_owner_bytes(var r,
-                    var resources,
-                    ast.texts.at(name.node)
-                ) {
-                    grew = true;
+        var arg_idx = 0;
+        let total = mem::len(parts.args);
+        while index < total {
+            let byte = parts.args[index];
+            if byte == '<' {
+                angle = angle + 1;
+            } else if byte == '>' and (index == 0 or parts.args[index - 1] != '-') {
+                angle = angle - 1;
+            } else if byte == '(' {
+                parens = parens + 1;
+            } else if byte == ')' {
+                parens = parens - 1;
+            } else if byte == '[' {
+                brackets = brackets + 1;
+            } else if byte == ']' {
+                brackets = brackets - 1;
+            } else if byte == ',' and angle == 0 and parens == 0 and brackets == 0 {
+                let arg = mem::trim_ascii(parts.args[start..index]);
+                if owner_param_marked(owners, parts.base, arg_idx) {
+                    if mark_type_owned_params(var r, ast, var owners, decl_name, type_params, arg, depth + 1) {
+                        grew = true;
+                    }
                 }
+                arg_idx = arg_idx + 1;
+                start = index + 1;
             }
             index = index + 1;
         }
+        let last = mem::trim_ascii(parts.args[start..total]);
+        if mem::len(last) > 0 and owner_param_marked(owners, parts.base, arg_idx) {
+            if mark_type_owned_params(var r, ast, var owners, decl_name, type_params, last, depth + 1) {
+                grew = true;
+            }
+        }
+        return grew;
     }
-    return move resources;
+    return false;
 }
 
-pub fn deinit_owners(
+fn mark_generic_holder_params(
     var r: mem::Region,
     ast: Ast,
-    program: Program
-) -> map::Map<[]u8, bool> {
-    var owners = new_owner_map(var r);
-    collect_declared_deinits(var r, ast, program, var owners, true);
-    collect_resource_declarations(var r, ast, program, var owners);
+    var owners: map::Map<[]u8, bool>,
+    declaration: Declaration
+) -> bool {
+    match ast.declarations.at(declaration.node) {
+        Struct(value) => {
+            if value.type_params.len() == 0 {
+                return false;
+            }
+            let retained_name = ast.texts.at(value.name.node);
+            let decl_name = retained_name.as_bytes();
+            if owners.contains(decl_name) {
+                return false;
+            }
+            var grew = false;
+            var index = 0;
+            while value.fields.at(index) |field| {
+                region scratch(r) {
+                    let rendered = stdmeta::resolve_element_type_forms(var scratch, ast.types, field.type_name);
+                    if mark_type_owned_params(var r, ast, var owners, decl_name, value.type_params, rendered.as_bytes(), 0) {
+                        grew = true;
+                    }
+                }
+                index = index + 1;
+            }
+            return grew;
+        },
+        Union(value) => {
+            if value.type_params.len() == 0 {
+                return false;
+            }
+            let retained_name = ast.texts.at(value.name.node);
+            let decl_name = retained_name.as_bytes();
+            if owners.contains(decl_name) {
+                return false;
+            }
+            var grew = false;
+            var index = 0;
+            while value.variants.at(index) |variant| {
+                if variant.payload |payload| {
+                    region scratch(r) {
+                        let rendered = stdmeta::resolve_element_type_forms(var scratch, ast.types, payload);
+                        if mark_type_owned_params(var r, ast, var owners, decl_name, value.type_params, rendered.as_bytes(), 0) {
+                            grew = true;
+                        }
+                    }
+                }
+                index = index + 1;
+            }
+            return grew;
+        },
+        _ => return false,
+    }
+}
+
+fn propagate_owner_types(
+    var r: mem::Region,
+    ast: Ast,
+    program: Program,
+    var owners: map::Map<[]u8, bool>,
+    expand_generic_params: bool
+) -> void {
     var grew = true;
     while grew {
         grew = false;
         var index = 0;
         while program.declarations.get(index) |declaration| {
+            if expand_generic_params and mark_generic_holder_params(var r, ast, var owners, declaration) {
+                grew = true;
+            }
             if declared_holder(var r,
                 ast,
                 owners,
@@ -3037,6 +3291,41 @@ pub fn deinit_owners(
             index = index + 1;
         }
     }
+    return;
+}
+
+pub fn resource_types(
+    var r: mem::Region,
+    ast: Ast,
+    program: Program
+) -> map::Map<[]u8, bool> {
+    var resources = map::new<[]u8, bool>(var r);
+    collect_resource_declarations(var r, ast, program, var resources);
+    propagate_owner_types(var r, ast, program, var resources, true);
+    return move resources;
+}
+
+fn derivable_deinit_owners(
+    var r: mem::Region,
+    ast: Ast,
+    program: Program
+) -> map::Map<[]u8, bool> {
+    var owners = new_owner_map(var r);
+    collect_declared_deinits(var r, ast, program, var owners, true);
+    collect_resource_declarations(var r, ast, program, var owners);
+    propagate_owner_types(var r, ast, program, var owners, false);
+    return move owners;
+}
+
+pub fn deinit_owners(
+    var r: mem::Region,
+    ast: Ast,
+    program: Program
+) -> map::Map<[]u8, bool> {
+    var owners = new_owner_map(var r);
+    collect_declared_deinits(var r, ast, program, var owners, true);
+    collect_resource_declarations(var r, ast, program, var owners);
+    propagate_owner_types(var r, ast, program, var owners, true);
     return move owners;
 }
 
@@ -3068,7 +3357,7 @@ pub fn release_names_allocator(
         let owners = deinit_owners(var scratch, ast, program);
         var owner_index = 0;
         while owners.key_at(owner_index) |owner| {
-            if !declared.contains(owner) {
+            if !is_owner_param_key(owner) and !declared.contains(owner) {
                 let _ = names.put(var r, owner, true);
             }
             owner_index = owner_index + 1;
@@ -3150,7 +3439,7 @@ pub fn add_derived_deinits(
     var program: Program
 ) -> typ::Error!void {
     region scratch(r) {
-        let owners = deinit_owners(var scratch, ast, program);
+        let owners = derivable_deinit_owners(var scratch, ast, program);
         let declared = all_declared_deinits(var scratch, ast, program);
         var derived = array::new<Declaration>(var scratch);
         derived.reserve(var scratch, program.declarations.len());

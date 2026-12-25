@@ -1,3 +1,14 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import compiler::internal::fsutil;
+import compiler::internal::lsp;
+import compiler::internal::project;
+import compiler::internal::stdtarget;
+import std::array;
+import std::fmt;
+import std::fs;
+import std::io;
+import std::json;
 import std::map;
 import std::mem;
 import std::string;
@@ -29,5 +40,378 @@ test "document updates, closes, and shutdown release the text buffers" {
             }
         }
         testing::expect_equal<i64>(0, tracked.large_block_count());
+    }
+}
+
+test "peek snapshots enforce LRU limit of 2 and bound active regions" {
+    var buffers = new_lsp_buffers();
+    defer buffers.close();
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let lib_dir = snapshot_lib_dir(var r);
+        let lib_bytes = lib_dir.as_bytes();
+        let temp = try fsutil::create_temp_dir(io, var r, "kizu-lsp-peek-lru");
+        let temp_bytes = temp.as_bytes();
+        let root = try fsutil::real_path(io, var r, temp_bytes);
+        let root_bytes = root.as_bytes();
+        var session = Session {
+            libraries: project::Libraries { dir: lib_bytes, packages: array::new<[]u8>(var r) },
+            snapshots: map::new<[]u8, Snapshot>(var r),
+            valid_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_snapshots: map::new<[]u8, Snapshot>(var r),
+            snapshot_regions: map::new<i64, mem::Region>(var r),
+            next_snapshot: 0,
+            next_peek_use: 0,
+            root: string::new(var r),
+            target: stdtarget::host(),
+            initialized: true,
+            shut_down: false
+        };
+        defer session.close_session(var r);
+
+        var files = array::new<string::String>(var r);
+        var uris = array::new<string::String>(var r);
+        for 0..6 |idx| {
+            var name = string::from_bytes(var r, "peek_");
+            fmt::append_i64(var r, var name, idx);
+            name.append_bytes(var r, ".kizu");
+            let name_bytes = name.as_bytes();
+            let file_path = fsutil::path_join(var r, root_bytes, name_bytes);
+            var src = string::from_bytes(var r, "fn main() -> void {\n    let v: i64 = ");
+            fmt::append_i64(var r, var src, idx);
+            src.append_bytes(var r, ";\n    print(v);\n    return;\n}\n");
+            let src_bytes = src.as_bytes();
+            var uri = string::new(var r);
+            with file_path.as_bytes() |file_bytes| {
+                if fs::write_file(io, file_bytes, src_bytes) {} else |_| {
+                    testing::fail("write peek file failed");
+                }
+                lsp::uri_of_path(var r, file_bytes, var uri);
+            }
+            files.push(var r, move file_path);
+            uris.push(var r, move uri);
+        }
+
+        for 0..24 |step| {
+            let pick = step % 6;
+            if files.at(pick) |file_path| {
+                if uris.at(pick) |uri| {
+                    let fb = file_path.as_bytes();
+                    let ub = uri.as_bytes();
+                    if session.store_peek_snapshot(io, var r, buffers, fb, ub, fb) {} else |_| {
+                        testing::fail("store_peek_snapshot failed");
+                    }
+                    testing::expect(session.peek_snapshots.len() <= 2);
+                    testing::expect(session.snapshot_regions.len() <= 2);
+                }
+            }
+        }
+        testing::expect_equal<i64>(0, session.snapshots.len());
+        testing::expect_equal<i64>(2, session.peek_snapshots.len());
+
+        var cleanup_idx = 0;
+        while files.at(cleanup_idx) |file_path| {
+            cleanup_idx = cleanup_idx + 1;
+            let fb = file_path.as_bytes();
+            if fs::remove_file(io, fb) {} else |_| {}
+        }
+        if fs::remove_dir(io, root_bytes) {} else |_| {}
+    }
+}
+
+test "didOpen rejects empty URI, didSave syncs text, and cancelRequest suppresses matching IDs" {
+    var buffers = new_lsp_buffers();
+    defer buffers.close();
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let lib_dir = snapshot_lib_dir(var r);
+        let lib_bytes = lib_dir.as_bytes();
+        var session = Session {
+            libraries: project::Libraries { dir: lib_bytes, packages: array::new<[]u8>(var r) },
+            snapshots: map::new<[]u8, Snapshot>(var r),
+            valid_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_snapshots: map::new<[]u8, Snapshot>(var r),
+            snapshot_regions: map::new<i64, mem::Region>(var r),
+            next_snapshot: 0,
+            next_peek_use: 0,
+            root: string::new(var r),
+            target: stdtarget::host(),
+            initialized: true,
+            shut_down: false
+        };
+        defer session.close_session(var r);
+
+        region req_r(r) {
+            if json::decode<json::Value>(var req_r,
+                \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"","text":"fn main() -> void { return; }"}}}
+            ) |msg| {
+                if handle(io, var r, var req_r, var session, var buffers, "textDocument/didOpen", msg) {} else |_| {
+                    testing::fail("didOpen empty uri failed");
+                }
+                testing::expect_equal<i64>(0, buffers.documents.len());
+            } else |_| {
+                testing::fail("decode failed");
+            }
+
+            if json::decode<json::Value>(var req_r,
+                \\{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":42}}
+            ) |cancel_msg| {
+                cancel_request(var req_r, var buffers, cancel_msg);
+            } else |_| {
+                testing::fail("decode cancel failed");
+            }
+            if json::decode<json::Value>(var req_r,
+                \\{"jsonrpc":"2.0","id":42.0,"method":"textDocument/hover"}
+            ) |req_msg| {
+                testing::expect(take_cancelled(var req_r, var buffers, req_msg));
+                testing::expect(!take_cancelled(var req_r, var buffers, req_msg));
+            } else |_| {
+                testing::fail("decode req failed");
+            }
+        }
+
+        let temp = try fsutil::create_temp_dir(io, var r, "kizu-lsp-didsave");
+        let temp_bytes = temp.as_bytes();
+        let root = try fsutil::real_path(io, var r, temp_bytes);
+        let root_bytes = root.as_bytes();
+        let file = fsutil::path_join(var r, root_bytes, "main.kizu");
+        let file_bytes = file.as_bytes();
+        let ok_src = "fn main() -> void {\n    return;\n}\n";
+        let updated_src = "fn main() -> void {\n    print(1);\n    return;\n}\n";
+        if fs::write_file(io, file_bytes, ok_src) {} else |_| {
+            testing::fail("write failed");
+        }
+        var uri = string::new(var r);
+        lsp::uri_of_path(var r, file_bytes, var uri);
+        let uri_bytes = uri.as_bytes();
+        if remember_document(var buffers.documents, lsp_heap_allocator(), uri_bytes, ok_src) {} else |_| {
+            testing::fail("remember failed");
+        }
+        var save_json = string::from_bytes(var r, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"");
+        save_json.append_bytes(var r, uri_bytes);
+        save_json.append_bytes(var r, "\"},\"text\":\"fn main() -> void {\\n    print(1);\\n    return;\\n}\\n\"}}");
+        let save_bytes = save_json.as_bytes();
+        if json::decode<json::Value>(var r, save_bytes) |save_msg| {
+            if lsp::value_at(save_msg, "params.text") |saved| {
+                match saved {
+                    Str(text_val) => {
+                        let tv_bytes = text_val.as_bytes();
+                        if remember_document(var buffers.documents, lsp_heap_allocator(), uri_bytes, tv_bytes) {} else |_| {
+                            testing::fail("update failed");
+                        }
+                    },
+                    _ => testing::fail("expected string"),
+                }
+            }
+        } else |_| {
+            testing::fail("decode save failed");
+        }
+        if buffers.documents.at(uri_bytes) |held| {
+            let held_bytes = held.as_bytes();
+            testing::expect_equal<[]u8>(updated_src, held_bytes);
+        } else {
+            testing::fail("missing document");
+        }
+        if fs::remove_file(io, file_bytes) {} else |_| {}
+        if fs::remove_dir(io, root_bytes) {} else |_| {}
+    }
+}
+
+test "cancelled_ids is bounded to 256 with FIFO eviction and deduplication" {
+    var buffers = new_lsp_buffers();
+    defer buffers.close();
+    region r(mem::page_backing()) {
+        for 0..400 |idx| {
+            region step_r(r) {
+                var body = string::from_bytes(var step_r, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":");
+                fmt::append_i64(var step_r, var body, idx);
+                body.append_bytes(var step_r, "}}");
+                let body_bytes = body.as_bytes();
+                if json::decode<json::Value>(var step_r, body_bytes) |msg| {
+                    cancel_request(var step_r, var buffers, msg);
+                    cancel_request(var step_r, var buffers, msg);
+                } else |_| {
+                    testing::fail("decode failed");
+                }
+            }
+        }
+        testing::expect_equal<i64>(max_cancelled_ids(), buffers.cancelled_ids.len());
+        if json::decode<json::Value>(var r, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"textDocument/hover\"}") |old_msg| {
+            testing::expect(!take_cancelled(var r, var buffers, old_msg));
+        } else |_| {
+            testing::fail("decode old failed");
+        }
+        if json::decode<json::Value>(var r, "{\"jsonrpc\":\"2.0\",\"id\":399,\"method\":\"textDocument/hover\"}") |new_msg| {
+            testing::expect(take_cancelled(var r, var buffers, new_msg));
+            testing::expect(!take_cancelled(var r, var buffers, new_msg));
+        } else |_| {
+            testing::fail("decode new failed");
+        }
+    }
+}
+
+test "coalesce_changes preserves applied flag when a later didChange succeeds" {
+    var buffers = new_lsp_buffers();
+    defer buffers.close();
+    let heap = lsp_heap_allocator();
+    let uri = "file:///coalesce.kizu";
+    if remember_document(var buffers.documents, heap, uri, "let x = 1;") {} else |_| {
+        testing::fail("remember failed");
+    }
+    var reader = lsp::new_reader(heap);
+    defer reader.close();
+    var queued = string::new_alloc(heap);
+    defer queued.deinit(heap);
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let first_body =
+            \\{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///coalesce.kizu","version":2},"contentChanges":[]}}
+        ;
+        let second_body =
+            \\{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///coalesce.kizu","version":3},"contentChanges":[{"text":"let x = 2;"}]}}
+        ;
+        var frame = string::from_bytes(var r, "Content-Length: ");
+        fmt::append_i64(var r, var frame, mem::len(second_body));
+        for 0..2 |_line| {
+            frame.append_byte(var r, '\r');
+            frame.append_byte(var r, '\n');
+        }
+        frame.append_bytes(var r, second_body);
+        let frame_bytes = frame.as_bytes();
+        if reader.append_bytes(frame_bytes) {} else |_| {
+            testing::fail("append failed");
+        }
+        var applied = false;
+        if json::decode<json::Value>(var r, first_body) |first_msg| {
+            if remember_change(io, var r, var buffers, uri, first_msg) |first_ok| {
+                applied = first_ok;
+            } else |_| {
+                testing::fail("first remember_change failed");
+            }
+        } else |_| {
+            testing::fail("decode first failed");
+        }
+        testing::expect(!applied);
+        if coalesce_changes(io, var r, var buffers, uri, var reader, var queued, var applied) |ok_stream| {
+            testing::expect(ok_stream);
+        } else |_| {
+            testing::fail("coalesce failed");
+        }
+        testing::expect(applied);
+        if buffers.documents.at(uri) |doc| {
+            testing::expect_equal<[]u8>("let x = 2;", doc.as_bytes());
+        } else {
+            testing::fail("missing doc");
+        }
+    }
+}
+
+test "peek LRU updates timestamps in place without allocating in session region" {
+    var buffers = new_lsp_buffers();
+    defer buffers.close();
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let lib_dir = snapshot_lib_dir(var r);
+        let lib_bytes = lib_dir.as_bytes();
+        let temp = try fsutil::create_temp_dir(io, var r, "kizu-lsp-peek-touch");
+        let temp_bytes = temp.as_bytes();
+        let root = try fsutil::real_path(io, var r, temp_bytes);
+        let root_bytes = root.as_bytes();
+        var session = Session {
+            libraries: project::Libraries { dir: lib_bytes, packages: array::new<[]u8>(var r) },
+            snapshots: map::new<[]u8, Snapshot>(var r),
+            valid_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_snapshots: map::new<[]u8, Snapshot>(var r),
+            snapshot_regions: map::new<i64, mem::Region>(var r),
+            next_snapshot: 0,
+            next_peek_use: 0,
+            root: string::new(var r),
+            target: stdtarget::host(),
+            initialized: true,
+            shut_down: false
+        };
+        defer session.close_session(var r);
+
+        let f1 = fsutil::path_join(var r, root_bytes, "a.kizu");
+        let f2 = fsutil::path_join(var r, root_bytes, "b.kizu");
+        let f3 = fsutil::path_join(var r, root_bytes, "c.kizu");
+        let f1_bytes = f1.as_bytes();
+        let f2_bytes = f2.as_bytes();
+        let f3_bytes = f3.as_bytes();
+        let src = "fn main() -> void { return; }\n";
+        if fs::write_file(io, f1_bytes, src) {} else |_| { testing::fail("w1"); }
+        if fs::write_file(io, f2_bytes, src) {} else |_| { testing::fail("w2"); }
+        if fs::write_file(io, f3_bytes, src) {} else |_| { testing::fail("w3"); }
+        var u1 = string::new(var r);
+        var u2 = string::new(var r);
+        var u3 = string::new(var r);
+        lsp::uri_of_path(var r, f1_bytes, var u1);
+        lsp::uri_of_path(var r, f2_bytes, var u2);
+        lsp::uri_of_path(var r, f3_bytes, var u3);
+        let u1_bytes = u1.as_bytes();
+        let u2_bytes = u2.as_bytes();
+        let u3_bytes = u3.as_bytes();
+
+        if session.store_peek_snapshot(io, var r, buffers, f1_bytes, u1_bytes, f1_bytes) {} else |_| { testing::fail("p1"); }
+        if session.store_peek_snapshot(io, var r, buffers, f2_bytes, u2_bytes, f2_bytes) {} else |_| { testing::fail("p2"); }
+        for 0..200 |_step| {
+            session.touch_peek_key(f1_bytes);
+            session.evict_peek_key(var r, "unrelated");
+        }
+        if session.store_peek_snapshot(io, var r, buffers, f3_bytes, u3_bytes, f3_bytes) {} else |_| { testing::fail("p3"); }
+        testing::expect_equal<i64>(2, session.peek_snapshots.len());
+        testing::expect(session.peek_snapshots.contains(f1_bytes));
+        testing::expect(!session.peek_snapshots.contains(f2_bytes));
+        testing::expect(session.peek_snapshots.contains(f3_bytes));
+
+        if fs::remove_file(io, f1_bytes) {} else |_| {}
+        if fs::remove_file(io, f2_bytes) {} else |_| {}
+        if fs::remove_file(io, f3_bytes) {} else |_| {}
+        if fs::remove_dir(io, root_bytes) {} else |_| {}
+    }
+}
+
+test "problem_dedup_key distinguishes severity for identical spans and messages" {
+    region r(mem::page_backing()) {
+        let span = ast::Span {
+            source: null,
+            start: ast::Position { line: 1, column: 1 },
+            end: ast::Position { line: 1, column: 5 }
+        };
+        let err_prob = Problem {
+            file: string::from_bytes(var r, "/a.kizu"),
+            diagnostic: diagnostic::Diagnostic {
+                severity: diagnostic::Severity::Error,
+                category: string::from_bytes(var r, "type"),
+                code: string::from_bytes(var r, "E001"),
+                message: string::from_bytes(var r, "dup"),
+                span: span,
+                notes: array::new<string::String>(var r),
+                help: string::new(var r),
+                related: array::new<diagnostic::Related>(var r),
+                fixes: array::new<diagnostic::Fix>(var r)
+            },
+            text: string::from_bytes(var r, "type: dup")
+        };
+        let warn_prob = Problem {
+            file: string::from_bytes(var r, "/a.kizu"),
+            diagnostic: diagnostic::Diagnostic {
+                severity: diagnostic::Severity::Warning,
+                category: string::from_bytes(var r, "type"),
+                code: string::from_bytes(var r, "E001"),
+                message: string::from_bytes(var r, "dup"),
+                span: span,
+                notes: array::new<string::String>(var r),
+                help: string::new(var r),
+                related: array::new<diagnostic::Related>(var r),
+                fixes: array::new<diagnostic::Fix>(var r)
+            },
+            text: string::from_bytes(var r, "type: dup")
+        };
+        var err_key = string::new(var r);
+        var warn_key = string::new(var r);
+        problem_dedup_key(var r, "/a.kizu", err_prob, var err_key);
+        problem_dedup_key(var r, "/a.kizu", warn_prob, var warn_key);
+        testing::expect(!mem::equal_bytes(err_key.as_bytes(), warn_key.as_bytes()));
     }
 }

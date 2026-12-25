@@ -13,6 +13,30 @@ fn unroll_max_phis() -> i64 {
     return 8;
 }
 
+fn unroll_rot_max_body() -> i64 {
+    return 48;
+}
+
+fn unroll_rot_max_phis() -> i64 {
+    return 12;
+}
+
+fn unroll_rot_max_expanded() -> i64 {
+    return 200;
+}
+
+fn count_copy_only_phis(phi_dsts: array::Array<i64>, phi_srcs: array::Array<i64>) -> i64 {
+    var count = 0;
+    for 0..phi_dsts.len() |pi| {
+        let dst = phi_dsts.get_or_panic(pi);
+        let src = phi_srcs.get_or_panic(pi);
+        if src != dst and find_phi_index(phi_dsts, src) >= 0 {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
 fn wrapping_add(a: i64, b: i64) -> i64 {
     return cast<i64>(cast<u64>(a) + cast<u64>(b));
 }
@@ -86,6 +110,11 @@ fn forbidden_unroll_op(op: MOp) -> bool {
     return match op {
         Call => true,
         CallReg => true,
+        Aarch64Call => true,
+        Aarch64Sys => true,
+        Aarch64Mrs => true,
+        Aarch64Msr => true,
+        Atomic => true,
         Trap => true,
         FArg => true,
         FRet => true,
@@ -207,12 +236,12 @@ fn widen_repeated_stores(var mem_r: mem::Region, var func: MFunction, entry: i64
     let width = min(count, 8);
     let first = insts.get_or_panic(0);
     let indexed = first.op == MOp::StoreIdx;
-    if (!indexed and first.op != MOp::Store) or first.width != 1 or first.slot >= 0 {
+    if first.volatile or (!indexed and first.op != MOp::Store) or first.width != 1 or first.slot >= 0 {
         return;
     }
     for 1..count |i| {
         let next = insts.get_or_panic(i);
-        if next.op != first.op or next.width != 1 or next.slot >= 0 or
+        if next.volatile or next.op != first.op or next.width != 1 or next.slot >= 0 or
             next.rn != first.rn or next.rd != first.rd or next.rm != first.rm or
             (first.rd == reg_imm() and next.vec != first.vec) {
             return;
@@ -495,7 +524,7 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
             }
         }
     }
-    if flat.len() == 0 or flat.len() > unroll_max_body() {
+    if flat.len() == 0 or flat.len() > unroll_rot_max_body() {
         return false;
     }
     var latch_pc = blank(MOp::ParCopy);
@@ -504,7 +533,7 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
         latch_pc = lblk.insts.get_or_panic(latch_pc_pos);
         cmp_inst = lblk.insts.get_or_panic(cmp_pos);
     }
-    if latch_pc.imm <= 0 or latch_pc.imm > unroll_max_phis() {
+    if latch_pc.imm <= 0 or latch_pc.imm > unroll_rot_max_phis() {
         return false;
     }
     var phi_dsts = array::new<i64>(var mem_r);
@@ -522,6 +551,11 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
         }
         phi_dsts.push(var mem_r, copy.dst);
         phi_srcs.push(var mem_r, copy.src);
+    }
+    let rot_phis = count_copy_only_phis(phi_dsts, phi_srcs);
+    let rot_relaxed = rot_phis >= 3 and loop_block_count == 1 and flat.len() * unroll_factor() <= unroll_rot_max_expanded();
+    if !rot_relaxed and (flat.len() > unroll_max_body() or latch_pc.imm > unroll_max_phis()) {
+        return false;
     }
     var def_vregs = array::new<i64>(var mem_r);
     var def_flat_idx = array::new<i64>(var mem_r);
@@ -1631,15 +1665,15 @@ fn pair_arm64_unroll_loads(var unroll_insts: array::Array<MInst>) -> void {
         return;
     }
     for 0..n |i| {
-        let op = unroll_insts.get_or_panic(i).op;
-        if op == MOp::Store or op == MOp::StoreIdx or op == MOp::Call or op == MOp::CallReg or op == MOp::ParCopy {
+        let inst = unroll_insts.get_or_panic(i);
+        if is_mem_barrier(inst) {
             return;
         }
     }
     var i = 0;
     while i + 2 < n {
         let a = unroll_insts.get_or_panic(i);
-        if a.op == MOp::Load and a.width == 8 and a.slot < 0 and a.imm >= 0 and a.imm <= 496 and a.imm % 16 == 0 {
+        if a.op == MOp::Load and !a.volatile and a.width == 8 and a.slot < 0 and a.imm >= 0 and a.imm <= 496 and a.imm % 16 == 0 {
             var found = 0 - 1;
             var j = i + 1;
             while j < n {
@@ -1647,7 +1681,7 @@ fn pair_arm64_unroll_loads(var unroll_insts: array::Array<MInst>) -> void {
                 if writes_rd(b.op) and b.rd == a.rn {
                     break;
                 }
-                if b.op == MOp::Load and b.width == 8 and b.slot < 0 and b.rn == a.rn and b.imm == a.imm + 8 and b.rd != a.rd {
+                if b.op == MOp::Load and !b.volatile and b.width == 8 and b.slot < 0 and b.rn == a.rn and b.imm == a.imm + 8 and b.rd != a.rd {
                     found = j;
                     break;
                 }

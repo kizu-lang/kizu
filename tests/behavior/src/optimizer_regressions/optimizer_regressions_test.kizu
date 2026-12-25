@@ -1,12 +1,17 @@
+import behavior::optimizer_regressions::kz_abi_helper;
 import std::array;
 import std::math;
 import std::mem;
 import std::string;
+import std::sync;
 import std::testing;
 
 extern "c" fn abort() -> void
 extern "c" fn abs(value: i32) -> i32
 extern "c" fn ldexp(value: f64, exponent: i32) -> f64
+extern "c" fn malloc(size: usize) -> ptr<u8>
+extern "c" fn free(p: ptr<u8>) -> void
+extern "c" fn kz_abi_direct_probe(x: i64) -> i64
 struct Span {
     start: i64,
     size: i64,
@@ -1643,4 +1648,639 @@ test "extended-arg calls with wide and float constants preserve pointer arg0" {
     testing::expect_equal<i64>(2, acc.calls);
     testing::expect_equal<i64>(15 + 150 + 0x123456789ABCDEF + 0x111111111111111, acc.total);
     testing::expect(acc.sum_f == 9.5);
+}
+
+union ShadowTag {
+    Num(i64),
+    Flag(bool),
+}
+
+fn shadow_loop_same_type_break() -> i64 {
+    var x: i64 = 10;
+    for 0..3 |_i| {
+        var x: i64 = 999;
+        x = 777;
+        if x == 777 {
+            break;
+        }
+    }
+    return x;
+}
+
+fn shadow_loop_modify_then_shadow_break() -> i64 {
+    var x: i64 = 10;
+    var y: i64 = 1;
+    for 0..3 |_i| {
+        x = 20;
+        if true {
+            var x: i64 = 999;
+            x = 777;
+            y = 42;
+            if x == 777 {
+                break;
+            }
+        }
+    }
+    return x * 100 + y;
+}
+
+fn shadow_loop_diff_type_continue_break(do_break: bool) -> i64 {
+    var x: i64 = 10;
+    for 0..3 |_i| {
+        x = x + 1;
+        if true {
+            var x: bool = true;
+            x = false;
+            if !x and do_break {
+                break;
+            }
+            if !x {
+                continue;
+            }
+        }
+    }
+    return x;
+}
+
+fn shadow_capture_and_labeled_break(opt: ?i64, tag: ShadowTag, use_for: bool) -> i64 {
+    var x: i64 = 10;
+    outer: for 0..3 |_i| {
+        x = x + 5;
+        if opt |x| {
+            if x > 100 {
+                break :outer;
+            }
+        }
+        match tag {
+            Num(x) => {
+                if x > 50 {
+                    break :outer;
+                }
+            },
+            Flag(_) => {},
+        }
+        if use_for {
+            for 0..4 |x| {
+                if x == 2 {
+                    break :outer;
+                }
+            }
+        }
+    }
+    return x;
+}
+
+fn while_cond_updates_var() -> i64 {
+    var x: i64 = 0;
+    while (if x < 3 {
+        x = x + 1;
+        true
+    } else {
+        false
+    }) {}
+    return x;
+}
+
+fn while_cond_updates_var_before_exit(stop_at: i64) -> i64 {
+    var x: i64 = 0;
+    while (if true {
+        x = x + 1;
+        x < 4
+    } else {
+        false
+    }) {
+        if x == stop_at {
+            break;
+        }
+    }
+    return x;
+}
+
+test "loop shadowing does not leak inner bindings through break or continue" {
+    testing::expect_equal<i64>(10, shadow_loop_same_type_break());
+    testing::expect_equal<i64>(2042, shadow_loop_modify_then_shadow_break());
+    testing::expect_equal<i64>(11, shadow_loop_diff_type_continue_break(true));
+    testing::expect_equal<i64>(13, shadow_loop_diff_type_continue_break(false));
+    testing::expect_equal<i64>(15, shadow_capture_and_labeled_break(200, ShadowTag::Flag(false), false));
+    testing::expect_equal<i64>(15, shadow_capture_and_labeled_break(null, ShadowTag::Num(80), false));
+    testing::expect_equal<i64>(15, shadow_capture_and_labeled_break(null, ShadowTag::Flag(false), true));
+    testing::expect_equal<i64>(25, shadow_capture_and_labeled_break(null, ShadowTag::Flag(false), false));
+}
+
+test "while condition assignments create loop phis and propagate post-condition values to exit" {
+    testing::expect_equal<i64>(3, while_cond_updates_var());
+    testing::expect_equal<i64>(4, while_cond_updates_var_before_exit(99));
+    testing::expect_equal<i64>(2, while_cond_updates_var_before_exit(2));
+}
+
+fn for_shadow_swap_in_branch(cond: bool) -> i64 {
+    var x: i64 = 10;
+    var y: i64 = 100;
+    if cond {
+        x = 20;
+        y = 200;
+    } else {
+        x = 30;
+        y = 300;
+        for 0..3 |x| {
+            let _ = x;
+        }
+    }
+    return x * 1000 + y;
+}
+
+fn for_shadow_type_confusion_in_branch(cond: bool) -> i64 {
+    var x: i64 = 10;
+    var y: bool = false;
+    if cond {
+        x = 20;
+    } else {
+        for 0..3 |x| {
+            let _ = x;
+        }
+        y = true;
+    }
+    return if y { x } else { 0 };
+}
+
+fn for_shadow_nested_branch(a: bool, b: bool) -> i64 {
+    var x: i64 = 10;
+    var y: i64 = 100;
+    if a {
+        x = 20;
+    } else {
+        if b {
+            for 0..3 |x| {
+                let _ = x;
+            }
+        }
+        y = 300;
+    }
+    return x * 1000 + y;
+}
+
+test "for-loop shadowing in one branch does not reorder or corrupt outer branch merges" {
+    testing::expect_equal<i64>(20200, for_shadow_swap_in_branch(true));
+    testing::expect_equal<i64>(30300, for_shadow_swap_in_branch(false));
+    testing::expect_equal<i64>(0, for_shadow_type_confusion_in_branch(true));
+    testing::expect_equal<i64>(10, for_shadow_type_confusion_in_branch(false));
+    testing::expect_equal<i64>(20100, for_shadow_nested_branch(true, true));
+    testing::expect_equal<i64>(20100, for_shadow_nested_branch(true, false));
+    testing::expect_equal<i64>(10300, for_shadow_nested_branch(false, true));
+    testing::expect_equal<i64>(10300, for_shadow_nested_branch(false, false));
+}
+
+fn signed_mod2_eq_one(x: i64) -> bool {
+    return (x % 2) == 1;
+}
+
+fn signed_mod2_ne_one(x: i64) -> bool {
+    return (x % 2) != 1;
+}
+
+fn signed_mod4_eq_one(x: i64) -> bool {
+    return (x % 4) == 1;
+}
+
+fn signed_mod4_eq_two(x: i64) -> bool {
+    return (x % 4) == 2;
+}
+
+fn signed_mod2_eq_zero(x: i64) -> bool {
+    return (x % 2) == 0;
+}
+
+fn unsigned_mod2_eq_one(x: u64) -> bool {
+    return (x % 2) == 1;
+}
+
+fn div_by_cast_f64(a: i64, f: f64) -> i64 {
+    return a / cast<i64>(f);
+}
+
+fn rem_by_cast_f64(a: i64, f: f64) -> i64 {
+    return a % cast<i64>(f);
+}
+
+fn div_by_cast_f32(a: i64, f: f32) -> i64 {
+    return a / cast<i64>(f);
+}
+
+struct SubwordSplit8 {
+    a: u8,
+    b: u8,
+    c: u16,
+    d: u32,
+}
+
+struct SubwordSplit16 {
+    a: u16,
+    b: u16,
+    d: u32,
+}
+
+fn tweak_subword_split8(s: SubwordSplit8) -> SubwordSplit8 {
+    var x = s;
+    x.a = 42;
+    x.d = x.d + 1;
+    return x;
+}
+
+fn tweak_subword_split16(s: SubwordSplit16) -> SubwordSplit16 {
+    var x = s;
+    x.a = 777;
+    x.d = x.d + 3;
+    return x;
+}
+
+fn high_pressure_fma_const(x: f64, y: f64) -> f64 {
+    let v0 = x * 1.1 + y;
+    let v1 = v0 * 1.2 + x;
+    let v2 = v1 * 1.3 + y;
+    let v3 = v2 * 1.4 + v0;
+    let v4 = v3 * 1.5 + v1;
+    let v5 = v4 * 1.6 + v2;
+    let v6 = v5 * 1.7 + v3;
+    let v7 = v6 * 1.8 + v4;
+    let v8 = v7 * 1.9 + v5;
+    let v9 = v8 * 2.1 + v6;
+    let v10 = v9 * 2.2 + v7;
+    let v11 = v10 * 2.3 + v8;
+    let v12 = v11 * 2.4 + v9;
+    let v13 = v12 * 2.5 + v10;
+    let v14 = v13 * 2.6 + v11;
+    let v15 = v14 * 2.7 + v12;
+    let v16 = v15 * 2.8 + v13;
+    let v17 = v16 * 2.9 + v14;
+    let f0 = math::fma<f64>(v0, v1, 3.25) + math::fma<f64>(v2, v3, 4.5);
+    let f1 = math::fma<f64>(v4, v5, 5.75) + math::fma<f64>(v6, v7, 6.125);
+    let f2 = math::fma<f64>(v8, v9, 7.25) + math::fma<f64>(v10, v11, 8.5);
+    let f3 = math::fma<f64>(v12, v13, 9.75) + math::fma<f64>(v14, v15, 10.125);
+    let f4 = math::fma<f64>(v16, v17, 11.25);
+    return (f0 - f1) + (f2 - f3) + f4 + (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17);
+}
+
+export "c" fn kz_abi_probe(x: i64) -> i64 {
+    return x * 3 + 7;
+}
+
+fn call_kz_exported_via_c_ptr(fp: extern "c" fn(i64) -> i64, x: i64) -> i64 {
+    return unsafe fp(x);
+}
+
+fn volatile_write_four_bytes(dst: ptr<u8>) -> void {
+    for 0..4 |i| {
+        let p = unsafe ptr_offset(dst, i);
+        unsafe volatile_write(p, cast<u8>(i + 10));
+    }
+    return;
+}
+
+fn volatile_before_switch(p: ptr<u8>, tag: i64) -> i64 {
+    let v = unsafe volatile_read(p);
+    if tag == 0 {
+        return cast<i64>(v);
+    }
+    if tag == 1 {
+        return 11;
+    }
+    if tag == 2 {
+        return 22;
+    }
+    if tag == 3 {
+        return 33;
+    }
+    return 44;
+}
+
+test "signed remainder by power of two handles negative odd values" {
+    testing::expect(!signed_mod2_eq_one(-1));
+    testing::expect(!signed_mod2_eq_one(-3));
+    testing::expect(!signed_mod2_eq_one(-2));
+    testing::expect(!signed_mod2_eq_one(0));
+    testing::expect(signed_mod2_eq_one(1));
+    testing::expect(signed_mod2_eq_one(3));
+    testing::expect(!signed_mod2_eq_one(i64::MIN));
+    testing::expect(signed_mod2_eq_one(i64::MAX));
+    testing::expect(signed_mod2_ne_one(-1));
+    testing::expect(!signed_mod2_ne_one(1));
+    testing::expect(!signed_mod4_eq_one(-3));
+    testing::expect(signed_mod4_eq_one(5));
+    testing::expect(!signed_mod4_eq_two(-2));
+    testing::expect(signed_mod4_eq_two(6));
+    testing::expect(!signed_mod2_eq_zero(-1));
+    testing::expect(signed_mod2_eq_zero(-2));
+    testing::expect(signed_mod2_eq_zero(0));
+    testing::expect(unsigned_mod2_eq_one(1));
+    testing::expect(!unsigned_mod2_eq_one(2));
+}
+
+test "signed division by cast from float preserves i64::MIN / -1 guard" {
+    testing::expect_equal<i64>(i64::MIN, div_by_cast_f64(i64::MIN, -1.0));
+    testing::expect_equal<i64>(0, rem_by_cast_f64(i64::MIN, -1.0));
+    testing::expect_equal<i64>(i64::MIN, div_by_cast_f32(i64::MIN, -1.0));
+    testing::expect_equal<i64>(-42, div_by_cast_f64(84, -2.0));
+}
+
+test "subword struct split slot promotion preserves adjacent fields" {
+    let s8 = tweak_subword_split8(SubwordSplit8 { a: 1, b: 2, c: 3, d: 4 });
+    testing::expect_equal<u8>(42, s8.a);
+    testing::expect_equal<u8>(2, s8.b);
+    testing::expect_equal<u16>(3, s8.c);
+    testing::expect_equal<u32>(5, s8.d);
+    let s16 = tweak_subword_split16(SubwordSplit16 { a: 10, b: 20, d: 30 });
+    testing::expect_equal<u16>(777, s16.a);
+    testing::expect_equal<u16>(20, s16.b);
+    testing::expect_equal<u32>(33, s16.d);
+}
+
+test "high-pressure FMA with constant addends computes exact finite result" {
+    let r = high_pressure_fma_const(0.25, 0.5);
+    testing::expect(r == 170228473187.54575);
+    let r2 = high_pressure_fma_const(0.0, 1.0);
+    testing::expect(r2 == 257916379526.01755);
+}
+
+test "kz_-prefixed C export preserves C ABI return value" {
+    let fp: extern "c" fn(i64) -> i64 = kz_abi_probe;
+    testing::expect_equal<i64>(40, call_kz_exported_via_c_ptr(fp, 11));
+    testing::expect_equal<i64>(7, kz_abi_probe(0));
+    testing::expect_equal<i64>(1, kz_abi_helper::anchor());
+    testing::expect_equal<i64>(68, unsafe kz_abi_direct_probe(11));
+    testing::expect_equal<i64>(13, unsafe kz_abi_direct_probe(0));
+}
+
+test "volatile byte writes, switch loads, and atomic ordering stay intact" {
+    let buf = unsafe malloc(8);
+    volatile_write_four_bytes(buf);
+    for 0..4 |i| {
+        let p = unsafe ptr_offset(buf, i);
+        testing::expect_equal<u8>(cast<u8>(i + 10), unsafe volatile_read(p));
+    }
+    testing::expect_equal<i64>(10, volatile_before_switch(buf, 0));
+    testing::expect_equal<i64>(22, volatile_before_switch(buf, 2));
+    var a = sync::atomic_i64(100);
+    let prev = a.swap(250, sync::Ordering::AcqRel);
+    testing::expect_equal<i64>(100, prev);
+    testing::expect_equal<i64>(250, a.load(sync::Ordering::Acquire));
+    unsafe free(buf);
+}
+
+fn opaque_div_i8(x: i8, d: i8) -> i8 {
+    return x / d;
+}
+
+fn opaque_rem_i8(x: i8, d: i8) -> i8 {
+    return x % d;
+}
+
+fn opaque_div_i16(x: i16, d: i16) -> i16 {
+    return x / d;
+}
+
+fn opaque_rem_i16(x: i16, d: i16) -> i16 {
+    return x % d;
+}
+
+fn opaque_div_i32(x: i32, d: i32) -> i32 {
+    return x / d;
+}
+
+fn opaque_rem_i32(x: i32, d: i32) -> i32 {
+    return x % d;
+}
+
+fn opaque_div_i64(x: i64, d: i64) -> i64 {
+    return x / d;
+}
+
+fn opaque_rem_i64(x: i64, d: i64) -> i64 {
+    return x % d;
+}
+
+fn pow2_branch_div2_i8(x: i8) -> i8 {
+    if x % 2 == 0 {
+        return x / 2;
+    } else {
+        return x / 2;
+    }
+}
+
+fn pow2_branch_div4_i8(x: i8) -> i8 {
+    if 0 != x % 4 {
+        return x / 4;
+    } else {
+        return x / 4;
+    }
+}
+
+fn pow2_branch_div64_i8(x: i8) -> i8 {
+    if x % 64 == 0 {
+        return x / 64;
+    } else {
+        return x / 64;
+    }
+}
+
+fn pow2_branch_div2_i16(x: i16) -> i16 {
+    if x % 2 == 0 {
+        return x / 2;
+    } else {
+        return x / 2;
+    }
+}
+
+fn pow2_branch_div8_i16(x: i16) -> i16 {
+    if x % 8 != 0 {
+        return x / 8;
+    } else {
+        return x / 8;
+    }
+}
+
+fn pow2_branch_div2_i32(x: i32) -> i32 {
+    if x % 2 == 0 {
+        return x / 2;
+    } else {
+        return x / 2;
+    }
+}
+
+fn pow2_branch_div8_i32(x: i32) -> i32 {
+    if 0 == x % 8 {
+        return x / 8;
+    } else {
+        return x / 8;
+    }
+}
+
+fn pow2_branch_div2_i64(x: i64) -> i64 {
+    if x % 2 == 0 {
+        return x / 2;
+    } else {
+        return x / 2;
+    }
+}
+
+fn pow2_branch_div4_i64(x: i64) -> i64 {
+    if x % 4 != 0 {
+        return x / 4;
+    } else {
+        return x / 4;
+    }
+}
+
+fn pow2_branch_div_max_i64(x: i64) -> i64 {
+    let d: i64 = 4611686018427387904;
+    if x % d == 0 {
+        return x / d;
+    } else {
+        return x / d;
+    }
+}
+
+fn pow2_multi_use_rem_i64(x: i64) -> i64 {
+    let r = x % 4;
+    if r == 0 {
+        return x / 4;
+    }
+    return r * 100 + x / 4;
+}
+
+fn pow2_known_bits_i64(x: i64) -> i64 {
+    let a = (x << 2) / 4;
+    let b = (x * 8) / 8;
+    let c = (x & -4) / 4;
+    return a + b + c;
+}
+
+fn pow2_neg_divisor_zero_i64(x: i64) -> bool {
+    return x % -4 == 0;
+}
+
+fn pow2_neg_divisor_zero_i8(x: i8) -> bool {
+    return x % -2 == 0;
+}
+
+test "signed power-of-two modulo zero check and exact division hold for all boundary values including MIN" {
+    let vals_i8 = [15]i8{ 0, 1, -1, 2, -2, 3, -3, 4, -4, 64, -64, i8::MIN, i8::MIN + 1, i8::MAX, i8::MAX - 1 };
+    for 0..15 |i| {
+        let x = vals_i8[i];
+        testing::expect_equal<bool>(opaque_rem_i8(x, 2) == 0, x % 2 == 0);
+        testing::expect_equal<bool>(opaque_rem_i8(x, 2) != 0, x % 2 != 0);
+        testing::expect_equal<bool>(opaque_rem_i8(x, 4) == 0, 0 == x % 4);
+        testing::expect_equal<bool>(opaque_rem_i8(x, 64) == 0, x % 64 == 0);
+        testing::expect_equal<bool>(opaque_rem_i8(x, -2) == 0, pow2_neg_divisor_zero_i8(x));
+        testing::expect_equal<i8>(opaque_div_i8(x, 2), pow2_branch_div2_i8(x));
+        testing::expect_equal<i8>(opaque_div_i8(x, 4), pow2_branch_div4_i8(x));
+        testing::expect_equal<i8>(opaque_div_i8(x, 64), pow2_branch_div64_i8(x));
+    }
+
+    let vals_i16 = [15]i16{ 0, 1, -1, 2, -2, 3, -3, 4, -4, 8, -8, i16::MIN, i16::MIN + 1, i16::MAX, i16::MAX - 1 };
+    for 0..15 |i| {
+        let x = vals_i16[i];
+        testing::expect_equal<bool>(opaque_rem_i16(x, 2) == 0, x % 2 == 0);
+        testing::expect_equal<bool>(opaque_rem_i16(x, 8) != 0, x % 8 != 0);
+        testing::expect_equal<i16>(opaque_div_i16(x, 2), pow2_branch_div2_i16(x));
+        testing::expect_equal<i16>(opaque_div_i16(x, 8), pow2_branch_div8_i16(x));
+    }
+
+    let vals_i32 = [15]i32{ 0, 1, -1, 2, -2, 3, -3, 4, -4, 8, -8, i32::MIN, i32::MIN + 1, i32::MAX, i32::MAX - 1 };
+    for 0..15 |i| {
+        let x = vals_i32[i];
+        testing::expect_equal<bool>(opaque_rem_i32(x, 2) == 0, x % 2 == 0);
+        testing::expect_equal<bool>(opaque_rem_i32(x, 8) == 0, 0 == x % 8);
+        testing::expect_equal<i32>(opaque_div_i32(x, 2), pow2_branch_div2_i32(x));
+        testing::expect_equal<i32>(opaque_div_i32(x, 8), pow2_branch_div8_i32(x));
+    }
+
+    let max_pow2: i64 = 4611686018427387904;
+    let vals_i64 = [17]i64{
+        0, 1, -1, 2, -2, 3, -3, 4, -4, 8, -8,
+        max_pow2, 0 - max_pow2,
+        i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1
+    };
+    for 0..17 |i| {
+        let x = vals_i64[i];
+        testing::expect_equal<bool>(opaque_rem_i64(x, 2) == 0, x % 2 == 0);
+        testing::expect_equal<bool>(opaque_rem_i64(x, 2) != 0, x % 2 != 0);
+        testing::expect_equal<bool>(opaque_rem_i64(x, 4) == 0, 0 == x % 4);
+        testing::expect_equal<bool>(opaque_rem_i64(x, max_pow2) == 0, x % max_pow2 == 0);
+        testing::expect_equal<bool>(opaque_rem_i64(x, -4) == 0, pow2_neg_divisor_zero_i64(x));
+        testing::expect_equal<i64>(opaque_div_i64(x, 2), pow2_branch_div2_i64(x));
+        testing::expect_equal<i64>(opaque_div_i64(x, 4), pow2_branch_div4_i64(x));
+        testing::expect_equal<i64>(opaque_div_i64(x, max_pow2), pow2_branch_div_max_i64(x));
+        let expect_multi = if opaque_rem_i64(x, 4) == 0 {
+            opaque_div_i64(x, 4)
+        } else {
+            opaque_rem_i64(x, 4) * 100 + opaque_div_i64(x, 4)
+        };
+        testing::expect_equal<i64>(expect_multi, pow2_multi_use_rem_i64(x));
+        let expect_kb = opaque_div_i64(x << 2, 4) + opaque_div_i64(x * 8, 8) + opaque_div_i64(x & -4, 4);
+        testing::expect_equal<i64>(expect_kb, pow2_known_bits_i64(x));
+    }
+}
+
+struct OrbitPoint {
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    mass: f64,
+}
+
+fn orbit_step(var pts: [4]OrbitPoint, dt: f64) -> void {
+    for 0..4 |i| {
+        for (i + 1)..4 |j| {
+            let dx = pts[i].x - pts[j].x;
+            let dy = pts[i].y - pts[j].y;
+            let d2 = dx * dx + dy * dy;
+            let mag = dt / (d2 * math::sqrt<f64>(d2));
+            let mi = pts[i].mass * mag;
+            let mj = pts[j].mass * mag;
+            pts[i].vx = pts[i].vx - dx * mj;
+            pts[i].vy = pts[i].vy - dy * mj;
+            pts[j].vx = pts[j].vx + dx * mi;
+            pts[j].vy = pts[j].vy + dy * mi;
+        }
+    }
+    for 0..4 |i| {
+        pts[i].x = pts[i].x + dt * pts[i].vx;
+        pts[i].y = pts[i].y + dt * pts[i].vy;
+    }
+    return;
+}
+
+fn orbit_energy(pts: [4]OrbitPoint) -> f64 {
+    var e = 0.0;
+    for 0..4 |i| {
+        let p = pts[i];
+        e = e + 0.5 * p.mass * (p.vx * p.vx + p.vy * p.vy);
+        for (i + 1)..4 |j| {
+            let dx = p.x - pts[j].x;
+            let dy = p.y - pts[j].y;
+            e = e - p.mass * pts[j].mass / math::sqrt<f64>(dx * dx + dy * dy);
+        }
+    }
+    return e;
+}
+
+fn run_orbit_sim(steps: i64) -> i64 {
+    var pts = [4]OrbitPoint{
+        OrbitPoint { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, mass: 10.0 },
+        OrbitPoint { x: 3.0, y: 4.0, vx: -0.5, vy: 0.4, mass: 1.0 },
+        OrbitPoint { x: -5.0, y: 12.0, vx: 0.3, vy: -0.2, mass: 0.5 },
+        OrbitPoint { x: 8.0, y: -15.0, vx: -0.1, vy: -0.3, mass: 0.25 },
+    };
+    for 0..steps |_s| {
+        orbit_step(var pts, 0.01);
+    }
+    return cast<i64>(orbit_energy(pts) * 1000000.0);
+}
+
+test "packed float sqrt loop preserves exact values across zero and positive trip counts with by-value exit read" {
+    let e0 = run_orbit_sim(0);
+    let e5 = run_orbit_sim(5);
+    testing::expect_equal<i64>(-2342764, e0);
+    testing::expect_equal<i64>(-2342801, e5);
 }

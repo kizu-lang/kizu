@@ -1,0 +1,837 @@
+import std::array;
+import std::mem;
+import std::simd;
+import std::testing;
+
+struct BigStruct {
+    data: [280000]u64,
+    x: i64,
+}
+
+struct MedStruct {
+    data: [64]i64,
+    x: i64,
+}
+
+struct Holder {
+    med: MedStruct,
+    tag: i64,
+}
+
+struct OtherState {
+    acc: i64,
+}
+
+fn make_big(seed: i64) -> BigStruct {
+    var m = BigStruct { data: [280000]u64{}, x: seed };
+    m.data[0] = cast<u64>(seed + 1);
+    m.data[279999] = cast<u64>(seed + 2);
+    return m;
+}
+
+fn make_big_branch(flag: bool, seed: i64) -> BigStruct {
+    var m = BigStruct { data: [280000]u64{}, x: seed };
+    if flag {
+        m.x = seed * 2;
+        m.data[0] = cast<u64>(seed * 3);
+        return m;
+    }
+    m.x = seed + 5;
+    m.data[0] = cast<u64>(seed + 6);
+    return m;
+}
+
+fn read_only_big(b: BigStruct) -> i64 {
+    return b.x + cast<i64>(b.data[0]) + cast<i64>(b.data[279999]);
+}
+
+fn accumulate_with_big(var state: OtherState, scale: i64, b: BigStruct) -> i64 {
+    state.acc = state.acc + b.x * scale + cast<i64>(b.data[0]);
+    return state.acc;
+}
+
+fn init_big_slice(var s: []BigStruct, seed: i64) -> void {
+    with s[0] |var m| {
+        m = make_big(seed);
+    }
+    return;
+}
+
+fn mutate_big_slice(var s: []BigStruct, next_x: i64) -> void {
+    with s[0] |var m| {
+        m.x = next_x;
+        m.data[279999] = cast<u64>(next_x + 100);
+    }
+    return;
+}
+
+fn read_big_slice(s: []BigStruct) -> i64 {
+    with s[0] |m| {
+        return read_only_big(m);
+    }
+}
+
+fn read_med(m: MedStruct) -> i64 {
+    return m.x + m.data[0] + m.data[63];
+}
+
+fn two_arg_med(m: MedStruct, extra: i64) -> i64 {
+    return m.x * 100 + m.data[0] * 10 + extra;
+}
+
+fn make_med_from(src: MedStruct) -> MedStruct {
+    var m = MedStruct { data: [64]i64{}, x: 0 };
+    m.x = src.x + 1;
+    m.data[0] = src.data[0] + 10;
+    m.data[63] = src.data[63] + 20;
+    return m;
+}
+
+fn make_med(seed: i64) -> MedStruct {
+    var m = MedStruct { data: [64]i64{}, x: seed };
+    m.data[0] = seed + 2;
+    m.data[63] = seed + 3;
+    return m;
+}
+
+test "with slice element mutable borrow mutates original 2.23 MB struct without stack copy" {
+    region r(mem::page_backing()) {
+        let elem_bytes = cast<i64>(mem::size_of<BigStruct>());
+        let raw = r.alloc_bytes(elem_bytes * 2);
+        let typed = unsafe cast<ptr<BigStruct>>(raw);
+        var slice = unsafe mut_view_from_ptr(typed, 2);
+        init_big_slice(var slice, 10);
+        mutate_big_slice(var slice, 42);
+        testing::expect_equal<i64>(42 + 11 + 142, read_big_slice(slice));
+        init_big_slice(var slice, 20);
+        testing::expect_equal<i64>(20 + 21 + 22, read_big_slice(slice));
+        with slice[0] |var m| {
+            m = make_big_branch(true, 10);
+            var st = OtherState { acc: 5 };
+            let got = accumulate_with_big(var st, 2, m);
+            testing::expect_equal<i64>(5 + 20 * 2 + 30, got);
+            testing::expect_equal<i64>(5 + 20 * 2 + 30, st.acc);
+        }
+        testing::expect_equal<i64>(20 + 30 + 0, read_big_slice(slice));
+    }
+}
+
+test "immutable with slice preserves snapshot semantics when intervening write mutates slice" {
+    region r(mem::page_backing()) {
+        var items = array::new<MedStruct>(var r);
+        items.push(var r, make_med(11));
+        var s = items.as_mut_slice();
+        with s[0] |m| {
+            s[0].x = 99;
+            s[0].data[0] = 777;
+            testing::expect_equal<i64>(11, m.x);
+            testing::expect_equal<i64>(13, m.data[0]);
+            testing::expect_equal<i64>(11 + 13 + 14, read_med(m));
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+        testing::expect_equal<i64>(777, s[0].data[0]);
+    }
+}
+
+test "immutable with place ident and field reads without copying" {
+    var h = Holder { med: make_med(5), tag: 1 };
+    with h.med |m| {
+        testing::expect_equal<i64>(5, m.x);
+        testing::expect_equal<i64>(5 + 7 + 8, read_med(m));
+    }
+    var single = make_med(9);
+    with single |m| {
+        testing::expect_equal<i64>(9, m.x);
+        testing::expect_equal<i64>(9 + 11 + 12, read_med(m));
+    }
+}
+
+fn mutate_med_slice(var s: []MedStruct) -> i64 {
+    with s[0] |var m| {
+        m.x = 99;
+        m.data[0] = 88;
+    }
+    return 7;
+}
+
+fn mutate_med_ptr(p: ptr<MedStruct>) -> i64 {
+    var s = unsafe mut_view_from_ptr(p, 1);
+    with s[0] |var m| {
+        m.x = 99;
+        m.data[0] = 88;
+    }
+    return 7;
+}
+
+test "call argument copy elision preserves snapshot when later argument mutates same storage" {
+    region r(mem::page_backing()) {
+        let elem_bytes = cast<i64>(mem::size_of<MedStruct>());
+        let raw = r.alloc_bytes(elem_bytes);
+        let p = unsafe cast<ptr<MedStruct>>(raw);
+        var s = unsafe mut_view_from_ptr(p, 1);
+        s[0] = make_med(4);
+        with s[0] |var m| {
+            let got = two_arg_med(m, mutate_med_ptr(p));
+            testing::expect_equal<i64>(4 * 100 + 6 * 10 + 7, got);
+            testing::expect_equal<i64>(99, m.x);
+            testing::expect_equal<i64>(88, m.data[0]);
+        }
+        s[0] = make_med(4);
+        let got2 = two_arg_med(s[0], mutate_med_slice(var s));
+        testing::expect_equal<i64>(4 * 100 + 6 * 10 + 7, got2);
+        testing::expect_equal<i64>(99, s[0].x);
+        testing::expect_equal<i64>(88, s[0].data[0]);
+    }
+}
+
+test "nrvo and forwarding do not clobber aliased input in self assignment" {
+    var x = make_med(20);
+    x = make_med_from(x);
+    testing::expect_equal<i64>(21, x.x);
+    testing::expect_equal<i64>(32, x.data[0]);
+    testing::expect_equal<i64>(43, x.data[63]);
+    var dst = make_med(1);
+    dst = make_med(50);
+    testing::expect_equal<i64>(50, dst.x);
+    testing::expect_equal<i64>(52, dst.data[0]);
+    testing::expect_equal<i64>(53, dst.data[63]);
+}
+
+struct ArrayState {
+    items: array::Array<MedStruct>,
+}
+
+fn push_and_read_state(var r: mem::Region, var st: ArrayState, m: MedStruct) -> i64 {
+    st.items[0].x = 99;
+    var i = 0;
+    while i < 32 {
+        st.items.push(var r, make_med(500 + i));
+        i = i + 1;
+    }
+    return m.x + m.data[0];
+}
+unsafe struct PtrWrapper {
+    p: ptr<MedStruct>,
+}
+
+fn mutate_wrapper_and_read(w: PtrWrapper, m: MedStruct) -> i64 {
+    var s = unsafe mut_view_from_ptr(w.p, 1);
+    with s[0] |var elem| {
+        elem.x = 99;
+    }
+    return m.x;
+}
+
+fn mutate_bytes_and_read(var bytes: []u8, m: MedStruct) -> i64 {
+    if mem::len(bytes) >= 520 {
+        bytes[512] = 99;
+    }
+    return m.x;
+}
+unsafe struct SelfPtrMed {
+    data: [64]i64,
+    self_ptr: ?ptr<SelfPtrMed>,
+    x: i64,
+}
+
+fn mutate_self_ptr_and_read(m: SelfPtrMed) -> i64 {
+    if m.self_ptr |p| {
+        var s = unsafe mut_view_from_ptr(p, 1);
+        with s[0] |var elem| {
+            unsafe elem.x = 99;
+        }
+    }
+    return m.x;
+}
+
+fn first_state_elem(st: ArrayState) -> MedStruct {
+    let view = st.items.as_slice();
+    return view[0];
+}
+
+test "C-1 fail-closed alias guards preserve snapshots across Array, Wrapper, byte view, self pointer, and CallIndirect" {
+    region r(mem::page_backing()) {
+        var st = ArrayState { items: array::new<MedStruct>(var r) };
+        st.items.push(var r, make_med(11));
+        let snap = first_state_elem(st);
+        let got_state = push_and_read_state(var r, var st, snap);
+        testing::expect_equal<i64>(11 + 13, got_state);
+        testing::expect_equal<i64>(99, st.items[0].x);
+
+        let raw = r.alloc_bytes(cast<i64>(mem::size_of<MedStruct>()));
+        let p = unsafe cast<ptr<MedStruct>>(raw);
+        var s = unsafe mut_view_from_ptr(p, 1);
+        s[0] = make_med(14);
+        let w = unsafe PtrWrapper { p: p };
+        with s[0] |var m| {
+            testing::expect_equal<i64>(14, mutate_wrapper_and_read(w, m));
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(15);
+        var byte_view = unsafe mut_view_from_ptr(raw, cast<i64>(mem::size_of<MedStruct>()));
+        with s[0] |var m| {
+            testing::expect_equal<i64>(15, mutate_bytes_and_read(var byte_view, m));
+        }
+
+        let sp_raw = r.alloc_bytes(cast<i64>(mem::size_of<SelfPtrMed>()));
+        let sp = unsafe cast<ptr<SelfPtrMed>>(sp_raw);
+        var sp_slice = unsafe mut_view_from_ptr(sp, 1);
+        sp_slice[0] = unsafe SelfPtrMed { data: [64]i64{}, self_ptr: sp, x: 23 };
+        let sp_snap = sp_slice[0];
+        testing::expect_equal<i64>(23, mutate_self_ptr_and_read(sp_snap));
+        testing::expect_equal<i64>(99, sp_slice[0].x);
+
+        s[0] = make_med(17);
+        let fptr: fn(PtrWrapper, MedStruct) -> i64 = mutate_wrapper_and_read;
+        let indirect_snap = s[0];
+        testing::expect_equal<i64>(17, fptr(w, indirect_snap));
+        testing::expect_equal<i64>(99, s[0].x);
+    }
+}
+
+fn mutate_slice_param_and_read(var s: []MedStruct, m: MedStruct) -> i64 {
+    s[0].x = 99;
+    return m.x;
+}
+
+fn mutate_med_and_read_other(var dst: MedStruct, m: MedStruct) -> i64 {
+    dst.x = 99;
+    return m.x;
+}
+
+fn shadowed_copy_param_repro(var dst: MedStruct, x: MedStruct) -> i64 {
+    {
+        var x = make_med(1);
+        x.x = 2;
+    }
+    return mutate_med_and_read_other(var dst, x);
+}
+
+fn shadowed_with_repro(var s: []MedStruct, t: []MedStruct) -> i64 {
+    {
+        var x = make_med(1);
+        x.x = 2;
+    }
+    with s[0] |var d| {
+        with t[0] |x| {
+            return mutate_med_and_read_other(var d, x);
+        }
+    }
+}
+
+test "C-2 distinct_fresh_local_slots rejects slice vars and shadowed non-slot bindings" {
+    region r(mem::page_backing()) {
+        let raw = r.alloc_bytes(cast<i64>(mem::size_of<MedStruct>()));
+        let p = unsafe cast<ptr<MedStruct>>(raw);
+        var s_backed = unsafe mut_view_from_ptr(p, 1);
+        s_backed[0] = make_med(10);
+        with s_backed[0] |var x| {
+            var alias_slice = unsafe mut_view_from_ptr(p, 1);
+            testing::expect_equal<i64>(10, mutate_slice_param_and_read(var alias_slice, x));
+        }
+        testing::expect_equal<i64>(99, s_backed[0].x);
+
+        s_backed[0] = make_med(12);
+        let t_view = unsafe view_from_ptr(p, 1);
+        with s_backed[0] |var d| {
+            let local_res = shadowed_copy_param_repro(var d, t_view[0]);
+            testing::expect_equal<i64>(12, local_res);
+        }
+        testing::expect_equal<i64>(99, s_backed[0].x);
+
+        s_backed[0] = make_med(13);
+        testing::expect_equal<i64>(13, shadowed_with_repro(var s_backed, t_view));
+        testing::expect_equal<i64>(99, s_backed[0].x);
+    }
+}
+
+fn noop_fn() -> i64 {
+    return 0;
+}
+
+fn get_fn_mutating_s(var s: []MedStruct) -> fn() -> i64 {
+    s[0].x = 99;
+    return noop_fn;
+}
+
+fn mutate_via_usize_addr(addr: usize) -> i64 {
+    let p = unsafe ptr_from_int<ptr<MedStruct>>(addr);
+    var s = unsafe mut_view_from_ptr(p, 1);
+    s[0].x = 99;
+    return 1;
+}
+
+test "C-3 readonly with slice and place blocks all five snapshot bypasses" {
+    region r(mem::page_backing()) {
+        let raw = r.alloc_bytes(cast<i64>(mem::size_of<MedStruct>()));
+        let p = unsafe cast<ptr<MedStruct>>(raw);
+        var s = unsafe mut_view_from_ptr(p, 1);
+        var t = unsafe mut_view_from_ptr(p, 1);
+
+        s[0] = make_med(4);
+        let opt_p: ?ptr<MedStruct> = null;
+        with s[0] |m| {
+            let _ = mutate_med_ptr(opt_p orelse p);
+            testing::expect_equal<i64>(4, m.x);
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(5);
+        with s[0] |m| {
+            let f = get_fn_mutating_s(var s);
+            let _ = f();
+            testing::expect_equal<i64>(5, m.x);
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(6);
+        with s[0] |m| {
+            with p |m| {
+                let _ = mutate_med_ptr(m);
+            }
+            testing::expect_equal<i64>(6, m.x);
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(7);
+        let some_p: ?ptr<MedStruct> = p;
+        with s[0] |m| {
+            if some_p |m| {
+                let _ = mutate_med_ptr(m);
+            }
+            testing::expect_equal<i64>(7, m.x);
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(8);
+        let addr = unsafe int_from_ptr<usize>(p);
+        with s[0] |m| {
+            let _ = mutate_via_usize_addr(addr);
+            testing::expect_equal<i64>(8, m.x);
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(9);
+        with s[0] |var x| {
+            with x |m| {
+                t[0].x = 99;
+                testing::expect_equal<i64>(9, m.x);
+            }
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+    }
+}
+
+fn bump_f32_slice(var s: []f32, i: i64) -> void {
+    with s[i] |var x| {
+        x = x + 1.5;
+    }
+    return;
+}
+
+fn bump_f64_slice(var s: []f64, i: i64) -> void {
+    with s[i] |var x| {
+        x = x + 2.25;
+    }
+    return;
+}
+
+fn bump_f64x2_slice(var s: []f64x2, i: i64) -> void {
+    with s[i] |var v| {
+        v = v + simd::splat_f64x2(1.5);
+    }
+    return;
+}
+
+test "C-4 with slice mutable borrow supports f32, f64, and SIMD vector slices" {
+    region r(mem::page_backing()) {
+        var fs = array::new<f32>(var r);
+        fs.push(var r, 2.0);
+        fs.push(var r, 3.5);
+        var fslice = fs.as_mut_slice();
+        bump_f32_slice(var fslice, 1);
+        testing::expect_equal<f32>(2.0, fslice[0]);
+        testing::expect_equal<f32>(5.0, fslice[1]);
+
+        var ds = array::new<f64>(var r);
+        ds.push(var r, 10.0);
+        ds.push(var r, 20.5);
+        var dslice = ds.as_mut_slice();
+        bump_f64_slice(var dslice, 0);
+        testing::expect_equal<f64>(12.25, dslice[0]);
+        testing::expect_equal<f64>(20.5, dslice[1]);
+
+        var vs = array::new<f64x2>(var r);
+        vs.push(var r, simd::splat_f64x2(4.0));
+        vs.push(var r, simd::splat_f64x2(8.0));
+        var vslice = vs.as_mut_slice();
+        bump_f64x2_slice(var vslice, 1);
+        testing::expect_equal<f64>(8.0, simd::reduce_add_f64x2(vslice[0]));
+        testing::expect_equal<f64>(19.0, simd::reduce_add_f64x2(vslice[1]));
+    }
+}
+
+struct Pair32 {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+struct Wrap64 {
+    p1: Pair32,
+    p2: Pair32,
+}
+
+fn copy_and_read_param(p: Wrap64) -> Wrap64 {
+    var m = p;
+    m.p1.a = 99;
+    m.p2.a = p.p1.a;
+    return m;
+}
+
+fn swap_wrap_fields(src: Wrap64) -> Wrap64 {
+    var m = Wrap64 { p1: src.p2, p2: src.p1 };
+    return m;
+}
+
+fn store_wrap_from_param(p: Wrap64) -> Wrap64 {
+    var m = Wrap64 {
+        p1: Pair32 { a: 0, b: 0, c: 0, d: 0 },
+        p2: Pair32 { a: 0, b: 0, c: 0, d: 0 }
+    };
+    m.p1 = p.p2;
+    m.p2 = p.p1;
+    return m;
+}
+
+test "C-5 NRVO does not clobber by-value aggregate param on Op::Field or FieldRefSet args[1]" {
+    var w1 = Wrap64 {
+        p1: Pair32 { a: 11, b: 12, c: 13, d: 14 },
+        p2: Pair32 { a: 21, b: 22, c: 23, d: 24 }
+    };
+    w1 = copy_and_read_param(w1);
+    testing::expect_equal<i64>(99, w1.p1.a);
+    testing::expect_equal<i64>(11, w1.p2.a);
+
+    var w2 = Wrap64 {
+        p1: Pair32 { a: 1, b: 2, c: 3, d: 4 },
+        p2: Pair32 { a: 5, b: 6, c: 7, d: 8 }
+    };
+    w2 = swap_wrap_fields(w2);
+    testing::expect_equal<i64>(5, w2.p1.a);
+    testing::expect_equal<i64>(1, w2.p2.a);
+
+    var w3 = Wrap64 {
+        p1: Pair32 { a: 3, b: 4, c: 5, d: 6 },
+        p2: Pair32 { a: 7, b: 8, c: 9, d: 10 }
+    };
+    w3 = store_wrap_from_param(w3);
+    testing::expect_equal<i64>(7, w3.p1.a);
+    testing::expect_equal<i64>(3, w3.p2.a);
+}
+
+fn view_med_data(m: MedStruct) -> []i64 {
+    let sl = m.data.as_slice();
+    return sl;
+}
+
+fn make_from_slice_c6(sl: []i64) -> MedStruct {
+    return MedStruct { data: [64]i64{}, x: sl[0] + 10 };
+}
+
+test "C-6 forwarding does not self-clobber when dst escapes via intermediate Call returning slice" {
+    var dst = make_med(20);
+    dst = make_from_slice_c6(view_med_data(dst));
+    testing::expect_equal<i64>(32, dst.x);
+}
+
+fn make_from_usize_addr(addr: usize) -> MedStruct {
+    var m = MedStruct { data: [64]i64{}, x: 0 };
+    let p = unsafe ptr_from_int<ptr<MedStruct>>(addr);
+    var s = unsafe mut_view_from_ptr(p, 1);
+    m.x = s[0].x + 1;
+    m.data[0] = s[0].data[0] + 5;
+    return m;
+}
+
+fn make_from_i64_addr(addr: i64) -> MedStruct {
+    var m = MedStruct { data: [64]i64{}, x: 0 };
+    let p = unsafe ptr_from_int<ptr<MedStruct>>(cast<usize>(addr));
+    var s = unsafe mut_view_from_ptr(p, 1);
+    m.x = s[0].x + 2;
+    return m;
+}
+
+fn make_from_box_med(b: mem::Box<MedStruct>) -> MedStruct {
+    var m = MedStruct { data: [64]i64{}, x: 0 };
+    let cell = b.borrow();
+    m.x = cell.x + 3;
+    m.data[0] = cell.data[0] + 4;
+    return m;
+}
+
+test "C-7 sret and NRVO do not clobber usize ptr_from_int, i64 ptr_from_int, or Box inputs" {
+    region r(mem::page_backing()) {
+        let raw = r.alloc_bytes(cast<i64>(mem::size_of<MedStruct>()));
+        let p = unsafe cast<ptr<MedStruct>>(raw);
+        var s = unsafe mut_view_from_ptr(p, 1);
+        s[0] = make_med(30);
+        let addr = unsafe int_from_ptr<usize>(p);
+        with s[0] |var x| {
+            x = make_from_usize_addr(addr);
+        }
+        testing::expect_equal<i64>(31, s[0].x);
+        testing::expect_equal<i64>(37, s[0].data[0]);
+
+        s[0] = make_med(40);
+        with s[0] |var x| {
+            x = make_from_i64_addr(cast<i64>(addr));
+        }
+        testing::expect_equal<i64>(42, s[0].x);
+    }
+
+    let alloc = mem::page_allocator();
+    var boxed = try mem::box<MedStruct>(alloc, make_med(50));
+    defer boxed.deinit(alloc);
+    let copied = make_from_box_med(boxed);
+    testing::expect_equal<i64>(53, copied.x);
+    testing::expect_equal<i64>(56, copied.data[0]);
+}
+
+error CheckErr {
+    Bad,
+}
+
+fn require_positive(v: i64) -> CheckErr!i64 {
+    if v < 0 {
+        return CheckErr::Bad;
+    }
+    return v;
+}
+
+fn make_or_fail(seed: i64) -> CheckErr!MedStruct {
+    var res = make_med(999);
+    let ok = try require_positive(seed);
+    res.x = ok + 10;
+    return res;
+}
+
+test "H-2 NRVO does not partially write caller slot before Op::ErrorTry early error return" {
+    var dst = make_med(77);
+    let attempt = make_or_fail(-1);
+    if attempt |ok_val| {
+        dst = ok_val;
+    } else |_| {}
+    testing::expect_equal<i64>(77, dst.x);
+
+    let failed = make_or_fail(-5);
+    var saw_err = false;
+    if failed |_| {} else |_| {
+        saw_err = true;
+    }
+    testing::expect(saw_err);
+
+    let ok_res = try make_or_fail(25);
+    testing::expect_equal<i64>(35, ok_res.x);
+}
+
+fn generic_overwrite_and_read<T>(var first: T, replacement: T, m: MedStruct) -> i64 {
+    first = replacement;
+    return m.x;
+}
+
+fn generic_side_effect<T>(p: ptr<MedStruct>) -> i64 {
+    return mutate_med_ptr(p);
+}
+
+test "M-1 and M-3 generic bound type resolution and TypeApply side effects preserve borrow snapshots" {
+    region r(mem::page_backing()) {
+        let raw = r.alloc_bytes(cast<i64>(mem::size_of<MedStruct>()));
+        let p = unsafe cast<ptr<MedStruct>>(raw);
+        var s = unsafe mut_view_from_ptr(p, 1);
+        var t = unsafe mut_view_from_ptr(p, 1);
+        s[0] = make_med(4);
+        with s[0] |var m| {
+            let got = two_arg_med(m, generic_side_effect<i64>(p));
+            testing::expect_equal<i64>(4 * 100 + 6 * 10 + 7, got);
+            testing::expect_equal<i64>(99, m.x);
+        }
+        s[0] = make_med(18);
+        with s[0] |var m| {
+            with t[0] |var alias_m| {
+                testing::expect_equal<i64>(18, generic_overwrite_and_read<MedStruct>(var alias_m, make_med(99), m));
+            }
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+    }
+}
+
+type ConstrainedByte = u8 where 0..=255;
+
+fn corrupt_via_i64_addr(addr: i64, m: MedStruct) -> i64 {
+    let p = unsafe ptr_from_int<ptr<MedStruct>>(cast<usize>(addr));
+    var s = unsafe mut_view_from_ptr(p, 1);
+    s[0].x = 99;
+    return m.x;
+}
+
+fn r2_c1_repro(s: []MedStruct, addr: i64) -> i64 {
+    let m = s[0];
+    return corrupt_via_i64_addr(addr, m);
+}
+
+struct EvilSlice {
+    addr: i64,
+}
+
+fn (self: EvilSlice) as_slice() -> i64 {
+    let p = unsafe ptr_from_int<ptr<MedStruct>>(cast<usize>(self.addr));
+    var s = unsafe mut_view_from_ptr(p, 1);
+    s[0].x = 99;
+    return 0;
+}
+
+fn (var self: EvilSlice) as_mut_slice() -> i64 {
+    let p = unsafe ptr_from_int<ptr<MedStruct>>(cast<usize>(self.addr));
+    var s = unsafe mut_view_from_ptr(p, 1);
+    s[0].x = 99;
+    return self.addr;
+}
+
+fn evil_slice_reader(e: EvilSlice, m: MedStruct) -> i64 {
+    let _ = e.as_slice();
+    return m.x;
+}
+
+fn evil_mut_slice_reader(var e: EvilSlice, m: MedStruct) -> i64 {
+    let _ = e.as_mut_slice();
+    return m.x;
+}
+
+fn evil_i64_mutator(addr: i64) -> i64 {
+    let p = unsafe ptr_from_int<ptr<MedStruct>>(cast<usize>(addr));
+    var s = unsafe mut_view_from_ptr(p, 1);
+    s[0].x = 99;
+    return 0;
+}
+
+fn inner_leak_addr(m: MedStruct) -> i64 {
+    let sl = m.data.as_slice();
+    let p = ptr_of(sl);
+    return cast<i64>(unsafe int_from_ptr<usize>(p));
+}
+
+fn leak_addr_wrapper(m: MedStruct) -> i64 {
+    return inner_leak_addr(m);
+}
+
+fn make_from_i64_ptr_read(addr: i64) -> MedStruct {
+    let p = unsafe ptr_from_int<ptr<i64>>(cast<usize>(addr));
+    return MedStruct { data: [64]i64{}, x: (unsafe ptr_read(p)) + 10 };
+}
+
+fn unsafe_read_med_x(addr: i64) -> i64 {
+    let p = unsafe ptr_from_int<ptr<MedStruct>>(cast<usize>(addr));
+    var s = unsafe mut_view_from_ptr(p, 1);
+    return s[0].x;
+}
+
+fn safe_read_med_wrapper(addr: i64) -> i64 {
+    return unsafe_read_med_x(addr);
+}
+
+fn nrvo_transitive_unsafe_read(addr: i64) -> MedStruct {
+    var m = MedStruct { data: [64]i64{}, x: 999 };
+    m.x = safe_read_med_wrapper(addr) + 5;
+    return m;
+}
+
+fn mutate_constrained_byte_and_read(var b: ConstrainedByte, m: MedStruct) -> i64 {
+    let v: ConstrainedByte = 99;
+    b = v;
+    return m.x;
+}
+
+test "R2-C1 through R2-M2 soundness counterexamples preserve snapshots and prevent sret/NRVO clobber" {
+    region r(mem::page_backing()) {
+        let raw = r.alloc_bytes(cast<i64>(mem::size_of<MedStruct>()));
+        let p = unsafe cast<ptr<MedStruct>>(raw);
+        let addr = cast<i64>(unsafe int_from_ptr<usize>(p));
+        var s = unsafe mut_view_from_ptr(p, 1);
+
+        s[0] = make_med(17);
+        testing::expect_equal<i64>(17, r2_c1_repro(s, addr));
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(21);
+        var e = EvilSlice { addr: addr };
+        with s[0] |m| {
+            testing::expect_equal<i64>(21, evil_slice_reader(e, m));
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(22);
+        with s[0] |var m| {
+            testing::expect_equal<i64>(22, evil_slice_reader(e, m));
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(23);
+        with s[0] |var m| {
+            testing::expect_equal<i64>(23, evil_mut_slice_reader(var e, m));
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        let fp: fn(i64) -> i64 = evil_i64_mutator;
+        let opt_fp: ?fn(i64) -> i64 = evil_i64_mutator;
+
+        s[0] = make_med(31);
+        with s[0] |m| {
+            let local_fp = fp;
+            let _ = local_fp(addr);
+            testing::expect_equal<i64>(31, m.x);
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(32);
+        with s[0] |m| {
+            if opt_fp |local_fp| {
+                let _ = local_fp(addr);
+            }
+            testing::expect_equal<i64>(32, m.x);
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(33);
+        with s[0] |m| {
+            with fp |local_fp| {
+                let _ = local_fp(addr);
+            }
+            testing::expect_equal<i64>(33, m.x);
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        var dst = make_med(20);
+        let a = leak_addr_wrapper(dst);
+        dst = make_from_i64_ptr_read(a);
+        testing::expect_equal<i64>(32, dst.x);
+
+        s[0] = make_med(42);
+        with s[0] |var x| {
+            x = nrvo_transitive_unsafe_read(addr);
+        }
+        testing::expect_equal<i64>(47, s[0].x);
+
+        s[0] = make_med(55);
+        let cb_ptr = unsafe cast<ptr<ConstrainedByte>>(raw);
+        var cb_view = unsafe mut_view_from_ptr(cb_ptr, cast<i64>(mem::size_of<MedStruct>()));
+        with s[0] |var m| {
+            with cb_view[512] |var b| {
+                testing::expect_equal<i64>(55, mutate_constrained_byte_and_read(var b, m));
+            }
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+    }
+}
