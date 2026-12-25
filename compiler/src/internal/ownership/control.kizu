@@ -787,7 +787,7 @@ fn (var self: Engine) check_loop_region(var r: mem::Region, tree: ast::Ast, env:
         let cp = self.store.begin_checkpoint(var r);
         self.enter_loop(var r, tree, label, cp);
         let child = self.store.child(var r, env);
-        if self.check_loop_turn(var r, tree, env, child, body, turn) {
+        if self.check_loop_turn(var r, tree, env, child, body, turn, cp) {
             self.leave_loop();
             self.store.undo_checkpoint(var r, cp);
             return true;
@@ -819,9 +819,27 @@ fn (var self: Engine) check_loop_region(var r: mem::Region, tree: ast::Ast, env:
     return false;
 }
 
-fn (var self: Engine) check_loop_turn(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, child: ScopeHandle, body: ast::Block, turn: LoopTurn) -> bool {
+fn (var self: Engine) check_loop_turn(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, child: ScopeHandle, body: ast::Block, turn: LoopTurn, cp: i64) -> bool {
     if self.enter_loop_turn(var r, tree, env, child, turn) {
         return true;
+    }
+    match turn {
+        While(_) => {
+            if self.store.checkpoint_has_mutations(cp) {
+                let delta_base = self.delta_buf.len();
+                let fields_base = self.delta_fields_buf.len();
+                self.store.extract_outer_delta_since(var r, cp, var self.delta_buf, var self.delta_fields_buf);
+                let delta_end = self.delta_buf.len();
+                if delta_end > delta_base {
+                    if self.check_loop_branch_outer_deltas(var r, tree, delta_base, delta_end) {
+                        self.truncate_deltas(delta_base, fields_base);
+                        return true;
+                    }
+                }
+                self.truncate_deltas(delta_base, fields_base);
+            }
+        },
+        _ => {},
     }
     if self.check_block(var r, tree, child, body) {
         return true;
@@ -873,7 +891,8 @@ fn (var self: Engine) check_loop_consumes_nothing_outside_deltas(var r: mem::Reg
         let delta = self.delta_buf.get_or_panic(index);
         index = index + 1;
         if (delta.moved_changed and delta.moved) or (delta.deinit_changed and delta.deinitialized) {
-            if self.binding_needs_consume(var r, delta.handle) {
+            if self.binding_needs_consume(var r, delta.handle) or
+                (self.store.binding_consume_exempt(delta.handle) and self.binding_tracks_consume_state(var r, delta.handle)) {
                 consumed = self.later_binding(consumed, delta.handle);
             }
         } else if (delta.moved_changed and !delta.moved) or (delta.deinit_changed and !delta.deinitialized) {
@@ -1567,9 +1586,14 @@ fn (var self: Engine) check_for_stmt(var r: mem::Region, tree: ast::Ast, env: Sc
 }
 
 fn (var self: Engine) check_loop_branch_label(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, kind: LeakExitKind, label: ast::Text) -> bool {
+    if self.replaying_defer or self.checking_defer_expr {
+        return self.fail0(var r, ast::zero_span(), "move error: deferred cleanup cannot exit with `break` or `continue`");
+    }
     let start = self.loop_start_for(var r, tree, label) orelse
         return self.fail1(var r, tree, ast::zero_span(), "move error: loop branch `%s` used outside loop", Arg::Text(label));
-    if self.check_live_defers_from(var r, tree, env, start.defer_mark) {
+    let defer_cp = self.store.begin_checkpoint(var r);
+    if self.replay_live_defers_in_checkpoint(var r, tree, env, start.defer_mark) {
+        self.store.undo_checkpoint(var r, defer_cp);
         return true;
     }
     let delta_base = self.delta_buf.len();
@@ -1579,10 +1603,12 @@ fn (var self: Engine) check_loop_branch_label(var r: mem::Region, tree: ast::Ast
     if delta_end > delta_base {
         if self.check_loop_branch_outer_deltas(var r, tree, delta_base, delta_end) {
             self.truncate_deltas(delta_base, fields_base);
+            self.store.undo_checkpoint(var r, defer_cp);
             return true;
         }
     }
     self.truncate_deltas(delta_base, fields_base);
+    self.store.undo_checkpoint(var r, defer_cp);
     return self.check_owners_consumed(var r, tree, env, start.since_id, LeakExit { kind: kind, span: ast::zero_span() });
 }
 

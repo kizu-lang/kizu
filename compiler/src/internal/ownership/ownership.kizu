@@ -149,6 +149,9 @@ pub struct ErrDeferEntry {
     pub id: i64,
     pub reads_start: i64,
     pub reads_len: i64,
+    pub binding_mark: i64,
+    pub order: i64,
+    pub span: ast::Span,
 }
 
 pub struct LoopStart {
@@ -557,6 +560,7 @@ struct Engine {
     live_err_defers: array::Array<ErrDeferEntry>,
     err_defer_base: i64,
     err_defer_reads: array::Array<ErrDeferRead>,
+    next_cleanup_order: i64,
     local_region_entries: array::Array<LocalRegionEntry>,
     pending_alloc_taints: array::Array<AllocTaint>,
     taint_base: i64,
@@ -567,10 +571,12 @@ struct Engine {
     method_call_key: i64,
     lazy_default: Name,
     returned_views: array::Array<ast::Expression>,
+    returned_views_base: i64,
     lazy_std: bool,
     reached_std_by_fn: array::Array<bool>,
     pending_std: array::Array<FunctionHandle>,
     call_views: array::Array<CallView>,
+    call_views_base: i64,
     call_view_producer: ?ast::Expression,
     temp_borrows_buf: array::Array<TemporaryBorrow>,
     temp_borrows_base: i64,
@@ -583,6 +589,7 @@ struct Engine {
     qual_buf: string::String,
     func_has_tied_allocator: bool,
     replaying_defer: bool,
+    checking_defer_expr: bool,
     func_uses_regions: bool,
     current_region_depth: i64,
     next_region_root: i64,
@@ -672,6 +679,7 @@ fn new_engine(
         live_err_defers: array::new<ErrDeferEntry>(var r),
         err_defer_base: 0,
         err_defer_reads: array::new<ErrDeferRead>(var r),
+        next_cleanup_order: 0,
         local_region_entries: array::new<LocalRegionEntry>(var r),
         pending_alloc_taints: array::new<AllocTaint>(var r),
         taint_base: 0,
@@ -682,10 +690,12 @@ fn new_engine(
         method_call_key: 0,
         lazy_default: empty_name(),
         returned_views: array::new<ast::Expression>(var r),
+        returned_views_base: 0,
         lazy_std: false,
         reached_std_by_fn: array::new<bool>(var r),
         pending_std: array::new<FunctionHandle>(var r),
         call_views: array::new<CallView>(var r),
+        call_views_base: 0,
         call_view_producer: null,
         temp_borrows_buf: array::new<TemporaryBorrow>(var r),
         temp_borrows_base: 0,
@@ -698,6 +708,7 @@ fn new_engine(
         qual_buf: string::new(var r),
         func_has_tied_allocator: false,
         replaying_defer: false,
+        checking_defer_expr: false,
         func_uses_regions: false,
         current_region_depth: 0,
         next_region_root: 1,
@@ -1892,6 +1903,12 @@ fn (var self: Engine) enter_function_plain(handle: FunctionHandle) -> FunctionRe
         taint_base: self.taint_base,
         temp_borrows_base: self.temp_borrows_base,
         reservations_base: self.reservations_base,
+        returned_views_base: self.returned_views_base,
+        call_views_base: self.call_views_base,
+        call_view_producer: self.call_view_producer,
+        view_capture_call: self.view_capture_call,
+        method_call: self.method_call,
+        method_call_key: self.method_call_key,
         current_function: self.current_function,
         current_std: self.current_std,
         cpu: self.cpu,
@@ -1901,6 +1918,7 @@ fn (var self: Engine) enter_function_plain(handle: FunctionHandle) -> FunctionRe
         lazy_default: self.lazy_default,
         func_has_tied_allocator: self.func_has_tied_allocator,
         replaying_defer: self.replaying_defer,
+        checking_defer_expr: self.checking_defer_expr,
         func_uses_regions: self.func_uses_regions,
         current_region_depth: self.current_region_depth,
         fn_return_region_depth: self.fn_return_region_depth,
@@ -1917,6 +1935,12 @@ fn (var self: Engine) enter_function_plain(handle: FunctionHandle) -> FunctionRe
     self.taint_base = self.pending_alloc_taints.len();
     self.temp_borrows_base = self.temp_borrows_buf.len();
     self.reservations_base = self.active_reservations_buf.len();
+    self.returned_views_base = self.returned_views.len();
+    self.call_views_base = self.call_views.len();
+    self.call_view_producer = null;
+    self.view_capture_call = null;
+    self.method_call = null;
+    self.method_call_key = 0;
     self.current_function = handle;
     let fn_info = self.functions.at(handle.index);
     self.current_std = fn_info.std;
@@ -1926,6 +1950,7 @@ fn (var self: Engine) enter_function_plain(handle: FunctionHandle) -> FunctionRe
     self.lazy_default = empty_name();
     self.func_has_tied_allocator = false;
     self.replaying_defer = false;
+    self.checking_defer_expr = false;
     self.func_uses_regions = false;
     self.current_region_depth = 0;
     self.fn_return_region_depth = 0;
@@ -1945,6 +1970,12 @@ fn (var self: Engine) enter_function(var r: mem::Region, handle: FunctionHandle,
         taint_base: self.taint_base,
         temp_borrows_base: self.temp_borrows_base,
         reservations_base: self.reservations_base,
+        returned_views_base: self.returned_views_base,
+        call_views_base: self.call_views_base,
+        call_view_producer: self.call_view_producer,
+        view_capture_call: self.view_capture_call,
+        method_call: self.method_call,
+        method_call_key: self.method_call_key,
         current_function: self.current_function,
         current_std: self.current_std,
         cpu: self.cpu,
@@ -1954,6 +1985,7 @@ fn (var self: Engine) enter_function(var r: mem::Region, handle: FunctionHandle,
         lazy_default: self.lazy_default,
         func_has_tied_allocator: self.func_has_tied_allocator,
         replaying_defer: self.replaying_defer,
+        checking_defer_expr: self.checking_defer_expr,
         func_uses_regions: self.func_uses_regions,
         current_region_depth: self.current_region_depth,
         fn_return_region_depth: self.fn_return_region_depth,
@@ -1969,6 +2001,12 @@ fn (var self: Engine) enter_function(var r: mem::Region, handle: FunctionHandle,
     self.taint_base = self.pending_alloc_taints.len();
     self.temp_borrows_base = self.temp_borrows_buf.len();
     self.reservations_base = self.active_reservations_buf.len();
+    self.returned_views_base = self.returned_views.len();
+    self.call_views_base = self.call_views.len();
+    self.call_view_producer = null;
+    self.view_capture_call = null;
+    self.method_call = null;
+    self.method_call_key = 0;
     self.current_function = handle;
     let fn_info = self.functions.at(handle.index);
     self.current_std = fn_info.std;
@@ -1978,6 +2016,7 @@ fn (var self: Engine) enter_function(var r: mem::Region, handle: FunctionHandle,
     self.lazy_default = empty_name();
     self.func_has_tied_allocator = false;
     self.replaying_defer = false;
+    self.checking_defer_expr = false;
     self.func_uses_regions = false;
     self.current_region_depth = 0;
     self.fn_return_region_depth = 0;
@@ -2000,6 +2039,12 @@ fn (var self: Engine) restore_function(previous: FunctionRestore) -> void {
     while self.pending_alloc_taints.len() > self.taint_base {
         let _ = self.pending_alloc_taints.pop();
     }
+    while self.returned_views.len() > self.returned_views_base {
+        let _ = self.returned_views.pop();
+    }
+    while self.call_views.len() > self.call_views_base {
+        let _ = self.call_views.pop();
+    }
     self.temps_base = previous.temps_base;
     self.places_base = previous.places_base;
     self.defer_base = previous.defer_base;
@@ -2007,6 +2052,12 @@ fn (var self: Engine) restore_function(previous: FunctionRestore) -> void {
     self.taint_base = previous.taint_base;
     self.temp_borrows_base = previous.temp_borrows_base;
     self.reservations_base = previous.reservations_base;
+    self.returned_views_base = previous.returned_views_base;
+    self.call_views_base = previous.call_views_base;
+    self.call_view_producer = previous.call_view_producer;
+    self.view_capture_call = previous.view_capture_call;
+    self.method_call = previous.method_call;
+    self.method_call_key = previous.method_call_key;
     self.current_function = previous.current_function;
     self.current_std = previous.current_std;
     self.cpu = previous.cpu;
@@ -2016,6 +2067,7 @@ fn (var self: Engine) restore_function(previous: FunctionRestore) -> void {
     self.lazy_default = previous.lazy_default;
     self.func_has_tied_allocator = previous.func_has_tied_allocator;
     self.replaying_defer = previous.replaying_defer;
+    self.checking_defer_expr = previous.checking_defer_expr;
     self.func_uses_regions = previous.func_uses_regions;
     self.current_region_depth = previous.current_region_depth;
     self.fn_return_region_depth = previous.fn_return_region_depth;
@@ -2034,6 +2086,12 @@ struct FunctionRestore {
     taint_base: i64,
     temp_borrows_base: i64,
     reservations_base: i64,
+    returned_views_base: i64,
+    call_views_base: i64,
+    call_view_producer: ?ast::Expression,
+    view_capture_call: ?ast::Expression,
+    method_call: ?ast::Expression,
+    method_call_key: i64,
     current_function: ?FunctionHandle,
     current_std: bool,
     cpu: stdtarget::Cpu,
@@ -2043,6 +2101,7 @@ struct FunctionRestore {
     lazy_default: Name,
     func_has_tied_allocator: bool,
     replaying_defer: bool,
+    checking_defer_expr: bool,
     func_uses_regions: bool,
     current_region_depth: i64,
     fn_return_region_depth: i64,
