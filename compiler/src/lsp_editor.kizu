@@ -9,6 +9,7 @@ import compiler::internal::types;
 import std::fs;
 import std::json;
 import std::mem;
+import std::path;
 import std::string;
 
 enum EditorRequest {
@@ -107,7 +108,62 @@ fn contains_span(outer: ast::Span, inner: ast::Span) -> bool {
     return false;
 }
 
-fn (self: Snapshot) file_id(file: []u8) -> ?source::SourceId {
+fn (self: Snapshot) global(name: []u8) -> ?&types::Symbol {
+    if self.globals.get(name) |at| {
+        return self.index.symbols.at(at);
+    }
+    return self.index.global(name);
+}
+
+fn (self: Snapshot) symbol_at_start(source_index: i64, point: ast::Position) -> ?&types::Symbol {
+    if lookup_lsp_position(self.positions, source_index, point) |pos| {
+        match pos {
+            Declaration(at) => return self.index.symbols.at(at),
+            Usage(_) => return null,
+        }
+    }
+    return self.index.symbol_at_start(source_index, point);
+}
+
+fn (self: Snapshot) reference_at_start(source_index: i64, point: ast::Position) -> ?types::Reference {
+    if lookup_lsp_position(self.positions, source_index, point) |pos| {
+        match pos {
+            Usage(at) => return self.index.references.get(at),
+            Declaration(_) => return null,
+        }
+    }
+    return self.index.reference_at_start(source_index, point);
+}
+
+fn (self: Snapshot) line_index(id: source::SourceId) -> ?&lsp::LineIndex {
+    return self.line_indexes.at(id.index);
+}
+
+fn (self: Snapshot) utf16_column(id: source::SourceId, text: []u8, line: i64, scalar_column: i64) -> i64 {
+    if self.line_index(id) |li| {
+        return li.utf16_column(text, line, scalar_column);
+    }
+    return lsp::utf16_column(text, line, scalar_column);
+}
+
+fn (self: Snapshot) byte_offset(id: source::SourceId, text: []u8, line: i64, character: i64) -> i64 {
+    if self.line_index(id) |li| {
+        return li.byte_offset(text, line, character);
+    }
+    return lsp::byte_offset(text, line, character);
+}
+
+fn (self: Snapshot) source_position(id: source::SourceId, text: []u8, line: i64, character: i64) -> ast::Position {
+    if self.line_index(id) |li| {
+        return li.source_position(text, line, character);
+    }
+    return lsp::source_position(text, line, character);
+}
+
+fn (self: Snapshot) file_id_exact(file: []u8) -> ?source::SourceId {
+    if self.path_to_id.get(file) |id| {
+        return id;
+    }
     for 0..self.sources.len() |at| {
         let id = source::SourceId { index: at };
         if self.sources.at(id) |entry| {
@@ -116,6 +172,28 @@ fn (self: Snapshot) file_id(file: []u8) -> ?source::SourceId {
                 return id;
             }
         }
+    }
+    return null;
+}
+
+fn (self: Snapshot) file_id(io: Io, var r: mem::Region, file: []u8) -> ?source::SourceId {
+    if self.file_id_exact(file) |id| {
+        return id;
+    }
+    region scratch(r) {
+        let cleaned = path::clean(var scratch, file);
+        let cleaned_bytes = cleaned.as_bytes();
+        if !mem::equal_bytes(cleaned_bytes, file) {
+            if self.file_id_exact(cleaned_bytes) |id| {
+                return id;
+            }
+        }
+        if fsutil::real_path(io, var scratch, file) |resolved| {
+            let resolved_bytes = resolved.as_bytes();
+            if self.file_id_exact(resolved_bytes) |id| {
+                return id;
+            }
+        } else |_| {}
     }
     return null;
 }
@@ -145,11 +223,11 @@ fn (self: Snapshot) file_in_module(id: source::SourceId, module_name: []u8) -> b
     return false;
 }
 
-fn cursor_for(snapshot: Snapshot, file: []u8, line: i64, character: i64) -> ?Cursor {
-    let id = snapshot.file_id(file) orelse return null;
+fn cursor_for(io: Io, var r: mem::Region, snapshot: Snapshot, file: []u8, line: i64, character: i64) -> ?Cursor {
+    let id = snapshot.file_id(io, var r, file) orelse return null;
     if snapshot.sources.at(id) |entry| {
         let text = entry.text.as_bytes();
-        return Cursor { source_id: id, position: lsp::source_position(text, line, character) };
+        return Cursor { source_id: id, position: snapshot.source_position(id, text, line, character) };
     }
     return null;
 }
@@ -177,9 +255,9 @@ fn selection_at(index: types::SemanticIndex, cursor: Cursor) -> Selection {
     return Selection { use_span: ast::zero_span(), declaration: ast::zero_span() };
 }
 
-fn symbol_at_span(index: types::SemanticIndex, span: ast::Span) -> ?&types::Symbol {
+fn symbol_at_span(snapshot: Snapshot, span: ast::Span) -> ?&types::Symbol {
     let id = span.source orelse return null;
-    return index.symbol_at_start(id.index, span.start);
+    return snapshot.symbol_at_start(id.index, span.start);
 }
 
 fn tightest_expression(index: types::SemanticIndex, cursor: Cursor) -> ?&types::ExpressionType {
@@ -198,15 +276,18 @@ fn tightest_expression(index: types::SemanticIndex, cursor: Cursor) -> ?&types::
     return index.expressions.at(best);
 }
 
-fn write_span(var encoder: json::Encoder, sources: source::SourceMap, field: []u8, span: ast::Span) -> CliError!void {
+fn write_span(var encoder: json::Encoder, snapshot: Snapshot, field: []u8, span: ast::Span) -> CliError!void {
     let id = span.source orelse return;
-    if sources.at(id) |entry| {
+    if snapshot.sources.at(id) |entry| {
         let text = entry.text.as_bytes();
-        let start_line = span.start.line - 1;
-        let end_line = span.end.line - 1;
+        let start_line = lsp::clamp_line(span.start.line - 1);
+        var end_line = lsp::clamp_line(span.end.line - 1);
+        if end_line < start_line {
+            end_line = start_line;
+        }
         return lsp::write_range(
-            var encoder, field, start_line, lsp::utf16_column(text, start_line, span.start.column - 1),
-            end_line, lsp::utf16_column(text, end_line, span.end.column - 1)
+            var encoder, field, start_line, snapshot.utf16_column(id, text, start_line, span.start.column - 1),
+            end_line, snapshot.utf16_column(id, text, end_line, span.end.column - 1)
         );
     }
     return;
@@ -223,11 +304,11 @@ fn write_uri(var r: mem::Region, var encoder: json::Encoder in _, sources: sourc
     return;
 }
 
-fn write_location(var r: mem::Region, var encoder: json::Encoder in _, sources: source::SourceMap, span: ast::Span) -> CliError!void {
+fn write_location(var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, span: ast::Span) -> CliError!void {
     let id = span.source orelse return;
     try encoder.begin_object();
-    try write_uri(var r, var encoder, sources, id);
-    try write_span(var encoder, sources, "range", span);
+    try write_uri(var r, var encoder, snapshot.sources, id);
+    try write_span(var encoder, snapshot, "range", span);
     return encoder.end_object();
 }
 
@@ -288,7 +369,7 @@ fn (self: Snapshot) type_span(spelling: []u8) -> ast::Span {
         while end < mem::len(spelling) and (byte_ident(spelling[end]) or spelling[end] == ':') {
             end = end + 1;
         }
-        if self.index.global(spelling[start..end]) |symbol| {
+        if self.global(spelling[start..end]) |symbol| {
             if is_type_symbol(symbol.kind) {
                 return symbol.selection;
             }
@@ -319,20 +400,43 @@ fn write_editor_result(
     var key = string::new(var r);
     snapshot_key(io, var r, bytes, var key);
     let key_bytes = key.as_bytes();
-    if !session.snapshots.contains(key_bytes) {
-        var at = 0;
-        while session.snapshots.key_at(at) |known| {
-            at = at + 1;
-            if session.snapshots.at(known) |snapshot| {
-                if snapshot.file_id(bytes) |_| {
-                    return write_document_result(var r, var encoder, message, snapshot, request, bytes);
-                }
+    if session.snapshots.at(key_bytes) |snapshot| {
+        return write_document_result(io, var r, var encoder, message, snapshot, request, bytes);
+    }
+    var at = 0;
+    while session.snapshots.key_at(at) |known| {
+        at = at + 1;
+        if session.snapshots.at(known) |snapshot| {
+            if snapshot.file_id(io, var r, bytes) |_| {
+                return write_document_result(io, var r, var encoder, message, snapshot, request, bytes);
             }
         }
-        try refresh_snapshot(io, var storage, var session, buffers, uri);
     }
-    if session.snapshots.at(key_bytes) |snapshot| {
-        return write_document_result(var r, var encoder, message, snapshot, request, bytes);
+    if session.peek_snapshots.contains(key_bytes) {
+        session.touch_peek_key(key_bytes);
+        if session.peek_snapshots.at(key_bytes) |snapshot| {
+            return write_document_result(io, var r, var encoder, message, snapshot, request, bytes);
+        }
+    }
+    at = 0;
+    while session.peek_snapshots.key_at(at) |known| {
+        at = at + 1;
+        if session.peek_snapshots.at(known) |snapshot| {
+            if snapshot.file_id(io, var r, bytes) |_| {
+                return write_document_result(io, var r, var encoder, message, snapshot, request, bytes);
+            }
+        }
+    }
+    if buffers.documents.contains(uri) {
+        try refresh_snapshot(io, var storage, var session, buffers, uri);
+        if session.snapshots.at(key_bytes) |snapshot| {
+            return write_document_result(io, var r, var encoder, message, snapshot, request, bytes);
+        }
+    } else {
+        try session.store_peek_snapshot(io, var storage, buffers, bytes, uri, key_bytes);
+        if session.peek_snapshots.at(key_bytes) |snapshot| {
+            return write_document_result(io, var r, var encoder, message, snapshot, request, bytes);
+        }
     }
     return encoder.write_null_field("result");
 }
@@ -370,6 +474,7 @@ fn answer_editor(
 }
 
 fn write_document_result(
+    io: Io,
     var r: mem::Region,
     var encoder: json::Encoder in _,
     message: json::Value,
@@ -383,7 +488,7 @@ fn write_document_result(
         line = lsp::integer_at(message, "params.item.selectionRange.start.line", -1);
         character = lsp::integer_at(message, "params.item.selectionRange.start.character", -1);
     }
-    let cursor = cursor_for(snapshot, file, line, character) orelse return encoder.write_null_field("result");
+    let cursor = cursor_for(io, var r, snapshot, file, line, character) orelse return encoder.write_null_field("result");
     let selected = selection_at(snapshot.index, cursor);
     match request {
         Definition => return write_selected_definition(var r, var encoder, snapshot, selected),
@@ -398,10 +503,10 @@ fn write_document_result(
         IncomingCalls => return write_call_edges(var r, var encoder, snapshot, selected.declaration, true),
         OutgoingCalls => return write_call_edges(var r, var encoder, snapshot, selected.declaration, false),
         WorkspaceSymbols => return encoder.write_null_field("result"),
-        Completion => return write_completion(var r, var encoder, snapshot, file, cursor, line, character),
+        Completion => return write_completion(var r, var encoder, snapshot, cursor, line, character),
         Signature => return write_signature_help(var r, var encoder, snapshot, cursor, line, character),
         Inlay => return write_inlay_hints(var encoder, message, snapshot, cursor.source_id),
-        Action => return write_code_actions(var r, var encoder, message, snapshot, file),
+        Action => return write_code_actions(io, var r, var encoder, message, snapshot, file),
         Lens => return write_code_lenses(var encoder, snapshot, cursor.source_id),
         SelectionRange => return write_selection_ranges(var r, var encoder, message, snapshot, cursor.source_id),
         Tokens => return write_semantic_tokens(var r, var encoder, snapshot, cursor.source_id),
@@ -410,7 +515,7 @@ fn write_document_result(
 
 fn write_selected_definition(var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, selected: Selection) -> CliError!void {
     if same_selection(selected.use_span, selected.declaration) {
-        if symbol_at_span(snapshot.index, selected.declaration) |symbol| {
+        if symbol_at_span(snapshot, selected.declaration) |symbol| {
             if symbol.kind == types::SymbolKind::Module {
                 let module = symbol.detail.as_bytes();
                 for 0..snapshot.sources.len() |at| {
@@ -436,7 +541,7 @@ fn write_selected_definition(var r: mem::Region, var encoder: json::Encoder in _
 
 fn write_definition(var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, span: ast::Span) -> CliError!void {
     try encoder.begin_array_field("result");
-    try write_location(var r, var encoder, snapshot.sources, span);
+    try write_location(var r, var encoder, snapshot, span);
     return encoder.end_array();
 }
 
@@ -444,7 +549,7 @@ fn write_type_definition(
     var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, cursor: Cursor, declaration: ast::Span
 ) -> CliError!void {
     var target = ast::zero_span();
-    if symbol_at_span(snapshot.index, declaration) |symbol| {
+    if symbol_at_span(snapshot, declaration) |symbol| {
         if is_type_symbol(symbol.kind) {
             target = declaration;
         } else {
@@ -464,15 +569,15 @@ fn write_type_definition(
 }
 
 fn write_occurrence(
-    var r: mem::Region, var encoder: json::Encoder in _, sources: source::SourceMap,
+    var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot,
     span: ast::Span, file: source::SourceId, highlight: bool, write: bool
 ) -> CliError!void {
     if !highlight {
-        return write_location(var r, var encoder, sources, span);
+        return write_location(var r, var encoder, snapshot, span);
     }
     if same_file(span, file) {
         try encoder.begin_object();
-        try write_span(var encoder, sources, "range", span);
+        try write_span(var encoder, snapshot, "range", span);
         var kind = 2;
         if write { kind = 3; }
         try encoder.write_i64_field("kind", kind);
@@ -487,12 +592,12 @@ fn write_references(
 ) -> CliError!void {
     try encoder.begin_array_field("result");
     if include_declaration {
-        try write_occurrence(var r, var encoder, snapshot.sources, declaration, file, highlight, true);
+        try write_occurrence(var r, var encoder, snapshot, declaration, file, highlight, true);
     }
     var at = 0;
     while snapshot.index.references.at(at) |reference| {
         if same_selection(reference.declaration, declaration) {
-            try write_occurrence(var r, var encoder, snapshot.sources, reference.selection, file, highlight, reference.write);
+            try write_occurrence(var r, var encoder, snapshot, reference.selection, file, highlight, reference.write);
         }
         at = at + 1;
     }
@@ -500,7 +605,7 @@ fn write_references(
 }
 
 fn write_hover(var encoder: json::Encoder, snapshot: Snapshot, cursor: Cursor, selected: Selection) -> CliError!void {
-    if symbol_at_span(snapshot.index, selected.declaration) |symbol| {
+    if symbol_at_span(snapshot, selected.declaration) |symbol| {
         let detail = symbol.detail.as_bytes();
         let name = symbol.name.as_bytes();
         let doc = symbol.doc.as_bytes();
@@ -515,7 +620,7 @@ fn write_hover(var encoder: json::Encoder, snapshot: Snapshot, cursor: Cursor, s
             try encoder.write_bytes(doc);
         }
         try encoder.end_array();
-        try write_span(var encoder, snapshot.sources, "range", selected.use_span);
+        try write_span(var encoder, snapshot, "range", selected.use_span);
         return encoder.end_object();
     }
     if tightest_expression(snapshot.index, cursor) |expression| {
@@ -524,7 +629,7 @@ fn write_hover(var encoder: json::Encoder, snapshot: Snapshot, cursor: Cursor, s
         try encoder.begin_array_field("contents");
         try write_kizu_markup(var encoder, text);
         try encoder.end_array();
-        try write_span(var encoder, snapshot.sources, "range", expression.span);
+        try write_span(var encoder, snapshot, "range", expression.span);
         return encoder.end_object();
     }
     return encoder.write_null_field("result");
@@ -587,11 +692,11 @@ fn method_owner(name: []u8) -> []u8 {
 }
 
 fn write_prepare_rename(var encoder: json::Encoder, snapshot: Snapshot, selected: Selection) -> CliError!void {
-    if symbol_at_span(snapshot.index, selected.declaration) |symbol| {
+    if symbol_at_span(snapshot, selected.declaration) |symbol| {
         if renameable(snapshot, symbol) {
             let name = symbol.name.as_bytes();
             try encoder.begin_object_field("result");
-            try write_span(var encoder, snapshot.sources, "range", selected.use_span);
+            try write_span(var encoder, snapshot, "range", selected.use_span);
             try encoder.write_bytes_field("placeholder", name);
             return encoder.end_object();
         }
@@ -613,7 +718,7 @@ fn write_rename(
     if !valid_new_name(new_name) {
         return write_editor_error(var encoder, "Expected a Kizu identifier");
     }
-    if symbol_at_span(snapshot.index, declaration) |symbol| {
+    if symbol_at_span(snapshot, declaration) |symbol| {
         if !renameable(snapshot, symbol) {
             return write_editor_error(var encoder, "This declaration cannot be renamed in the current package");
         }
@@ -673,12 +778,12 @@ fn write_rename_file(
         let bytes = uri.as_bytes();
         try encoder.begin_array_field(bytes);
         if same_file(declaration, id) {
-            try write_edit(var encoder, snapshot.sources, declaration, new_name);
+            try write_edit(var encoder, snapshot, declaration, new_name);
         }
         at = 0;
         while snapshot.index.references.at(at) |reference| {
             if same_file(reference.selection, id) and same_selection(reference.declaration, declaration) {
-                try write_edit(var encoder, snapshot.sources, reference.selection, new_name);
+                try write_edit(var encoder, snapshot, reference.selection, new_name);
             }
             at = at + 1;
         }
@@ -687,9 +792,9 @@ fn write_rename_file(
     return;
 }
 
-fn write_edit(var encoder: json::Encoder, sources: source::SourceMap, span: ast::Span, new_text: []u8) -> CliError!void {
+fn write_edit(var encoder: json::Encoder, snapshot: Snapshot, span: ast::Span, new_text: []u8) -> CliError!void {
     try encoder.begin_object();
-    try write_span(var encoder, sources, "range", span);
+    try write_span(var encoder, snapshot, "range", span);
     try encoder.write_bytes_field("newText", new_text);
     return encoder.end_object();
 }
@@ -709,11 +814,11 @@ fn write_workspace_symbols(io: Io, var storage: mem::Region, var r: mem::Region,
     let query = lsp::text_at(message, "params.query");
     let root_copy = session.root.clone(var r);
     let root = root_copy.as_bytes();
-    if mem::len(root) > 0 and !session.snapshots.contains(root) {
+    if mem::len(root) > 0 and !session.snapshots.contains(root) and !session.peek_snapshots.contains(root) {
         let manifest = fsutil::path_join(var r, root, "kizu.toml");
         let manifest_path = manifest.as_bytes();
         if fs::exists(io, manifest_path) catch false {
-            try session.store_snapshot(io, var storage, buffers, manifest_path, "", root);
+            try session.store_peek_snapshot(io, var storage, buffers, manifest_path, "", root);
         }
     }
     try encoder.begin_array_field("result");
@@ -721,6 +826,13 @@ fn write_workspace_symbols(io: Io, var storage: mem::Region, var r: mem::Region,
     while session.snapshots.key_at(at) |key| {
         at = at + 1;
         if session.snapshots.at(key) |snapshot| {
+            try write_workspace_matches(var r, var encoder, snapshot, query);
+        }
+    }
+    at = 0;
+    while session.peek_snapshots.key_at(at) |key| {
+        at = at + 1;
+        if session.peek_snapshots.at(key) |snapshot| {
             try write_workspace_matches(var r, var encoder, snapshot, query);
         }
     }
@@ -742,7 +854,7 @@ fn write_workspace_matches(var r: mem::Region, var encoder: json::Encoder in _, 
         try encoder.write_i64_field("kind", symbol_kind(symbol.kind));
         try encoder.begin_object_field("location");
         try write_uri(var r, var encoder, snapshot.sources, id);
-        try write_span(var encoder, snapshot.sources, "range", symbol.selection);
+        try write_span(var encoder, snapshot, "range", symbol.selection);
         try encoder.end_object();
         try encoder.end_object();
     }
@@ -751,7 +863,7 @@ fn write_workspace_matches(var r: mem::Region, var encoder: json::Encoder in _, 
 
 fn write_prepare_call(var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, declaration: ast::Span) -> CliError!void {
     try encoder.begin_array_field("result");
-    if symbol_at_span(snapshot.index, declaration) |symbol| {
+    if symbol_at_span(snapshot, declaration) |symbol| {
         if is_callable(symbol.kind) {
             try encoder.begin_object();
             try write_call_item(var r, var encoder, snapshot, symbol);
@@ -769,8 +881,8 @@ fn write_call_item(var r: mem::Region, var encoder: json::Encoder in _, snapshot
     try encoder.write_i64_field("kind", symbol_kind(symbol.kind));
     try encoder.write_bytes_field("detail", detail);
     try write_uri(var r, var encoder, snapshot.sources, id);
-    try write_span(var encoder, snapshot.sources, "range", symbol.extent);
-    return write_span(var encoder, snapshot.sources, "selectionRange", symbol.selection);
+    try write_span(var encoder, snapshot, "range", symbol.extent);
+    return write_span(var encoder, snapshot, "selectionRange", symbol.selection);
 }
 
 fn edge_endpoint(call: types::CallSite, selected: ast::Span, incoming: bool) -> ast::Span {
@@ -804,7 +916,7 @@ fn write_call_edges(
     while snapshot.index.calls.at(at) |call| {
         let endpoint = edge_endpoint(call, selected, incoming);
         if !endpoint.is_zero() and !seen_call_edge(snapshot.index, at, selected, endpoint, incoming) {
-            if symbol_at_span(snapshot.index, endpoint) |symbol| {
+            if symbol_at_span(snapshot, endpoint) |symbol| {
                 try encoder.begin_object();
                 try encoder.begin_object_field(field);
                 try write_call_item(var r, var encoder, snapshot, symbol);
@@ -815,7 +927,7 @@ fn write_call_edges(
                     range_at = range_at + 1;
                     if same_selection(edge_endpoint(candidate, selected, incoming), endpoint) {
                         try encoder.begin_object();
-                        try write_span_members(var encoder, snapshot.sources, candidate.callee);
+                        try write_span_members(var encoder, snapshot, candidate.callee);
                         try encoder.end_object();
                     }
                 }
@@ -828,19 +940,22 @@ fn write_call_edges(
     return encoder.end_array();
 }
 
-fn write_span_members(var encoder: json::Encoder, sources: source::SourceMap, span: ast::Span) -> CliError!void {
+fn write_span_members(var encoder: json::Encoder, snapshot: Snapshot, span: ast::Span) -> CliError!void {
     let id = span.source orelse return;
-    if sources.at(id) |entry| {
+    if snapshot.sources.at(id) |entry| {
         let text = entry.text.as_bytes();
-        let start = span.start.line - 1;
-        let end = span.end.line - 1;
+        let start = lsp::clamp_line(span.start.line - 1);
+        var end = lsp::clamp_line(span.end.line - 1);
+        if end < start {
+            end = start;
+        }
         try encoder.begin_object_field("start");
         try encoder.write_i64_field("line", start);
-        try encoder.write_i64_field("character", lsp::utf16_column(text, start, span.start.column - 1));
+        try encoder.write_i64_field("character", snapshot.utf16_column(id, text, start, span.start.column - 1));
         try encoder.end_object();
         try encoder.begin_object_field("end");
         try encoder.write_i64_field("line", end);
-        try encoder.write_i64_field("character", lsp::utf16_column(text, end, span.end.column - 1));
+        try encoder.write_i64_field("character", snapshot.utf16_column(id, text, end, span.end.column - 1));
         try encoder.end_object();
     }
     return;

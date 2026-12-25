@@ -10,13 +10,20 @@ import {
 
 let client: LanguageClient | undefined;
 let sourceWatcher: vscode.FileSystemWatcher | undefined;
-const terminalName = "Kizu";
+let lifecycle: Promise<void> = Promise.resolve();
+
+function enqueueLifecycle(action: () => Promise<void>): Promise<void> {
+  const run = lifecycle.then(action, action);
+  lifecycle = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const output = vscode.window.createOutputChannel("Kizu Language Server");
   context.subscriptions.push(output);
   context.subscriptions.push(
     vscode.commands.registerCommand("kizu.showLocation", async (uri: string, line: number, character: number) => {
-      const position = new vscode.Position(line, character);
+      const position = new vscode.Position(Math.max(0, line), Math.max(0, character));
       await vscode.window.showTextDocument(vscode.Uri.parse(uri), {
         selection: new vscode.Range(position, position)
       });
@@ -29,66 +36,96 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
   context.subscriptions.push(
-    vscode.commands.registerCommand("kizu.runFile", async () => {
-      await runCurrentFile("run");
+    vscode.commands.registerCommand("kizu.runFile", async (targetUri?: string | vscode.Uri) => {
+      await runTargetFile("run", targetUri);
     })
   );
   context.subscriptions.push(
-    vscode.commands.registerCommand("kizu.testFile", async () => {
-      await runCurrentFile("test");
+    vscode.commands.registerCommand("kizu.testFile", async (targetUri?: string | vscode.Uri, testName?: string) => {
+      await runTargetFile("test", targetUri, testName);
     })
   );
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(async event => {
-      if (event.affectsConfiguration("kizu.cli.path")) {
+      if (event.affectsConfiguration("kizu.cli.path") || event.affectsConfiguration("kizu.cli.libDir")) {
         await restartClient(output);
       }
     })
   );
 
-  await startClient(output);
+  await enqueueLifecycle(() => startClientUnlocked(output));
 }
 
 export async function deactivate(): Promise<void> {
-  await stopClient();
+  await enqueueLifecycle(() => stopClientUnlocked());
 }
 
 async function restartClient(output: vscode.OutputChannel): Promise<void> {
-  await stopClient();
-  await startClient(output);
+  await enqueueLifecycle(async () => {
+    try {
+      await stopClientUnlocked();
+    } catch {
+    }
+    await startClientUnlocked(output);
+  });
 }
 
-async function startClient(output: vscode.OutputChannel): Promise<void> {
+async function startClientUnlocked(output: vscode.OutputChannel): Promise<void> {
+  if (client || sourceWatcher) {
+    try {
+      await stopClientUnlocked();
+    } catch {
+    }
+  }
   const command = cliCommand();
   if (!validateCLICommand(command)) {
     return;
   }
 
+  const libDir = configuredLibDir();
+  const serverEnv: NodeJS.ProcessEnv = { ...process.env };
+  if (libDir.length > 0) {
+    serverEnv.KIZU_LIB_DIR = libDir;
+  }
+
   const serverOptions: ServerOptions = {
     command,
     args: ["lsp"],
-    options: {}
+    options: {
+      env: serverEnv
+    }
   };
-  sourceWatcher = vscode.workspace.createFileSystemWatcher("**/{*.kizu,kizu.toml}");
+  const watcher = vscode.workspace.createFileSystemWatcher("**/{*.kizu,kizu.toml}");
+  sourceWatcher = watcher;
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: "file", language: "kizu" }],
     outputChannel: output,
+    initializationOptions: {
+      target: configuredTarget()
+    },
     synchronize: {
       configurationSection: "kizu",
-      fileEvents: sourceWatcher
+      fileEvents: watcher
     }
   };
 
-  client = new LanguageClient(
+  const nextClient = new LanguageClient(
     "kizu",
     "Kizu Language Server",
     serverOptions,
     clientOptions
   );
+  client = nextClient;
   try {
-    await client.start();
+    await nextClient.start();
   } catch (error) {
-    client = undefined;
+    if (client === nextClient) {
+      client = undefined;
+    }
+    if (sourceWatcher === watcher) {
+      sourceWatcher = undefined;
+    }
+    watcher.dispose();
     const detail = error instanceof Error ? error.message : String(error);
     vscode.window.showErrorMessage(
       `Failed to start kizu lsp. Install kizu or set kizu.cli.path. ${detail}`
@@ -96,23 +133,45 @@ async function startClient(output: vscode.OutputChannel): Promise<void> {
   }
 }
 
-async function stopClient(): Promise<void> {
+async function stopClientUnlocked(): Promise<void> {
   const running = client;
+  const watcher = sourceWatcher;
   client = undefined;
-  if (running) {
-    await running.stop();
-  }
-  sourceWatcher?.dispose();
   sourceWatcher = undefined;
+  try {
+    if (running) {
+      await running.stop();
+    }
+  } finally {
+    watcher?.dispose();
+  }
 }
 
-async function runCurrentFile(mode: "run" | "test"): Promise<void> {
-  const editor = vscode.window.activeTextEditor;
-  if (!editor) {
+async function resolveTargetDocument(targetUri?: string | vscode.Uri): Promise<vscode.TextDocument | undefined> {
+  if (typeof targetUri === "string" && targetUri.length > 0) {
+    const parsed = vscode.Uri.parse(targetUri);
+    const existing = vscode.workspace.textDocuments.find(doc => doc.uri.toString() === parsed.toString());
+    if (existing) {
+      return existing;
+    }
+    return vscode.workspace.openTextDocument(parsed);
+  }
+  if (targetUri instanceof vscode.Uri) {
+    const existing = vscode.workspace.textDocuments.find(doc => doc.uri.toString() === targetUri.toString());
+    if (existing) {
+      return existing;
+    }
+    return vscode.workspace.openTextDocument(targetUri);
+  }
+  return vscode.window.activeTextEditor?.document;
+}
+
+async function runTargetFile(mode: "run" | "test", targetUri?: string | vscode.Uri, testName?: string): Promise<void> {
+  const document = await resolveTargetDocument(targetUri);
+  if (!document) {
     vscode.window.showErrorMessage("Open a Kizu file before running a Kizu command.");
     return;
   }
-  const document = editor.document;
   if (document.uri.scheme !== "file") {
     vscode.window.showErrorMessage("Save this Kizu file before running it.");
     return;
@@ -134,10 +193,50 @@ async function runCurrentFile(mode: "run" | "test"): Promise<void> {
     return;
   }
 
-  const terminal = vscode.window.terminals.find(item => item.name === terminalName) ??
-    vscode.window.createTerminal(terminalName);
-  terminal.show();
-  terminal.sendText(`${shellQuote(command)} ${mode} ${shellQuote(document.fileName)}`);
+  const libDir = configuredLibDir();
+  const args: string[] = [mode];
+  if (mode === "test" && typeof testName === "string" && testName.length > 0) {
+    args.push("--filter", testName);
+  }
+  args.push(document.fileName);
+  const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+  const executionOptions: vscode.ProcessExecutionOptions = {
+    cwd: folder ? folder.uri.fsPath : path.dirname(document.fileName)
+  };
+  if (libDir.length > 0) {
+    executionOptions.env = { KIZU_LIB_DIR: libDir };
+  }
+  const execution = new vscode.ProcessExecution(command, args, executionOptions);
+  const taskName = mode === "test" ? "Test File" : "Run File";
+  const task = new vscode.Task(
+    { type: "kizu", mode },
+    folder ?? vscode.TaskScope.Workspace,
+    taskName,
+    "Kizu",
+    execution
+  );
+  task.presentationOptions = {
+    reveal: vscode.TaskRevealKind.Always,
+    panel: vscode.TaskPanelKind.Shared,
+    clear: false
+  };
+  await vscode.tasks.executeTask(task);
+}
+
+function configuredTarget(): string {
+  const configured = vscode.workspace
+    .getConfiguration("kizu")
+    .get<string>("target", "native")
+    .trim();
+  return configured.length > 0 ? configured : "native";
+}
+
+function configuredLibDir(): string {
+  const configured = vscode.workspace
+    .getConfiguration("kizu.cli")
+    .get<string>("libDir", "")
+    .trim();
+  return configured.length > 0 ? expandHome(configured) : "";
 }
 
 function cliCommand(): string {
@@ -166,13 +265,6 @@ function looksLikePath(command: string): boolean {
   return path.isAbsolute(command) ||
     command.includes("/") ||
     command.includes("\\");
-}
-
-function shellQuote(value: string): string {
-  if (process.platform === "win32") {
-    return `"${value.replace(/"/g, '\\"')}"`;
-  }
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function expandHome(input: string): string {

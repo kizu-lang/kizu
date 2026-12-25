@@ -1,23 +1,131 @@
 import compiler::internal::ast;
 import compiler::internal::stdfmt;
+import std::array;
 import std::io;
 import std::json;
+import std::map;
 import std::mem;
 import std::string;
 
-extern "c" fn read(fd: i32, buffer: ptr<u8>, count: i64) -> i64
-extern "c" fn _read(fd: i32, buffer: ptr<u8>, count: i32) -> i32
-pub struct Reader {
-    pending: string::String,
+fn max_header_bytes() -> i64 {
+    return 65536;
 }
 
-pub fn new_reader(var r: mem::Region) -> Reader {
-    return Reader { pending: string::new(var r) };
+fn max_body_bytes() -> i64 {
+    return 67108864;
+}
+
+fn reader_shrink_threshold() -> i64 {
+    return 262144;
+}
+
+pub struct Reader {
+    pending: array::Array<string::String>,
+    head: i64,
+    heap: Allocator,
+}
+
+pub fn new_reader(heap: Allocator) -> Reader {
+    return Reader {
+        pending: array::new_alloc<string::String>(heap),
+        head: 0,
+        heap: heap,
+    };
+}
+
+pub fn (move self: Reader) close() -> void {
+    var owned = move self;
+    if owned.pending.pop() |buf| {
+        buf.deinit(owned.heap);
+    }
+    owned.pending.deinit(owned.heap);
+    return;
+}
+
+pub fn (self: Reader) pending_len() -> i64 {
+    if self.pending.at(0) |buf| {
+        let remaining = buf.len() - self.head;
+        if remaining > 0 {
+            return remaining;
+        }
+    }
+    return 0;
+}
+
+pub fn (self: Reader) pending_capacity() -> i64 {
+    if self.pending.at(0) |buf| {
+        return buf.capacity();
+    }
+    return 0;
+}
+
+pub fn (var self: Reader) append_bytes(bytes: []u8) -> mem::Error!void {
+    if mem::len(bytes) == 0 {
+        return;
+    }
+    if self.pending.at_mut(0) |buf| {
+        return buf.append_bytes_alloc(self.heap, bytes);
+    }
+    var buf = try string::from_bytes_alloc(self.heap, bytes);
+    errdefer buf.deinit(self.heap);
+    return self.pending.push_alloc(self.heap, move buf);
+}
+
+fn (var self: Reader) compact() -> void {
+    if self.head <= 0 {
+        return;
+    }
+    var should_drop = false;
+    var should_shift = false;
+    var remaining = 0;
+    if self.pending.at(0) |buf| {
+        let total = buf.len();
+        if self.head >= total {
+            if buf.capacity() > reader_shrink_threshold() {
+                should_drop = true;
+            }
+        } else if self.head >= 65536 and self.head * 2 >= total {
+            should_shift = true;
+            remaining = total - self.head;
+        }
+    } else {
+        self.head = 0;
+        return;
+    }
+    if should_drop {
+        if self.pending.pop() |old| {
+            old.deinit(self.heap);
+        }
+        self.head = 0;
+        return;
+    }
+    if self.pending.at_mut(0) |buf| {
+        if self.head >= buf.len() {
+            buf.clear();
+            self.head = 0;
+            return;
+        }
+        if should_shift {
+            {
+                let bytes = buf.as_mut_bytes();
+                for 0..remaining |at| {
+                    bytes[at] = bytes[self.head + at];
+                }
+            }
+            if buf.truncate(remaining) {} else |_| {}
+            self.head = 0;
+        }
+    }
+    return;
 }
 
 fn header_end(bytes: []u8) -> i64 {
+    var limit = mem::len(bytes);
+    if limit > max_header_bytes() + 4 {
+        limit = max_header_bytes() + 4;
+    }
     var at = 0;
-    while at + 4 <= mem::len(bytes) {
+    while at + 4 <= limit {
         if bytes[at] == '\r' and bytes[at + 1] == '\n' and bytes[at + 2] == '\r' and bytes[at + 3] == '\n' {
             return at;
         }
@@ -33,14 +141,43 @@ fn lower(byte: u8) -> u8 {
     return byte;
 }
 
+fn upper(byte: u8) -> u8 {
+    if byte >= 'a' and byte <= 'z' {
+        return byte - 32;
+    }
+    return byte;
+}
+
+fn is_ascii_alpha(byte: u8) -> bool {
+    return (byte >= 'A' and byte <= 'Z') or (byte >= 'a' and byte <= 'z');
+}
+
 fn content_length(header: []u8) -> i64 {
     let name = "content-length:";
     var length = -1;
     var line = 0;
-    while line < mem::len(header) {
+    let total = mem::len(header);
+    while line < total {
         var end = line;
-        while end < mem::len(header) and header[end] != '\r' {
+        while end < total and header[end] != '\r' and header[end] != '\n' {
             end = end + 1;
+        }
+        var next_line = end;
+        if end < total {
+            if header[end] != '\r' or end + 1 >= total or header[end + 1] != '\n' {
+                return -1;
+            }
+            next_line = end + 2;
+        }
+        if end == line {
+            return -1;
+        }
+        var colon = line;
+        while colon < end and header[colon] != ':' {
+            colon = colon + 1;
+        }
+        if colon == line or colon >= end {
+            return -1;
         }
         if end - line >= mem::len(name) {
             var same = true;
@@ -61,7 +198,7 @@ fn content_length(header: []u8) -> i64 {
                 var value = 0;
                 while at < end and header[at] >= '0' and header[at] <= '9' {
                     let digit = cast<i64>(header[at]) - 48;
-                    if value > (9223372036854775807 - digit) / 10 {
+                    if value > (max_body_bytes() - digit) / 10 {
                         return -1;
                     }
                     value = value * 10 + digit;
@@ -79,7 +216,7 @@ fn content_length(header: []u8) -> i64 {
                 length = value;
             }
         }
-        line = end + 2;
+        line = next_line;
     }
     return length;
 }
@@ -90,23 +227,47 @@ pub enum FrameStatus {
     Message,
 }
 
-fn take_message(var r: mem::Region, var pending: string::String, var out: string::String) -> FrameStatus {
-    var consumed = 0;
-    with pending.as_bytes() |bytes| {
-        let end = header_end(bytes);
-        if end < 0 {
-            return FrameStatus::Incomplete;
-        }
-        let length = content_length(bytes[0..end + 2]);
-        if length < 0 {
+pub enum NextStatus {
+    Message,
+    Eof,
+    Invalid,
+}
+
+fn take_from_slice(var r: mem::Region, slice: []u8, var out: string::String, var consumed_out: i64) -> FrameStatus {
+    out.clear();
+    consumed_out = 0;
+    let end = header_end(slice);
+    if end < 0 {
+        if mem::len(slice) >= max_header_bytes() + 4 {
             return FrameStatus::Invalid;
         }
-        let body_start = end + 4;
-        if length > mem::len(bytes) - body_start {
-            return FrameStatus::Incomplete;
-        }
-        consumed = body_start + length;
-        out.append_bytes(var r, bytes[body_start..consumed]);
+        return FrameStatus::Incomplete;
+    }
+    if end > max_header_bytes() {
+        return FrameStatus::Invalid;
+    }
+    let length = content_length(slice[0..end + 2]);
+    if length < 0 or length > max_body_bytes() {
+        return FrameStatus::Invalid;
+    }
+    let body_start = end + 4;
+    if length > mem::len(slice) - body_start {
+        return FrameStatus::Incomplete;
+    }
+    let consumed = body_start + length;
+    out.append_bytes(var r, slice[body_start..consumed]);
+    consumed_out = consumed;
+    return FrameStatus::Message;
+}
+
+fn take_message(var r: mem::Region, var pending: string::String, var out: string::String) -> FrameStatus {
+    var consumed = 0;
+    var status = FrameStatus::Incomplete;
+    with pending.as_bytes() |bytes| {
+        status = take_from_slice(var r, bytes, var out, var consumed);
+    }
+    if status != FrameStatus::Message {
+        return status;
     }
     let remaining = pending.len() - consumed;
     {
@@ -121,31 +282,41 @@ fn take_message(var r: mem::Region, var pending: string::String, var out: string
     return FrameStatus::Message;
 }
 
-pub fn (var self: Reader) buffered(var r: mem::Region, var out: string::String) -> FrameStatus {
-    return take_message(var r, var self.pending, var out);
+pub fn (var self: Reader in _) buffered(var r: mem::Region, var out: string::String) -> FrameStatus {
+    out.clear();
+    var consumed = 0;
+    var status = FrameStatus::Incomplete;
+    if self.pending.at(0) |buf| {
+        let bytes = buf.as_bytes();
+        if self.head < mem::len(bytes) {
+            status = take_from_slice(var r, bytes[self.head..mem::len(bytes)], var out, var consumed);
+        }
+    }
+    if status == FrameStatus::Message {
+        self.head = self.head + consumed;
+        self.compact();
+    }
+    return status;
 }
 
-pub fn (var self: Reader) next(var r: mem::Region, var out: string::String) -> bool {
+pub fn (var self: Reader in _) next_status(io: Io, var r: mem::Region, var out: string::String) -> NextStatus {
     var chunk = [65536]u8{};
     while true {
         match self.buffered(var r, var out) {
-            Message => return true,
-            Invalid => return false,
+            Message => return NextStatus::Message,
+            Invalid => return NextStatus::Invalid,
             Incomplete => {},
         }
         let view = chunk.as_mut_bytes();
-        var count = 0;
-        comptime if std::target::is_windows() {
-            count = cast<i64>(unsafe _read(0, mut_ptr_of(view), cast<i32>(mem::len(view))));
-        } else {
-            count = unsafe read(0, mut_ptr_of(view), mem::len(view));
-        }
+        let count = io::read_stdin_some(io, var view) catch return NextStatus::Eof;
         if count <= 0 {
-            return false;
+            return NextStatus::Eof;
         }
-        self.pending.append_bytes(var r, view[0..count]);
+        if self.append_bytes(view[0..count]) {} else |_| {
+            return NextStatus::Invalid;
+        }
     }
-    return false;
+    return NextStatus::Eof;
 }
 
 pub fn write_message(io: Io, var r: mem::Region, body: []u8) -> io::Error!void {
@@ -239,41 +410,139 @@ pub fn has(value: json::Value, name: []u8) -> bool {
     }
 }
 
-pub fn full_change(message: json::Value) -> ?[]u8 {
+pub enum ChangeResult {
+    Ok,
+    Empty,
+    InvalidRange,
+}
+
+fn change_range_offset(index: LineIndex, text: []u8, line: i64, character: i64) -> i64 {
+    if line < 0 or character < 0 {
+        return -1;
+    }
+    if line == index.line_count() and character == 0 {
+        return mem::len(text);
+    }
+    return index.byte_offset(text, line, character);
+}
+
+pub fn apply_content_changes(
+    heap: Allocator,
+    var documents: map::Map<[]u8, string::String>,
+    uri: []u8,
+    message: json::Value
+) -> mem::Error!ChangeResult {
+    if !documents.contains(uri) {
+        return ChangeResult::Empty;
+    }
     if value_at(message, "params.contentChanges") |changes| {
         match changes {
             Arr(items) => {
-                if items.at(items.len() - 1) |last| {
-                    if !has(last, "range") {
-                        if value_at(last, "text") |text| {
-                            match text {
-                                Str(value) => {
-                                    let bytes = value.as_bytes();
-                                    return bytes;
+                if items.len() == 0 {
+                    return ChangeResult::Empty;
+                }
+                var working = string::new_alloc(heap);
+                errdefer working.deinit(heap);
+                if documents.at(uri) |doc| {
+                    with doc.as_bytes() |initial| {
+                        try working.append_bytes_alloc(heap, initial);
+                    }
+                }
+                region work(mem::page_backing()) {
+                    var at = 0;
+                    while items.at(at) |item| {
+                        at = at + 1;
+                        var replacement_buf = string::new(var work);
+                        if value_at(item, "text") |text_val| {
+                            match text_val {
+                                Str(val) => {
+                                    replacement_buf.append_string(var work, val);
                                 },
-                                _ => {},
+                                _ => {
+                                    working.deinit(heap);
+                                    return ChangeResult::InvalidRange;
+                                },
                             }
+                        } else {
+                            working.deinit(heap);
+                            return ChangeResult::InvalidRange;
+                        }
+                        let replacement = replacement_buf.as_bytes();
+                        var has_range = false;
+                        if value_at(item, "range") |range_val| {
+                            match range_val {
+                                Null => {},
+                                _ => {
+                                    has_range = true;
+                                },
+                            }
+                        }
+                        if !has_range {
+                            working.clear();
+                            try working.append_bytes_alloc(heap, replacement);
+                            continue;
+                        }
+                        let start_line = integer_at(item, "range.start.line", -1);
+                        let start_char = integer_at(item, "range.start.character", -1);
+                        let end_line = integer_at(item, "range.end.line", -1);
+                        let end_char = integer_at(item, "range.end.character", -1);
+                        if start_line < 0 or start_char < 0 or end_line < 0 or end_char < 0 {
+                            working.deinit(heap);
+                            return ChangeResult::InvalidRange;
+                        }
+                        if start_line > end_line or (start_line == end_line and start_char > end_char) {
+                            working.deinit(heap);
+                            return ChangeResult::InvalidRange;
+                        }
+                        region scratch(work) {
+                            var updated = string::new(var scratch);
+                            var valid = false;
+                            with working.as_bytes() |current| {
+                                let line_index = build_line_index(var scratch, current);
+                                let start_byte = change_range_offset(line_index, current, start_line, start_char);
+                                let end_byte = change_range_offset(line_index, current, end_line, end_char);
+                                if start_byte >= 0 and end_byte >= 0 and start_byte <= end_byte and end_byte <= mem::len(current) {
+                                    updated.append_bytes(var scratch, current[0..start_byte]);
+                                    updated.append_bytes(var scratch, replacement);
+                                    updated.append_bytes(var scratch, current[end_byte..mem::len(current)]);
+                                    valid = true;
+                                }
+                            }
+                            if !valid {
+                                working.deinit(heap);
+                                return ChangeResult::InvalidRange;
+                            }
+                            let updated_bytes = updated.as_bytes();
+                            working.clear();
+                            try working.append_bytes_alloc(heap, updated_bytes);
                         }
                     }
                 }
+                if try documents.put_alloc(heap, uri, move working) |old| {
+                    old.deinit(heap);
+                }
+                return ChangeResult::Ok;
             },
-            _ => {},
+            _ => return ChangeResult::Empty,
         }
     }
-    return null;
+    return ChangeResult::Empty;
 }
 
 pub fn workspace_root(var r: mem::Region, message: json::Value, var out: string::String) -> void {
     let root_uri = text_at(message, "params.rootUri");
     if mem::len(root_uri) > 0 {
-        let _ = path_of_uri(var r, root_uri, var out);
-        return;
+        if path_of_uri(var r, root_uri, var out) {
+            return;
+        }
     }
     if value_at(message, "params.workspaceFolders") |folders| {
         match folders {
             Arr(items) => {
-                if items.at(0) |first| {
-                    if path_of_uri(var r, text_at(first, "uri"), var out) {
+                var at = 0;
+                while items.at(at) |folder| {
+                    at = at + 1;
+                    if path_of_uri(var r, text_at(folder, "uri"), var out) {
                         return;
                     }
                 }
@@ -299,46 +568,145 @@ fn hex_value(byte: u8) -> i64 {
     return 0 - 1;
 }
 
-pub fn path_of_uri(var r: mem::Region, uri: []u8, var out: string::String) -> bool {
-    let scheme = "file://";
-    if mem::len(uri) < mem::len(scheme) or !mem::equal_bytes(uri[0..mem::len(scheme)], scheme) {
+fn equal_ascii_ci(left: []u8, right: []u8) -> bool {
+    if mem::len(left) != mem::len(right) {
         return false;
     }
+    for 0..mem::len(left) |at| {
+        if lower(left[at]) != lower(right[at]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn percent_decode(var r: mem::Region, raw: []u8, var out: string::String) -> bool {
+    var index = 0;
+    let total = mem::len(raw);
+    while index < total {
+        let byte = raw[index];
+        if byte == '%' and index + 2 < total {
+            let high = hex_value(raw[index + 1]);
+            let low = hex_value(raw[index + 2]);
+            if high >= 0 and low >= 0 {
+                let decoded_byte = cast<u8>(high * 16 + low);
+                if decoded_byte == 0 {
+                    return false;
+                }
+                out.append_byte(var r, decoded_byte);
+                index = index + 3;
+                continue;
+            }
+        }
+        if byte == 0 {
+            return false;
+        }
+        out.append_byte(var r, byte);
+        index = index + 1;
+    }
+    return true;
+}
+
+pub fn path_of_uri_for_target(var r: mem::Region, uri: []u8, windows: bool, var out: string::String) -> bool {
+    let scheme = "file://";
+    let scheme_len = mem::len(scheme);
+    if mem::len(uri) < scheme_len or !equal_ascii_ci(uri[0..scheme_len], scheme) {
+        return false;
+    }
+    var stop = mem::len(uri);
+    var scan = scheme_len;
+    while scan < stop {
+        if uri[scan] == '?' or uri[scan] == '#' {
+            stop = scan;
+            break;
+        }
+        scan = scan + 1;
+    }
+    let rest = uri[scheme_len..stop];
+    if mem::len(rest) == 0 {
+        return false;
+    }
+    var auth_end = 0;
+    var path_start = 0;
+    if rest[0] != '/' {
+        var slash = 0;
+        while slash < mem::len(rest) and rest[slash] != '/' {
+            slash = slash + 1;
+        }
+        if slash >= mem::len(rest) {
+            return false;
+        }
+        auth_end = slash;
+        path_start = slash;
+    }
+    let authority = rest[0..auth_end];
+    let raw_path = rest[path_start..mem::len(rest)];
+    let has_remote_host = mem::len(authority) > 0 and !equal_ascii_ci(authority, "localhost");
     region scratch(r) {
-        var decoded = string::new(var scratch);
-        var index = mem::len(scheme);
-        while index < mem::len(uri) {
-            let byte = uri[index];
-            if byte == '%' and index + 2 < mem::len(uri) {
-                let high = hex_value(uri[index + 1]);
-                let low = hex_value(uri[index + 2]);
-                if high >= 0 and low >= 0 {
-                    decoded.append_byte(var scratch, cast<u8>(high * 16 + low));
-                    index = index + 3;
-                    continue;
+        var decoded_host = string::new(var scratch);
+        if has_remote_host {
+            if !percent_decode(var scratch, authority, var decoded_host) {
+                return false;
+            }
+            let host_check = decoded_host.as_bytes();
+            for 0..mem::len(host_check) |at| {
+                if host_check[at] == '/' or host_check[at] == '\\' {
+                    return false;
                 }
             }
-            decoded.append_byte(var scratch, byte);
-            index = index + 1;
+        }
+        var decoded = string::new(var scratch);
+        if !percent_decode(var scratch, raw_path, var decoded) {
+            return false;
         }
         let bytes = decoded.as_bytes();
-        comptime if std::target::is_windows() {
+        if windows {
+            if has_remote_host {
+                out.append_byte(var r, '\\');
+                out.append_byte(var r, '\\');
+                let host_bytes = decoded_host.as_bytes();
+                out.append_bytes(var r, host_bytes);
+                for 0..mem::len(bytes) |at| {
+                    if bytes[at] == '/' {
+                        out.append_byte(var r, '\\');
+                    } else {
+                        out.append_byte(var r, bytes[at]);
+                    }
+                }
+                return true;
+            }
             var start = 0;
-            if mem::len(bytes) >= 3 and bytes[0] == '/' and bytes[2] == ':' {
+            if mem::len(bytes) >= 3 and bytes[0] == '/' and is_ascii_alpha(bytes[1]) and bytes[2] == ':' {
                 start = 1;
             }
             for start..mem::len(bytes) |at| {
-                if bytes[at] == '/' {
+                var byte = bytes[at];
+                if at == start and start + 1 < mem::len(bytes) and is_ascii_alpha(byte) and bytes[start + 1] == ':' {
+                    byte = upper(byte);
+                }
+                if byte == '/' {
                     out.append_byte(var r, '\\');
                 } else {
-                    out.append_byte(var r, bytes[at]);
+                    out.append_byte(var r, byte);
                 }
             }
             return true;
-        } else {
-            out.append_bytes(var r, bytes);
-            return true;
         }
+        if has_remote_host {
+            out.append_bytes(var r, "//");
+            let host_bytes = decoded_host.as_bytes();
+            out.append_bytes(var r, host_bytes);
+        }
+        out.append_bytes(var r, bytes);
+        return true;
+    }
+}
+
+pub fn path_of_uri(var r: mem::Region, uri: []u8, var out: string::String) -> bool {
+    comptime if std::target::is_windows() {
+        return path_of_uri_for_target(var r, uri, true, var out);
+    } else {
+        return path_of_uri_for_target(var r, uri, false, var out);
     }
 }
 
@@ -348,17 +716,25 @@ fn unreserved(byte: u8) -> bool {
         value == 45 or value == 46 or value == 95 or value == 126 or value == 47;
 }
 
-pub fn uri_of_path(var r: mem::Region, file: []u8, var out: string::String) -> void {
+pub fn uri_of_path_for_target(var r: mem::Region, file: []u8, windows: bool, var out: string::String) -> void {
     let digits = "0123456789ABCDEF";
     out.append_bytes(var r, "file://");
-    comptime if std::target::is_windows() {
-        if mem::len(file) >= 2 and file[1] == ':' {
+    var start = 0;
+    var has_drive = false;
+    if windows {
+        if mem::len(file) >= 2 and ((file[0] == '\\' and file[1] == '\\') or (file[0] == '/' and file[1] == '/')) {
+            start = 2;
+        } else if mem::len(file) >= 2 and is_ascii_alpha(file[0]) and file[1] == ':' {
             out.append_byte(var r, '/');
+            has_drive = true;
         }
     }
-    for 0..mem::len(file) |index| {
+    for start..mem::len(file) |index| {
         var byte = file[index];
-        comptime if std::target::is_windows() {
+        if windows {
+            if has_drive and index == 0 {
+                byte = upper(byte);
+            }
             if byte == '\\' {
                 byte = '/';
             }
@@ -375,9 +751,28 @@ pub fn uri_of_path(var r: mem::Region, file: []u8, var out: string::String) -> v
     return;
 }
 
+pub fn uri_of_path(var r: mem::Region, file: []u8, var out: string::String) -> void {
+    comptime if std::target::is_windows() {
+        uri_of_path_for_target(var r, file, true, var out);
+    } else {
+        uri_of_path_for_target(var r, file, false, var out);
+    }
+    return;
+}
+
 pub fn begin_message(var encoder: json::Encoder) -> mem::Error!void {
     try encoder.begin_object();
     return encoder.write_bytes_field("jsonrpc", "2.0");
+}
+
+fn integral_f64(number: f64) -> ?i64 {
+    if number == number and number >= -9007199254740992.0 and number <= 9007199254740992.0 {
+        let whole = cast<i64>(number);
+        if cast<f64>(whole) == number {
+            return whole;
+        }
+    }
+    return null;
 }
 
 pub fn write_id(var encoder: json::Encoder, message: json::Value) -> mem::Error!void {
@@ -386,6 +781,16 @@ pub fn write_id(var encoder: json::Encoder, message: json::Value) -> mem::Error!
             if entries.at("id") |held| {
                 match held {
                     I64(number) => return encoder.write_i64_field("id", number),
+                    U64(number) => return encoder.write_u64_field("id", number),
+                    F64(number) => {
+                        if integral_f64(number) |whole| {
+                            return encoder.write_i64_field("id", whole);
+                        }
+                        if number == number {
+                            return encoder.write_f64_field("id", number);
+                        }
+                        return encoder.write_null_field("id");
+                    },
                     Str(text) => {
                         let bytes = text.as_bytes();
                         return encoder.write_bytes_field("id", bytes);
@@ -399,15 +804,72 @@ pub fn write_id(var encoder: json::Encoder, message: json::Value) -> mem::Error!
     }
 }
 
+pub fn id_key_of(var r: mem::Region, value: json::Value, var out: string::String) -> bool {
+    match value {
+        I64(number) => {
+            out.append_bytes(var r, "i:");
+            stdfmt::append_i64(var r, var out, number);
+            return true;
+        },
+        U64(number) => {
+            if number <= 9223372036854775807 {
+                out.append_bytes(var r, "i:");
+                stdfmt::append_i64(var r, var out, cast<i64>(number));
+                return true;
+            }
+            out.append_bytes(var r, "u:");
+            stdfmt::append_u64_in(var r, var out, number);
+            return true;
+        },
+        F64(number) => {
+            if integral_f64(number) |whole| {
+                out.append_bytes(var r, "i:");
+                stdfmt::append_i64(var r, var out, whole);
+                return true;
+            }
+            return false;
+        },
+        Str(text) => {
+            out.append_bytes(var r, "s:");
+            out.append_string(var r, text);
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+pub fn clamp_line(line: i64) -> i64 {
+    if line < 0 {
+        return 0;
+    }
+    return line;
+}
+
 pub fn write_range(var encoder: json::Encoder, name: []u8, start_line: i64, start_character: i64, end_line: i64, end_character: i64) -> mem::Error!void {
+    let safe_start_line = clamp_line(start_line);
+    var safe_end_line = clamp_line(end_line);
+    var safe_start_char = start_character;
+    if safe_start_char < 0 {
+        safe_start_char = 0;
+    }
+    var safe_end_char = end_character;
+    if safe_end_char < 0 {
+        safe_end_char = 0;
+    }
+    if safe_end_line < safe_start_line {
+        safe_end_line = safe_start_line;
+        safe_end_char = safe_start_char;
+    } else if safe_end_line == safe_start_line and safe_end_char < safe_start_char {
+        safe_end_char = safe_start_char;
+    }
     try encoder.begin_object_field(name);
     try encoder.begin_object_field("start");
-    try encoder.write_i64_field("line", start_line);
-    try encoder.write_i64_field("character", start_character);
+    try encoder.write_i64_field("line", safe_start_line);
+    try encoder.write_i64_field("character", safe_start_char);
     try encoder.end_object();
     try encoder.begin_object_field("end");
-    try encoder.write_i64_field("line", end_line);
-    try encoder.write_i64_field("character", end_character);
+    try encoder.write_i64_field("line", safe_end_line);
+    try encoder.write_i64_field("character", safe_end_char);
     try encoder.end_object();
     return encoder.end_object();
 }
@@ -451,21 +913,65 @@ fn scalar_width(text: []u8, at: i64) -> i64 {
     return 1;
 }
 
-pub fn utf16_column(text: []u8, line: i64, scalar_column: i64) -> i64 {
-    if line < 0 or scalar_column <= 0 {
+pub struct LineIndex {
+    starts: array::Array<i64>,
+    ends: array::Array<i64>,
+}
+
+pub fn build_line_index(var r: mem::Region, text: []u8) -> LineIndex {
+    var starts = array::new<i64>(var r);
+    var ends = array::new<i64>(var r);
+    starts.push(var r, 0);
+    var at = 0;
+    let total = mem::len(text);
+    while at < total {
+        if text[at] == '\n' {
+            ends.push(var r, at);
+            at = at + 1;
+            starts.push(var r, at);
+        } else if text[at] == '\r' {
+            ends.push(var r, at);
+            if at + 1 < total and text[at + 1] == '\n' {
+                at = at + 2;
+            } else {
+                at = at + 1;
+            }
+            starts.push(var r, at);
+        } else {
+            at = at + 1;
+        }
+    }
+    ends.push(var r, total);
+    return LineIndex {
+        starts: move starts,
+        ends: move ends,
+    };
+}
+
+pub fn (self: LineIndex) line_count() -> i64 {
+    return self.starts.len();
+}
+
+pub fn (self: LineIndex) line_start(line: i64) -> i64 {
+    if line < 0 or line >= self.starts.len() {
+        return -1;
+    }
+    return self.starts.get(line) orelse -1;
+}
+
+pub fn (self: LineIndex) utf16_column(text: []u8, line: i64, scalar_column: i64) -> i64 {
+    if line < 0 or scalar_column <= 0 or self.starts.len() == 0 {
         return 0;
     }
-    var at = 0;
-    var current = 0;
-    while current < line and at < mem::len(text) {
-        if text[at] == '\n' {
-            current = current + 1;
-        }
-        at = at + 1;
+    var target_line = line;
+    if target_line >= self.starts.len() {
+        target_line = self.starts.len() - 1;
     }
+    var at = self.starts.get(target_line) orelse return 0;
+    let end = self.ends.get(target_line) orelse return 0;
     var units = 0;
     var walked = 0;
-    while walked < scalar_column and at < mem::len(text) and text[at] != '\n' {
+    while walked < scalar_column and at < end {
         let width = scalar_width(text, at);
         if width == 4 {
             units = units + 2;
@@ -475,7 +981,162 @@ pub fn utf16_column(text: []u8, line: i64, scalar_column: i64) -> i64 {
         at = at + width;
         walked = walked + 1;
     }
-    return units + scalar_column - walked;
+    return units;
+}
+
+pub fn (self: LineIndex) byte_offset(text: []u8, line: i64, character: i64) -> i64 {
+    if line < 0 or character < 0 or line >= self.starts.len() {
+        return -1;
+    }
+    var at = self.starts.get(line) orelse return -1;
+    let end = self.ends.get(line) orelse return -1;
+    var units = 0;
+    while units < character and at < end {
+        let width = scalar_width(text, at);
+        let step = if width == 4 { 2 } else { 1 };
+        if units + step > character {
+            return at;
+        }
+        units = units + step;
+        at = at + width;
+    }
+    return at;
+}
+
+pub fn (self: LineIndex) scalar_byte_offset(text: []u8, line_1based: i64, col_1based: i64) -> ?i64 {
+    if line_1based < 1 or col_1based < 1 {
+        return null;
+    }
+    let line = line_1based - 1;
+    if line >= self.starts.len() {
+        return null;
+    }
+    var at = self.starts.get(line) orelse return null;
+    let end = self.ends.get(line) orelse return null;
+    var col = 1;
+    while col < col_1based {
+        if at >= end {
+            return null;
+        }
+        at = at + scalar_width(text, at);
+        col = col + 1;
+    }
+    return at;
+}
+
+pub fn (self: LineIndex) source_position(text: []u8, line: i64, character: i64) -> ast::Position {
+    let end = self.byte_offset(text, line, character);
+    if end < 0 {
+        return ast::Position { line: 0, column: 0 };
+    }
+    var at = self.starts.get(line) orelse return ast::Position { line: 0, column: 0 };
+    var column = 1;
+    while at < end {
+        at = at + scalar_width(text, at);
+        column = column + 1;
+    }
+    return ast::Position { line: line + 1, column: column };
+}
+
+pub fn (self: LineIndex) end_utf16_column(text: []u8, line: i64) -> i64 {
+    if line < 0 or line >= self.starts.len() {
+        return 0;
+    }
+    let start = self.starts.get(line) orelse return 0;
+    let end = self.ends.get(line) orelse return 0;
+    return utf16_width(text[start..end]);
+}
+
+pub fn (self: LineIndex) end_scalar_column(text: []u8, line: i64) -> i64 {
+    if line < 0 or line >= self.starts.len() {
+        return 1;
+    }
+    let start = self.starts.get(line) orelse return 1;
+    let end = self.ends.get(line) orelse return 1;
+    return utf8_scalar_count(text[start..end]) + 1;
+}
+
+fn find_line_bounds(text: []u8, line: i64, var start_out: i64, var end_out: i64) -> bool {
+    if line < 0 {
+        return false;
+    }
+    let total = mem::len(text);
+    var at = 0;
+    var current = 0;
+    while current < line and at < total {
+        if text[at] == '\n' {
+            current = current + 1;
+            at = at + 1;
+        } else if text[at] == '\r' {
+            current = current + 1;
+            if at + 1 < total and text[at + 1] == '\n' {
+                at = at + 2;
+            } else {
+                at = at + 1;
+            }
+        } else {
+            at = at + 1;
+        }
+    }
+    if current != line {
+        return false;
+    }
+    start_out = at;
+    var end = at;
+    while end < total and text[end] != '\n' and text[end] != '\r' {
+        end = end + 1;
+    }
+    end_out = end;
+    return true;
+}
+
+pub fn line_count(text: []u8) -> i64 {
+    let total = mem::len(text);
+    var lines = 1;
+    var at = 0;
+    while at < total {
+        if text[at] == '\n' {
+            lines = lines + 1;
+            at = at + 1;
+        } else if text[at] == '\r' {
+            lines = lines + 1;
+            if at + 1 < total and text[at + 1] == '\n' {
+                at = at + 2;
+            } else {
+                at = at + 1;
+            }
+        } else {
+            at = at + 1;
+        }
+    }
+    return lines;
+}
+
+pub fn utf16_column(text: []u8, line: i64, scalar_column: i64) -> i64 {
+    if line < 0 or scalar_column <= 0 {
+        return 0;
+    }
+    var at = 0;
+    var end = 0;
+    if !find_line_bounds(text, line, var at, var end) {
+        let count = line_count(text);
+        if !find_line_bounds(text, count - 1, var at, var end) {
+            return 0;
+        }
+    }
+    var units = 0;
+    var walked = 0;
+    while walked < scalar_column and at < end {
+        let width = scalar_width(text, at);
+        if width == 4 {
+            units = units + 2;
+        } else {
+            units = units + 1;
+        }
+        at = at + width;
+        walked = walked + 1;
+    }
+    return units;
 }
 
 pub fn byte_offset(text: []u8, line: i64, character: i64) -> i64 {
@@ -483,46 +1144,43 @@ pub fn byte_offset(text: []u8, line: i64, character: i64) -> i64 {
         return -1;
     }
     var at = 0;
-    var current = 0;
-    while current < line and at < mem::len(text) {
-        if text[at] == '\n' {
-            current = current + 1;
-        }
-        at = at + 1;
-    }
-    if current != line {
+    var end = 0;
+    if !find_line_bounds(text, line, var at, var end) {
         return -1;
     }
     var units = 0;
-    while units < character and at < mem::len(text) and text[at] != '\n' {
-        if text[at] == '\r' and at + 1 < mem::len(text) and text[at + 1] == '\n' {
+    while units < character and at < end {
+        let width = scalar_width(text, at);
+        let step = if width == 4 { 2 } else { 1 };
+        if units + step > character {
             return at;
         }
-        let width = scalar_width(text, at);
-        units = units + 1;
-        if width == 4 {
-            units = units + 1;
-            if units > character {
-                return at;
-            }
-        }
+        units = units + step;
         at = at + width;
     }
     return at;
 }
 
 pub fn source_position(text: []u8, line: i64, character: i64) -> ast::Position {
-    let end = byte_offset(text, line, character);
-    if end < 0 {
+    if line < 0 or character < 0 {
         return ast::Position { line: 0, column: 0 };
     }
-    var at = end;
-    while at > 0 and text[at - 1] != '\n' {
-        at = at - 1;
+    var start = 0;
+    var line_end = 0;
+    if !find_line_bounds(text, line, var start, var line_end) {
+        return ast::Position { line: 0, column: 0 };
     }
+    var at = start;
+    var units = 0;
     var column = 1;
-    while at < end {
-        at = at + scalar_width(text, at);
+    while units < character and at < line_end {
+        let width = scalar_width(text, at);
+        let step = if width == 4 { 2 } else { 1 };
+        if units + step > character {
+            break;
+        }
+        units = units + step;
+        at = at + width;
         column = column + 1;
     }
     return ast::Position { line: line + 1, column: column };
@@ -540,4 +1198,14 @@ pub fn utf16_width(text: []u8) -> i64 {
         at = at + width;
     }
     return units;
+}
+
+pub fn utf8_scalar_count(text: []u8) -> i64 {
+    var at = 0;
+    var count = 0;
+    while at < mem::len(text) {
+        at = at + scalar_width(text, at);
+        count = count + 1;
+    }
+    return count;
 }
