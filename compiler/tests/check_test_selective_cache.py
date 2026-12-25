@@ -29,6 +29,7 @@ def run_test(
     extra_args: list | None = None,
     extra_env: dict | None = None,
     timeout_s: int = 180,
+    cwd: str | None = None,
 ):
     trace_fd, trace_path = tempfile.mkstemp(prefix="kizu-test-trace-")
     os.close(trace_fd)
@@ -49,6 +50,7 @@ def run_test(
         res = subprocess.run(
             cmd,
             env=env,
+            cwd=cwd,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -416,6 +418,312 @@ def run_synthetic_benchmark(kizu: str, lib_dir: str, tmp: Path) -> None:
     )
 
 
+def test_r1_soundness_regressions(kizu: str, lib_dir: str, tmp: Path) -> None:
+    c1_pkg = tmp / "c1_pkg"
+    c1_cache = tmp / "c1_cache"
+    c1_cache.mkdir(parents=True, exist_ok=True)
+    write_file(c1_pkg / "kizu.toml", '[package]\nname = "c1_pkg"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n')
+    write_file(
+        c1_pkg / "src/layout/layout.kizu",
+        "pub struct Pair<T> {\n"
+        "    pub a: T,\n"
+        "    pub b: u8,\n"
+        "}\n\n"
+        "pub struct Outer {\n"
+        "    pub p: ?Pair<i64>,\n"
+        "    pub xs: [4]Pair<i64>,\n"
+        "}\n\n"
+        "pub union Choice<T> {\n"
+        "    A(T),\n"
+        "    B(u8),\n"
+        "}\n\n"
+        "pub struct ChoiceWrap {\n"
+        "    pub c: ?Choice<i64>,\n"
+        "}\n",
+    )
+    write_file(
+        c1_pkg / "src/layout/layout_test.kizu",
+        "import std::mem;\n"
+        "import std::testing;\n\n"
+        'test "t_outer_size" {\n'
+        "    testing::expect_equal<usize>(88, mem::size_of<Outer>());\n"
+        "}\n\n"
+        'test "t_opt_pair_size" {\n'
+        "    testing::expect_equal<usize>(24, mem::size_of<?Pair<i64>>());\n"
+        "}\n\n"
+        'test "t_opt_choice_size" {\n'
+        "    testing::expect_equal<usize>(24, mem::size_of<ChoiceWrap>());\n"
+        "}\n\n"
+        'test "t_unrelated_pure" {\n'
+        "    testing::expect_equal<i64>(9, 4 + 5);\n"
+        "}\n",
+    )
+    res, trace_raw, _ = run_test(kizu, lib_dir, c1_cache, str(c1_pkg))
+    assert res.returncode == 0, f"C1 cold failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (0, 4, 0), f"C1 cold trace mismatch: {trace_raw}"
+    time.sleep(0.05)
+    res, trace_raw, _ = run_test(kizu, lib_dir, c1_cache, str(c1_pkg))
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (4, 0, 0), f"C1 noop trace mismatch: {trace_raw}"
+    time.sleep(0.05)
+    write_file(
+        c1_pkg / "src/layout/layout.kizu",
+        "pub struct Pair<T> {\n"
+        "    pub a: T,\n"
+        "    pub b: u8,\n"
+        "    pub c: i64,\n"
+        "}\n\n"
+        "pub struct Outer {\n"
+        "    pub p: ?Pair<i64>,\n"
+        "    pub xs: [4]Pair<i64>,\n"
+        "}\n\n"
+        "pub union Choice<T> {\n"
+        "    A(T),\n"
+        "    B(u8),\n"
+        "}\n\n"
+        "pub struct ChoiceWrap {\n"
+        "    pub c: ?Choice<i64>,\n"
+        "}\n",
+    )
+    res, trace_raw, _ = run_test(kizu, lib_dir, c1_cache, str(c1_pkg))
+    assert res.returncode != 0, "C1: Pair<T> field addition must invalidate wrapped ?Pair<i64>/[4]Pair<i64> size_of tests"
+    assert parse_trace(trace_raw) == (2, 2, 0), f"C1 Pair edit trace mismatch: {trace_raw}"
+    time.sleep(0.05)
+    write_file(
+        c1_pkg / "src/layout/layout.kizu",
+        "pub struct Pair<T> {\n"
+        "    pub a: T,\n"
+        "    pub b: u8,\n"
+        "}\n\n"
+        "pub struct Outer {\n"
+        "    pub p: ?Pair<i64>,\n"
+        "    pub xs: [4]Pair<i64>,\n"
+        "}\n\n"
+        "pub union Choice<T> {\n"
+        "    A([4]T),\n"
+        "    B(u8),\n"
+        "}\n\n"
+        "pub struct ChoiceWrap {\n"
+        "    pub c: ?Choice<i64>,\n"
+        "}\n",
+    )
+    res, trace_raw, _ = run_test(kizu, lib_dir, c1_cache, str(c1_pkg))
+    assert res.returncode != 0, "C1: Choice<T> payload change must invalidate wrapped ?Choice<i64> size_of test"
+    assert parse_trace(trace_raw) == (3, 1, 0), f"C1 Choice edit trace mismatch: {trace_raw}"
+    print("case R1-C1 (wrapped generic struct/union invalidation): ok", flush=True)
+
+    c2_a = tmp / "c2_wt_a"
+    c2_b = tmp / "c2_wt_b"
+    c2_cache = tmp / "c2_cache"
+    c2_cache.mkdir(parents=True, exist_ok=True)
+    for wt in (c2_a, c2_b):
+        write_file(wt / "kizu.toml", '[package]\nname = "c2_pkg"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n')
+        write_file(
+            wt / "src/m/m.kizu",
+            "pub fn val() -> i64 {\n"
+            "    return 42;\n"
+            "}\n",
+        )
+        write_file(
+            wt / "src/m/m_test.kizu",
+            "import std::testing;\n\n"
+            'test "t_val" {\n'
+            "    testing::expect_equal<i64>(42, val());\n"
+            "}\n",
+        )
+    res, trace_raw, _ = run_test(kizu, lib_dir, c2_cache, ".", cwd=str(c2_a))
+    assert res.returncode == 0, f"C2 cold in wt_a failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (0, 1, 0), f"C2 cold trace mismatch: {trace_raw}"
+    time.sleep(0.05)
+    write_file(
+        c2_a / "src/m/m.kizu",
+        "pub fn val() -> i64 {\n"
+        "    return 999;\n"
+        "}\n",
+    )
+    res, trace_raw, _ = run_test(kizu, lib_dir, c2_cache, str(c2_a), cwd=str(c2_b))
+    assert res.returncode != 0, "C2: broken wt_a tested from identical wt_b cwd must NOT false-Noop"
+    assert parse_trace(trace_raw) == (0, 1, 0), f"C2 cross-cwd trace mismatch: {trace_raw}"
+    print("case R1-C2 (cross-worktree relative path snapshot isolation): ok", flush=True)
+
+    c3a_pkg = tmp / "c3a_pkg"
+    c3a_cache = tmp / "c3a_cache"
+    c3a_cache.mkdir(parents=True, exist_ok=True)
+    write_file(c3a_pkg / "kizu.toml", '[package]\nname = "c3a_pkg"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n')
+    write_file(
+        c3a_pkg / "src/early/early_test.kizu",
+        "import std::testing;\n\n"
+        'extern "c" fn exit(code: i32) -> void\n\n'
+        'test "a_impure_early_exit" {\n'
+        "    unsafe exit(0);\n"
+        "}\n\n"
+        'test "b_pure_broken" {\n'
+        '    testing::fail("MUST FAIL");\n'
+        "}\n",
+    )
+    res, trace_raw, _ = run_test(kizu, lib_dir, c3a_cache, str(c3a_pkg))
+    assert res.returncode != 0, "C3a: b_pure_broken must fail even with preceding impure exit(0)"
+    assert parse_trace(trace_raw) == (0, 2, 1), f"C3a run1 trace mismatch: {trace_raw}"
+    time.sleep(0.05)
+    write_file(
+        c3a_pkg / "src/early/early_test.kizu",
+        "import std::testing;\n\n"
+        'extern "c" fn exit(code: i32) -> void\n\n'
+        'test "a_impure_early_exit" {\n'
+        "    if false {\n"
+        "        unsafe exit(0);\n"
+        "    }\n"
+        "}\n\n"
+        'test "b_pure_broken" {\n'
+        '    testing::fail("MUST FAIL");\n'
+        "}\n",
+    )
+    res, trace_raw, _ = run_test(kizu, lib_dir, c3a_cache, str(c3a_pkg))
+    assert res.returncode != 0, "C3a: b_pure_broken must NEVER be cached after prior early exit"
+    assert parse_trace(trace_raw) == (0, 2, 1), f"C3a run2 trace mismatch: {trace_raw}"
+
+    c3b_pkg = tmp / "c3b_pkg"
+    c3b_cache = tmp / "c3b_cache"
+    c3b_cache.mkdir(parents=True, exist_ok=True)
+    write_file(c3b_pkg / "kizu.toml", '[package]\nname = "c3b_pkg"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n')
+    write_file(
+        c3b_pkg / "src/early/early_test.kizu",
+        "import std::testing;\n\n"
+        'extern "c" fn exit(code: i32) -> void\n\n'
+        'test "a_impure_early_exit" {\n'
+        "    unsafe exit(0);\n"
+        "}\n\n"
+        'test "b_pure_ok" {\n'
+        "    testing::expect_equal<i64>(2, 1 + 1);\n"
+        "}\n",
+    )
+    res, trace_raw, _ = run_test(kizu, lib_dir, c3b_cache, str(c3b_pkg))
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (0, 2, 1), f"C3b run1 trace mismatch: {trace_raw}"
+    assert len(list_test_cache_files(c3b_cache)) == 0, "C3b: early exit(0) without sentinel must NOT save cache"
+    time.sleep(0.05)
+    write_file(
+        c3b_pkg / "src/early/early_test.kizu",
+        "import std::testing;\n\n"
+        'extern "c" fn exit(code: i32) -> void\n\n'
+        'test "a_impure_early_exit" {\n'
+        "    if false {\n"
+        "        unsafe exit(0);\n"
+        "    }\n"
+        "}\n\n"
+        'test "b_pure_ok" {\n'
+        "    testing::expect_equal<i64>(2, 1 + 1);\n"
+        "}\n",
+    )
+    res, trace_raw, _ = run_test(kizu, lib_dir, c3b_cache, str(c3b_pkg))
+    assert res.returncode == 0, f"C3b run2 failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (0, 2, 1), f"C3b run2 must not have cached b_pure_ok: {trace_raw}"
+    res, trace_raw, _ = run_test(kizu, lib_dir, c3b_cache, str(c3b_pkg))
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (1, 1, 1), f"C3b run3 must cache b_pure_ok after sentinel completion: {trace_raw}"
+    print("case R1-C3 (early exit(0) sentinel & pure-before-impure isolation): ok", flush=True)
+
+    h1_pkg = tmp / "h1_pkg"
+    h1_cache = tmp / "h1_cache"
+    h1_cache.mkdir(parents=True, exist_ok=True)
+    write_file(h1_pkg / "kizu.toml", '[package]\nname = "h1_pkg"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n')
+    write_file(
+        h1_pkg / "src/aslr/aslr_test.kizu",
+        "import std::mem;\n"
+        "import std::testing;\n"
+        "import std::unicode;\n\n"
+        "fn touch_fixed_backing(var view: []u8) -> i64 {\n"
+        "    region r(mem::fixed_backing(var view)) {\n"
+        "        return r.chunk_count();\n"
+        "    }\n"
+        "}\n\n"
+        "fn touch_fixed_buffer(var view: []u8) -> void {\n"
+        "    let _ = mem::fixed_buffer(var view);\n"
+        "    return;\n"
+        "}\n\n"
+        'test "t_fixed_backing_impure" {\n'
+        "    var buf = [128]u8{};\n"
+        "    let c = touch_fixed_backing(var buf.as_mut_bytes());\n"
+        "    testing::expect(c >= 0 and buf[16] == buf[16]);\n"
+        "}\n\n"
+        'test "t_fixed_buffer_impure" {\n'
+        "    var buf = [128]u8{};\n"
+        "    touch_fixed_buffer(var buf.as_mut_bytes());\n"
+        "    testing::expect(buf[0] == buf[0]);\n"
+        "}\n\n"
+        'test "t_slab_impure" {\n'
+        "    var s = mem::slab(mem::page_backing());\n"
+        "    defer s.deinit();\n"
+        "    testing::expect_equal<i64>(0, s.slab_count());\n"
+        "}\n\n"
+        'test "t_unicode_pure" {\n'
+        '    if unicode::decode("abc", 0) |dec| {\n'
+        "        testing::expect_equal<i64>(1, dec.width);\n"
+        "    } else {\n"
+        '        testing::fail("decode failed");\n'
+        "    }\n"
+        "}\n",
+    )
+    res, trace_raw, _ = run_test(kizu, lib_dir, h1_cache, str(h1_pkg))
+    assert res.returncode == 0, f"H1 cold failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (0, 4, 3), f"H1 cold must mark fixed_backing/fixed_buffer/slab impure: {trace_raw}"
+    res, trace_raw, _ = run_test(kizu, lib_dir, h1_cache, str(h1_pkg))
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (1, 3, 3), f"H1 warm must cache only t_unicode_pure: {trace_raw}"
+    print("case R1-H1 (fixed_backing/fixed_buffer/slab impure + unicode pure): ok", flush=True)
+
+    h2_pkg = tmp / "h2_pkg"
+    h2_cache = tmp / "h2_cache"
+    h2_cache.mkdir(parents=True, exist_ok=True)
+    write_file(h2_pkg / "kizu.toml", '[package]\nname = "h2_pkg"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n')
+    write_file(
+        h2_pkg / "src/defu/defu_test.kizu",
+        "import std::testing;\n\n"
+        "fn safe_noop() -> void {\n"
+        "    return;\n"
+        "}\n\n"
+        "unsafe fn unsafe_noop() -> void {\n"
+        "    return;\n"
+        "}\n\n"
+        'test "t_defer_unsafe_impure" {\n'
+        "    defer unsafe unsafe_noop();\n"
+        "    testing::expect(true);\n"
+        "}\n\n"
+        'test "t_defer_safe_pure" {\n'
+        "    defer safe_noop();\n"
+        "    testing::expect_equal<i64>(3, 1 + 2);\n"
+        "}\n",
+    )
+    res, trace_raw, _ = run_test(kizu, lib_dir, h2_cache, str(h2_pkg))
+    assert res.returncode == 0, f"H2 cold failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (0, 2, 1), f"H2 cold must mark defer unsafe impure: {trace_raw}"
+    res, trace_raw, _ = run_test(kizu, lib_dir, h2_cache, str(h2_pkg))
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (1, 1, 1), f"H2 warm must cache only safe defer test: {trace_raw}"
+    print("case R1-H2 (defer unsafe marked impure): ok", flush=True)
+
+    m1_pkg = tmp / "m1_pkg"
+    m1_cache = tmp / "m1_cache"
+    m1_cache.mkdir(parents=True, exist_ok=True)
+    write_file(m1_pkg / "kizu.toml", '[package]\nname = "m1_pkg"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n')
+    write_file(
+        m1_pkg / "src/m1/m1_test.kizu",
+        "import std::testing;\n\n"
+        'test "t_m1" {\n'
+        "    testing::expect_equal<i64>(7, 3 + 4);\n"
+        "}\n",
+    )
+    unnorm_lib_dir = str(Path(lib_dir).parent / "kizu" / ".." / "kizu")
+    res, trace_raw, _ = run_test(kizu, unnorm_lib_dir, m1_cache, str(m1_pkg))
+    assert res.returncode == 0, f"M1 unnormalized KIZU_LIB_DIR cold failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (0, 1, 0), f"M1 cold trace mismatch: {trace_raw}"
+    time.sleep(0.05)
+    res, trace_raw, _ = run_test(kizu, lib_dir, m1_cache, str(m1_pkg))
+    assert res.returncode == 0, f"M1 normalized KIZU_LIB_DIR warm failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (1, 0, 0), f"M1 normalized KIZU_LIB_DIR must hit same cache slot: {trace_raw}"
+    print("case R1-M1 (unnormalized KIZU_LIB_DIR normalization): ok", flush=True)
+
+
 def main() -> int:
     repo = Path(__file__).resolve().parents[2]
     kizu = sys.argv[1] if len(sys.argv) > 1 else str(repo / "target/seed/stage1/bin/kizu")
@@ -425,6 +733,7 @@ def main() -> int:
         tmp = Path(raw_tmp)
         test_pure_core_cases(kizu, lib_dir, tmp)
         test_impure_soundness_cases(kizu, lib_dir, tmp)
+        test_r1_soundness_regressions(kizu, lib_dir, tmp)
         run_synthetic_benchmark(kizu, lib_dir, tmp)
     print("check_test_selective_cache: ALL CASES PASSED", flush=True)
     return 0

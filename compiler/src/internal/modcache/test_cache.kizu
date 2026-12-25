@@ -10,7 +10,11 @@ import std::compress;
 import std::fs;
 import std::map;
 import std::mem;
+import std::path;
 import std::string;
+
+const max_test_cache_blob_bytes = 16777216;
+const max_test_cache_payload_bytes = 16777156;
 
 pub fn test_cache_magic() -> []u8 {
     return "KZTCK001";
@@ -146,7 +150,7 @@ pub fn open_test_cache_session(
     if enabled and load_existing {
         region load_r(r) {
             let path_bytes = record_path.as_bytes();
-            if fsutil::read_file(io, var load_r, path_bytes, mem::Limit::Bytes(16777216)) |raw| {
+            if fsutil::read_file(io, var load_r, path_bytes, mem::Limit::Bytes(max_test_cache_blob_bytes)) |raw| {
                 if decode_test_cache_blob(var r, raw.as_bytes()) |data| {
                     if mem::equal_bytes(data.context_digest.as_bytes(), context_digest.as_bytes()) {
                         var ei = 0;
@@ -182,7 +186,7 @@ pub fn open_test_cache_session(
 }
 
 pub fn (self: TestCacheSession) try_noop_hit(io: Io, var r: mem::Region) -> bool {
-    if !self.enabled or !self.has_noop or self.noop_cached_count <= 0 {
+    if !self.enabled or !self.has_noop or self.noop_cached_count <= 0 or self.snapshot.files.len() == 0 {
         return false;
     }
     return buildplan::verify_snapshot(io, var r, self.snapshot);
@@ -277,6 +281,9 @@ pub fn encode_test_cache_blob(
             raw.append_bytes(var scratch, entry.digest.as_bytes());
         }
         if data.has_noop {
+            if data.snapshot.files.len() == 0 or data.noop_cached_count <= 0 or data.noop_cached_count > data.noop_total_count {
+                return false;
+            }
             raw.append_byte(var scratch, 1);
             project::pack_put_uvarint(var scratch, var raw, data.noop_cached_count);
             project::pack_put_uvarint(var scratch, var raw, data.noop_total_count);
@@ -284,10 +291,11 @@ pub fn encode_test_cache_blob(
             var fi = 0;
             while data.snapshot.files.at(fi) |f| {
                 fi = fi + 1;
-                if f.digest.len() != 32 {
+                let fp = f.path.as_bytes();
+                if !path::is_abs(fp) or f.digest.len() != 32 {
                     return false;
                 }
-                project::pack_put_bytes(var scratch, var raw, f.path.as_bytes());
+                project::pack_put_bytes(var scratch, var raw, fp);
                 raw.append_bytes(var scratch, f.digest.as_bytes());
                 if f.has_stamp {
                     raw.append_byte(var scratch, 1);
@@ -300,20 +308,22 @@ pub fn encode_test_cache_blob(
             var di = 0;
             while data.snapshot.dirs.at(di) |d| {
                 di = di + 1;
-                if d.digest.len() != 32 {
+                let dp = d.path.as_bytes();
+                if !path::is_abs(dp) or d.digest.len() != 32 {
                     return false;
                 }
-                project::pack_put_bytes(var scratch, var raw, d.path.as_bytes());
+                project::pack_put_bytes(var scratch, var raw, dp);
                 raw.append_bytes(var scratch, d.digest.as_bytes());
             }
             project::pack_put_uvarint(var scratch, var raw, data.snapshot.paths.len());
             var pi = 0;
             while data.snapshot.paths.at(pi) |p| {
                 pi = pi + 1;
-                if p.digest.len() != 32 {
+                let pp = p.path.as_bytes();
+                if !path::is_abs(pp) or p.digest.len() != 32 {
                     return false;
                 }
-                project::pack_put_bytes(var scratch, var raw, p.path.as_bytes());
+                project::pack_put_bytes(var scratch, var raw, pp);
                 raw.append_bytes(var scratch, p.digest.as_bytes());
             }
         } else {
@@ -321,7 +331,7 @@ pub fn encode_test_cache_blob(
         }
         let raw_bytes = raw.as_bytes();
         let ulen = mem::len(raw_bytes);
-        if ulen > 16777216 {
+        if ulen > max_test_cache_payload_bytes {
             return false;
         }
         let comp = compress::zstd_compress(var scratch, raw_bytes);
@@ -336,14 +346,18 @@ pub fn encode_test_cache_blob(
         container.append_bytes(var scratch, payload);
         let checksum = sha256::blake3_bytes(container.as_bytes());
         container.append_bytes(var scratch, checksum.as_bytes());
-        out.append_bytes(var r, container.as_bytes());
+        let container_bytes = container.as_bytes();
+        if mem::len(container_bytes) > max_test_cache_blob_bytes {
+            return false;
+        }
+        out.append_bytes(var r, container_bytes);
     }
     return true;
 }
 
 pub fn decode_test_cache_blob(var r: mem::Region, bytes: []u8) -> ?TestCacheData {
     let total = mem::len(bytes);
-    if total < 60 {
+    if total < 60 or total > max_test_cache_blob_bytes {
         return null;
     }
     if !mem::equal_bytes(bytes[0..8], test_cache_magic()) {
@@ -358,14 +372,14 @@ pub fn decode_test_cache_blob(var r: mem::Region, bytes: []u8) -> ?TestCacheData
     let flags = project::pack_get_u32_le(bytes, var hdr_at) orelse return null;
     let ulen = project::pack_get_u64_le(bytes, var hdr_at) orelse return null;
     let clen = project::pack_get_u64_le(bytes, var hdr_at) orelse return null;
-    if flags < 0 or flags > 1 or ulen < 34 or ulen > 16777216 or clen < 0 or 28 + clen != body_end {
+    if flags < 0 or flags > 1 or ulen < 34 or ulen > max_test_cache_payload_bytes or body_end < 28 or clen < 0 or clen != body_end - 28 {
         return null;
     }
     region scratch(r) {
-        let payload_slice = bytes[28..28 + clen];
+        let payload_slice = bytes[28..body_end];
         var raw_owned = string::new(var scratch);
         if (flags & 1) != 0 {
-            let dec = compress::zstd_decompress(var scratch, payload_slice, mem::Limit::Bytes(16777216)) catch return null;
+            let dec = compress::zstd_decompress(var scratch, payload_slice, mem::Limit::Bytes(max_test_cache_payload_bytes)) catch return null;
             if dec.len() != ulen {
                 return null;
             }
@@ -415,16 +429,20 @@ pub fn decode_test_cache_blob(var r: mem::Region, bytes: []u8) -> ?TestCacheData
         if has_noop {
             noop_cached_count = project::pack_get_uvarint(raw, var at) orelse return null;
             noop_total_count = project::pack_get_uvarint(raw, var at) orelse return null;
-            if noop_cached_count < 0 or noop_total_count < 0 or noop_cached_count > noop_total_count {
+            if noop_cached_count <= 0 or noop_total_count <= 0 or noop_cached_count > noop_total_count {
                 return null;
             }
             let file_count = project::pack_get_uvarint(raw, var at) orelse return null;
-            if file_count < 0 or file_count > 65536 or file_count * 34 > ulen - at {
+            if file_count <= 0 or file_count > 65536 or file_count * 34 > ulen - at {
                 return null;
             }
             snap.files = array::with_capacity<buildplan::SnapshotFile>(var r, file_count);
             for 0..file_count |_| {
                 let pslice = project::pack_get_bytes(raw, var at) orelse return null;
+                let pbytes = raw[pslice.start..pslice.end];
+                if !path::is_abs(pbytes) {
+                    return null;
+                }
                 if at + 33 > ulen {
                     return null;
                 }
@@ -448,7 +466,7 @@ pub fn decode_test_cache_blob(var r: mem::Region, bytes: []u8) -> ?TestCacheData
                 if has_st_byte == 1 {
                     stamp = project::pack_get_stamp(raw, var at) orelse return null;
                 }
-                let pcopy = string::from_bytes(var r, raw[pslice.start..pslice.end]);
+                let pcopy = string::from_bytes(var r, pbytes);
                 snap.files.push(var r, buildplan::SnapshotFile {
                     path: move pcopy,
                     digest: move fdig,
@@ -463,12 +481,16 @@ pub fn decode_test_cache_blob(var r: mem::Region, bytes: []u8) -> ?TestCacheData
             snap.dirs = array::with_capacity<buildplan::SnapshotDigest>(var r, dir_count);
             for 0..dir_count |_| {
                 let pslice = project::pack_get_bytes(raw, var at) orelse return null;
+                let pbytes = raw[pslice.start..pslice.end];
+                if !path::is_abs(pbytes) {
+                    return null;
+                }
                 if at + 32 > ulen {
                     return null;
                 }
                 let ddig = string::from_bytes(var r, raw[at..at + 32]);
                 at = at + 32;
-                let pcopy = string::from_bytes(var r, raw[pslice.start..pslice.end]);
+                let pcopy = string::from_bytes(var r, pbytes);
                 snap.dirs.push(var r, buildplan::SnapshotDigest {
                     path: move pcopy,
                     digest: move ddig
@@ -481,12 +503,16 @@ pub fn decode_test_cache_blob(var r: mem::Region, bytes: []u8) -> ?TestCacheData
             snap.paths = array::with_capacity<buildplan::SnapshotDigest>(var r, path_count);
             for 0..path_count |_| {
                 let pslice = project::pack_get_bytes(raw, var at) orelse return null;
+                let pbytes = raw[pslice.start..pslice.end];
+                if !path::is_abs(pbytes) {
+                    return null;
+                }
                 if at + 32 > ulen {
                     return null;
                 }
                 let pdig = string::from_bytes(var r, raw[at..at + 32]);
                 at = at + 32;
-                let pcopy = string::from_bytes(var r, raw[pslice.start..pslice.end]);
+                let pcopy = string::from_bytes(var r, pbytes);
                 snap.paths.push(var r, buildplan::SnapshotDigest {
                     path: move pcopy,
                     digest: move pdig

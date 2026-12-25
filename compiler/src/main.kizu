@@ -28,6 +28,7 @@ import compiler::internal::types;
 import compiler::internal::version;
 import compiler::internal::wasm;
 import std::array;
+import std::crypto;
 import std::fs;
 import std::io;
 import std::map;
@@ -4533,6 +4534,7 @@ fn native_target_with(
     var test_cached_count = 0;
     var test_impure_count = 0;
     var test_total_count = 0;
+    var test_salt_ok = true;
     var pool = parallel::new_pool(io);
     defer pool.deinit();
     region module_r(r) {
@@ -4549,16 +4551,16 @@ fn native_target_with(
                 if meta_holder.at(0) |meta_ref| {
                     if std_errors_holder.at(0) |err_ref| {
                         var env_salt = string::new(var r);
-                        try compute_test_env_salt(io, var r, var options, build_target, host, seed, libraries, inputs, err_ref, var env_salt);
+                        test_salt_ok = try compute_test_env_salt(io, var r, var options, build_target, host, seed, libraries, inputs, err_ref, var env_salt);
                         if try select_tests_for_run(
-                            io, var r, final_module, meta_ref, options, test_cache, env_salt.as_bytes(),
+                            io, var r, final_module, meta_ref, options, test_cache, test_salt_ok, env_salt.as_bytes(),
                             var test_analyses, var test_run_names, var test_cached_count, var test_impure_count, var test_total_count
                         ) |failed| {
                             try report(io, var module_r, empty_sources, failed);
                             return 1;
                         }
                         if test_run_names.len() == 0 {
-                            if !options.no_cache {
+                            if !options.no_cache and test_salt_ok {
                                 let _ = test_cache.save(io, var r, test_analyses, test_impure_count == 0, test_analyses.len(), test_total_count, inputs);
                             }
                             write_test_trace(io, var r, test_cached_count, 0, test_impure_count);
@@ -4587,16 +4589,16 @@ fn native_target_with(
                                     if meta_holder.at(0) |meta_ref| {
                                         if std_errors_holder.at(0) |err_ref| {
                                             var env_salt = string::new(var r);
-                                            try compute_test_env_salt(io, var r, var options, build_target, host, seed, libraries, inputs, err_ref, var env_salt);
+                                            test_salt_ok = try compute_test_env_salt(io, var r, var options, build_target, host, seed, libraries, inputs, err_ref, var env_salt);
                                             if try select_tests_for_run(
-                                                io, var r, pre_module, meta_ref, options, test_cache, env_salt.as_bytes(),
+                                                io, var r, pre_module, meta_ref, options, test_cache, test_salt_ok, env_salt.as_bytes(),
                                                 var test_analyses, var test_run_names, var test_cached_count, var test_impure_count, var test_total_count
                                             ) |failed| {
                                                 try report(io, var pre_opt_r, empty_sources, failed);
                                                 return 1;
                                             }
                                             if test_run_names.len() == 0 {
-                                                if !options.no_cache {
+                                                if !options.no_cache and test_salt_ok {
                                                     let _ = test_cache.save(io, var r, test_analyses, test_impure_count == 0, test_analyses.len(), test_total_count, inputs);
                                                 }
                                                 write_test_trace(io, var r, test_cached_count, 0, test_impure_count);
@@ -4705,14 +4707,18 @@ fn native_target_with(
         try buildplan::store_exec(io, var r, var plan_cache, exec_plan_request, inputs, exe_key_bytes);
     }
     let exe_bytes = exe.as_bytes();
-    let code = try execute_built(io, var r, exe_bytes, child_start, child_count);
+    var code = 0;
+    var done_verified = false;
     if selective_test {
+        code = try execute_built_test_with_sentinel(io, var r, exe_bytes, child_start, child_count, var done_verified);
         write_test_trace(io, var r, test_cached_count, test_run_names.len(), test_impure_count);
+    } else {
+        code = try execute_built(io, var r, exe_bytes, child_start, child_count);
     }
     if code != 0 {
         return code;
     }
-    if selective_test and !options.no_cache {
+    if selective_test and !options.no_cache and test_salt_ok and done_verified {
         let _ = test_cache.save(io, var r, test_analyses, test_impure_count == 0, test_analyses.len(), test_total_count, inputs);
     }
     if command == NativeCommand::Test {
@@ -4748,6 +4754,12 @@ fn open_test_cache_for(
         } else |_| {
             root = fsutil::path_clean(var scratch, target);
         }
+        var norm_lib_dir = string::new(var scratch);
+        if fsutil::real_path(io, var scratch, libraries.dir) |resolved_lib| {
+            norm_lib_dir = move resolved_lib;
+        } else |_| {
+            norm_lib_dir = fsutil::path_clean(var scratch, libraries.dir);
+        }
         var pkgs = string::new(var scratch);
         append_package_specs(var scratch, libraries.packages, var pkgs);
         let triple_bytes = options.triple.as_bytes();
@@ -4758,6 +4770,7 @@ fn open_test_cache_for(
         let comp_bytes = comp.as_bytes();
         let pkgs_bytes = pkgs.as_bytes();
         let root_bytes = root.as_bytes();
+        let lib_dir_bytes = norm_lib_dir.as_bytes();
         let filter_bytes = options.test_filter.as_bytes();
         let id = modcache::TestCacheIdentity {
             compiler: comp_bytes,
@@ -4765,7 +4778,7 @@ fn open_test_cache_for(
             cpu: stdtarget::cpu_name(options.resolved_cpu),
             opt: opt_level_key(options.opt),
             debug_info: options.debug_info,
-            lib_dir: libraries.dir,
+            lib_dir: lib_dir_bytes,
             packages: pkgs_bytes,
             root: root_bytes,
             filter_set: options.test_filter_set,
@@ -4775,6 +4788,14 @@ fn open_test_cache_for(
         };
         return modcache::open_test_cache_session(io, var r, id, load_existing);
     }
+}
+
+fn append_len_prefixed_field(var r: mem::Region, var out: string::String, value: []u8) -> void {
+    stdfmt::append_i64(var r, var out, mem::len(value));
+    out.append_byte(var r, ':');
+    out.append_bytes(var r, value);
+    out.append_byte(var r, '\n');
+    return;
 }
 
 fn compute_test_env_salt(
@@ -4788,24 +4809,20 @@ fn compute_test_env_salt(
     inputs: buildplan::InputLog,
     std_errors: project::StdErrorCodes,
     var out: string::String
-) -> CliError!void {
+) -> CliError!bool {
     var comp = string::new(var r);
     let _ = try compiler_digest(io, var r, var options, var comp);
     region scratch(r) {
-        var buf = string::from_bytes(var scratch, "kizu-test-env-v1\n");
-        buf.append_string(var scratch, comp);
-        buf.append_byte(var scratch, '\n');
-        buf.append_bytes(var scratch, stdtarget::os_name(build_target));
-        buf.append_byte(var scratch, '\n');
-        buf.append_bytes(var scratch, if stdtarget::is_arm64(build_target) { "a64\n" } else { "oth\n" });
-        buf.append_bytes(var scratch, if native::target_is_x86_64(options, host) { "x64\n" } else { "nx64\n" });
-        buf.append_bytes(var scratch, if stdtarget::is_native(build_target) { "nat\n" } else { "non\n" });
+        var buf = string::from_bytes(var scratch, "kizu-test-env-v2\n");
+        append_len_prefixed_field(var scratch, var buf, comp.as_bytes());
+        append_len_prefixed_field(var scratch, var buf, stdtarget::os_name(build_target));
+        append_len_prefixed_field(var scratch, var buf, if stdtarget::is_arm64(build_target) { "a64" } else { "oth" });
+        append_len_prefixed_field(var scratch, var buf, if native::target_is_x86_64(options, host) { "x64" } else { "nx64" });
+        append_len_prefixed_field(var scratch, var buf, if stdtarget::is_native(build_target) { "nat" } else { "non" });
         stdfmt::append_i64(var scratch, var buf, stdtarget::pointer_width(build_target));
         buf.append_byte(var scratch, '\n');
-        buf.append_bytes(var scratch, stdtarget::cpu_name(options.resolved_cpu));
-        buf.append_byte(var scratch, '\n');
-        buf.append_bytes(var scratch, opt_level_key(options.opt));
-        buf.append_byte(var scratch, '\n');
+        append_len_prefixed_field(var scratch, var buf, stdtarget::cpu_name(options.resolved_cpu));
+        append_len_prefixed_field(var scratch, var buf, opt_level_key(options.opt));
         buf.append_bytes(var scratch, if options.debug_info { "1\n" } else { "0\n" });
         if seed |given| {
             buf.append_bytes(var scratch, "seed:");
@@ -4814,10 +4831,13 @@ fn compute_test_env_salt(
         } else {
             buf.append_bytes(var scratch, "seed:none\n");
         }
+        let raw_std_dir = fsutil::path_join(var scratch, libraries.dir, "std");
+        let clean_std_dir = fsutil::path_clean(var scratch, raw_std_dir.as_bytes());
         var std_dig = string::new(var scratch);
-        inputs.append_prefix_files_digest(var scratch, libraries.dir, var std_dig);
-        buf.append_string(var scratch, std_dig);
-        buf.append_byte(var scratch, '\n');
+        if !inputs.append_prefix_files_digest(var scratch, clean_std_dir.as_bytes(), var std_dig) {
+            return false;
+        }
+        append_len_prefixed_field(var scratch, var buf, std_dig.as_bytes());
         var set_keys = array::new<string::String>(var scratch);
         var si = 0;
         while std_errors.sets.key_at(si) |sk| {
@@ -4825,12 +4845,15 @@ fn compute_test_env_salt(
             let copy = string::from_bytes(var scratch, sk);
             set_keys.push(var scratch, move copy);
         }
-        if sort::strings(var set_keys) {} else |_| {}
+        if sort::strings(var set_keys) {} else |_| {
+            return false;
+        }
+        stdfmt::append_i64(var scratch, var buf, set_keys.len());
+        buf.append_byte(var scratch, '\n');
         for 0..set_keys.len() |i| {
             if set_keys.at(i) |sk| {
                 let skb = sk.as_bytes();
-                buf.append_bytes(var scratch, skb);
-                buf.append_byte(var scratch, ':');
+                append_len_prefixed_field(var scratch, var buf, skb);
                 if std_errors.sets.at(skb) |members| {
                     var mkeys = array::new<string::String>(var scratch);
                     var mi = 0;
@@ -4839,25 +4862,29 @@ fn compute_test_env_salt(
                         let mcopy = string::from_bytes(var scratch, mk);
                         mkeys.push(var scratch, move mcopy);
                     }
-                    if sort::strings(var mkeys) {} else |_| {}
+                    if sort::strings(var mkeys) {} else |_| {
+                        return false;
+                    }
+                    stdfmt::append_i64(var scratch, var buf, mkeys.len());
+                    buf.append_byte(var scratch, '\n');
                     for 0..mkeys.len() |j| {
                         if mkeys.at(j) |mk| {
                             let mkb = mk.as_bytes();
-                            buf.append_bytes(var scratch, mkb);
-                            buf.append_byte(var scratch, '=');
+                            append_len_prefixed_field(var scratch, var buf, mkb);
                             let code = members.get(mkb) orelse -1;
                             stdfmt::append_i64(var scratch, var buf, code);
-                            buf.append_byte(var scratch, ',');
+                            buf.append_byte(var scratch, '\n');
                         }
                     }
+                } else {
+                    buf.append_bytes(var scratch, "0\n");
                 }
-                buf.append_byte(var scratch, '\n');
             }
         }
         let raw = sha256::blake3_bytes(buf.as_bytes());
         out.append_bytes(var r, raw.as_bytes());
     }
-    return;
+    return true;
 }
 
 fn print_test_filter_summary(io: Io, var r: mem::Region, matched: i64, total: i64) -> CliError!void {
@@ -4879,6 +4906,7 @@ fn select_tests_for_run(
     meta: NativeMeta,
     options: native::Options,
     session: modcache::TestCacheSession,
+    salt_ok: bool,
     env_salt: []u8,
     var analyses_out: array::Array<ir::TestAnalysis>,
     var run_names_out: array::Array<string::String>,
@@ -4912,22 +4940,29 @@ fn select_tests_for_run(
             );
         }
         ir::analyze_tests(var r, module, selected, env_salt, var analyses_out);
+        var impure_names = array::new<string::String>(var scratch);
         var ai = 0;
         while analyses_out.at(ai) |item| {
             ai = ai + 1;
             if !item.pure {
                 impure_out = impure_out + 1;
                 let sym_text = ir::name_text(module.names, item.symbol);
-                let copy = string::from_bytes(var r, sym_text.as_bytes());
-                run_names_out.push(var r, move copy);
+                let copy = string::from_bytes(var scratch, sym_text.as_bytes());
+                impure_names.push(var scratch, move copy);
                 continue;
             }
-            if !options.no_cache and session.has_passed(item.id_hash.as_bytes(), item.digest.as_bytes()) {
+            if salt_ok and !options.no_cache and session.has_passed(item.id_hash.as_bytes(), item.digest.as_bytes()) {
                 cached_out = cached_out + 1;
                 continue;
             }
             let sym_text = ir::name_text(module.names, item.symbol);
             let copy = string::from_bytes(var r, sym_text.as_bytes());
+            run_names_out.push(var r, move copy);
+        }
+        var ii = 0;
+        while impure_names.at(ii) |imp_name| {
+            ii = ii + 1;
+            let copy = string::from_bytes(var r, imp_name.as_bytes());
             run_names_out.push(var r, move copy);
         }
     }
@@ -4948,7 +4983,7 @@ fn add_test_main_from_names(
             resolved.push(var r, found);
         }
     }
-    return build_test_main(var r, var module, seed, resolved);
+    return build_test_main(var r, var module, seed, resolved, true);
 }
 
 fn direct_machine(
@@ -5242,12 +5277,12 @@ fn add_test_main(
             if filter_set and total > 0 { "test error: no tests matched the filter" } else { "test error: no tests found" }
         );
     }
-    return build_test_main(var r, var module, seed, test_names);
+    return build_test_main(var r, var module, seed, test_names, false);
 }
 
 fn build_test_main(
     var r: mem::Region, var module: ir::Module,
-    seed: ?i64, test_names: array::Array<ir::Name>
+    seed: ?i64, test_names: array::Array<ir::Name>, mark_done: bool
 ) -> ?diagnostic::Diagnostic {
     var reversed = array::new<ir::Function>(var r);
     while module.functions.pop() |function| {
@@ -5320,12 +5355,81 @@ fn build_test_main(
         let _ = module.add_instr(var r, block, move tried_instr);
         index = index + 1;
     }
+    if mark_done {
+        let done_name = module.names.intern(var r, "%test.done");
+        let done_sym = module.names.intern(var r, "kizu_test_mark_done");
+        let c_abi = module.names.intern(var r, "c");
+        let done_val = ir::Value { name: done_name, type_name: void_name };
+        var done_instr = ir::blank_instr_in(var r, done_val, ir::Op::Call, done_sym, ir::empty_name());
+        done_instr.extern_abi = c_abi;
+        done_instr.extern_name = done_sym;
+        let _ = module.add_instr(var r, block, move done_instr);
+    }
     let ok_name = module.names.intern(var r, "%test.ok");
     let ok = ir::Value { name: ok_name, type_name: bang_void };
     let ok_instr = ir::blank_instr_in(var r, ok, ir::Op::ErrorOk, ir::empty_name(), ir::empty_name());
     let _ = module.add_instr(var r, block, move ok_instr);
     module.set_terminator(block, ir::return_terminator(ok));
     return ir::verify_appended_in_region(var r, module, main_function);
+}
+
+fn execute_built_test_with_sentinel(
+    io: Io,
+    var r: mem::Region,
+    exe: []u8,
+    arg_start: i64,
+    arg_count: i64,
+    var done_verified: bool
+) -> CliError!i64 {
+    done_verified = false;
+    region scratch(r) {
+        var nonce_hex = string::new(var scratch);
+        var sentinel_dir = string::new(var scratch);
+        var sentinel_file = string::new(var scratch);
+        var sentinel_ready = false;
+        if crypto::random_bytes(io, var scratch, 16) |rand_raw| {
+            sha256::append_blake3_hex_digest_in(var scratch, rand_raw.as_bytes(), var nonce_hex);
+            if fsutil::create_temp_dir(io, var scratch, "kizu-tdone-") |dir_str| {
+                let dir_bytes = dir_str.as_bytes();
+                sentinel_dir.append_bytes(var scratch, dir_bytes);
+                let joined = fsutil::path_join(var scratch, dir_bytes, "done");
+                sentinel_file.append_string(var scratch, joined);
+                sentinel_ready = true;
+            } else |_| {}
+        } else |_| {}
+        var code = 0;
+        region cmd_r(scratch) {
+            let allocator = mem::region_allocator(var cmd_r);
+            var command = try process::command(allocator, exe);
+            defer command.deinit(allocator);
+            for 0..arg_count |index| {
+                let arg = try process::arg(arg_start + index);
+                try command.arg(allocator, arg);
+            }
+            if sentinel_ready {
+                try command.env(allocator, "KIZU_TEST_DONE_FILE", sentinel_file.as_bytes());
+                try command.env(allocator, "KIZU_TEST_DONE_NONCE", nonce_hex.as_bytes());
+            } else {
+                try command.env_remove(allocator, "KIZU_TEST_DONE_FILE");
+                try command.env_remove(allocator, "KIZU_TEST_DONE_NONCE");
+            }
+            var child = try command.spawn(io);
+            defer child.deinit();
+            code = try child.wait(io);
+        }
+        if sentinel_ready {
+            if code == 0 {
+                if fsutil::read_file(io, var scratch, sentinel_file.as_bytes(), mem::Limit::Bytes(256)) |got| {
+                    if mem::equal_bytes(got.as_bytes(), nonce_hex.as_bytes()) {
+                        done_verified = true;
+                    }
+                } else |_| {}
+            }
+            if fs::remove_file(io, sentinel_file.as_bytes()) {} else |_| {}
+            if fs::remove_dir(io, sentinel_dir.as_bytes()) {} else |_| {}
+        }
+        return code;
+    }
 }
 
 fn execute_built(io: Io, var r: mem::Region, exe: []u8, arg_start: i64, arg_count: i64) -> CliError!i64 {
