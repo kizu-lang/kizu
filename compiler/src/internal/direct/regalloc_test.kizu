@@ -3171,7 +3171,21 @@ test "fuse_le_loads fuses contiguous 4-byte and 8-byte LE loads and rejects inva
         func_be.emit(var mem_r, bbe, orr_inst(bo3, bo2, be3));
         func_be.emit(var mem_r, bbe, mov_reg_inst(0, bo3));
         func_be.end(bbe, Term::Return, Cond::Eq, reg_none(), -1, -1);
-        testing::expect(!fuse_le_loads(var mem_r, var func_be));
+        testing::expect(fuse_le_loads(var mem_r, var func_be));
+        var saw_be_load = false;
+        var saw_be_bswap = false;
+        if func_be.blocks.at(bbe) |blk| {
+            for 0..blk.insts.len() - 1 |i| {
+                let ins = blk.insts.get_or_panic(i);
+                let nxt = blk.insts.get_or_panic(i + 1);
+                if ins.op == MOp::Load and ins.width == 4 and ins.rn == ptr_be and ins.imm == 0 and
+                    nxt.op == MOp::Bswap and nxt.width == 4 and nxt.rn == ins.rd and nxt.rd == bo3 {
+                    saw_be_load = true;
+                    saw_be_bswap = true;
+                }
+            }
+        }
+        testing::expect(saw_be_load and saw_be_bswap);
 
         var func_bar = new_function(var mem_r);
         let bbar = func_bar.add_block(var mem_r);
@@ -5269,5 +5283,822 @@ test "x86-64 scratch_preserving_inst rejects non-zero float MovImm" {
         out_zero.push(var mem_r, spill_load(scratch0(), 0));
         out_zero.push(var mem_r, fmov_zero);
         testing::expect(has_recent_spill_load(out_zero, Arch::Amd64, scratch0(), 0));
+    }
+}
+
+test "fuse_arm64_eor_shift fuses single-use shifts and enforces u32 and barrier guards" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b = func.add_block(var mem_r);
+        let x = func.new_vreg();
+        let r1 = func.new_vreg();
+        let r2 = func.new_vreg();
+        let e1 = func.new_vreg();
+        let r3 = func.new_vreg();
+        let e2 = func.new_vreg();
+        let s64 = func.new_vreg();
+        let e3 = func.new_vreg();
+        func.emit(var mem_r, b, mov_reg_inst(x, 0));
+        var i1 = blank(MOp::RorImm);
+        i1.rd = r1;
+        i1.rn = x;
+        i1.imm = 6;
+        i1.width = 4;
+        var i2 = blank(MOp::RorImm);
+        i2.rd = r2;
+        i2.rn = x;
+        i2.imm = 11;
+        i2.width = 4;
+        var i3 = blank(MOp::Eor);
+        i3.rd = e1;
+        i3.rn = r1;
+        i3.rm = r2;
+        var i4 = blank(MOp::RorImm);
+        i4.rd = r3;
+        i4.rn = x;
+        i4.imm = 25;
+        i4.width = 4;
+        var i5 = blank(MOp::Eor);
+        i5.rd = e2;
+        i5.rn = e1;
+        i5.rm = r3;
+        var i6 = blank(MOp::LsrImm);
+        i6.rd = s64;
+        i6.rn = x;
+        i6.imm = 3;
+        var i7 = blank(MOp::Eor);
+        i7.rd = e3;
+        i7.rn = e2;
+        i7.rm = s64;
+        func.emit(var mem_r, b, i1);
+        func.emit(var mem_r, b, i2);
+        func.emit(var mem_r, b, i3);
+        func.emit(var mem_r, b, i4);
+        func.emit(var mem_r, b, i5);
+        func.emit(var mem_r, b, i6);
+        func.emit(var mem_r, b, i7);
+        func.emit(var mem_r, b, mov_reg_inst(0, e3));
+        func.end(b, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        testing::expect(fuse_arm64_eor_shift(var mem_r, var func));
+        remove_dead(var mem_r, var func);
+        var eor_shifts = 0;
+        var w4_ror = 0;
+        var w8_lsr = 0;
+        if func.blocks.at(b) |blk| {
+            for 0..blk.insts.len() |k| {
+                let ins = blk.insts.get_or_panic(k);
+                if ins.op == MOp::EorShift {
+                    eor_shifts = eor_shifts + 1;
+                    if ins.width == 4 and ins.disp == 3 {
+                        w4_ror = w4_ror + 1;
+                    }
+                    if ins.width == 8 and ins.disp == 1 and ins.imm == 3 {
+                        w8_lsr = w8_lsr + 1;
+                    }
+                }
+            }
+        }
+        testing::expect_equal<i64>(3, eor_shifts);
+        testing::expect_equal<i64>(2, w4_ror);
+        testing::expect_equal<i64>(1, w8_lsr);
+
+        var neg = new_function(var mem_r);
+        let nb = neg.add_block(var mem_r);
+        let full64 = neg.new_vreg();
+        let src = neg.new_vreg();
+        let rot4 = neg.new_vreg();
+        let out64 = neg.new_vreg();
+        neg.emit(var mem_r, nb, mov_reg_inst(full64, 0));
+        neg.emit(var mem_r, nb, mov_reg_inst(src, 1));
+        var r4 = blank(MOp::RorImm);
+        r4.rd = rot4;
+        r4.rn = src;
+        r4.imm = 7;
+        r4.width = 4;
+        var eo = blank(MOp::Eor);
+        eo.rd = out64;
+        eo.rn = full64;
+        eo.rm = rot4;
+        neg.emit(var mem_r, nb, r4);
+        neg.emit(var mem_r, nb, eo);
+        neg.emit(var mem_r, nb, mov_reg_inst(0, out64));
+        neg.end(nb, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!fuse_arm64_eor_shift(var mem_r, var neg));
+    }
+}
+
+test "fuse_le_loads fuses 8-byte BE load and rejects non-contiguous and volatile BE loads" {
+    region mem_r(mem::page_backing()) {
+        var func8 = new_function(var mem_r);
+        let b8 = func8.add_block(var mem_r);
+        let ptr = func8.new_vreg();
+        func8.emit(var mem_r, b8, mov_reg_inst(ptr, 0));
+        var acc = reg_none();
+        for 0..8 |k| {
+            let ld = func8.new_vreg();
+            func8.emit(var mem_r, b8, load_u8_at(ld, ptr, 8 + k));
+            let shift = (7 - k) * 8;
+            var term = ld;
+            if shift > 0 {
+                let sh = func8.new_vreg();
+                func8.emit(var mem_r, b8, shl_imm_inst(sh, ld, shift));
+                term = sh;
+            }
+            if acc == reg_none() {
+                acc = term;
+            } else {
+                let nxt = func8.new_vreg();
+                func8.emit(var mem_r, b8, orr_inst(nxt, acc, term));
+                acc = nxt;
+            }
+        }
+        func8.emit(var mem_r, b8, mov_reg_inst(0, acc));
+        func8.end(b8, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(fuse_le_loads(var mem_r, var func8));
+        var saw8 = false;
+        if func8.blocks.at(b8) |blk| {
+            for 0..blk.insts.len() - 1 |i| {
+                let ins = blk.insts.get_or_panic(i);
+                let nxt = blk.insts.get_or_panic(i + 1);
+                if ins.op == MOp::Load and ins.width == 8 and ins.rn == ptr and ins.imm == 8 and
+                    nxt.op == MOp::Bswap and nxt.width == 8 and nxt.rn == ins.rd and nxt.rd == acc {
+                    saw8 = true;
+                }
+            }
+        }
+        testing::expect(saw8);
+
+        var bad = new_function(var mem_r);
+        let bb = bad.add_block(var mem_r);
+        let bp = bad.new_vreg();
+        bad.emit(var mem_r, bb, mov_reg_inst(bp, 0));
+        let v0 = bad.new_vreg();
+        let v1 = bad.new_vreg();
+        let v2 = bad.new_vreg();
+        let v3 = bad.new_vreg();
+        let s0 = bad.new_vreg();
+        let s1 = bad.new_vreg();
+        let s2 = bad.new_vreg();
+        let o1 = bad.new_vreg();
+        let o2 = bad.new_vreg();
+        let o3 = bad.new_vreg();
+        bad.emit(var mem_r, bb, load_u8_at(v0, bp, 0));
+        bad.emit(var mem_r, bb, shl_imm_inst(s0, v0, 24));
+        bad.emit(var mem_r, bb, load_u8_at(v1, bp, 2));
+        bad.emit(var mem_r, bb, shl_imm_inst(s1, v1, 16));
+        bad.emit(var mem_r, bb, orr_inst(o1, s0, s1));
+        bad.emit(var mem_r, bb, load_u8_at(v2, bp, 1));
+        bad.emit(var mem_r, bb, shl_imm_inst(s2, v2, 8));
+        bad.emit(var mem_r, bb, orr_inst(o2, o1, s2));
+        bad.emit(var mem_r, bb, load_u8_at(v3, bp, 3));
+        bad.emit(var mem_r, bb, orr_inst(o3, o2, v3));
+        bad.emit(var mem_r, bb, mov_reg_inst(0, o3));
+        bad.end(bb, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!fuse_le_loads(var mem_r, var bad));
+    }
+}
+
+test "can_use_arm64_x8 enables x8 on non-sret arm64 functions and blocks sret functions" {
+    region mem_r(mem::page_backing()) {
+        var clean = new_function(var mem_r);
+        let b0 = clean.add_block(var mem_r);
+        let v0 = clean.new_vreg();
+        clean.emit(var mem_r, b0, mov_reg_inst(v0, 0));
+        clean.emit(var mem_r, b0, mov_reg_inst(0, v0));
+        clean.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(can_use_arm64_x8(clean, Arch::Arm64));
+        testing::expect(!can_use_arm64_x8(clean, Arch::Amd64));
+
+        var sret = new_function(var mem_r);
+        let sb = sret.add_block(var mem_r);
+        let sv = sret.new_vreg();
+        sret.emit(var mem_r, sb, mov_reg_inst(sv, 8));
+        sret.emit(var mem_r, sb, store_inst(reg_zr(), sv, 0, 8));
+        sret.end(sb, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!can_use_arm64_x8(sret, Arch::Arm64));
+
+        var atom = new_function(var mem_r);
+        let ab = atom.add_block(var mem_r);
+        var cas = blank(MOp::Atomic);
+        cas.rd = 0;
+        cas.rn = 0;
+        cas.rm = 1;
+        cas.ra = 2;
+        cas.imm = atomic_kind_code(AtomicKind::Strong);
+        cas.width = 1;
+        atom.emit(var mem_r, ab, cas);
+        atom.end(ab, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!can_use_arm64_x8(atom, Arch::Arm64));
+    }
+}
+
+test "arm64 x8 stays intact across 3-gpr spilled StoreIdx and MAdd using scratch_addr" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b = func.add_block(var mem_r);
+        let base_arg = func.new_vreg();
+        func.emit(var mem_r, b, mov_reg_inst(base_arg, 0));
+        let v_x8 = func.new_vreg();
+        func.emit(var mem_r, b, add_imm_inst(v_x8, base_arg, 77));
+        var hot = array::new<i64>(var mem_r);
+        for 0..24 |k| {
+            let v = func.new_vreg();
+            func.emit(var mem_r, b, load_inst(v, base_arg, (k + 1) * 8, 8, false));
+            hot.push(var mem_r, v);
+        }
+        let s0 = func.new_vreg();
+        let s1 = func.new_vreg();
+        let s2 = func.new_vreg();
+        func.emit(var mem_r, b, load_inst(s0, base_arg, 400, 8, false));
+        func.emit(var mem_r, b, load_inst(s1, base_arg, 408, 8, false));
+        func.emit(var mem_r, b, load_inst(s2, base_arg, 416, 8, false));
+        for 0..3 |_rep| {
+            let bump_x8 = func.new_vreg();
+            func.emit(var mem_r, b, add_imm_inst(bump_x8, v_x8, 1));
+            func.emit(var mem_r, b, store_inst(bump_x8, base_arg, 512, 8));
+            for 0..24 |k| {
+                let t = func.new_vreg();
+                func.emit(var mem_r, b, add_imm_inst(t, hot.get_or_panic(k), 1));
+                func.emit(var mem_r, b, store_inst(t, base_arg, 520 + k * 8, 8));
+            }
+        }
+        let m_out = func.new_vreg();
+        func.emit(var mem_r, b, madd_inst(m_out, s0, s1, s2));
+        var st = blank(MOp::StoreIdx);
+        st.rd = s0;
+        st.rn = s1;
+        st.rm = s2;
+        st.imm = 0;
+        st.width = 8;
+        func.emit(var mem_r, b, st);
+        var acc = v_x8;
+        for 0..24 |k| {
+            let nxt = func.new_vreg();
+            func.emit(var mem_r, b, add_inst(nxt, acc, hot.get_or_panic(k)));
+            acc = nxt;
+        }
+        let final_v = func.new_vreg();
+        func.emit(var mem_r, b, add_inst(final_v, acc, m_out));
+        func.emit(var mem_r, b, mov_reg_inst(0, final_v));
+        func.end(b, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var cold = array::new<bool>(var mem_r);
+        cold.push(var mem_r, false);
+        var order = array::new<i64>(var mem_r);
+        order.push(var mem_r, b);
+        var depth = array::new<i64>(var mem_r);
+        depth.push(var mem_r, 0);
+        var flt = array::new<bool>(var mem_r);
+        for 0..func.vregs |_i| {
+            flt.push(var mem_r, false);
+        }
+        let _ = allocate_laid_out(var mem_r, var func, cold, move order, depth, flt, Arch::Arm64, false, false);
+
+        var madd_pos = 0 - 1;
+        var st_pos = 0 - 1;
+        var madd_uses_x15 = false;
+        var st_uses_x15 = false;
+        var x8_spill_reload = false;
+        var x8_def_before = false;
+        var x8_use_after = false;
+        var x15_reload_before_madd = false;
+        var x15_reload_before_st = false;
+        if func.blocks.at(b) |blk| {
+            for 0..blk.insts.len() |i| {
+                let ins = blk.insts.get_or_panic(i);
+                if ins.op == MOp::MAdd {
+                    madd_pos = i;
+                    madd_uses_x15 = ins.rn == scratch_addr() or ins.rm == scratch_addr() or ins.ra == scratch_addr();
+                } else if ins.op == MOp::StoreIdx {
+                    st_pos = i;
+                    st_uses_x15 = ins.rd == scratch_addr() or ins.rn == scratch_addr() or ins.rm == scratch_addr();
+                }
+                if ins.op == MOp::Load and ins.rn == reg_frame() and ins.rd == 8 {
+                    x8_spill_reload = true;
+                }
+            }
+            testing::expect(madd_pos > 0);
+            testing::expect(st_pos > madd_pos);
+            for 0..madd_pos |i| {
+                let ins = blk.insts.get_or_panic(i);
+                if writes_rd(ins.op) and ins.rd == 8 {
+                    x8_def_before = true;
+                }
+                if ins.op == MOp::Load and ins.rn == reg_frame() and ins.rd == scratch_addr() {
+                    x15_reload_before_madd = true;
+                }
+            }
+            for madd_pos + 1..st_pos |i| {
+                let ins = blk.insts.get_or_panic(i);
+                if ins.op == MOp::Load and ins.rn == reg_frame() and ins.rd == scratch_addr() {
+                    x15_reload_before_st = true;
+                }
+            }
+            for st_pos + 1..blk.insts.len() |i| {
+                let ins = blk.insts.get_or_panic(i);
+                if ins.rn == 8 or ins.rm == 8 or ins.ra == 8 {
+                    x8_use_after = true;
+                }
+            }
+        }
+        testing::expect(madd_uses_x15);
+        testing::expect(st_uses_x15);
+        testing::expect(x15_reload_before_madd);
+        testing::expect(x15_reload_before_st);
+        testing::expect(!x8_spill_reload);
+        testing::expect(x8_def_before);
+        testing::expect(x8_use_after);
+
+        var cache_out = array::new<MInst>(var mem_r);
+        cache_out.push(var mem_r, spill_load(scratch_addr(), 0));
+        testing::expect(!has_recent_spill_load(cache_out, Arch::Arm64, scratch_addr(), 0));
+        var remat_recipe = mov_imm_inst(scratch_addr(), 42);
+        cache_out.push(var mem_r, remat_recipe);
+        testing::expect(!has_recent_remat(cache_out, Arch::Arm64, scratch_addr(), remat_recipe));
+    }
+}
+
+test "arm64 cold call spills and reloads live x8 around call" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b_entry = func.add_block(var mem_r);
+        let b_cold = func.add_block(var mem_r);
+        let b_exit = func.add_block(var mem_r);
+        let flag = func.new_vreg();
+        let x = func.new_vreg();
+        func.emit(var mem_r, b_entry, mov_reg_inst(flag, 0));
+        func.emit(var mem_r, b_entry, add_imm_inst(x, flag, 123));
+        func.end(b_entry, Term::NonZero, Cond::Eq, flag, b_cold, b_exit);
+        var call = blank(MOp::Call);
+        call.imm = 0;
+        func.emit(var mem_r, b_cold, call);
+        func.end(b_cold, Term::Jump, Cond::Eq, reg_none(), b_exit, -1);
+        func.emit(var mem_r, b_exit, mov_reg_inst(0, x));
+        func.end(b_exit, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var cold = array::new<bool>(var mem_r);
+        cold.push(var mem_r, false);
+        cold.push(var mem_r, true);
+        cold.push(var mem_r, false);
+        var order = array::new<i64>(var mem_r);
+        order.push(var mem_r, b_entry);
+        order.push(var mem_r, b_exit);
+        order.push(var mem_r, b_cold);
+        var depth = array::new<i64>(var mem_r);
+        depth.push(var mem_r, 0);
+        depth.push(var mem_r, 0);
+        depth.push(var mem_r, 0);
+        var flt = array::new<bool>(var mem_r);
+        for 0..func.vregs |_i| {
+            flt.push(var mem_r, false);
+        }
+        let _ = allocate_laid_out(var mem_r, var func, cold, move order, depth, flt, Arch::Arm64, false, false);
+
+        var x8_def = false;
+        if func.blocks.at(b_entry) |blk| {
+            for 0..blk.insts.len() |i| {
+                let ins = blk.insts.get_or_panic(i);
+                if ins.op == MOp::AddImm and ins.rd == 8 {
+                    x8_def = true;
+                }
+            }
+        }
+        testing::expect(x8_def);
+        var save_slot = 0 - 1;
+        var saw_call = false;
+        var reload_slot = 0 - 1;
+        if func.blocks.at(b_cold) |blk| {
+            for 0..blk.insts.len() |i| {
+                let ins = blk.insts.get_or_panic(i);
+                if !saw_call and ins.op == MOp::Store and ins.rn == reg_frame() and ins.rd == 8 {
+                    save_slot = ins.slot;
+                } else if ins.op == MOp::Call {
+                    saw_call = true;
+                } else if saw_call and ins.op == MOp::Load and ins.rn == reg_frame() and ins.rd == 8 {
+                    reload_slot = ins.slot;
+                }
+            }
+        }
+        testing::expect(saw_call);
+        testing::expect(save_slot >= 0);
+        testing::expect_equal<i64>(save_slot, reload_slot);
+    }
+}
+
+test "fuse_arm64_eor_shift rejects u32 add wrap, signed load, wrong AndNot polarity, and rn clobber" {
+    region mem_r(mem::page_backing()) {
+        var wrap_fn = new_function(var mem_r);
+        let wb = wrap_fn.add_block(var mem_r);
+        let wp = wrap_fn.new_vreg();
+        let wa = wrap_fn.new_vreg();
+        let wbv = wrap_fn.new_vreg();
+        let wsum = wrap_fn.new_vreg();
+        let wrot = wrap_fn.new_vreg();
+        let wout = wrap_fn.new_vreg();
+        wrap_fn.emit(var mem_r, wb, mov_reg_inst(wp, 0));
+        wrap_fn.emit(var mem_r, wb, load_inst(wa, wp, 0, 4, false));
+        wrap_fn.emit(var mem_r, wb, load_inst(wbv, wp, 4, 4, false));
+        wrap_fn.emit(var mem_r, wb, add_inst(wsum, wa, wbv));
+        var wr = blank(MOp::RorImm);
+        wr.rd = wrot;
+        wr.rn = wa;
+        wr.imm = 7;
+        wr.width = 4;
+        var we = blank(MOp::Eor);
+        we.rd = wout;
+        we.rn = wsum;
+        we.rm = wrot;
+        wrap_fn.emit(var mem_r, wb, wr);
+        wrap_fn.emit(var mem_r, wb, we);
+        wrap_fn.emit(var mem_r, wb, mov_reg_inst(0, wout));
+        wrap_fn.end(wb, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!fuse_arm64_eor_shift(var mem_r, var wrap_fn));
+
+        var sgn_fn = new_function(var mem_r);
+        let sb = sgn_fn.add_block(var mem_r);
+        let sp = sgn_fn.new_vreg();
+        let sv = sgn_fn.new_vreg();
+        let srot = sgn_fn.new_vreg();
+        let sout = sgn_fn.new_vreg();
+        sgn_fn.emit(var mem_r, sb, mov_reg_inst(sp, 0));
+        sgn_fn.emit(var mem_r, sb, load_inst(sv, sp, 0, 4, true));
+        var sr = blank(MOp::RorImm);
+        sr.rd = srot;
+        sr.rn = sv;
+        sr.imm = 9;
+        sr.width = 4;
+        var se = blank(MOp::Eor);
+        se.rd = sout;
+        se.rn = sv;
+        se.rm = srot;
+        sgn_fn.emit(var mem_r, sb, sr);
+        sgn_fn.emit(var mem_r, sb, se);
+        sgn_fn.emit(var mem_r, sb, mov_reg_inst(0, sout));
+        sgn_fn.end(sb, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!fuse_arm64_eor_shift(var mem_r, var sgn_fn));
+
+        var an_ok = new_function(var mem_r);
+        let ab1 = an_ok.add_block(var mem_r);
+        let ap1 = an_ok.new_vreg();
+        let au32_1 = an_ok.new_vreg();
+        let au64_1 = an_ok.new_vreg();
+        let an1 = an_ok.new_vreg();
+        let ar1 = an_ok.new_vreg();
+        let ao1 = an_ok.new_vreg();
+        an_ok.emit(var mem_r, ab1, mov_reg_inst(ap1, 0));
+        an_ok.emit(var mem_r, ab1, mov_reg_inst(au64_1, 1));
+        an_ok.emit(var mem_r, ab1, load_inst(au32_1, ap1, 0, 4, false));
+        var bic1 = blank(MOp::AndNot);
+        bic1.rd = an1;
+        bic1.rn = au64_1;
+        bic1.rm = au32_1;
+        var rr1 = blank(MOp::RorImm);
+        rr1.rd = ar1;
+        rr1.rn = au32_1;
+        rr1.imm = 5;
+        rr1.width = 4;
+        var ee1 = blank(MOp::Eor);
+        ee1.rd = ao1;
+        ee1.rn = an1;
+        ee1.rm = ar1;
+        an_ok.emit(var mem_r, ab1, bic1);
+        an_ok.emit(var mem_r, ab1, rr1);
+        an_ok.emit(var mem_r, ab1, ee1);
+        an_ok.emit(var mem_r, ab1, mov_reg_inst(0, ao1));
+        an_ok.end(ab1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(fuse_arm64_eor_shift(var mem_r, var an_ok));
+
+        var an_bad = new_function(var mem_r);
+        let ab2 = an_bad.add_block(var mem_r);
+        let ap2 = an_bad.new_vreg();
+        let au32_2 = an_bad.new_vreg();
+        let au64_2 = an_bad.new_vreg();
+        let an2 = an_bad.new_vreg();
+        let ar2 = an_bad.new_vreg();
+        let ao2 = an_bad.new_vreg();
+        an_bad.emit(var mem_r, ab2, mov_reg_inst(ap2, 0));
+        an_bad.emit(var mem_r, ab2, mov_reg_inst(au64_2, 1));
+        an_bad.emit(var mem_r, ab2, load_inst(au32_2, ap2, 0, 4, false));
+        var bic2 = blank(MOp::AndNot);
+        bic2.rd = an2;
+        bic2.rn = au32_2;
+        bic2.rm = au64_2;
+        var rr2 = blank(MOp::RorImm);
+        rr2.rd = ar2;
+        rr2.rn = au32_2;
+        rr2.imm = 5;
+        rr2.width = 4;
+        var ee2 = blank(MOp::Eor);
+        ee2.rd = ao2;
+        ee2.rn = an2;
+        ee2.rm = ar2;
+        an_bad.emit(var mem_r, ab2, bic2);
+        an_bad.emit(var mem_r, ab2, rr2);
+        an_bad.emit(var mem_r, ab2, ee2);
+        an_bad.emit(var mem_r, ab2, mov_reg_inst(0, ao2));
+        an_bad.end(ab2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!fuse_arm64_eor_shift(var mem_r, var an_bad));
+
+        var clob_v = new_function(var mem_r);
+        let cb1 = clob_v.add_block(var mem_r);
+        let cx = clob_v.new_vreg();
+        let cy = clob_v.new_vreg();
+        let csh = clob_v.new_vreg();
+        let cout1 = clob_v.new_vreg();
+        clob_v.emit(var mem_r, cb1, mov_reg_inst(cx, 0));
+        clob_v.emit(var mem_r, cb1, mov_reg_inst(cy, 1));
+        var lsr1 = blank(MOp::LsrImm);
+        lsr1.rd = csh;
+        lsr1.rn = cx;
+        lsr1.imm = 3;
+        clob_v.emit(var mem_r, cb1, lsr1);
+        clob_v.emit(var mem_r, cb1, add_imm_inst(cx, cx, 1));
+        var ce1 = blank(MOp::Eor);
+        ce1.rd = cout1;
+        ce1.rn = cy;
+        ce1.rm = csh;
+        clob_v.emit(var mem_r, cb1, ce1);
+        clob_v.emit(var mem_r, cb1, add_inst(0, cout1, cx));
+        clob_v.end(cb1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!fuse_arm64_eor_shift(var mem_r, var clob_v));
+
+        var clob_p = new_function(var mem_r);
+        let cb2 = clob_p.add_block(var mem_r);
+        let py = clob_p.new_vreg();
+        let psh = clob_p.new_vreg();
+        let pout = clob_p.new_vreg();
+        clob_p.emit(var mem_r, cb2, mov_reg_inst(py, 0));
+        var lsr2 = blank(MOp::LsrImm);
+        lsr2.rd = psh;
+        lsr2.rn = 1;
+        lsr2.imm = 3;
+        clob_p.emit(var mem_r, cb2, lsr2);
+        clob_p.emit(var mem_r, cb2, add_imm_inst(1, 1, 1));
+        var ce2 = blank(MOp::Eor);
+        ce2.rd = pout;
+        ce2.rn = py;
+        ce2.rm = psh;
+        clob_p.emit(var mem_r, cb2, ce2);
+        clob_p.emit(var mem_r, cb2, add_inst(0, pout, 1));
+        clob_p.end(cb2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!fuse_arm64_eor_shift(var mem_r, var clob_p));
+    }
+}
+
+test "fuse_le_loads rejects redefined vreg across mov or extend hops and physical base regs" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |hop_kind| {
+            var func = new_function(var mem_r);
+            let b = func.add_block(var mem_r);
+            let ptr = func.new_vreg();
+            let other = func.new_vreg();
+            let x = func.new_vreg();
+            let y = func.new_vreg();
+            let b1 = func.new_vreg();
+            let b2 = func.new_vreg();
+            let b3 = func.new_vreg();
+            let s0 = func.new_vreg();
+            let s1 = func.new_vreg();
+            let s2 = func.new_vreg();
+            let o1 = func.new_vreg();
+            let o2 = func.new_vreg();
+            let o3 = func.new_vreg();
+            func.emit(var mem_r, b, mov_reg_inst(ptr, 0));
+            func.emit(var mem_r, b, mov_reg_inst(other, 1));
+            func.emit(var mem_r, b, load_u8_at(x, other, 0));
+            if hop_kind == 0 {
+                func.emit(var mem_r, b, mov_reg_inst(y, x));
+            } else {
+                func.emit(var mem_r, b, extend_inst(y, x, 4, false));
+            }
+            func.emit(var mem_r, b, load_u8_at(x, ptr, 0));
+            func.emit(var mem_r, b, shl_imm_inst(s0, y, 24));
+            func.emit(var mem_r, b, load_u8_at(b1, ptr, 1));
+            func.emit(var mem_r, b, shl_imm_inst(s1, b1, 16));
+            func.emit(var mem_r, b, orr_inst(o1, s0, s1));
+            func.emit(var mem_r, b, load_u8_at(b2, ptr, 2));
+            func.emit(var mem_r, b, shl_imm_inst(s2, b2, 8));
+            func.emit(var mem_r, b, orr_inst(o2, o1, s2));
+            func.emit(var mem_r, b, load_u8_at(b3, ptr, 3));
+            func.emit(var mem_r, b, orr_inst(o3, o2, b3));
+            func.emit(var mem_r, b, add_inst(0, o3, x));
+            func.end(b, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            testing::expect(!fuse_le_loads(var mem_r, var func));
+        }
+
+        var phys_fn = new_function(var mem_r);
+        let pb = phys_fn.add_block(var mem_r);
+        let v0 = phys_fn.new_vreg();
+        let v1 = phys_fn.new_vreg();
+        let v2 = phys_fn.new_vreg();
+        let v3 = phys_fn.new_vreg();
+        let s0 = phys_fn.new_vreg();
+        let s1 = phys_fn.new_vreg();
+        let s2 = phys_fn.new_vreg();
+        let o1 = phys_fn.new_vreg();
+        let o2 = phys_fn.new_vreg();
+        let o3 = phys_fn.new_vreg();
+        phys_fn.emit(var mem_r, pb, load_u8_at(v0, 1, 0));
+        phys_fn.emit(var mem_r, pb, shl_imm_inst(s0, v0, 24));
+        phys_fn.emit(var mem_r, pb, load_u8_at(v1, 1, 1));
+        phys_fn.emit(var mem_r, pb, shl_imm_inst(s1, v1, 16));
+        phys_fn.emit(var mem_r, pb, orr_inst(o1, s0, s1));
+        phys_fn.emit(var mem_r, pb, add_imm_inst(1, 1, 16));
+        phys_fn.emit(var mem_r, pb, load_u8_at(v2, 1, 2));
+        phys_fn.emit(var mem_r, pb, shl_imm_inst(s2, v2, 8));
+        phys_fn.emit(var mem_r, pb, orr_inst(o2, o1, s2));
+        phys_fn.emit(var mem_r, pb, load_u8_at(v3, 1, 3));
+        phys_fn.emit(var mem_r, pb, orr_inst(o3, o2, v3));
+        phys_fn.emit(var mem_r, pb, mov_reg_inst(0, o3));
+        phys_fn.end(pb, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!fuse_le_loads(var mem_r, var phys_fn));
+    }
+}
+
+test "schedule_pressure_in_block lowers register pressure while respecting store barriers" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b = func.add_block(var mem_r);
+        let x = func.new_vreg();
+        let y = func.new_vreg();
+        func.emit(var mem_r, b, mov_reg_inst(x, 0));
+        func.emit(var mem_r, b, mov_reg_inst(y, 1));
+        var roots = array::new<i64>(var mem_r);
+        for 0..26 |k| {
+            let t = func.new_vreg();
+            func.emit(var mem_r, b, add_imm_inst(t, x, k + 1));
+            roots.push(var mem_r, t);
+        }
+        var acc = roots.get_or_panic(0);
+        for 1..26 |k| {
+            let nxt = func.new_vreg();
+            func.emit(var mem_r, b, add_inst(nxt, acc, roots.get_or_panic(k)));
+            acc = nxt;
+        }
+        func.emit(var mem_r, b, mov_reg_inst(0, acc));
+        func.end(b, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var total_uses = array::with_capacity<i64>(var mem_r, func.vregs);
+        for 0..func.vregs |_i| {
+            total_uses.push(var mem_r, 0);
+        }
+        var rbuf = array::new<i64>(var mem_r);
+        if func.blocks.at(b) |blk| {
+            for 0..blk.insts.len() |ii| {
+                reads(blk.insts.get_or_panic(ii), var rbuf, var mem_r, func.copies);
+                for 0..rbuf.len() |ri| {
+                    let r = rbuf.get_or_panic(ri);
+                    if is_vreg(r) {
+                        bump(var total_uses, r - first_vreg());
+                    }
+                }
+            }
+        }
+        var moved = false;
+        if func.blocks.at_mut(b) |blk| {
+            moved = schedule_pressure_in_block(var mem_r, var blk, func.vregs, func.copies, total_uses, 24);
+        }
+        testing::expect(moved);
+    }
+}
+
+test "reassociate_add_chains puts early-ready leaves ahead of deep critical-path operand" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b = func.add_block(var mem_r);
+        let h = func.new_vreg();
+        let e = func.new_vreg();
+        let k = func.new_vreg();
+        let w = func.new_vreg();
+        let r1 = func.new_vreg();
+        let r2 = func.new_vreg();
+        let r3 = func.new_vreg();
+        let t1 = func.new_vreg();
+        let t2 = func.new_vreg();
+        let t3 = func.new_vreg();
+        func.emit(var mem_r, b, mov_reg_inst(h, 0));
+        func.emit(var mem_r, b, mov_reg_inst(e, 1));
+        func.emit(var mem_r, b, mov_reg_inst(k, 2));
+        func.emit(var mem_r, b, mov_reg_inst(w, 3));
+        var i1 = blank(MOp::RorImm);
+        i1.rd = r1;
+        i1.rn = e;
+        i1.imm = 6;
+        i1.width = 4;
+        var i2 = blank(MOp::EorShift);
+        i2.rd = r2;
+        i2.rn = r1;
+        i2.rm = e;
+        i2.imm = 11;
+        i2.disp = 3;
+        i2.width = 4;
+        var i3 = blank(MOp::EorShift);
+        i3.rd = r3;
+        i3.rn = r2;
+        i3.rm = e;
+        i3.imm = 25;
+        i3.disp = 3;
+        i3.width = 4;
+        func.emit(var mem_r, b, i1);
+        func.emit(var mem_r, b, i2);
+        func.emit(var mem_r, b, i3);
+        func.emit(var mem_r, b, add_inst(t1, h, r3));
+        func.emit(var mem_r, b, add_inst(t2, t1, k));
+        func.emit(var mem_r, b, add_inst(t3, t2, w));
+        func.emit(var mem_r, b, mov_reg_inst(0, t3));
+        func.end(b, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        testing::expect(reassociate_add_chains(var mem_r, var func));
+        remove_dead(var mem_r, var func);
+        var last_add_uses_r3 = false;
+        if func.blocks.at(b) |blk| {
+            for 0..blk.insts.len() |ii| {
+                let ins = blk.insts.get_or_panic(ii);
+                if ins.op == MOp::Add and ins.rd == t3 and (ins.rm == r3 or ins.rn == r3) {
+                    last_add_uses_r3 = true;
+                }
+            }
+        }
+        testing::expect(last_add_uses_r3);
+    }
+}
+
+test "reassociate_add_chains preserves balanced add trees and balances skewed chains" {
+    region mem_r(mem::page_backing()) {
+        var bal = new_function(var mem_r);
+        let b0 = bal.add_block(var mem_r);
+        let base = bal.new_vreg();
+        bal.emit(var mem_r, b0, mov_reg_inst(base, 0));
+        var leaves = array::new<i64>(var mem_r);
+        for 0..8 |k| {
+            if k % 2 == 0 {
+                let t1 = bal.new_vreg();
+                let t2 = bal.new_vreg();
+                bal.emit(var mem_r, b0, add_imm_inst(t1, base, k + 1));
+                bal.emit(var mem_r, b0, add_imm_inst(t2, t1, 7));
+                leaves.push(var mem_r, t2);
+            } else {
+                let s = bal.new_vreg();
+                bal.emit(var mem_r, b0, mov_reg_inst(s, k / 2));
+                leaves.push(var mem_r, s);
+            }
+        }
+        let p0 = bal.new_vreg();
+        let p1 = bal.new_vreg();
+        let p2 = bal.new_vreg();
+        let p3 = bal.new_vreg();
+        let q0 = bal.new_vreg();
+        let q1 = bal.new_vreg();
+        let root_bal = bal.new_vreg();
+        bal.emit(var mem_r, b0, add_inst(p0, leaves.get_or_panic(0), leaves.get_or_panic(1)));
+        bal.emit(var mem_r, b0, add_inst(p1, leaves.get_or_panic(2), leaves.get_or_panic(3)));
+        bal.emit(var mem_r, b0, add_inst(p2, leaves.get_or_panic(4), leaves.get_or_panic(5)));
+        bal.emit(var mem_r, b0, add_inst(p3, leaves.get_or_panic(6), leaves.get_or_panic(7)));
+        bal.emit(var mem_r, b0, add_inst(q0, p0, p1));
+        bal.emit(var mem_r, b0, add_inst(q1, p2, p3));
+        bal.emit(var mem_r, b0, add_inst(root_bal, q0, q1));
+        bal.emit(var mem_r, b0, mov_reg_inst(0, root_bal));
+        bal.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!reassociate_add_chains(var mem_r, var bal));
+
+        var lin = new_function(var mem_r);
+        let b1 = lin.add_block(var mem_r);
+        var vals = array::new<i64>(var mem_r);
+        for 0..8 |k| {
+            let v = lin.new_vreg();
+            lin.emit(var mem_r, b1, mov_reg_inst(v, k % 4));
+            vals.push(var mem_r, v);
+        }
+        var acc = vals.get_or_panic(0);
+        for 1..8 |k| {
+            let nxt = lin.new_vreg();
+            lin.emit(var mem_r, b1, add_inst(nxt, acc, vals.get_or_panic(k)));
+            acc = nxt;
+        }
+        lin.emit(var mem_r, b1, mov_reg_inst(0, acc));
+        lin.end(b1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(reassociate_add_chains(var mem_r, var lin));
+        remove_dead(var mem_r, var lin);
+        var dtab = array::with_capacity<i64>(var mem_r, lin.vregs);
+        for 0..lin.vregs |_i| {
+            dtab.push(var mem_r, 0);
+        }
+        if lin.blocks.at(b1) |blk| {
+            for 0..blk.insts.len() |ii| {
+                let ins = blk.insts.get_or_panic(ii);
+                if writes_rd(ins.op) and is_vreg(ins.rd) {
+                    var mx = 0;
+                    if is_vreg(ins.rn) and dtab.get_or_panic(ins.rn - first_vreg()) > mx {
+                        mx = dtab.get_or_panic(ins.rn - first_vreg());
+                    }
+                    if is_vreg(ins.rm) and dtab.get_or_panic(ins.rm - first_vreg()) > mx {
+                        mx = dtab.get_or_panic(ins.rm - first_vreg());
+                    }
+                    dtab[ins.rd - first_vreg()] = mx + 1;
+                }
+            }
+        }
+        testing::expect_equal<i64>(4, dtab.get_or_panic(acc - first_vreg()));
     }
 }
