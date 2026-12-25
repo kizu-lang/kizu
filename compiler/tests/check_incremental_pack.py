@@ -834,12 +834,117 @@ def exercise_implicit_root_namespace(kizu: str, lib_dir: str, tmp: Path) -> None
     compare_warm_cold(kizu, lib_dir, warm_cache, tmp, str(pkg), "imp-root-sig-broken", 1)
 
 
+def exercise_ct_uninstantiated_generic(kizu: str, lib_dir: str, tmp: Path) -> None:
+    pkg = tmp / "ct-gen-app"
+    warm_cache = tmp / "ct-gen-cache"
+    warm_cache.mkdir(parents=True, exist_ok=True)
+    write_file(pkg / "kizu.toml", '[package]\nname = "ctgen"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n')
+    write_file(
+        pkg / "src/ct_src/ct_src.kizu",
+        "import std::crypto;\n\n"
+        "pub fn make_secret(k: u64) -> u64 {\n"
+        "    return crypto::secret<u64>(k);\n"
+        "}\n",
+    )
+    write_file(
+        pkg / "src/ct_gen/ct_gen.kizu",
+        "import ctgen::ct_src;\n\n"
+        "pub fn ping() -> i64 {\n"
+        "    return 1;\n"
+        "}\n\n"
+        "pub fn wrap<T>(x: T) -> u64 {\n"
+        "    let _ = x;\n"
+        "    return ct_src::make_secret(7);\n"
+        "}\n",
+    )
+    write_file(
+        pkg / "src/main.kizu",
+        "import ctgen::ct_gen;\n\n"
+        "pub fn main() -> void {\n"
+        "    print(ct_gen::ping());\n"
+        "    return;\n"
+        "}\n",
+    )
+    compare_warm_cold(kizu, lib_dir, warm_cache, tmp, str(pkg), "ct-gen-cold", 0, expect_trace="cold")
+    compare_warm_cold(kizu, lib_dir, warm_cache, tmp, str(pkg), "ct-gen-noop", 0, expect_trace="warm-noop")
+
+    write_file(
+        pkg / "src/main.kizu",
+        "import ctgen::ct_gen;\n\n"
+        "pub fn main() -> void {\n"
+        "    if ct_gen::wrap<i64>(1) == 0 {\n"
+        "        print(1);\n"
+        "    }\n"
+        "    return;\n"
+        "}\n",
+    )
+    compare_warm_cold(
+        kizu,
+        lib_dir,
+        warm_cache,
+        tmp,
+        str(pkg),
+        "ct-gen-uninstantiated-leak",
+        1,
+        "constant-time error",
+        expect_trace="warm-closure",
+    )
+
+
+def exercise_shared_cache_std_edit(kizu: str, lib_dir: str, tmp: Path) -> None:
+    lib_copy = tmp / "lib-copy"
+    shutil.copytree(lib_dir, lib_copy)
+    shared_cache = tmp / "shared-std-cache"
+    shared_cache.mkdir(parents=True, exist_ok=True)
+    pkg_a = tmp / "std-pkg-a"
+    pkg_b = tmp / "std-pkg-b"
+    write_file(pkg_a / "kizu.toml", '[package]\nname = "pkga"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n')
+    write_file(
+        pkg_a / "src/main.kizu",
+        "import std::rand;\n\n"
+        "pub fn main() -> void {\n"
+        "    var rng = rand::new(1);\n"
+        "    print(rng.next());\n"
+        "    return;\n"
+        "}\n",
+    )
+    write_file(pkg_b / "kizu.toml", '[package]\nname = "pkgb"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n')
+    write_file(
+        pkg_b / "src/main.kizu",
+        "pub fn main() -> void {\n"
+        "    print(42);\n"
+        "    return;\n"
+        "}\n",
+    )
+    lib_copy_str = str(lib_copy)
+    compare_warm_cold(kizu, lib_copy_str, shared_cache, tmp, str(pkg_a), "std-shared-pkgA-cold", 0, expect_trace="cold")
+    compare_warm_cold(kizu, lib_copy_str, shared_cache, tmp, str(pkg_a), "std-shared-pkgA-noop", 0, expect_trace="warm-noop")
+
+    rand_file = lib_copy / "std/src/rand/rand.kizu"
+    orig_rand = rand_file.read_text(encoding="utf-8")
+    broken_rand = orig_rand.replace(
+        "pub fn new(seed: i64) -> std::rand::Rng {\n    return Rng { state: cast<u64>(seed) };\n}",
+        "pub fn new(seed: i64, salt: i64) -> std::rand::Rng {\n    return Rng { state: cast<u64>(seed ^ salt) };\n}",
+        1,
+    )
+    assert broken_rand != orig_rand, "std-shared: failed to patch std::rand::new"
+    rand_file.write_text(broken_rand, encoding="utf-8")
+
+    time.sleep(0.08)
+    res_b, _ = run_check(kizu, lib_copy_str, shared_cache, str(pkg_b))
+    assert res_b.returncode == 0, f"std-shared-pkgB failed:\n{res_b.stderr}"
+
+    compare_warm_cold(kizu, lib_copy_str, shared_cache, tmp, str(pkg_a), "std-shared-pkgA-broken-after-pkgB", 1)
+
+
 def exercise(kizu: str, lib_dir: str) -> None:
     tmp = Path(tempfile.mkdtemp(prefix="kizu-incr-pack-test-"))
     try:
         exercise_core(kizu, lib_dir, tmp)
         exercise_relative_paths(kizu, lib_dir, tmp)
         exercise_implicit_root_namespace(kizu, lib_dir, tmp)
+        exercise_ct_uninstantiated_generic(kizu, lib_dir, tmp)
+        exercise_shared_cache_std_edit(kizu, lib_dir, tmp)
         print("check_incremental_pack: ALL PASSED", flush=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
