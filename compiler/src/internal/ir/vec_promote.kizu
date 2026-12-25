@@ -1,4 +1,5 @@
 import compiler::internal::stdtarget;
+import compiler::internal::typ;
 import std::array;
 import std::map;
 import std::mem;
@@ -11,8 +12,15 @@ struct VecTypeInfo {
 }
 
 struct VecIndexBase {
-    base: Value,
+    bases: [4]Value,
+    base_count: i64,
     offset: i64,
+}
+
+struct StrictTypeLayout {
+    size: i64,
+    align: i64,
+    known: bool,
 }
 
 struct VecSlot {
@@ -39,7 +47,7 @@ struct VecPromotePlan {
     inside_defs: map::Map<i64, bool>,
     slice: Value,
     elem_bytes: i64,
-    base: Value,
+    base: VecIndexBase,
     slots: array::Array<VecSlot>,
     other_slices: array::Array<Value>,
     slow_pos: i64,
@@ -149,6 +157,115 @@ fn has_vector_rmw_candidate(module: Module, function: Function) -> bool {
     return false;
 }
 
+fn strict_round_up(value: i64, align: i64) -> ?i64 {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        return value;
+    }
+    let pad = align - rem;
+    if value > 9223372036854775807 - pad {
+        return null;
+    }
+    return value + pad;
+}
+
+fn strict_type_layout(module: Module, bytes: []u8, depth: i64) -> StrictTypeLayout {
+    if depth > 32 or mem::len(bytes) == 0 {
+        return StrictTypeLayout { size: 0, align: 1, known: false };
+    }
+    if mem::equal_bytes(bytes, "void") {
+        return StrictTypeLayout { size: 0, align: 1, known: true };
+    }
+    if mem::equal_bytes(bytes, "u8") or mem::equal_bytes(bytes, "i8") or mem::equal_bytes(bytes, "bool") {
+        return StrictTypeLayout { size: 1, align: 1, known: true };
+    }
+    if mem::equal_bytes(bytes, "u16") or mem::equal_bytes(bytes, "i16") {
+        return StrictTypeLayout { size: 2, align: 2, known: true };
+    }
+    if mem::equal_bytes(bytes, "u32") or mem::equal_bytes(bytes, "i32") or mem::equal_bytes(bytes, "f32") {
+        return StrictTypeLayout { size: 4, align: 4, known: true };
+    }
+    if mem::equal_bytes(bytes, "u64") or mem::equal_bytes(bytes, "i64") or mem::equal_bytes(bytes, "f64") or
+        mem::equal_bytes(bytes, "usize") or mem::equal_bytes(bytes, "isize") {
+        return StrictTypeLayout { size: 8, align: 8, known: true };
+    }
+    if mem::equal_bytes(bytes, "$v2f64") {
+        return StrictTypeLayout { size: 16, align: 16, known: true };
+    }
+    if typ::is_vector(bytes) {
+        let vb = typ::vector_bytes(bytes);
+        if vb > 0 {
+            return StrictTypeLayout { size: vb, align: 16, known: true };
+        }
+        return StrictTypeLayout { size: 0, align: 1, known: false };
+    }
+    if module.has_constrained_types {
+        if module.names.lookup(bytes) |nominal| {
+            let scalar = module.scalar_type(nominal);
+            if !same_name(nominal, scalar) {
+                let stext = name_text(module.names, scalar);
+                return strict_type_layout(module, stext.as_bytes(), depth + 1);
+            }
+        }
+    }
+    if module.enums.at(bytes) |declared| {
+        let count = declared.tags.len();
+        if count <= 256 {
+            return StrictTypeLayout { size: 1, align: 1, known: true };
+        }
+        if count <= 65536 {
+            return StrictTypeLayout { size: 2, align: 2, known: true };
+        }
+        return StrictTypeLayout { size: 4, align: 4, known: true };
+    }
+    if module.error_sets.contains(bytes) {
+        return StrictTypeLayout { size: 8, align: 8, known: true };
+    }
+    if inline_buffer_count(bytes) |count| {
+        if count <= 0 {
+            return StrictTypeLayout { size: 0, align: 1, known: false };
+        }
+        let elem = inline_buffer_elem(bytes);
+        let inner = strict_type_layout(module, elem, depth + 1);
+        if !inner.known or inner.size <= 0 or count > 9223372036854775807 / inner.size {
+            return StrictTypeLayout { size: 0, align: 1, known: false };
+        }
+        return StrictTypeLayout { size: count * inner.size, align: inner.align, known: true };
+    }
+    if module.structs.at(bytes) |declared| {
+        var size = 0;
+        var align = 1;
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let field_text = name_text(module.names, field.type_name);
+            let inner = strict_type_layout(module, field_text.as_bytes(), depth + 1);
+            if !inner.known {
+                return StrictTypeLayout { size: 0, align: 1, known: false };
+            }
+            if inner.size == 0 {
+                continue;
+            }
+            let aligned = strict_round_up(size, inner.align) orelse
+                return StrictTypeLayout { size: 0, align: 1, known: false };
+            if aligned > 9223372036854775807 - inner.size {
+                return StrictTypeLayout { size: 0, align: 1, known: false };
+            }
+            size = aligned + inner.size;
+            if inner.align > align {
+                align = inner.align;
+            }
+        }
+        let total = strict_round_up(size, align) orelse
+            return StrictTypeLayout { size: 0, align: 1, known: false };
+        return StrictTypeLayout { size: total, align: align, known: true };
+    }
+    return StrictTypeLayout { size: 0, align: 1, known: false };
+}
+
 fn strict_slice_elem_size(module: Module, type_name: Name) -> i64 {
     let text = name_text(module.names, type_name);
     let bytes = text.as_bytes();
@@ -157,35 +274,11 @@ fn strict_slice_elem_size(module: Module, type_name: Name) -> i64 {
         return 0;
     }
     let elem = bytes[2..length];
-    if mem::equal_bytes(elem, "u8") or mem::equal_bytes(elem, "i8") or mem::equal_bytes(elem, "bool") {
-        return 1;
+    let layout = strict_type_layout(module, elem, 0);
+    if !layout.known or layout.size <= 0 {
+        return 0;
     }
-    if mem::equal_bytes(elem, "u16") or mem::equal_bytes(elem, "i16") {
-        return 2;
-    }
-    if mem::equal_bytes(elem, "u32") or mem::equal_bytes(elem, "i32") or mem::equal_bytes(elem, "f32") {
-        return 4;
-    }
-    if mem::equal_bytes(elem, "u64") or mem::equal_bytes(elem, "i64") or mem::equal_bytes(elem, "f64") or
-        mem::equal_bytes(elem, "usize") or mem::equal_bytes(elem, "isize") {
-        return 8;
-    }
-    if mem::equal_bytes(elem, "u8x16") or mem::equal_bytes(elem, "i8x16") or
-        mem::equal_bytes(elem, "i32x4") or mem::equal_bytes(elem, "u32x4") or
-        mem::equal_bytes(elem, "f32x4") or mem::equal_bytes(elem, "f64x2") {
-        return 16;
-    }
-    if mem::equal_bytes(elem, "u8x32") or mem::equal_bytes(elem, "i8x32") or
-        mem::equal_bytes(elem, "i32x8") or mem::equal_bytes(elem, "f32x8") or
-        mem::equal_bytes(elem, "f64x4") {
-        return 32;
-    }
-    if mem::equal_bytes(elem, "u8x64") or mem::equal_bytes(elem, "i8x64") or
-        mem::equal_bytes(elem, "i32x16") or mem::equal_bytes(elem, "f32x16") or
-        mem::equal_bytes(elem, "f64x8") {
-        return 64;
-    }
-    return 0;
+    return layout.size;
 }
 
 fn is_vec_promote_block_name(module: Module, name: Name) -> bool {
@@ -316,6 +409,78 @@ fn vec_promote_instr_pure_no_trap(module: Module, node: InstrNode) -> bool {
     return true;
 }
 
+fn same_vec_base(left: VecIndexBase, right: VecIndexBase) -> bool {
+    if left.base_count != right.base_count {
+        return false;
+    }
+    var i = 0;
+    while i < left.base_count {
+        if !same_value(left.bases[i], right.bases[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sort_vec_bases(var out: VecIndexBase) -> void {
+    var i = 0;
+    while i < out.base_count {
+        var j = i + 1;
+        while j < out.base_count {
+            if name_id(out.bases[j].name) < name_id(out.bases[i].name) {
+                let tmp = out.bases[i];
+                out.bases[i] = out.bases[j];
+                out.bases[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+fn collect_invariant_index(
+    module: Module,
+    value: Value,
+    defs: map::Map<i64, Instr>,
+    inside_defs: map::Map<i64, bool>,
+    depth: i64,
+    var out: VecIndexBase
+) -> bool {
+    if depth > 8 or !module.names.is(value.type_name, "i64") {
+        return false;
+    }
+    if constant_value(module, value, defs) |c| {
+        if c >= 0 and c <= 1048576 and out.offset <= 1048576 - c {
+            out.offset = out.offset + c;
+            return true;
+        }
+        return false;
+    }
+    let is_inside = inside_defs.contains(name_id(value.name));
+    if defs.get(name_id(value.name)) |instr| {
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::Id and node.args.len() == 1 {
+            return collect_invariant_index(module, node.args.get_or_panic(0), defs, inside_defs, depth + 1, var out);
+        }
+        if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "+") {
+            var trial = out;
+            if collect_invariant_index(module, node.args.get_or_panic(0), defs, inside_defs, depth + 1, var trial) and
+                collect_invariant_index(module, node.args.get_or_panic(1), defs, inside_defs, depth + 1, var trial) {
+                out = trial;
+                return true;
+            }
+        }
+    }
+    if is_inside or out.base_count >= 4 {
+        return false;
+    }
+    out.bases[out.base_count] = value;
+    out.base_count = out.base_count + 1;
+    return true;
+}
+
 fn decompose_invariant_index(
     module: Module,
     value: Value,
@@ -323,47 +488,56 @@ fn decompose_invariant_index(
     inside_defs: map::Map<i64, bool>,
     depth: i64
 ) -> ?VecIndexBase {
-    if depth > 8 or !module.names.is(value.type_name, "i64") {
+    var out = VecIndexBase { bases: empty_bases(), base_count: 0, offset: 0 };
+    if !collect_invariant_index(module, value, defs, inside_defs, depth, var out) {
         return null;
     }
-    if constant_value(module, value, defs) |c| {
-        if c >= 0 and c <= 1048576 {
-            return VecIndexBase { base: empty_value(), offset: c };
-        }
+    sort_vec_bases(var out);
+    return out;
+}
+
+fn slice_origin_of_field_ref(
+    module: Module,
+    defs: map::Map<i64, Instr>,
+    ref_val: Value
+) -> ?Value {
+    let ref_text = name_text(module.names, ref_val.type_name);
+    let ref_bytes = ref_text.as_bytes();
+    if mem::len(ref_bytes) < 2 or ref_bytes[0] != '&' or mem::starts_with(ref_bytes, "&var ") {
         return null;
     }
-    if defs.get(name_id(value.name)) |instr| {
+    let elem_bytes = ref_bytes[1..mem::len(ref_bytes)];
+    var cur = ref_val;
+    var depth = 0;
+    while depth < 6 {
+        depth = depth + 1;
+        let instr = defs.get(name_id(cur.name)) orelse return null;
         let node = module.instrs.at(instr.node);
         if node.op == Op::Id and node.args.len() == 1 {
-            return decompose_invariant_index(module, node.args.get_or_panic(0), defs, inside_defs, depth + 1);
+            cur = node.args.get_or_panic(0);
+            continue;
         }
-        if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "+") {
-            let lhs = node.args.get_or_panic(0);
-            let rhs = node.args.get_or_panic(1);
-            if constant_value(module, rhs, defs) |c| {
-                if c >= 0 and c <= 1048576 {
-                    if decompose_invariant_index(module, lhs, defs, inside_defs, depth + 1) |inner| {
-                        if inner.offset <= 1048576 - c {
-                            return VecIndexBase { base: inner.base, offset: inner.offset + c };
-                        }
-                    }
-                }
-            }
-            if constant_value(module, lhs, defs) |c| {
-                if c >= 0 and c <= 1048576 {
-                    if decompose_invariant_index(module, rhs, defs, inside_defs, depth + 1) |inner| {
-                        if inner.offset <= 1048576 - c {
-                            return VecIndexBase { base: inner.base, offset: inner.offset + c };
-                        }
-                    }
-                }
-            }
+        if node.op == Op::Cast and node.args.len() == 1 {
+            cur = node.args.get_or_panic(0);
+            continue;
         }
-    }
-    if inside_defs.contains(name_id(value.name)) {
+        if node.op == Op::PtrOffset and node.args.len() == 2 {
+            cur = node.args.get_or_panic(0);
+            continue;
+        }
+        if node.op == Op::SlicePtr and node.args.len() == 1 {
+            let slice = node.args.get_or_panic(0);
+            let slice_text = name_text(module.names, slice.type_name);
+            let slice_bytes = slice_text.as_bytes();
+            if mem::len(slice_bytes) >= 3 and slice_bytes[0] == '[' and slice_bytes[1] == ']' and
+                mem::equal_bytes(slice_bytes[2..mem::len(slice_bytes)], elem_bytes) {
+                return slice;
+            }
+            return null;
+        }
         return null;
     }
-    return VecIndexBase { base: value, offset: 0 };
+    return null;
 }
 
 fn find_vec_slot(slots: array::Array<VecSlot>, offset: i64) -> i64 {
@@ -681,7 +855,7 @@ fn analyze_vec_promote_loop(
     }
     var target_slice = empty_value();
     var target_elem_bytes = 0;
-    var target_base = empty_value();
+    var target_base = VecIndexBase { bases: empty_bases(), base_count: 0, offset: 0 };
     var have_target = false;
     var slots = array::new<VecSlot>(var r);
     var other_slices = array::new<Value>(var r);
@@ -709,9 +883,9 @@ fn analyze_vec_promote_loop(
                     have_target = true;
                     target_slice = slice;
                     target_elem_bytes = info.elem_bytes;
-                    target_base = decomp.base;
+                    target_base = decomp;
                 } else {
-                    if !same_name(slice.name, target_slice.name) or !same_value(decomp.base, target_base) {
+                    if !same_name(slice.name, target_slice.name) or !same_vec_base(decomp, target_base) {
                         return null;
                     }
                 }
@@ -736,6 +910,16 @@ fn analyze_vec_promote_loop(
                     return null;
                 }
                 let slice = node.args.get_or_panic(0);
+                if inside_defs.contains(name_id(slice.name)) {
+                    return null;
+                }
+                continue;
+            }
+            if node.op == Op::FieldRef {
+                if node.args.len() != 1 {
+                    return null;
+                }
+                let slice = slice_origin_of_field_ref(module, defs, node.args.get_or_panic(0)) orelse return null;
                 if inside_defs.contains(name_id(slice.name)) {
                     return null;
                 }
@@ -812,6 +996,17 @@ fn analyze_vec_promote_loop(
                 add_other_slice(var r, var other_slices, slice);
                 continue;
             }
+            if node.op == Op::FieldRef {
+                let slice = slice_origin_of_field_ref(module, defs, node.args.get_or_panic(0)) orelse return null;
+                if same_name(slice.name, target_slice.name) {
+                    return null;
+                }
+                if strict_slice_elem_size(module, slice.type_name) <= 0 {
+                    return null;
+                }
+                add_other_slice(var r, var other_slices, slice);
+                continue;
+            }
             if node.op == Op::VectorLoad {
                 let slice = node.args.get_or_panic(0);
                 if same_name(slice.name, target_slice.name) {
@@ -820,7 +1015,7 @@ fn analyze_vec_promote_loop(
                     }
                     let idx = node.args.get_or_panic(1);
                     let decomp = decompose_invariant_index(module, idx, defs, inside_defs, 0) orelse return null;
-                    if !same_value(decomp.base, target_base) {
+                    if !same_vec_base(decomp, target_base) {
                         return null;
                     }
                     let si = find_vec_slot(slots, decomp.offset);
@@ -1216,6 +1411,17 @@ fn apply_vec_promote_plan(
     }
 
     let plus_op = module.names.intern(var r, "+");
+    var base_val = empty_value();
+    if plan.base.base_count > 0 {
+        base_val = plan.base.bases[0];
+        var bbi = 1;
+        while bbi < plan.base.base_count {
+            let sum_v = ctx.fresh(var r, var module, "bbase", "i64");
+            add_new_instr(var r, var module, load_block, sum_v, Op::Binary, plus_op, empty_name(), 2, base_val, plan.base.bases[bbi]);
+            base_val = sum_v;
+            bbi = bbi + 1;
+        }
+    }
     var slot_addrs = array::new<Value>(var scratch);
     var slot_inits = array::new<Value>(var scratch);
     var slot_phis = array::new<Value>(var scratch);
@@ -1223,8 +1429,8 @@ fn apply_vec_promote_plan(
     var si = 0;
     while plan.slots.get(si) |slot| {
         si = si + 1;
-        var addr = plan.base;
-        if is_empty(plan.base.name) {
+        var addr = base_val;
+        if is_empty(base_val.name) {
             addr = ctx.fresh(var r, var module, "cidx", "i64");
             let off_text = module.names.intern_i64(var r, slot.offset);
             add_new_instr(var r, var module, load_block, addr, Op::Const, empty_name(), off_text, 0, empty_value(), empty_value());
@@ -1233,7 +1439,7 @@ fn apply_vec_promote_plan(
             let off_text = module.names.intern_i64(var r, slot.offset);
             add_new_instr(var r, var module, load_block, off_val, Op::Const, empty_name(), off_text, 0, empty_value(), empty_value());
             addr = ctx.fresh(var r, var module, "addr", "i64");
-            add_new_instr(var r, var module, load_block, addr, Op::Binary, plus_op, empty_name(), 2, plan.base, off_val);
+            add_new_instr(var r, var module, load_block, addr, Op::Binary, plus_op, empty_name(), 2, base_val, off_val);
         }
         slot_addrs.push(var scratch, addr);
         let init_v = ctx.fresh_typed(var r, var module, "init", slot.vec_type);

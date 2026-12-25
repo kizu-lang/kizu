@@ -3535,9 +3535,7 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
     if join < 0 or join == taken and side_taken >= 0 or join == other and side_other >= 0 {
         return false;
     }
-    if module.optimized and
-        !self.is_bisection_or_symmetric_select(var mem_r, module, block_name, term, join, side_taken, side_other, term.cond) and
-        self.is_load_address_recurrence(var mem_r, module, join, term.cond) {
+    if module.optimized and self.is_load_address_recurrence(var mem_r, module, join, term.cond) {
         return false;
     }
     let join_block = self.ir_blocks.get(join) orelse return false;
@@ -3590,6 +3588,8 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
     var picks_a = array::new<i64>(var mem_r);
     var picks_b = array::new<i64>(var mem_r);
     var picks_bool = array::new<i64>(var mem_r);
+    var picks_width = array::new<i64>(var mem_r);
+    var picks_signed = array::new<bool>(var mem_r);
     index = 0;
     while join_node.instrs.get(index) |instr| {
         index = index + 1;
@@ -3624,6 +3624,8 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
                     picks_a.push(var mem_r, result);
                     picks_b.push(var mem_r, result);
                     picks_bool.push(var mem_r, 0);
+                    picks_width.push(var mem_r, 8);
+                    picks_signed.push(var mem_r, false);
                     break;
                 }
             }
@@ -3644,10 +3646,13 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
             ra = self.reg(var mem_r, module, a) orelse return false;
             rb = self.reg(var mem_r, module, b) orelse return false;
         }
+        let phi_shape = self.shapes.of(module, phi.result.type_name);
         picks_dst.push(var mem_r, self.val(phi.result.name).reg);
         picks_a.push(var mem_r, ra);
         picks_b.push(var mem_r, rb);
         picks_bool.push(var mem_r, bool_kind);
+        picks_width.push(var mem_r, if phi_shape.class == Class::Scalar { phi_shape.size } else { 8 });
+        picks_signed.push(var mem_r, phi_shape.signed);
     }
     var bool_reg = reg_none();
     if cond_held.kind == ValKind::Reg and cond_held.reg >= 0 and cond_held.reg != reg_zr() and
@@ -3674,6 +3679,8 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
             continue;
         }
         let picked = self.func.new_vreg();
+        let pick_width = picks_width.get_or_panic(index);
+        let pick_signed = picks_signed.get_or_panic(index);
         if bool_kind != 0 {
             if !have_cond {
                 cond = self.branch_cond(var mem_r, module, cond_held) orelse return false;
@@ -3701,6 +3708,42 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
                 have_cond = true;
             }
             self.conditional_update(var mem_r, update, a, cond, false, picked, var updates);
+        } else if self.narrow_inc_base(sides_from, a, pick_width, pick_signed) |inc_base| {
+            if !have_cond {
+                cond = self.branch_cond(var mem_r, module, cond_held) orelse return false;
+                have_cond = true;
+            }
+            let raw = self.func.new_vreg();
+            var pick = blank(MOp::CSInc);
+            pick.rd = raw;
+            pick.rn = b;
+            pick.rm = inc_base;
+            pick.cond = invert(cond);
+            self.inst(var mem_r, pick);
+            var ext = blank(MOp::Extend);
+            ext.rd = picked;
+            ext.rn = raw;
+            ext.width = pick_width;
+            ext.signed = pick_signed;
+            updates.push(var mem_r, ext);
+        } else if self.narrow_inc_base(sides_from, b, pick_width, pick_signed) |inc_base| {
+            if !have_cond {
+                cond = self.branch_cond(var mem_r, module, cond_held) orelse return false;
+                have_cond = true;
+            }
+            let raw = self.func.new_vreg();
+            var pick = blank(MOp::CSInc);
+            pick.rd = raw;
+            pick.rn = a;
+            pick.rm = inc_base;
+            pick.cond = cond;
+            self.inst(var mem_r, pick);
+            var ext = blank(MOp::Extend);
+            ext.rd = picked;
+            ext.rn = raw;
+            ext.width = pick_width;
+            ext.signed = pick_signed;
+            updates.push(var mem_r, ext);
         } else {
             if !have_cond {
                 cond = self.branch_cond(var mem_r, module, cond_held) orelse return false;
@@ -3758,13 +3801,6 @@ fn is_pointer_or_ref_type(module: ir::Module, type_name: ir::Name) -> bool {
     let bytes = text.as_bytes();
     return mem::starts_with(bytes, "&") or mem::starts_with(bytes, "ptr<") or
         mem::starts_with(bytes, "?ptr<") or mem::starts_with(bytes, "std::mem::Box<");
-}
-
-fn is_bisection_index_type(module: ir::Module, type_name: ir::Name) -> bool {
-    let base = module.scalar_type(type_name);
-    return module.names.is(base, "i64") or module.names.is(base, "u64") or
-        module.names.is(base, "usize") or module.names.is(base, "isize") or
-        module.names.is(base, "i32") or module.names.is(base, "u32");
 }
 
 fn names_contain(list: array::Array<ir::Name>, target: ir::Name) -> bool {
@@ -3843,104 +3879,6 @@ fn (self: Selector) find_loop_header_for_join(module: ir::Module, join: i64) -> 
         hops = hops + 1;
     }
     return 0 - 1;
-}
-
-fn (self: Selector) header_phi_for_join(module: ir::Module, header_node: ir::BlockNode, join_phi_name: ir::Name) -> ir::Name {
-    var ii = 0;
-    while header_node.instrs.get(ii) |instr| {
-        ii = ii + 1;
-        let phi = module.instrs.at(instr.node);
-        if phi.op != ir::Op::Phi {
-            break;
-        }
-        var inc_i = 0;
-        while phi.incoming.get(inc_i) |inc| {
-            inc_i = inc_i + 1;
-            if ir::same_name(inc.value.name, join_phi_name) {
-                return phi.result.name;
-            }
-        }
-    }
-    return ir::empty_name();
-}
-
-fn (self: Selector) is_bisection_or_symmetric_select(
-    var mem_r: mem::Region,
-    module: ir::Module,
-    block_name: ir::Name,
-    term: ir::Terminator,
-    join: i64,
-    side_taken: i64,
-    side_other: i64,
-    cond_value: ir::Value
-) -> bool {
-    if self.is_equality_cond(module, cond_value) {
-        return false;
-    }
-    var total_cost = 0;
-    if side_taken >= 0 {
-        let c = self.speculation_cost(module, side_taken);
-        if c < 0 {
-            return false;
-        }
-        total_cost = total_cost + c;
-    }
-    if side_other >= 0 {
-        let c = self.speculation_cost(module, side_other);
-        if c < 0 {
-            return false;
-        }
-        total_cost = total_cost + c;
-    }
-    if total_cost > 2 {
-        return false;
-    }
-    let join_block = self.ir_blocks.get(join) orelse return false;
-    let join_node = module.blocks.at(join_block.node);
-    let i0 = join_node.instrs.get(0) orelse return false;
-    let i1 = join_node.instrs.get(1) orelse return false;
-    let phi0 = module.instrs.at(i0.node);
-    let phi1 = module.instrs.at(i1.node);
-    if phi0.op != ir::Op::Phi or phi1.op != ir::Op::Phi {
-        return false;
-    }
-    if join_node.instrs.get(2) |i2| {
-        if module.instrs.at(i2.node).op == ir::Op::Phi {
-            return false;
-        }
-    }
-    if !is_bisection_index_type(module, phi0.result.type_name) or
-        !is_bisection_index_type(module, phi1.result.type_name) {
-        return false;
-    }
-    let header = self.find_loop_header_for_join(module, join);
-    if header < 0 {
-        return false;
-    }
-    let hblk = self.ir_blocks.get(header) orelse return false;
-    let hnode = module.blocks.at(hblk.node);
-    let hphi0 = self.header_phi_for_join(module, hnode, phi0.result.name);
-    let hphi1 = self.header_phi_for_join(module, hnode, phi1.result.name);
-    if ir::is_empty(hphi0) or ir::is_empty(hphi1) or ir::same_name(hphi0, hphi1) {
-        return false;
-    }
-    let taken_from = if side_taken >= 0 { term.target } else { block_name };
-    let other_from = if side_other >= 0 { term.else_target } else { block_name };
-    let a0 = find_incoming(phi0, taken_from) orelse return false;
-    let b0 = find_incoming(phi0, other_from) orelse return false;
-    let a1 = find_incoming(phi1, taken_from) orelse return false;
-    let b1 = find_incoming(phi1, other_from) orelse return false;
-    if self.value_from_mem_load(var mem_r, module, a0.name) or
-        self.value_from_mem_load(var mem_r, module, b0.name) or
-        self.value_from_mem_load(var mem_r, module, a1.name) or
-        self.value_from_mem_load(var mem_r, module, b1.name) {
-        return false;
-    }
-    let p0_taken = !ir::same_name(a0.name, hphi0) and ir::same_name(b0.name, hphi0);
-    let p0_other = ir::same_name(a0.name, hphi0) and !ir::same_name(b0.name, hphi0);
-    let p1_taken = !ir::same_name(a1.name, hphi1) and ir::same_name(b1.name, hphi1);
-    let p1_other = ir::same_name(a1.name, hphi1) and !ir::same_name(b1.name, hphi1);
-    return (p0_taken and p1_other) or (p0_other and p1_taken);
 }
 
 fn (self: Selector) value_reaches_any(var mem_r: mem::Region, module: ir::Module, start: ir::Name, targets: array::Array<ir::Name>) -> bool {
@@ -4409,6 +4347,61 @@ fn (self: Selector) selected_count() -> i64 {
 fn (self: Selector) update_of(from: i64, rd: i64, base: i64) -> ?MInst {
     if self.func.blocks.at(self.current) |block| {
         return update_in(block.insts, from, rd, base);
+    }
+    return null;
+}
+
+fn (self: Selector) narrow_inc_base(from: i64, rd: i64, width: i64, signed: bool) -> ?i64 {
+    if width <= 0 or width >= 8 {
+        return null;
+    }
+    if self.func.blocks.at(self.current) |block| {
+        return narrow_inc_base_in(block.insts, from, rd, width, signed);
+    }
+    return null;
+}
+
+fn narrow_inc_base_in(insts: array::Array<MInst>, from: i64, rd: i64, width: i64, signed: bool) -> ?i64 {
+    var ext_rn = reg_none();
+    var index = from;
+    while insts.get(index) |inst| {
+        index = index + 1;
+        if inst.rd != rd {
+            continue;
+        }
+        if inst.op != MOp::Extend or inst.width != width or inst.signed != signed {
+            return null;
+        }
+        ext_rn = inst.rn;
+        break;
+    }
+    if ext_rn < 0 or ext_rn == reg_zr() {
+        return null;
+    }
+    var uses = 0;
+    index = from;
+    while insts.get(index) |inst| {
+        index = index + 1;
+        if inst.rn == ext_rn {
+            uses = uses + 1;
+        }
+        if inst.rm == ext_rn {
+            uses = uses + 1;
+        }
+    }
+    if uses != 1 {
+        return null;
+    }
+    index = from;
+    while insts.get(index) |inst| {
+        index = index + 1;
+        if inst.rd != ext_rn {
+            continue;
+        }
+        if inst.op == MOp::AddImm and inst.imm == 1 and inst.rn != reg_zr() and inst.rn >= 0 {
+            return inst.rn;
+        }
+        return null;
     }
     return null;
 }

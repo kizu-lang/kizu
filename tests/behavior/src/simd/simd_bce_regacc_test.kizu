@@ -301,3 +301,234 @@ test "vec_promote preserves exact semantics when []Struct or []usize aliases []f
         }
     }
 }
+
+fn conv1d_f32x8_stride16(src: []f32, kern: []f32, var dst: []f32) -> void {
+    let out_len = mem::count<f32>(dst);
+    let klen = mem::count<f32>(kern);
+    var i: i64 = 0;
+    while i < out_len {
+        var j: i64 = 0;
+        while j < 16 {
+            simd::store_f32x8(var dst, i + j, simd::splat_f32x8(0.0));
+            j = j + 8;
+        }
+        var k: i64 = 0;
+        while k < klen {
+            let vk = simd::splat_f32x8(kern[k]);
+            var m: i64 = 0;
+            while m < 16 {
+                let vc = simd::load_f32x8(dst, i + m);
+                let vs = simd::load_f32x8(src, i + k + m);
+                simd::store_f32x8(var dst, i + m, simd::fma_f32x8(vk, vs, vc));
+                m = m + 8;
+            }
+            k = k + 1;
+        }
+        i = i + 16;
+    }
+    return;
+}
+
+fn gemm_rel_j_f64x8(a: []f64, b: []f64, var c: []f64, n: i64, ii: i64, kk: i64, jj: i64, k_len: i64) -> void {
+    let row_c = ii * n;
+    let a_base = ii * n;
+    var k = kk;
+    while k < kk + k_len {
+        let va = simd::splat_f64x8(a[a_base + k]);
+        let row_b = k * n;
+        var j = jj;
+        while j < jj + 32 {
+            let vc = simd::load_f64x8(c, row_c + j);
+            let vb = simd::load_f64x8(b, row_b + j);
+            simd::store_f64x8(var c, row_c + j, simd::fma_f64x8(va, vb, vc));
+            j = j + 8;
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+fn gemm_bs64_f32x8(a: []f32, b: []f32, var c: []f32, n: i64, ii: i64, kk: i64, jj: i64, k_len: i64) -> void {
+    let c_base = ii * n + jj;
+    let a_base = ii * n;
+    var k = kk;
+    while k < kk + k_len {
+        let va = simd::splat_f32x8(a[a_base + k]);
+        let b_base = k * n + jj;
+        var j: i64 = 0;
+        while j < 64 {
+            let vc = simd::load_f32x8(c, c_base + j);
+            let vb = simd::load_f32x8(b, b_base + j);
+            simd::store_f32x8(var c, c_base + j, simd::fma_f32x8(va, vb, vc));
+            j = j + 8;
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+struct PaddedScale {
+    tag: u8,
+    factor: f32,
+}
+
+fn gemm_with_padded_struct_simd(scales: []PaddedScale, b: []f32, var c: []f32, k_len: i64) -> void {
+    if mem::count<f32>(c) < 16 or mem::count<f32>(b) < 16 or k_len < 0 or mem::count<PaddedScale>(scales) < k_len {
+        return;
+    }
+    var k: i64 = 0;
+    while k < k_len {
+        let vs = simd::splat_f32x8(scales[k].factor);
+        var j: i64 = 0;
+        while j < 16 {
+            let vc = simd::load_f32x8(c, j);
+            let vb = simd::load_f32x8(b, j);
+            simd::store_f32x8(var c, j, simd::fma_f32x8(vs, vb, vc));
+            j = j + 8;
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+fn gemm_with_padded_struct_scalar(scales: []PaddedScale, b: []f32, var c: []f32, k_len: i64) -> void {
+    if mem::count<f32>(c) < 16 or mem::count<f32>(b) < 16 or k_len < 0 or mem::count<PaddedScale>(scales) < k_len {
+        return;
+    }
+    var k: i64 = 0;
+    while k < k_len {
+        let sv = scales[k].factor;
+        var j: i64 = 0;
+        while j < 16 {
+            c[j] = simd::fma_f32(sv, b[j], c[j]);
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+test "stride>1 1D conv, j=jj..jj+32, f32x8 bs=64, and []Struct alias match scalar" {
+    region r(mem::page_backing()) {
+        let out_len: i64 = 64;
+        let klen: i64 = 8;
+        var src_arr = array::with_capacity<f32>(var r, out_len + klen);
+        for 0..(out_len + klen) |i| {
+            src_arr.push(var r, cast<f32>((i * 5 + 1) % 13 - 6) * 0.25);
+        }
+        var kern_arr = array::with_capacity<f32>(var r, klen);
+        for 0..klen |k| {
+            kern_arr.push(var r, cast<f32>(k + 1) * 0.125);
+        }
+        var dst_arr = array::with_capacity<f32>(var r, out_len);
+        for 0..out_len |_i| {
+            dst_arr.push(var r, 99.0);
+        }
+        let src_s = src_arr.as_slice();
+        let kern_s = kern_arr.as_slice();
+        var dst = dst_arr.as_mut_slice();
+        conv1d_f32x8_stride16(src_s, kern_s, var dst);
+        for 0..out_len |i| {
+            var ref_sum: f32 = 0.0;
+            for 0..klen |k| {
+                ref_sum = simd::fma_f32(kern_s[k], src_s[i + k], ref_sum);
+            }
+            testing::expect(dst[i] == ref_sum);
+        }
+
+        let n: i64 = 64;
+        let total = n * n;
+        var a64 = array::with_capacity<f64>(var r, total);
+        var b64 = array::with_capacity<f64>(var r, total);
+        var c_rel = array::with_capacity<f64>(var r, total);
+        var c_ref = array::with_capacity<f64>(var r, total);
+        for 0..total |i| {
+            a64.push(var r, cast<f64>((i * 3 + 1) % 11 - 5) * 0.25);
+            b64.push(var r, cast<f64>((i * 7 + 2) % 13 - 6) * 0.25);
+            c_rel.push(var r, cast<f64>(i % 7) * 0.125);
+            c_ref.push(var r, cast<f64>(i % 7) * 0.125);
+        }
+        let a64_s = a64.as_slice();
+        let b64_s = b64.as_slice();
+        var c_rel_s = c_rel.as_mut_slice();
+        var c_ref_s = c_ref.as_mut_slice();
+        for 0..4 |ii| {
+            gemm_rel_j_f64x8(a64_s, b64_s, var c_rel_s, n, ii, 0, 32, 16);
+            gemm_tile_scalar(a64_s, b64_s, var c_ref_s, n, ii, 0, 32, 16);
+        }
+        for 0..total |i| {
+            testing::expect(c_rel_s[i] == c_ref_s[i]);
+        }
+
+        var a32 = array::with_capacity<f32>(var r, total);
+        var b32 = array::with_capacity<f32>(var r, total);
+        var c32_simd = array::with_capacity<f32>(var r, total);
+        var c32_ref = array::with_capacity<f32>(var r, total);
+        for 0..total |i| {
+            let av = cast<f32>((i * 5 + 3) % 11 - 5) * 0.25;
+            let bv = cast<f32>((i * 9 + 1) % 13 - 6) * 0.25;
+            let cv = cast<f32>(i % 5) * 0.125;
+            a32.push(var r, av);
+            b32.push(var r, bv);
+            c32_simd.push(var r, cv);
+            c32_ref.push(var r, cv);
+        }
+        let a32_s = a32.as_slice();
+        let b32_s = b32.as_slice();
+        var c32_s = c32_simd.as_mut_slice();
+        var c32_r = c32_ref.as_mut_slice();
+        gemm_bs64_f32x8(a32_s, b32_s, var c32_s, n, 1, 0, 0, 16);
+        for 0..16 |k| {
+            let av = a32_s[n + k];
+            for 0..64 |j| {
+                c32_r[n + j] = simd::fma_f32(av, b32_s[k * n + j], c32_r[n + j]);
+            }
+        }
+        for 0..total |i| {
+            testing::expect(c32_s[i] == c32_r[i]);
+        }
+
+        var scales_arr = array::with_capacity<PaddedScale>(var r, 8);
+        for 0..8 |k| {
+            scales_arr.push(var r, PaddedScale { tag: cast<u8>(k), factor: cast<f32>(k + 1) * 0.25 });
+        }
+        var sb = array::with_capacity<f32>(var r, 16);
+        var sc_simd = array::with_capacity<f32>(var r, 16);
+        var sc_ref = array::with_capacity<f32>(var r, 16);
+        for 0..16 |j| {
+            sb.push(var r, cast<f32>(j + 1) * 0.5);
+            sc_simd.push(var r, cast<f32>(j) * 0.125);
+            sc_ref.push(var r, cast<f32>(j) * 0.125);
+        }
+        let scales_s = scales_arr.as_slice();
+        let sb_s = sb.as_slice();
+        var sc_s = sc_simd.as_mut_slice();
+        var sc_r = sc_ref.as_mut_slice();
+        gemm_with_padded_struct_simd(scales_s, sb_s, var sc_s, 8);
+        gemm_with_padded_struct_scalar(scales_s, sb_s, var sc_r, 8);
+        for 0..16 |j| {
+            testing::expect(sc_s[j] == sc_r[j]);
+        }
+
+        let raw_s = unsafe malloc(cast<usize>(128));
+        let raw_r = unsafe malloc(cast<usize>(128));
+        defer unsafe free(raw_s);
+        defer unsafe free(raw_r);
+        let f_s = unsafe mut_view_from_ptr(unsafe cast<ptr<f32>>(raw_s), 32);
+        let f_r = unsafe mut_view_from_ptr(unsafe cast<ptr<f32>>(raw_r), 32);
+        for 0..32 |i| {
+            let v = cast<f32>(i + 1) * 0.25;
+            f_s[i] = v;
+            f_r[i] = v;
+        }
+        let ps_s = unsafe view_from_ptr(unsafe cast<ptr<PaddedScale>>(raw_s), 8);
+        let ps_r = unsafe view_from_ptr(unsafe cast<ptr<PaddedScale>>(raw_r), 8);
+        var ov_c_s = unsafe mut_view_from_ptr(unsafe cast<ptr<f32>>(unsafe ptr_offset(raw_s, 16)), 28);
+        var ov_c_r = unsafe mut_view_from_ptr(unsafe cast<ptr<f32>>(unsafe ptr_offset(raw_r, 16)), 28);
+        gemm_with_padded_struct_simd(ps_s, sb_s, var ov_c_s, 8);
+        gemm_with_padded_struct_scalar(ps_r, sb_s, var ov_c_r, 8);
+        for 0..32 |i| {
+            testing::expect(f_s[i] == f_r[i]);
+        }
+    }
+}
