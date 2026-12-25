@@ -1885,3 +1885,256 @@ test "win64 deferred frame parks callee-saved registers in volatile xmm register
         }
     }
 }
+
+test "x86-64 Call uses inst.signed rather than _kz prefix for C ABI return moves" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |mode| {
+            var func = new_function(var mem_r);
+            func.calls = true;
+            func.ret_words = 1;
+            let entry = func.add_block(var mem_r);
+            var syms = new_sym_table(var mem_r);
+            let fn_sym = syms.intern(var mem_r, "_kz_caller");
+            let ext_sym = syms.intern(var mem_r, "_kz_ext_c_fn");
+            var call = blank(MOp::Call);
+            call.sym = ext_sym;
+            call.imm = 0;
+            call.signed = mode == 1;
+            func.emit(var mem_r, entry, call);
+            func.end(entry, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            var order = array::new<i64>(var mem_r);
+            order.push(var mem_r, entry);
+            let allocation = Allocation {
+                order: move order,
+                saved: array::new<i64>(var mem_r),
+                deferred: no_deferred_frame(var mem_r),
+                split_entry: -1
+            };
+            var out = new_out(var mem_r, Format::MachO);
+            out.optimized = true;
+            out.obj.x86 = true;
+            out.obj.enter(var mem_r, var syms, SectionKind::Text);
+            let start = out.obj.here();
+            begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+            amd64_print_function(var mem_r, var out, var func, allocation, var syms, Arch::Amd64, Format::MachO);
+            out.obj.end_function(var mem_r);
+            testing::expect_equal<i64>(0, out.obj.failure.len());
+            if out.obj.sections.at(0) |section| {
+                let bytes = section.bytes.as_bytes();
+                let has_rax_to_rdi = has_hex(bytes, start, out.obj.here(), "4889c7");
+                testing::expect(has_rax_to_rdi == (mode == 1));
+            } else {
+                testing::expect(false);
+            }
+        }
+    }
+}
+
+test "x86-64 volatile loads and stores resist dead deletion, RMW folding, memory pair folding, and compare sinking" {
+    region mem_r(mem::page_backing()) {
+        var dead_fn = new_function(var mem_r);
+        let slot = dead_fn.add_slot(var mem_r, 8, 8);
+        let b0 = dead_fn.add_block(var mem_r);
+        var vload = blank(MOp::Load);
+        vload.rd = 1;
+        vload.rn = reg_frame();
+        vload.slot = slot;
+        vload.width = 8;
+        vload.volatile = true;
+        dead_fn.emit(var mem_r, b0, vload);
+        var ret0 = blank(MOp::MovImm);
+        ret0.rd = 0;
+        ret0.imm = 7;
+        dead_fn.emit(var mem_r, b0, ret0);
+        dead_fn.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        let dead_code = printed_amd64(var mem_r, var dead_fn, 1);
+        let dc = dead_code.as_slice();
+        testing::expect(has_hex(dc, 0, mem::len(dc), "488b3424"));
+
+        var dead_nonvol = new_function(var mem_r);
+        let nv_slot = dead_nonvol.add_slot(var mem_r, 8, 8);
+        let b_nv = dead_nonvol.add_block(var mem_r);
+        var nvload = blank(MOp::Load);
+        nvload.rd = 1;
+        nvload.rn = reg_frame();
+        nvload.slot = nv_slot;
+        nvload.width = 8;
+        nvload.volatile = false;
+        dead_nonvol.emit(var mem_r, b_nv, nvload);
+        dead_nonvol.emit(var mem_r, b_nv, ret0);
+        dead_nonvol.end(b_nv, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        let nv_code = printed_amd64(var mem_r, var dead_nonvol, 1);
+        let nvc = nv_code.as_slice();
+        testing::expect(!has_hex(nvc, 0, mem::len(nvc), "488b3424"));
+
+        var rmw_fn = new_function(var mem_r);
+        let b1 = rmw_fn.add_block(var mem_r);
+        var lidx = blank(MOp::LoadIdx);
+        lidx.rd = 2;
+        lidx.rn = 0;
+        lidx.rm = 1;
+        lidx.imm = 3;
+        lidx.width = 8;
+        lidx.volatile = true;
+        var add1 = blank(MOp::AddImm);
+        add1.rd = 2;
+        add1.rn = 2;
+        add1.imm = 1;
+        var sidx = blank(MOp::StoreIdx);
+        sidx.rd = 2;
+        sidx.rn = 0;
+        sidx.rm = 1;
+        sidx.imm = 3;
+        sidx.width = 8;
+        sidx.volatile = true;
+        rmw_fn.emit(var mem_r, b1, lidx);
+        rmw_fn.emit(var mem_r, b1, add1);
+        rmw_fn.emit(var mem_r, b1, sidx);
+        rmw_fn.end(b1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        let rmw_code = printed_amd64(var mem_r, var rmw_fn, 1);
+        let rc = rmw_code.as_slice();
+        testing::expect(!has_hex(rc, 0, mem::len(rc), "488304f701"));
+
+        var pair_fn = new_function(var mem_r);
+        let b2 = pair_fn.add_block(var mem_r);
+        var vl = blank(MOp::Load);
+        vl.rd = 2;
+        vl.rn = 0;
+        vl.width = 8;
+        vl.volatile = true;
+        var sub = blank(MOp::Sub);
+        sub.rd = 1;
+        sub.rn = 1;
+        sub.rm = 2;
+        pair_fn.emit(var mem_r, b2, vl);
+        pair_fn.emit(var mem_r, b2, sub);
+        pair_fn.end(b2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        let pair_code = printed_amd64(var mem_r, var pair_fn, 1);
+        let pc = pair_code.as_slice();
+        testing::expect(has_hex(pc, 0, mem::len(pc), "488b17"));
+
+        var gap_fn = new_function(var mem_r);
+        let b3 = gap_fn.add_block(var mem_r);
+        let b4 = gap_fn.add_block(var mem_r);
+        let b5 = gap_fn.add_block(var mem_r);
+        var nl = blank(MOp::Load);
+        nl.rd = 2;
+        nl.rn = 0;
+        nl.width = 1;
+        var st = blank(MOp::Store);
+        st.rd = 1;
+        st.rn = 0;
+        st.width = 1;
+        var cmp = blank(MOp::CmpImm);
+        cmp.rn = 2;
+        cmp.imm = 5;
+        gap_fn.emit(var mem_r, b3, nl);
+        gap_fn.emit(var mem_r, b3, st);
+        gap_fn.emit(var mem_r, b3, cmp);
+        gap_fn.end(b3, Term::Flags, Cond::Eq, reg_none(), b4, b5);
+        gap_fn.end(b4, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        gap_fn.end(b5, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        var reads_buf = array::new<i64>(var mem_r);
+        if gap_fn.blocks.at(b3) |blk| {
+            testing::expect(!memory_compare_gap(var mem_r, blk, gap_fn.copies, var reads_buf, 0, 2, 2, cmp));
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "x86-64 plan_byte_branches skips volatile byte loads" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |mode| {
+            var func = new_function(var mem_r);
+            let b_test = func.add_block(var mem_r);
+            let b_update = func.add_block(var mem_r);
+            let b_exit = func.add_block(var mem_r);
+            var ld = blank(MOp::Load);
+            ld.rd = 2;
+            ld.rn = 0;
+            ld.width = 1;
+            ld.volatile = mode == 1;
+            var cmp = blank(MOp::CmpImm);
+            cmp.rn = 2;
+            cmp.imm = 0;
+            func.emit(var mem_r, b_test, ld);
+            func.emit(var mem_r, b_test, cmp);
+            func.end(b_test, Term::Flags, Cond::Ne, reg_none(), b_update, b_exit);
+
+            var eor = blank(MOp::Eor);
+            eor.rd = 1;
+            eor.rn = 1;
+            eor.rm = 2;
+            var ret_u = blank(MOp::Mov);
+            ret_u.rd = 8;
+            ret_u.rn = 1;
+            func.emit(var mem_r, b_update, eor);
+            func.emit(var mem_r, b_update, ret_u);
+            func.end(b_update, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            var ret_e = blank(MOp::Mov);
+            ret_e.rd = 8;
+            ret_e.rn = 1;
+            func.emit(var mem_r, b_exit, ret_e);
+            func.end(b_exit, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            var live_in = array::new<i64>(var mem_r);
+            var after = array::new<i64>(var mem_r);
+            var reads_buf = array::new<i64>(var mem_r);
+            var plans = array::new<ByteBranch>(var mem_r);
+            machine_liveness(var mem_r, func, var live_in, var reads_buf);
+            plan_byte_branches(var mem_r, func, live_in, var after, var reads_buf, var plans);
+            testing::expect_equal<i64>(if mode == 1 { 0 } else { 1 }, plans.len());
+
+            let code = printed_amd64(var mem_r, var func, 3);
+            let bytes = code.as_slice();
+            let has_mem_xorb = has_hex(bytes, 0, mem::len(bytes), "403237") or has_hex(bytes, 0, mem::len(bytes), "3237");
+            testing::expect(has_mem_xorb == (mode == 0));
+        }
+    }
+}
+
+test "x86-64 packed_udot saves a non-colliding spare zmm when both s14 and s15 are live" {
+    region mem_r(mem::page_backing()) {
+        let zmm0 = first_float_reg() + 5;
+        let zmm14 = vector_scratch(Arch::Amd64, 0);
+        let zmm15 = vector_scratch(Arch::Amd64, 1);
+
+        var rr_fn = new_function(var mem_r);
+        let b0 = rr_fn.add_block(var mem_r);
+        var u_rr = blank(MOp::PackedUDot);
+        u_rr.rd = zmm0;
+        u_rr.rn = zmm0;
+        u_rr.rm = zmm14;
+        u_rr.ra = zmm15;
+        u_rr.width = 64;
+        rr_fn.emit(var mem_r, b0, u_rr);
+        rr_fn.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        let rr_code = printed_amd64_for(var mem_r, var rr_fn, 1, stdtarget::Cpu::X86_64V4Vnni);
+        let rr = rr_code.as_slice();
+        testing::expect(has_hex(rr, 0, mem::len(rr), "4883ec40"));
+        testing::expect(has_hex(rr, 0, mem::len(rr), "62d1fe486fcf"));
+        testing::expect(has_hex(rr, 0, mem::len(rr), "62d27d4850ce"));
+        testing::expect(has_hex(rr, 0, mem::len(rr), "4883c440"));
+        testing::expect(!has_hex(rr, 0, mem::len(rr), "6251fe486ff7"));
+
+        var mx_fn = new_function(var mem_r);
+        let slot = mx_fn.add_slot(var mem_r, 64, 16);
+        let b1 = mx_fn.add_block(var mem_r);
+        var u_mx = blank(MOp::PackedUDot);
+        u_mx.rd = zmm14;
+        u_mx.rn = zmm14;
+        u_mx.rm = reg_frame();
+        u_mx.slot = slot;
+        u_mx.ra = zmm15;
+        u_mx.width = 64;
+        mx_fn.emit(var mem_r, b1, u_mx);
+        mx_fn.end(b1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        let mx_code = printed_amd64_for(var mem_r, var mx_fn, 1, stdtarget::Cpu::X86_64V4Vnni);
+        let mx = mx_code.as_slice();
+        testing::expect(has_hex(mx, 0, mem::len(mx), "4883ec40"));
+        testing::expect(has_hex(mx, 0, mem::len(mx), "4883c440"));
+        testing::expect(!has_hex(mx, 0, mem::len(mx), "6251fe486ff7"));
+    }
+}

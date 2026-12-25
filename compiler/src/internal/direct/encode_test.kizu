@@ -365,3 +365,142 @@ test "arm64 packed reduce keeps a reloaded v16 source across the initial ext" {
         testing::expect_equal<i64>(0x9E660202, words.get_or_panic(2));
     }
 }
+
+test "arm64 VFCmEq VFCmGt VFCmGe set sz bit for f64 2D lanes" {
+    region mem_r(mem::page_backing()) {
+        for 0..3 |oi| {
+            let op = if oi == 0 { MOp::VFCmEq } else if oi == 1 { MOp::VFCmGt } else { MOp::VFCmGe };
+            var f32_inst = blank(op);
+            f32_inst.width = 4;
+            f32_inst.vec = vec_regs(0, 1, 2);
+            let w32 = printed_arm64_words(var mem_r, f32_inst);
+            testing::expect_equal<i64>(1, w32.len());
+            testing::expect_equal<i64>(0, w32.get_or_panic(0) & (1 << 22));
+
+            var f64_inst = f32_inst;
+            f64_inst.width = 8;
+            let w64 = printed_arm64_words(var mem_r, f64_inst);
+            testing::expect_equal<i64>(1, w64.len());
+            testing::expect_equal<i64>(w32.get_or_panic(0) | (1 << 22), w64.get_or_panic(0));
+        }
+    }
+}
+
+test "arm64 find_memory_pair does not cross an intervening volatile access" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b = func.add_block(var mem_r);
+        var l0 = blank(MOp::Load);
+        l0.rd = 1;
+        l0.rn = 0;
+        l0.imm = 0;
+        l0.width = 8;
+        var vload = blank(MOp::Load);
+        vload.rd = 3;
+        vload.rn = 4;
+        vload.imm = 0;
+        vload.width = 8;
+        vload.volatile = true;
+        var l1 = blank(MOp::Load);
+        l1.rd = 2;
+        l1.rn = 0;
+        l1.imm = 8;
+        l1.width = 8;
+        var tail = blank(MOp::Add);
+        tail.rd = 0;
+        tail.rn = 1;
+        tail.rm = 2;
+        func.emit(var mem_r, b, l0);
+        func.emit(var mem_r, b, vload);
+        func.emit(var mem_r, b, l1);
+        func.emit(var mem_r, b, tail);
+        func.end(b, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        if func.blocks.at(b) |blk| {
+            testing::expect_equal<i64>(-1, find_memory_pair(func, blk, 1, l0, -1));
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "arm64 print_paired_frame_updates and frame_update_store reject volatile loads and stores" {
+    region mem_r(mem::page_backing()) {
+        let d0 = first_float_reg();
+        let d1 = first_float_reg() + 1;
+        let d2 = first_float_reg() + 2;
+        let d3 = first_float_reg() + 3;
+        for 0..4 |mode| {
+            var func = new_function(var mem_r);
+            let s0 = func.add_slot(var mem_r, 8, 8);
+            let s1 = func.add_slot(var mem_r, 8, 8);
+            var slot0 = func.slots.get_or_panic(s0);
+            slot0.offset = 0;
+            func.slots[s0] = slot0;
+            var slot1 = func.slots.get_or_panic(s1);
+            slot1.offset = 8;
+            func.slots[s1] = slot1;
+            let b = func.add_block(var mem_r);
+            var l0 = blank(MOp::Load);
+            l0.rd = d0;
+            l0.rn = reg_frame();
+            l0.slot = s0;
+            l0.width = 8;
+            l0.volatile = mode == 3;
+            var c0 = blank(MOp::FBin);
+            c0.rd = d1;
+            c0.rn = d0;
+            c0.rm = d2;
+            c0.width = 8;
+            var r0 = blank(MOp::FBin);
+            r0.rd = d0;
+            r0.rn = d1;
+            r0.rm = d3;
+            r0.width = 8;
+            var st0 = blank(MOp::Store);
+            st0.rd = d0;
+            st0.rn = reg_frame();
+            st0.slot = s0;
+            st0.width = 8;
+            st0.volatile = mode == 1;
+
+            var l1 = blank(MOp::Load);
+            l1.rd = d0;
+            l1.rn = reg_frame();
+            l1.slot = s1;
+            l1.width = 8;
+            var c1 = c0;
+            var r1 = r0;
+            var st1 = blank(MOp::Store);
+            st1.rd = d0;
+            st1.rn = reg_frame();
+            st1.slot = s1;
+            st1.width = 8;
+            st1.volatile = mode == 2;
+
+            func.emit(var mem_r, b, l0);
+            func.emit(var mem_r, b, c0);
+            func.emit(var mem_r, b, r0);
+            func.emit(var mem_r, b, st0);
+            func.emit(var mem_r, b, l1);
+            func.emit(var mem_r, b, c1);
+            func.emit(var mem_r, b, r1);
+            func.emit(var mem_r, b, st1);
+            func.end(b, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            testing::expect(frame_update_store(l0, st0) == (mode == 0 or mode == 2));
+            testing::expect(frame_update_store(l1, st1) == (mode != 2));
+
+            var syms = new_sym_table(var mem_r);
+            var out = new_out(var mem_r, Format::MachO);
+            out.optimized = true;
+            out.obj.enter(var mem_r, var syms, SectionKind::Text);
+            if func.blocks.at(b) |blk| {
+                let paired = print_paired_frame_updates(var mem_r, var out, func, blk, 0, l0, -1);
+                testing::expect(paired == (mode == 0));
+            } else {
+                testing::expect(false);
+            }
+        }
+    }
+}
