@@ -172,7 +172,28 @@ fn strict_round_up(value: i64, align: i64) -> ?i64 {
     return value + pad;
 }
 
-fn strict_type_layout(module: Module, bytes: []u8, depth: i64) -> StrictTypeLayout {
+fn strict_buffer_count(bytes: []u8) -> ?i64 {
+    let length = mem::len(bytes);
+    if length < 3 or bytes[0] != '[' {
+        return null;
+    }
+    var at = 1;
+    var count = 0;
+    while at < length and bytes[at] >= '0' and bytes[at] <= '9' {
+        let digit = cast<i64>(bytes[at] - '0');
+        if count > (9223372036854775807 - digit) / 10 {
+            return null;
+        }
+        count = count * 10 + digit;
+        at = at + 1;
+    }
+    if at == 1 or at + 1 >= length or bytes[at] != ']' or count <= 0 {
+        return null;
+    }
+    return count;
+}
+
+fn strict_type_layout(module: Module, bytes: []u8, depth: i64, ptr_bytes: i64) -> StrictTypeLayout {
     if depth > 32 or mem::len(bytes) == 0 {
         return StrictTypeLayout { size: 0, align: 1, known: false };
     }
@@ -188,9 +209,14 @@ fn strict_type_layout(module: Module, bytes: []u8, depth: i64) -> StrictTypeLayo
     if mem::equal_bytes(bytes, "u32") or mem::equal_bytes(bytes, "i32") or mem::equal_bytes(bytes, "f32") {
         return StrictTypeLayout { size: 4, align: 4, known: true };
     }
-    if mem::equal_bytes(bytes, "u64") or mem::equal_bytes(bytes, "i64") or mem::equal_bytes(bytes, "f64") or
-        mem::equal_bytes(bytes, "usize") or mem::equal_bytes(bytes, "isize") {
+    if mem::equal_bytes(bytes, "u64") or mem::equal_bytes(bytes, "i64") or mem::equal_bytes(bytes, "f64") {
         return StrictTypeLayout { size: 8, align: 8, known: true };
+    }
+    if mem::equal_bytes(bytes, "usize") or mem::equal_bytes(bytes, "isize") {
+        if ptr_bytes != 4 and ptr_bytes != 8 {
+            return StrictTypeLayout { size: 0, align: 1, known: false };
+        }
+        return StrictTypeLayout { size: ptr_bytes, align: ptr_bytes, known: true };
     }
     if mem::equal_bytes(bytes, "$v2f64") {
         return StrictTypeLayout { size: 16, align: 16, known: true };
@@ -207,7 +233,7 @@ fn strict_type_layout(module: Module, bytes: []u8, depth: i64) -> StrictTypeLayo
             let scalar = module.scalar_type(nominal);
             if !same_name(nominal, scalar) {
                 let stext = name_text(module.names, scalar);
-                return strict_type_layout(module, stext.as_bytes(), depth + 1);
+                return strict_type_layout(module, stext.as_bytes(), depth + 1, ptr_bytes);
             }
         }
     }
@@ -224,12 +250,11 @@ fn strict_type_layout(module: Module, bytes: []u8, depth: i64) -> StrictTypeLayo
     if module.error_sets.contains(bytes) {
         return StrictTypeLayout { size: 8, align: 8, known: true };
     }
-    if inline_buffer_count(bytes) |count| {
-        if count <= 0 {
+    if bytes[0] == '[' {
+        let count = strict_buffer_count(bytes) orelse
             return StrictTypeLayout { size: 0, align: 1, known: false };
-        }
         let elem = inline_buffer_elem(bytes);
-        let inner = strict_type_layout(module, elem, depth + 1);
+        let inner = strict_type_layout(module, elem, depth + 1, ptr_bytes);
         if !inner.known or inner.size <= 0 or count > 9223372036854775807 / inner.size {
             return StrictTypeLayout { size: 0, align: 1, known: false };
         }
@@ -242,7 +267,7 @@ fn strict_type_layout(module: Module, bytes: []u8, depth: i64) -> StrictTypeLayo
         while declared.fields.get(index) |field| {
             index = index + 1;
             let field_text = name_text(module.names, field.type_name);
-            let inner = strict_type_layout(module, field_text.as_bytes(), depth + 1);
+            let inner = strict_type_layout(module, field_text.as_bytes(), depth + 1, ptr_bytes);
             if !inner.known {
                 return StrictTypeLayout { size: 0, align: 1, known: false };
             }
@@ -266,7 +291,7 @@ fn strict_type_layout(module: Module, bytes: []u8, depth: i64) -> StrictTypeLayo
     return StrictTypeLayout { size: 0, align: 1, known: false };
 }
 
-fn strict_slice_elem_size(module: Module, type_name: Name) -> i64 {
+fn strict_slice_elem_size(module: Module, type_name: Name, ptr_bytes: i64) -> i64 {
     let text = name_text(module.names, type_name);
     let bytes = text.as_bytes();
     let length = mem::len(bytes);
@@ -274,7 +299,7 @@ fn strict_slice_elem_size(module: Module, type_name: Name) -> i64 {
         return 0;
     }
     let elem = bytes[2..length];
-    let layout = strict_type_layout(module, elem, 0);
+    let layout = strict_type_layout(module, elem, 0, ptr_bytes);
     if !layout.known or layout.size <= 0 {
         return 0;
     }
@@ -342,7 +367,8 @@ fn promote_vector_accumulators_in(
     target: stdtarget::Target,
     arm64: bool
 ) -> bool {
-    if stdtarget::pointer_width(target) != 64 {
+    let ptr_bits = stdtarget::pointer_width(target);
+    if ptr_bits != 64 {
         return false;
     }
     if !stdtarget::is_native(target) and target != stdtarget::Target::FreestandingArm64 {
@@ -351,6 +377,7 @@ fn promote_vector_accumulators_in(
     if !has_vector_rmw_candidate(module, function) {
         return false;
     }
+    let ptr_bytes = ptr_bits / 8;
     let budget = vec_promote_budget(module, function, target, arm64);
     var site = next_vec_promote_site(module, function);
     var skipped = map::new<i64, bool>(var scratch);
@@ -373,8 +400,8 @@ fn promote_vector_accumulators_in(
                     continue;
                 }
                 region attempt(round_r) {
-                    if analyze_vec_promote_loop(var attempt, module, blocks, preds, tree, defs, h, budget) |plan| {
-                        let slow_hdr = apply_vec_promote_plan(var r, var attempt, var module, function, blocks, defs, plan, site);
+                    if analyze_vec_promote_loop(var attempt, module, blocks, preds, tree, defs, h, budget, ptr_bytes) |plan| {
+                        let slow_hdr = apply_vec_promote_plan(var r, var attempt, var module, function, blocks, defs, plan, site, ptr_bytes);
                         let _ = skipped.put(var scratch, name_id(h_name), true);
                         if !is_empty(slow_hdr) {
                             let _ = skipped.put(var scratch, name_id(slow_hdr), true);
@@ -496,6 +523,32 @@ fn decompose_invariant_index(
     return out;
 }
 
+fn strip_id_chain(module: Module, defs: map::Map<i64, Instr>, value: Value) -> Value {
+    var cur = value;
+    var depth = 0;
+    while depth < 8 {
+        depth = depth + 1;
+        let instr = defs.get(name_id(cur.name)) orelse return cur;
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::Id and node.args.len() == 1 {
+            cur = node.args.get_or_panic(0);
+            continue;
+        }
+        return cur;
+    }
+    return cur;
+}
+
+fn is_const_ptr_to_elem(bytes: []u8, elem_bytes: []u8) -> bool {
+    let length = mem::len(bytes);
+    let elem_len = mem::len(elem_bytes);
+    if length != 11 + elem_len {
+        return false;
+    }
+    return mem::starts_with(bytes, "ptr<const ") and bytes[length - 1] == '>' and
+        mem::equal_bytes(bytes[10..length - 1], elem_bytes);
+}
+
 fn slice_origin_of_field_ref(
     module: Module,
     defs: map::Map<i64, Instr>,
@@ -507,35 +560,54 @@ fn slice_origin_of_field_ref(
         return null;
     }
     let elem_bytes = ref_bytes[1..mem::len(ref_bytes)];
-    var cur = ref_val;
-    var depth = 0;
-    while depth < 6 {
-        depth = depth + 1;
-        let instr = defs.get(name_id(cur.name)) orelse return null;
-        let node = module.instrs.at(instr.node);
-        if node.op == Op::Id and node.args.len() == 1 {
-            cur = node.args.get_or_panic(0);
-            continue;
-        }
-        if node.op == Op::Cast and node.args.len() == 1 {
-            cur = node.args.get_or_panic(0);
-            continue;
-        }
-        if node.op == Op::PtrOffset and node.args.len() == 2 {
-            cur = node.args.get_or_panic(0);
-            continue;
-        }
-        if node.op == Op::SlicePtr and node.args.len() == 1 {
-            let slice = node.args.get_or_panic(0);
-            let slice_text = name_text(module.names, slice.type_name);
-            let slice_bytes = slice_text.as_bytes();
-            if mem::len(slice_bytes) >= 3 and slice_bytes[0] == '[' and slice_bytes[1] == ']' and
-                mem::equal_bytes(slice_bytes[2..mem::len(slice_bytes)], elem_bytes) {
-                return slice;
-            }
-            return null;
-        }
+
+    let cast_val = strip_id_chain(module, defs, ref_val);
+    let cast_instr = defs.get(name_id(cast_val.name)) orelse return null;
+    let cast_node = module.instrs.at(cast_instr.node);
+    if cast_node.op != Op::Cast or cast_node.args.len() != 1 or
+        is_empty(cast_node.operand) or !is_empty(cast_node.immediate) or
+        !same_name(cast_node.operand, ref_val.type_name) or
+        !same_name(cast_node.result.type_name, ref_val.type_name) {
         return null;
+    }
+    let addr_val = cast_node.args.get_or_panic(0);
+    let addr_text = name_text(module.names, addr_val.type_name);
+    if !is_const_ptr_to_elem(addr_text.as_bytes(), elem_bytes) {
+        return null;
+    }
+
+    let off_val = strip_id_chain(module, defs, addr_val);
+    let off_instr = defs.get(name_id(off_val.name)) orelse return null;
+    let off_node = module.instrs.at(off_instr.node);
+    if off_node.op != Op::PtrOffset or off_node.args.len() != 2 {
+        return null;
+    }
+    let off_res_text = name_text(module.names, off_node.result.type_name);
+    if !is_const_ptr_to_elem(off_res_text.as_bytes(), elem_bytes) {
+        return null;
+    }
+    let base_val = off_node.args.get_or_panic(0);
+    let base_text = name_text(module.names, base_val.type_name);
+    if !is_const_ptr_to_elem(base_text.as_bytes(), elem_bytes) {
+        return null;
+    }
+
+    let ptr_val = strip_id_chain(module, defs, base_val);
+    let ptr_instr = defs.get(name_id(ptr_val.name)) orelse return null;
+    let ptr_node = module.instrs.at(ptr_instr.node);
+    if ptr_node.op != Op::SlicePtr or ptr_node.args.len() != 1 {
+        return null;
+    }
+    let ptr_res_text = name_text(module.names, ptr_node.result.type_name);
+    if !is_const_ptr_to_elem(ptr_res_text.as_bytes(), elem_bytes) {
+        return null;
+    }
+    let slice = ptr_node.args.get_or_panic(0);
+    let slice_text = name_text(module.names, slice.type_name);
+    let slice_bytes = slice_text.as_bytes();
+    if mem::len(slice_bytes) >= 3 and slice_bytes[0] == '[' and slice_bytes[1] == ']' and
+        mem::equal_bytes(slice_bytes[2..mem::len(slice_bytes)], elem_bytes) {
+        return slice;
     }
     return null;
 }
@@ -627,7 +699,8 @@ fn analyze_vec_promote_loop(
     tree: DominatorTree,
     defs: map::Map<i64, Instr>,
     header: i64,
-    budget: VecBudget
+    budget: VecBudget,
+    ptr_bytes: i64
 ) -> ?VecPromotePlan {
     let header_block = blocks.block_at(header);
     let header_name = blocks.name_at(header);
@@ -990,7 +1063,7 @@ fn analyze_vec_promote_loop(
                 if same_name(slice.name, target_slice.name) {
                     return null;
                 }
-                if strict_slice_elem_size(module, slice.type_name) <= 0 {
+                if strict_slice_elem_size(module, slice.type_name, ptr_bytes) <= 0 {
                     return null;
                 }
                 add_other_slice(var r, var other_slices, slice);
@@ -1001,7 +1074,7 @@ fn analyze_vec_promote_loop(
                 if same_name(slice.name, target_slice.name) {
                     return null;
                 }
-                if strict_slice_elem_size(module, slice.type_name) <= 0 {
+                if strict_slice_elem_size(module, slice.type_name, ptr_bytes) <= 0 {
                     return null;
                 }
                 add_other_slice(var r, var other_slices, slice);
@@ -1028,7 +1101,7 @@ fn analyze_vec_promote_loop(
                     }
                     slot_read[si] = true;
                 } else {
-                    if strict_slice_elem_size(module, slice.type_name) <= 0 {
+                    if strict_slice_elem_size(module, slice.type_name, ptr_bytes) <= 0 {
                         return null;
                     }
                     add_other_slice(var r, var other_slices, slice);
@@ -1203,7 +1276,8 @@ fn apply_vec_promote_plan(
     blocks: BlockIndex,
     defs: map::Map<i64, Instr>,
     plan: VecPromotePlan,
-    site: i64
+    site: i64,
+    ptr_bytes: i64
 ) -> Name {
     var prefix_str = string::from_bytes(var scratch, "vp");
     append_i64(var scratch, var prefix_str, site);
@@ -1247,7 +1321,7 @@ fn apply_vec_promote_plan(
         var oi = 0;
         while plan.other_slices.get(oi) |other| {
             oi = oi + 1;
-            let o_elem = strict_slice_elem_size(module, other.type_name);
+            let o_elem = strict_slice_elem_size(module, other.type_name, ptr_bytes);
             let o_range = ctx.emit_slice_byte_range(var r, var module, alias_block, other, o_elem);
             let c_before = ctx.fresh(var r, var module, "cb", "bool");
             add_new_instr(var r, var module, alias_block, c_before, Op::Binary, le_op, empty_name(), 2, c_range.end, o_range.base);
