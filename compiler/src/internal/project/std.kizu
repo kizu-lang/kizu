@@ -5,7 +5,6 @@ import compiler::internal::diagnostic;
 import compiler::internal::fsutil;
 import compiler::internal::lexer;
 import compiler::internal::manifest;
-import compiler::internal::sha256;
 import compiler::internal::token;
 import std::array;
 import std::fs;
@@ -39,6 +38,23 @@ pub fn (self: Loader) is_std_root(var r: mem::Region, root: []u8) -> bool {
     return mem::equal_bytes(actual_bytes, expected_bytes);
 }
 
+fn record_std_hint_files(var r: mem::Region, hint: StdDiskHint, var inputs: buildplan::InputLog) -> void {
+    if !inputs.enabled {
+        return;
+    }
+    var fi = 0;
+    while hint.file_digests.key_at(fi) |file_key| {
+        fi = fi + 1;
+        if hint.file_digests.at(file_key) |dig| {
+            if hint.file_stamps.get(file_key) |st| {
+                let dig_bytes = dig.as_bytes();
+                inputs.add_verified_file(var r, file_key, dig_bytes, st);
+            }
+        }
+    }
+    return;
+}
+
 fn (var self: Loader) read_std_graph(var r: mem::Region) -> Error!GraphResult {
     if self.std_hint.enabled and self.external_overrides.len() == 0 {
         let mpath = self.std_hint.manifest_path.as_bytes();
@@ -53,10 +69,12 @@ fn (var self: Loader) read_std_graph(var r: mem::Region) -> Error!GraphResult {
             }
             dindex = dindex + 1;
         }
+        record_std_hint_files(var r, self.std_hint, var self.inputs);
         return GraphResult::Graph(clone_graph(var r, self.std_hint.graph));
     }
     let lib_dir = self.lib_dir.as_bytes();
-    let dir = fsutil::path_join(var r, lib_dir, std_dir_name());
+    let raw_dir = fsutil::path_join(var r, lib_dir, std_dir_name());
+    let dir = fsutil::path_clean(var r, raw_dir.as_bytes());
     let dir_bytes = dir.as_bytes();
     let manifest_path = fsutil::path_join(var r, dir_bytes, manifest_file_name());
     let manifest_path_bytes = manifest_path.as_bytes();
@@ -211,6 +229,7 @@ fn memory_std_graph(
 ) -> GraphResult {
     var modules = array::new<Module>(var r);
     var seen_files = map::new<[]u8, string::String>(var r);
+    var seen_modules = map::new<[]u8, i64>(var r);
     let package_name = parsed.package_name.as_bytes();
     var root_index = 0;
     while parsed.paths.at(root_index) |source_root| {
@@ -230,12 +249,12 @@ fn memory_std_graph(
             if !mem::equal_bytes(path::extension(file), ".kizu") {
                 continue;
             }
-            if record_source_file(var r, var modules, var seen_files, package_name, root_bytes, file) |failed| {
+            if record_source_file(var r, var modules, var seen_files, var seen_modules, package_name, root_bytes, file) |failed| {
                 return GraphResult::Error(move failed);
             }
         }
     }
-    sort_modules(var modules);
+    sort_modules(var r, var modules, seen_modules);
     return GraphResult::Graph(Graph {
         package_name: copy_string(var r, parsed.package_name),
         dependencies: array::new<manifest::Dependency>(var r),
@@ -650,79 +669,43 @@ fn (var self: Loader) std_modules_from_hint(
     };
 }
 
+fn decode_std_chunk_from_hint(var r: mem::Region, hint: StdDiskHint, chunk_id: i64) -> ?DecodedStdChunk {
+    if hint.pack_header |header| {
+        let pbytes = hint.pack_bytes.as_bytes();
+        return pack_decode_std_chunk(var r, pbytes, header, chunk_id);
+    }
+    return null;
+}
+
 fn (var self: Loader) load_std_stripped_file(var r: mem::Region, file_bytes: []u8) -> ?string::String {
-    if self.std_hint.stripped_dir.len() == 0 {
+    if self.std_hint.pack_bytes.len() == 0 {
         return null;
     }
-    var want_digest = string::new(var r);
-    if self.std_hint.file_digests.at(file_bytes) |dig| {
-        let dig_bytes = dig.as_bytes();
-        want_digest.append_bytes(var r, dig_bytes);
-    } else {
-        return null;
+    let chunk_id = self.std_hint.file_chunks.get(file_bytes) orelse return null;
+    let entry_id = self.std_hint.file_entries.get(file_bytes) orelse return null;
+    if !self.std_hint.decoded_chunks.contains(chunk_id) {
+        let chunk = decode_std_chunk_from_hint(var r, self.std_hint, chunk_id) orelse return null;
+        if self.std_hint.decoded_chunks.put(var r, chunk_id, move chunk) |_| {}
     }
-    let want_bytes = want_digest.as_bytes();
-    region scratch(r) {
-        var name = string::from_bytes(var scratch, "std-file-");
-        name.append_bytes(var scratch, want_bytes);
-        name.append_bytes(var scratch, ".v1");
-        let dir_bytes = self.std_hint.stripped_dir.as_bytes();
-        let name_bytes = name.as_bytes();
-        let path = fsutil::path_join(var scratch, dir_bytes, name_bytes);
-        let path_bytes = path.as_bytes();
-        let raw = fsutil::read_file(self.io, var scratch, path_bytes, mem::Limit::Bytes(4194304)) catch return null;
-        let bytes = raw.as_bytes();
-        let total = mem::len(bytes);
-        if total < 66 or bytes[total - 1] != '\n' {
-            return null;
-        }
-        let footer_start = total - 65;
-        let body = bytes[0..footer_start];
-        let footer = bytes[footer_start..total - 1];
-        if !buildcache::is_lower_hex_64(footer) {
-            return null;
-        }
-        var check = string::new(var scratch);
-        sha256::append_fast_hex_digest_in(var scratch, body, var check);
-        let check_bytes = check.as_bytes();
-        if !mem::equal_bytes(check_bytes, footer) {
-            return null;
-        }
-        var cursor = 0;
-        let h_span = next_cache_line(body, var cursor) orelse return null;
-        if !mem::equal_bytes(body[h_span.start..h_span.end], "kizu-std-file-v1") {
-            return null;
-        }
-        let d_span = next_cache_line(body, var cursor) orelse return null;
-        if !mem::equal_bytes(body[d_span.start..d_span.end], want_bytes) {
-            return null;
-        }
-        let k_span = next_cache_line(body, var cursor) orelse return null;
-        let k_line = body[k_span.start..k_span.end];
-        var kept = array::new<i64>(var r);
-        var ks = 0;
-        var ki = 0;
-        let klen = mem::len(k_line);
-        while ki <= klen {
-            if ki == klen or k_line[ki] == ' ' {
-                if ki > ks {
-                    let v = parse_nonneg_decimal(k_line[ks..ki]) orelse return null;
-                    kept.push(var r, v);
-                } else if klen > 0 {
-                    return null;
-                }
-                ks = ki + 1;
+    var out_text = string::new(var r);
+    var kept_copy = array::new<i64>(var r);
+    var ok = false;
+    if self.std_hint.decoded_chunks.at(chunk_id) |chunk| {
+        if chunk.entries.at(entry_id) |entry| {
+            ok = true;
+            out_text.append_bytes(var r, entry.stripped.as_bytes());
+            var ki = 0;
+            while entry.kept.get(ki) |off| {
+                ki = ki + 1;
+                kept_copy.push(var r, off);
             }
-            ki = ki + 1;
         }
-        let l_span = next_cache_line(body, var cursor) orelse return null;
-        let slen = parse_nonneg_decimal(body[l_span.start..l_span.end]) orelse return null;
-        if slen < 0 or cursor + slen + 1 != mem::len(body) or body[cursor + slen] != '\n' {
-            return null;
-        }
-        if self.std_hint.stripped_kept.put(var r, file_bytes, move kept) |_| {}
-        return string::from_bytes(var r, body[cursor..cursor + slen]);
     }
+    if !ok {
+        return null;
+    }
+    if self.std_hint.stripped_kept.put(var r, file_bytes, move kept_copy) |_| {}
+    return move out_text;
 }
 
 fn clone_module(var r: mem::Region, module: Module) -> Module {
@@ -1118,18 +1101,7 @@ fn (var self: Loader) std_error_codes_at(
 ) -> Error!StdErrorCodesResult {
     if self.std_hint.enabled and self.external_overrides.len() == 0 {
         if self.std_hint.error_codes |codes| {
-            if self.inputs.enabled {
-                var fi = 0;
-                while self.std_hint.file_digests.key_at(fi) |file_key| {
-                    fi = fi + 1;
-                    if self.std_hint.file_digests.at(file_key) |dig| {
-                        if self.std_hint.file_stamps.get(file_key) |st| {
-                            let dig_bytes = dig.as_bytes();
-                            self.inputs.add_verified_file(var r, file_key, dig_bytes, st);
-                        }
-                    }
-                }
-            }
+            record_std_hint_files(var r, self.std_hint, var self.inputs);
             return StdErrorCodesResult::Codes(codes.clone(var r));
         }
     }
@@ -1173,7 +1145,8 @@ fn number_std_error_sets_cached(
     now_ms: i64,
     var inputs: buildplan::InputLog
 ) -> Error!StdErrorCodesResult {
-    let std_dir = fsutil::path_join(var r, lib_dir, std_dir_name());
+    let raw_std_dir = fsutil::path_join(var r, lib_dir, std_dir_name());
+    let std_dir = fsutil::path_clean(var r, raw_std_dir.as_bytes());
     let std_dir_bytes = std_dir.as_bytes();
     let entries = collect_std_file_entries(var r, std_dir_bytes, graph);
     let allow_cache = mem::len(cache_dir) > 0 and

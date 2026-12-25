@@ -1,78 +1,140 @@
+import compiler::internal::buildcache;
+import compiler::internal::project;
 import compiler::internal::sha256;
+import std::array;
 import std::mem;
 import std::string;
 import std::testing;
 
 fn digest_of(var r: mem::Region, text: []u8) -> string::String {
     var out = string::new(var r);
-    sha256::append_hex_digest_in(var r, text, var out);
+    sha256::append_blake3_hex_digest_in(var r, text, var out);
     return move out;
 }
 
 fn parses(var r: mem::Region, bytes: []u8) -> bool {
-    if parse_summary(var r, bytes) |_| {
+    if parse_pack_summary(var r, bytes) |_| {
         return true;
     }
     return false;
 }
 
-fn sealed(var r: mem::Region, body: []u8) -> string::String {
-    var out = string::from_bytes(var r, body);
-    sha256::append_hex_digest_in(var r, body, var out);
-    out.append_byte(var r, '\n');
+fn sample_pack(var r: mem::Region, magic: []u8, kept_len: i64) -> string::String {
+    let context = digest_of(var r, "context");
+    let global = digest_of(var r, "global");
+    let inputs = digest_of(var r, "inputs");
+    let source = digest_of(var r, "source");
+    let pub_sig = digest_of(var r, "pub-sig");
+    let iface = digest_of(var r, "iface");
+    let fdig = digest_of(var r, "file-0");
+
+    var entries = array::new<project::StubEntry>(var r);
+    var entry_kept = array::new<i64>(var r);
+    entry_kept.push(var r, 48);
+    var priv_names = array::new<string::String>(var r);
+    let pn = string::from_bytes(var r, "helper");
+    priv_names.push(var r, move pn);
+    let sample_pub = string::from_bytes(var r, "pub fn entry(x: i64) -> i64 {}");
+    let sample_priv = string::from_bytes(var r, "fn helper(x: i64) -> i64 {}\n");
+    entries.push(var r, project::StubEntry {
+        kept: move entry_kept,
+        priv_names: move priv_names,
+        pub_stub: move sample_pub,
+        priv_decls: move sample_priv
+    });
+    var chunk_blobs = array::new<string::String>(var r);
+    var chunk_ulens = array::new<i64>(var r);
+    var comp = string::new(var r);
+    let ulen = project::pack_encode_stub_chunk(var r, entries, var comp);
+    chunk_blobs.push(var r, move comp);
+    chunk_ulens.push(var r, ulen);
+
+    var manifest = string::new(var r);
+    let _ = project::pack_put_hex32(var r, var manifest, context.as_bytes());
+    let _ = project::pack_put_hex32(var r, var manifest, global.as_bytes());
+    let _ = project::pack_put_hex32(var r, var manifest, inputs.as_bytes());
+    project::pack_put_bytes(var r, var manifest, "/app");
+    project::pack_put_uvarint(var r, var manifest, 1);
+    project::pack_put_bytes(var r, var manifest, "app::users");
+    let _ = project::pack_put_hex32(var r, var manifest, source.as_bytes());
+    let _ = project::pack_put_hex32(var r, var manifest, pub_sig.as_bytes());
+    let _ = project::pack_put_hex32(var r, var manifest, iface.as_bytes());
+    manifest.append_byte(var r, cast<u8>(64 | 8));
+    project::pack_put_uvarint(var r, var manifest, 0);
+    project::pack_put_uvarint(var r, var manifest, 0);
+    project::pack_put_uvarint(var r, var manifest, kept_len);
+    for 0..kept_len |k| {
+        project::pack_put_uvarint(var r, var manifest, k * 10);
+    }
+    project::pack_put_uvarint(var r, var manifest, 1);
+    project::pack_put_bytes(var r, var manifest, "src/users/users.kizu");
+    let _ = project::pack_put_hex32(var r, var manifest, fdig.as_bytes());
+    let stamp = buildcache::FileStamp {
+        dev: 1,
+        ino: 42,
+        mode: 33188,
+        size: 128,
+        mtime_sec: 1700000000,
+        mtime_nsec: 123,
+        ctime_sec: 1700000000,
+        ctime_nsec: 123
+    };
+    project::pack_put_stamp(var r, var manifest, stamp);
+    project::pack_put_svarint(var r, var manifest, 0);
+    project::pack_put_svarint(var r, var manifest, 0);
+
+    var out = string::new(var r);
+    project::pack_build_container(var r, magic, manifest.as_bytes(), chunk_blobs, chunk_ulens, var out);
     return move out;
 }
 
-fn sample_body(var r: mem::Region, header: []u8, kept: []u8) -> string::String {
-    let context = digest_of(var r, "context");
-    let global = digest_of(var r, "global");
-    let source = digest_of(var r, "source");
-    let iface = digest_of(var r, "iface");
-    var body = string::from_bytes(var r, header);
-    body.append_byte(var r, '\n');
-    body.append_string(var r, context);
-    body.append_byte(var r, '\n');
-    body.append_string(var r, global);
-    body.append_bytes(var r, "\n1\napp::users\n");
-    body.append_string(var r, source);
-    body.append_byte(var r, '\n');
-    body.append_string(var r, iface);
-    body.append_bytes(var r, "\n0\n");
-    body.append_bytes(var r, kept);
-    body.append_bytes(var r, "\n0\n");
-    return move body;
-}
-
-test "a sealed check summary round-trips its modules and kept bodies" {
+test "a sealed zstd check pack round-trips modules, stubs, flags, and kept bodies" {
     region r(mem::page_backing()) {
-        let body = sample_body(var r, "kizu-modcache-check-v3", "0 120 1 48");
-        let body_bytes = body.as_bytes();
-        let record = sealed(var r, body_bytes);
+        let record = sample_pack(var r, project::check_pack_magic(), 4);
         let record_bytes = record.as_bytes();
-        if parse_summary(var r, record_bytes) |summary| {
+        if parse_pack_summary(var r, record_bytes) |summary| {
             testing::expect(summary.modules.len() == 1);
             if summary.modules.at(0) |module| {
-                let path = module.path.as_bytes();
-                testing::expect_equal<[]u8>("app::users", path);
+                testing::expect_equal<[]u8>("app::users", module.path.as_bytes());
+                testing::expect(module.has_ct_secrets);
+                testing::expect(module.has_fast);
                 testing::expect(module.kept.len() == 4);
-                testing::expect(module.kept.get_or_panic(1) == 120);
-                testing::expect(module.kept.get_or_panic(3) == 48);
+                testing::expect(module.kept.get_or_panic(1) == 10);
+                testing::expect(module.file_names.len() == 1);
+                if module.file_names.at(0) |fname| {
+                    testing::expect_equal<[]u8>("/app/src/users/users.kizu", fname.as_bytes());
+                }
+                testing::expect(module.file_chunks.get_or_panic(0) == 0);
+                testing::expect(module.file_entries.get_or_panic(0) == 0);
             }
             let global = digest_of(var r, "global");
-            let want = global.as_bytes();
-            let have = summary.global_digest.as_bytes();
-            testing::expect_equal<[]u8>(want, have);
+            testing::expect_equal<[]u8>(global.as_bytes(), summary.global_digest.as_bytes());
+            if project::pack_verify_header(var r, record_bytes, project::check_pack_magic()) |hdr| {
+                if project::pack_decode_stub_chunk(var r, record_bytes, hdr, 0) |chunk| {
+                    testing::expect(chunk.entries.len() == 1);
+                    if chunk.entries.at(0) |entry| {
+                        testing::expect_equal<[]u8>("pub fn entry(x: i64) -> i64 {}", entry.pub_stub.as_bytes());
+                        testing::expect_equal<[]u8>("fn helper(x: i64) -> i64 {}\n", entry.priv_decls.as_bytes());
+                        testing::expect(entry.priv_names.len() == 1);
+                        if entry.priv_names.at(0) |pn| {
+                            testing::expect_equal<[]u8>("helper", pn.as_bytes());
+                        }
+                    }
+                } else {
+                    testing::expect(false);
+                }
+            } else {
+                testing::expect(false);
+            }
         } else {
             testing::expect(false);
         }
     }
 }
 
-test "truncated, corrupted, and version-mismatched summaries are ignored" {
+test "truncated, corrupted, and version-mismatched zstd packs are ignored" {
     region r(mem::page_backing()) {
-        let body = sample_body(var r, "kizu-modcache-check-v3", "");
-        let body_bytes = body.as_bytes();
-        let record = sealed(var r, body_bytes);
+        let record = sample_pack(var r, project::check_pack_magic(), 0);
         let record_bytes = record.as_bytes();
         testing::expect(parses(var r, record_bytes));
         testing::expect(!parses(var r, record_bytes[0..mem::len(record_bytes) - 1]));
@@ -82,33 +144,23 @@ test "truncated, corrupted, and version-mismatched summaries are ignored" {
         var flipped = string::new(var r);
         for 0..mem::len(record_bytes) |index| {
             let byte = record_bytes[index];
-            if index == 30 {
-                flipped.append_byte(var r, if byte == 'a' { 'b' } else { 'a' });
+            if index == 20 {
+                flipped.append_byte(var r, byte ^ 1);
             } else {
                 flipped.append_byte(var r, byte);
             }
         }
-        let flipped_bytes = flipped.as_bytes();
-        testing::expect(!parses(var r, flipped_bytes));
+        testing::expect(!parses(var r, flipped.as_bytes()));
 
-        let older = sample_body(var r, "kizu-modcache-check-v0", "");
-        let older_bytes = older.as_bytes();
-        let older_record = sealed(var r, older_bytes);
-        let older_record_bytes = older_record.as_bytes();
-        testing::expect(!parses(var r, older_record_bytes));
+        let older = sample_pack(var r, "KZCPK000", 0);
+        testing::expect(!parses(var r, older.as_bytes()));
 
-        let odd = sample_body(var r, "kizu-modcache-check-v3", "0 120 1");
-        let odd_bytes = odd.as_bytes();
-        let odd_record = sealed(var r, odd_bytes);
-        let odd_record_bytes = odd_record.as_bytes();
-        testing::expect(!parses(var r, odd_record_bytes));
+        let odd = sample_pack(var r, project::check_pack_magic(), 3);
+        testing::expect(!parses(var r, odd.as_bytes()));
 
-        var extra = string::from_bytes(var r, body_bytes);
-        extra.append_bytes(var r, "app::extra\n");
-        let extra_bytes = extra.as_bytes();
-        let extra_record = sealed(var r, extra_bytes);
-        let extra_record_bytes = extra_record.as_bytes();
-        testing::expect(!parses(var r, extra_record_bytes));
+        var extra = string::from_bytes(var r, record_bytes);
+        extra.append_byte(var r, 0);
+        testing::expect(!parses(var r, extra.as_bytes()));
     }
 }
 
@@ -154,5 +206,192 @@ test "check contexts reject line breaks and separate compilers" {
         };
         var third = string::new(var r);
         testing::expect(!append_context(var r, broken, var third));
+    }
+}
+
+test "pack varints, relative paths, and multi-chunk std/check packs round-trip cleanly" {
+    region r(mem::page_backing()) {
+        var ubuf = string::new(var r);
+        project::pack_put_uvarint(var r, var ubuf, 0);
+        project::pack_put_uvarint(var r, var ubuf, 127);
+        project::pack_put_uvarint(var r, var ubuf, 128);
+        project::pack_put_uvarint(var r, var ubuf, 1700000000);
+        var uat = 0;
+        let ubytes = ubuf.as_bytes();
+        testing::expect((project::pack_get_uvarint(ubytes, var uat) orelse 0 - 1) == 0);
+        testing::expect((project::pack_get_uvarint(ubytes, var uat) orelse 0 - 1) == 127);
+        testing::expect((project::pack_get_uvarint(ubytes, var uat) orelse 0 - 1) == 128);
+        testing::expect((project::pack_get_uvarint(ubytes, var uat) orelse 0 - 1) == 1700000000);
+        testing::expect(uat == mem::len(ubytes));
+
+        var sbuf = string::new(var r);
+        project::pack_put_svarint(var r, var sbuf, 0);
+        project::pack_put_svarint(var r, var sbuf, 0 - 1);
+        project::pack_put_svarint(var r, var sbuf, 1);
+        project::pack_put_svarint(var r, var sbuf, 0 - 65536);
+        project::pack_put_svarint(var r, var sbuf, 999999999);
+        var sat = 0;
+        let sbytes = sbuf.as_bytes();
+        testing::expect((project::pack_get_svarint(sbytes, var sat) orelse 42) == 0);
+        testing::expect((project::pack_get_svarint(sbytes, var sat) orelse 42) == 0 - 1);
+        testing::expect((project::pack_get_svarint(sbytes, var sat) orelse 42) == 1);
+        testing::expect((project::pack_get_svarint(sbytes, var sat) orelse 42) == 0 - 65536);
+        testing::expect((project::pack_get_svarint(sbytes, var sat) orelse 42) == 999999999);
+        testing::expect(sat == mem::len(sbytes));
+
+        let rel_child = project::pack_rel_path(var r, "/app", "/app/src/a/a.kizu");
+        testing::expect_equal<[]u8>("src/a/a.kizu", rel_child.as_bytes());
+        let joined_child = project::pack_join_rel(var r, "/app", rel_child.as_bytes());
+        testing::expect_equal<[]u8>("/app/src/a/a.kizu", joined_child.as_bytes());
+        let rel_same = project::pack_rel_path(var r, "/app", "/app");
+        testing::expect_equal<[]u8>(".", rel_same.as_bytes());
+        let joined_same = project::pack_join_rel(var r, "/app", rel_same.as_bytes());
+        testing::expect_equal<[]u8>("/app", joined_same.as_bytes());
+
+        var std_entries = array::new<project::StdStubEntry>(var r);
+        for 0..20 |idx| {
+            var kept = array::new<i64>(var r);
+            if idx % 3 == 0 {
+                kept.push(var r, idx * 4);
+            }
+            let text = string::from_bytes(var r, "pub fn f() -> i64 {}");
+            std_entries.push(var r, project::StdStubEntry {
+                kept: move kept,
+                stripped: move text
+            });
+        }
+        var cblobs = array::new<string::String>(var r);
+        var culens = array::new<i64>(var r);
+        var c0 = string::new(var r);
+        let u0 = project::pack_encode_std_chunk_range(var r, std_entries, 0, 16, var c0);
+        cblobs.push(var r, move c0);
+        culens.push(var r, u0);
+        var c1 = string::new(var r);
+        let u1 = project::pack_encode_std_chunk_range(var r, std_entries, 16, 20, var c1);
+        cblobs.push(var r, move c1);
+        culens.push(var r, u1);
+        var std_pack = string::new(var r);
+        project::pack_build_container(var r, project::std_pack_magic(), "manifest-body", cblobs, culens, var std_pack);
+        let sp_bytes = std_pack.as_bytes();
+        if project::pack_verify_header(var r, sp_bytes, project::std_pack_magic()) |hdr| {
+            testing::expect(hdr.chunks.len() == 2);
+            if project::pack_decode_manifest(var r, sp_bytes, hdr) |m| {
+                testing::expect_equal<[]u8>("manifest-body", m.as_bytes());
+            } else {
+                testing::expect(false);
+            }
+            if project::pack_decode_std_chunk(var r, sp_bytes, hdr, 0) |dec0| {
+                testing::expect(dec0.entries.len() == 16);
+            } else {
+                testing::expect(false);
+            }
+            if project::pack_decode_std_chunk(var r, sp_bytes, hdr, 1) |dec1| {
+                testing::expect(dec1.entries.len() == 4);
+                if dec1.entries.at(2) |e| {
+                    testing::expect(e.kept.len() == 1);
+                    testing::expect(e.kept.get_or_panic(0) == 72);
+                }
+            } else {
+                testing::expect(false);
+            }
+        } else {
+            testing::expect(false);
+        }
+        if project::pack_verify_header(var r, sp_bytes, project::check_pack_magic()) |_| {
+            testing::expect(false);
+        }
+
+        let rel_dot = project::pack_rel_path(var r, ".", "src/main.kizu");
+        testing::expect_equal<[]u8>("src/main.kizu", rel_dot.as_bytes());
+        let joined_dot = project::pack_join_rel(var r, ".", rel_dot.as_bytes());
+        testing::expect_equal<[]u8>("src/main.kizu", joined_dot.as_bytes());
+
+        let rel_sub = project::pack_rel_path(var r, "app", "app/src/main.kizu");
+        testing::expect_equal<[]u8>("src/main.kizu", rel_sub.as_bytes());
+        let joined_sub = project::pack_join_rel(var r, "app", rel_sub.as_bytes());
+        testing::expect_equal<[]u8>("app/src/main.kizu", joined_sub.as_bytes());
+
+        let rel_parent = project::pack_rel_path(var r, "app", "shared/foo.kizu");
+        testing::expect_equal<[]u8>("../shared/foo.kizu", rel_parent.as_bytes());
+        let joined_parent = project::pack_join_rel(var r, "app", rel_parent.as_bytes());
+        testing::expect_equal<[]u8>("shared/foo.kizu", joined_parent.as_bytes());
+
+        testing::expect(is_safe_std_rel("kizu.toml"));
+        testing::expect(is_safe_std_rel("."));
+        testing::expect(is_safe_std_rel("src/fmt/fmt.kizu"));
+        testing::expect(!is_safe_std_rel(""));
+        testing::expect(!is_safe_std_rel("/etc/passwd"));
+        testing::expect(!is_safe_std_rel("../escape"));
+        testing::expect(!is_safe_std_rel("a/../b"));
+        testing::expect(!is_safe_std_rel("a/.."));
+        testing::expect(!is_safe_std_rel("C:/win"));
+    }
+}
+
+test "crafted packs with oversized counts or O(M^2) import amplification are rejected" {
+    region r(mem::page_backing()) {
+        let context = digest_of(var r, "ctx");
+        let global = digest_of(var r, "glb");
+        let inputs = digest_of(var r, "inp");
+        let empty_blobs = array::new<string::String>(var r);
+        let empty_ulens = array::new<i64>(var r);
+
+        var huge_count_manifest = string::new(var r);
+        let _ = project::pack_put_hex32(var r, var huge_count_manifest, context.as_bytes());
+        let _ = project::pack_put_hex32(var r, var huge_count_manifest, global.as_bytes());
+        let _ = project::pack_put_hex32(var r, var huge_count_manifest, inputs.as_bytes());
+        project::pack_put_bytes(var r, var huge_count_manifest, "/app");
+        project::pack_put_uvarint(var r, var huge_count_manifest, 131072);
+        var huge_pack = string::new(var r);
+        project::pack_build_container(
+            var r,
+            project::check_pack_magic(),
+            huge_count_manifest.as_bytes(),
+            empty_blobs,
+            empty_ulens,
+            var huge_pack
+        );
+        testing::expect(!parses(var r, huge_pack.as_bytes()));
+
+        var amp_manifest = string::new(var r);
+        let _ = project::pack_put_hex32(var r, var amp_manifest, context.as_bytes());
+        let _ = project::pack_put_hex32(var r, var amp_manifest, global.as_bytes());
+        let _ = project::pack_put_hex32(var r, var amp_manifest, inputs.as_bytes());
+        project::pack_put_bytes(var r, var amp_manifest, "/app");
+        let amp_mods = 200;
+        project::pack_put_uvarint(var r, var amp_manifest, amp_mods);
+        var big_name = string::new(var r);
+        for 0..4096 |_| {
+            big_name.append_byte(var r, 'a');
+        }
+        let sdig = digest_of(var r, "s");
+        for 0..amp_mods |mi| {
+            if mi == 0 {
+                project::pack_put_bytes(var r, var amp_manifest, big_name.as_bytes());
+            } else {
+                project::pack_put_bytes(var r, var amp_manifest, "m");
+            }
+            let _ = project::pack_put_hex32(var r, var amp_manifest, sdig.as_bytes());
+            let _ = project::pack_put_hex32(var r, var amp_manifest, sdig.as_bytes());
+            let _ = project::pack_put_hex32(var r, var amp_manifest, sdig.as_bytes());
+            amp_manifest.append_byte(var r, cast<u8>(0));
+            project::pack_put_uvarint(var r, var amp_manifest, amp_mods);
+            for 0..amp_mods |_| {
+                project::pack_put_uvarint(var r, var amp_manifest, 0);
+            }
+            project::pack_put_uvarint(var r, var amp_manifest, 0);
+            project::pack_put_uvarint(var r, var amp_manifest, 0);
+            project::pack_put_uvarint(var r, var amp_manifest, 0);
+        }
+        var amp_pack = string::new(var r);
+        project::pack_build_container(
+            var r,
+            project::check_pack_magic(),
+            amp_manifest.as_bytes(),
+            empty_blobs,
+            empty_ulens,
+            var amp_pack
+        );
+        testing::expect(!parses(var r, amp_pack.as_bytes()));
     }
 }
