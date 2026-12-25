@@ -28,8 +28,9 @@ struct Problem {
 struct LspBuffers {
     documents: map::Map<[]u8, string::String>,
     versions: map::Map<[]u8, i64>,
-    published_hashes: map::Map<[]u8, u64>,
+    published_diagnostics: map::Map<[]u8, string::String>,
     published: array::Array<map::Map<[]u8, bool>>,
+    cancelled_ids: array::Array<string::String>,
 }
 
 union LspIndexedPos {
@@ -39,6 +40,7 @@ union LspIndexedPos {
 
 struct Snapshot {
     generation: i64,
+    last_used: i64,
     sources: source::SourceMap,
     line_indexes: array::Array<lsp::LineIndex>,
     path_to_id: map::Map<[]u8, source::SourceId>,
@@ -56,10 +58,9 @@ struct Session {
     snapshots: map::Map<[]u8, Snapshot>,
     valid_snapshots: map::Map<[]u8, Snapshot>,
     peek_snapshots: map::Map<[]u8, Snapshot>,
-    peek_order: array::Array<string::String>,
     snapshot_regions: map::Map<i64, mem::Region>,
-    cancelled_ids: map::Map<[]u8, bool>,
     next_snapshot: i64,
+    next_peek_use: i64,
     root: string::String,
     target: stdtarget::Target,
     initialized: bool,
@@ -68,6 +69,10 @@ struct Session {
 
 fn max_peek_snapshots() -> i64 {
     return 2;
+}
+
+fn max_cancelled_ids() -> i64 {
+    return 256;
 }
 
 fn lsp_heap_allocator() -> Allocator {
@@ -80,8 +85,9 @@ fn new_lsp_buffers() -> LspBuffers {
     return LspBuffers {
         documents: map::new_alloc<[]u8, string::String>(heap),
         versions: map::new_alloc<[]u8, i64>(heap),
-        published_hashes: map::new_alloc<[]u8, u64>(heap),
-        published: array::new_alloc<map::Map<[]u8, bool>>(heap)
+        published_diagnostics: map::new_alloc<[]u8, string::String>(heap),
+        published: array::new_alloc<map::Map<[]u8, bool>>(heap),
+        cancelled_ids: array::new_alloc<string::String>(heap)
     };
 }
 
@@ -106,30 +112,9 @@ fn clear_i64_map(var entries: map::Map<[]u8, i64>, heap: Allocator) -> void {
     return;
 }
 
-fn clear_u64_map(var entries: map::Map<[]u8, u64>, heap: Allocator) -> void {
-    while entries.len() > 0 {
-        region scratch(mem::page_backing()) {
-            var copied = string::new(var scratch);
-            if entries.key_at(entries.len() - 1) |key| {
-                copied.append_bytes(var scratch, key);
-            }
-            let bytes = copied.as_bytes();
-            let _ = entries.remove_alloc(heap, bytes);
-        }
-    }
-    return;
-}
-
-fn clear_bool_map_region(var r: mem::Region, var entries: map::Map<[]u8, bool>) -> void {
-    while entries.len() > 0 {
-        region scratch(r) {
-            var copied = string::new(var scratch);
-            if entries.key_at(entries.len() - 1) |key| {
-                copied.append_bytes(var scratch, key);
-            }
-            let bytes = copied.as_bytes();
-            let _ = entries.remove(var r, bytes);
-        }
+fn clear_cancelled_ids(var entries: array::Array<string::String>, heap: Allocator) -> void {
+    while entries.pop() |entry| {
+        entry.deinit(heap);
     }
     return;
 }
@@ -139,34 +124,75 @@ fn (move self: LspBuffers) close() -> void {
     let heap = lsp_heap_allocator();
     clear_documents(var owned.documents, heap);
     clear_i64_map(var owned.versions, heap);
-    clear_u64_map(var owned.published_hashes, heap);
+    clear_documents(var owned.published_diagnostics, heap);
+    clear_cancelled_ids(var owned.cancelled_ids, heap);
     owned.clear_published();
+    owned.cancelled_ids.deinit(heap);
     owned.published.deinit(heap);
-    owned.published_hashes.deinit(heap);
+    owned.published_diagnostics.deinit(heap);
     owned.versions.deinit(heap);
     owned.documents.deinit(heap);
     return;
 }
 
-fn cancel_request(var storage: mem::Region, var r: mem::Region, var session: Session in storage, message: json::Value) -> void {
+fn record_cancelled_id(var entries: array::Array<string::String>, heap: Allocator, key: []u8) -> mem::Error!void {
+    var at = 0;
+    while entries.at(at) |existing| {
+        at = at + 1;
+        if mem::equal_bytes(existing.as_bytes(), key) {
+            return;
+        }
+    }
+    while entries.len() >= max_cancelled_ids() {
+        if entries.remove(0) |oldest| {
+            oldest.deinit(heap);
+        } else |_| {
+            break;
+        }
+    }
+    let copied = try string::from_bytes_alloc(heap, key);
+    errdefer copied.deinit(heap);
+    return entries.push_alloc(heap, move copied);
+}
+
+fn cancel_request(var r: mem::Region, var buffers: LspBuffers in _, message: json::Value) -> void {
     if lsp::value_at(message, "params.id") |id_val| {
         var key = string::new(var r);
         if lsp::id_key_of(var r, id_val, var key) {
             let key_bytes = key.as_bytes();
-            if session.cancelled_ids.put(var storage, key_bytes, true) |_| {}
+            if record_cancelled_id(var buffers.cancelled_ids, lsp_heap_allocator(), key_bytes) {} else |_| {}
         }
     }
     return;
 }
 
-fn take_cancelled(var storage: mem::Region, var r: mem::Region, var session: Session in storage, message: json::Value) -> bool {
+fn take_cancelled_id(var entries: array::Array<string::String>, heap: Allocator, key: []u8) -> bool {
+    var at = 0;
+    while at < entries.len() {
+        var matched = false;
+        if entries.at(at) |existing| {
+            matched = mem::equal_bytes(existing.as_bytes(), key);
+        }
+        if matched {
+            if entries.remove(at) |removed| {
+                removed.deinit(heap);
+            } else |_| {}
+            return true;
+        }
+        at = at + 1;
+    }
+    return false;
+}
+
+fn take_cancelled(var r: mem::Region, var buffers: LspBuffers in _, message: json::Value) -> bool {
+    if buffers.cancelled_ids.len() == 0 {
+        return false;
+    }
     if lsp::value_at(message, "id") |id_val| {
         var key = string::new(var r);
         if lsp::id_key_of(var r, id_val, var key) {
             let key_bytes = key.as_bytes();
-            if session.cancelled_ids.remove(var storage, key_bytes) |_| {
-                return true;
-            }
+            return take_cancelled_id(var buffers.cancelled_ids, lsp_heap_allocator(), key_bytes);
         }
     }
     return false;
@@ -189,10 +215,9 @@ fn lsp_command(io: Io, libraries: project::Libraries, target: stdtarget::Target)
             snapshots: map::new<[]u8, Snapshot>(var r),
             valid_snapshots: map::new<[]u8, Snapshot>(var r),
             peek_snapshots: map::new<[]u8, Snapshot>(var r),
-            peek_order: array::new<string::String>(var r),
             snapshot_regions: map::new<i64, mem::Region>(var r),
-            cancelled_ids: map::new<[]u8, bool>(var r),
             next_snapshot: 0,
+            next_peek_use: 0,
             root: string::new(var r),
             target: target,
             initialized: false,
@@ -254,29 +279,26 @@ fn lsp_command(io: Io, libraries: project::Libraries, target: stdtarget::Target)
                         }
                         return 1;
                     }
-                    if mem::equal_bytes(method, "$/cancelRequest") {
-                        cancel_request(var r, var req_r, var session, message);
-                        continue;
-                    }
-                    if mem::equal_bytes(method, "$/setTrace") {
-                        continue;
-                    }
-                    if lsp::has(message, "id") and take_cancelled(var r, var req_r, var session, message) {
-                        try answer_rpc_error(io, var req_r, message, -32800, "request cancelled");
-                        continue;
-                    }
                     if session.shut_down {
                         if lsp::has(message, "id") {
                             try answer_rpc_error(io, var req_r, message, -32600, "server has shut down");
                         }
-                    } else if !session.initialized and !mem::equal_bytes(method, "initialize") {
-                        if lsp::has(message, "id") {
+                    } else if !session.initialized {
+                        if mem::equal_bytes(method, "initialize") {
+                            try handle(io, var r, var req_r, var session, var buffers, method, message);
+                        } else if lsp::has(message, "id") {
                             try answer_rpc_error(io, var req_r, message, -32002, "server is not initialized");
                         }
+                    } else if mem::equal_bytes(method, "$/cancelRequest") {
+                        cancel_request(var req_r, var buffers, message);
+                    } else if mem::equal_bytes(method, "$/setTrace") {
+                        continue;
+                    } else if lsp::has(message, "id") and !mem::equal_bytes(method, "initialize") and take_cancelled(var req_r, var buffers, message) {
+                        try answer_rpc_error(io, var req_r, message, -32800, "request cancelled");
                     } else if mem::equal_bytes(method, "textDocument/didChange") {
                         let uri = lsp::text_at(message, "params.textDocument.uri");
-                        let applied = try remember_change(io, var req_r, var buffers, uri, message);
-                        let ok_stream = try coalesce_changes(io, var r, var req_r, var session, var buffers, uri, var reader, var queued);
+                        var applied = try remember_change(io, var req_r, var buffers, uri, message);
+                        let ok_stream = try coalesce_changes(io, var req_r, var buffers, uri, var reader, var queued, var applied);
                         if !ok_stream {
                             try lsp::write_message(io, var req_r,
                                 \\{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"invalid message frame"}}
@@ -317,19 +339,11 @@ fn record_document_version(var buffers: LspBuffers, uri: []u8, message: json::Va
 }
 
 fn remember_change(io: Io, var r: mem::Region, var buffers: LspBuffers in _, uri: []u8, message: json::Value) -> CliError!bool {
-    if mem::len(uri) == 0 {
+    if mem::len(uri) == 0 or !buffers.documents.contains(uri) {
         return false;
     }
     let heap = lsp_heap_allocator();
-    var found = false;
-    var result = lsp::ChangeResult::Empty;
-    if buffers.documents.at_mut(uri) |doc| {
-        found = true;
-        result = try lsp::apply_content_changes(var r, heap, var doc, message);
-    }
-    if !found {
-        return false;
-    }
+    let result = try lsp::apply_content_changes(heap, var buffers.documents, uri, message);
     match result {
         Ok => {
             try record_document_version(var buffers, uri, message);
@@ -348,13 +362,12 @@ fn remember_change(io: Io, var r: mem::Region, var buffers: LspBuffers in _, uri
 
 fn coalesce_changes(
     io: Io,
-    var storage: mem::Region,
     var r: mem::Region,
-    var session: Session in storage,
     var buffers: LspBuffers in _,
     uri: []u8,
     var reader: lsp::Reader in _,
-    var queued: string::String in _
+    var queued: string::String in _,
+    var applied: bool
 ) -> CliError!bool {
     let heap = lsp_heap_allocator();
     while true {
@@ -369,7 +382,7 @@ fn coalesce_changes(
                         let method = lsp::text_at(message, "method");
                         if mem::equal_bytes(lsp::text_at(message, "jsonrpc"), "2.0") and
                             mem::equal_bytes(method, "$/cancelRequest") {
-                            cancel_request(var storage, var msg_r, var session, message);
+                            cancel_request(var msg_r, var buffers, message);
                             continue;
                         }
                         let next_uri = lsp::text_at(message, "params.textDocument.uri");
@@ -379,7 +392,9 @@ fn coalesce_changes(
                             try queued.append_bytes_alloc(heap, bytes);
                             return true;
                         }
-                        let _ = try remember_change(io, var msg_r, var buffers, uri, message);
+                        if try remember_change(io, var msg_r, var buffers, uri, message) {
+                            applied = true;
+                        }
                     } else |_| {
                         queued.clear();
                         try queued.append_bytes_alloc(heap, bytes);
@@ -454,9 +469,9 @@ fn handle(io: Io, var storage: mem::Region, var r: mem::Region, var session: Ses
         session.shut_down = true;
         clear_documents(var buffers.documents, heap);
         clear_i64_map(var buffers.versions, heap);
-        clear_u64_map(var buffers.published_hashes, heap);
+        clear_documents(var buffers.published_diagnostics, heap);
+        clear_cancelled_ids(var buffers.cancelled_ids, heap);
         buffers.clear_published();
-        clear_bool_map_region(var storage, var session.cancelled_ids);
         drop_snapshots(var storage, var r, var session);
         session.release_snapshot_regions(var storage);
         region enc_r(r) {
@@ -787,34 +802,47 @@ unsafe fn detach_region_for_pool(move storage: mem::Region) -> mem::Region {
     return move storage;
 }
 
-fn (var self: Session) remove_peek_order_entry(var r: mem::Region, key: []u8) -> void {
-    var next = array::new<string::String>(var r);
-    var at = 0;
-    while self.peek_order.at(at) |entry| {
-        at = at + 1;
-        let bytes = entry.as_bytes();
-        if !mem::equal_bytes(bytes, key) {
-            let copied = string::from_bytes(var r, bytes);
-            next.push(var r, move copied);
-        }
+fn (var self: Session) touch_peek_key(key: []u8) -> void {
+    if self.peek_snapshots.at_mut(key) |snapshot| {
+        snapshot.last_used = self.next_peek_use;
+        self.next_peek_use = self.next_peek_use + 1;
     }
-    self.peek_order = move next;
-    return;
-}
-
-fn (var self: Session) touch_peek_key(var r: mem::Region, key: []u8) -> void {
-    self.remove_peek_order_entry(var r, key);
-    let copied = string::from_bytes(var r, key);
-    self.peek_order.push(var r, move copied);
     return;
 }
 
 fn (var self: Session) evict_peek_key(var r: mem::Region, key: []u8) -> void {
+    if self.peek_snapshots.len() == 0 {
+        return;
+    }
     if self.peek_snapshots.remove(var r, key) |previous| {
         self.release_snapshot_region(var r, previous.generation);
     }
-    self.remove_peek_order_entry(var r, key);
     return;
+}
+
+fn (self: Session) oldest_peek_key(var r: mem::Region, var out: string::String) -> bool {
+    var found = false;
+    var best_use: i64 = 0;
+    var best_idx: i64 = -1;
+    var at = 0;
+    while self.peek_snapshots.key_at(at) |key| {
+        if self.peek_snapshots.at(key) |snapshot| {
+            if !found or snapshot.last_used < best_use {
+                found = true;
+                best_use = snapshot.last_used;
+                best_idx = at;
+            }
+        }
+        at = at + 1;
+    }
+    if !found or best_idx < 0 {
+        return false;
+    }
+    if self.peek_snapshots.key_at(best_idx) |key| {
+        out.append_bytes(var r, key);
+        return true;
+    }
+    return false;
 }
 
 fn (var self: Session) store_peek_snapshot(
@@ -826,6 +854,8 @@ fn (var self: Session) store_peek_snapshot(
     let generation = self.next_snapshot;
     self.next_snapshot = generation + 1;
     snapshot.generation = generation;
+    snapshot.last_used = self.next_peek_use;
+    self.next_peek_use = self.next_peek_use + 1;
     let pooled_snapshot = unsafe detach_snapshot_for_pool(move snapshot);
     let pooled_storage = unsafe detach_region_for_pool(move storage);
     if self.snapshot_regions.put(var r, generation, move pooled_storage) |previous| {
@@ -835,10 +865,8 @@ fn (var self: Session) store_peek_snapshot(
     while self.peek_snapshots.len() >= max_peek_snapshots() {
         region scratch(r) {
             var oldest = string::new(var scratch);
-            if self.peek_order.at(0) |first| {
-                oldest.append_string(var scratch, first);
-            } else if self.peek_snapshots.key_at(0) |fallback| {
-                oldest.append_bytes(var scratch, fallback);
+            if !self.oldest_peek_key(var scratch, var oldest) {
+                break;
             }
             let oldest_bytes = oldest.as_bytes();
             if mem::len(oldest_bytes) == 0 {
@@ -850,7 +878,6 @@ fn (var self: Session) store_peek_snapshot(
     if self.peek_snapshots.put(var r, key, move pooled_snapshot) |previous| {
         self.release_snapshot_region(var r, previous.generation);
     }
-    self.touch_peek_key(var r, key);
     return;
 }
 
@@ -1116,6 +1143,7 @@ fn analyze(
                 let path_to_id = build_path_to_id(io, var storage, sources);
                 return Snapshot {
                     generation: -1,
+                    last_used: 0,
                     sources: move sources,
                     line_indexes: move line_indexes,
                     path_to_id: move path_to_id,
@@ -1167,6 +1195,7 @@ fn analyze(
                 let reusable = problems.len() == 0 and kernel.is_zero() and !loader.embedded_inputs;
                 return Snapshot {
                     generation: -1,
+                    last_used: 0,
                     sources: move sources,
                     line_indexes: move line_indexes,
                     path_to_id: move path_to_id,
@@ -1266,15 +1295,6 @@ fn open_document_in(io: Io, var r: mem::Region, buffers: LspBuffers in _, key: [
     return string::new(var r);
 }
 
-fn hash_bytes_fnv1a(bytes: []u8) -> u64 {
-    var hash: u64 = 14695981039346656037;
-    for 0..mem::len(bytes) |at| {
-        hash = hash ^ cast<u64>(bytes[at]);
-        hash = hash * 1099511628211;
-    }
-    return hash;
-}
-
 fn open_uri_for_path(
     io: Io,
     var r: mem::Region,
@@ -1351,7 +1371,7 @@ fn send_diagnostics(io: Io, var r: mem::Region, session: Session, var buffers: L
         while published.key_at(at) |previous| {
             at = at + 1;
             if !active.contains(previous) {
-                let _ = buffers.published_hashes.remove_alloc(heap, previous);
+                forget_document(var buffers.published_diagnostics, heap, previous);
                 try publish_empty(io, var r, previous);
             }
         }
@@ -1398,6 +1418,12 @@ fn publish_empty(io: Io, var r: mem::Region, uri: []u8) -> CliError!void {
 
 fn problem_dedup_key(var r: mem::Region, file: []u8, problem: Problem, var out: string::String) -> void {
     out.append_bytes(var r, file);
+    out.append_byte(var r, 0);
+    var severity: i64 = 1;
+    if problem.diagnostic.severity == diagnostic::Severity::Warning {
+        severity = 2;
+    }
+    stdfmt::append_i64(var r, var out, severity);
     out.append_byte(var r, 0);
     stdfmt::append_i64(var r, var out, problem.diagnostic.span.start.line);
     out.append_byte(var r, ':');
@@ -1492,13 +1518,12 @@ fn publish_problems(io: Io, var r: mem::Region, session: Session, var buffers: L
         var diag_json = string::new(var work);
         try encode_diagnostics_array(io, var work, session, file_bytes, real_bytes, var diag_json);
         let diag_bytes = diag_json.as_bytes();
-        let digest = hash_bytes_fnv1a(diag_bytes);
-        if buffers.published_hashes.get(uri) |previous_digest| {
-            if previous_digest == digest {
+        if buffers.published_diagnostics.at(uri) |previous_json| {
+            if mem::equal_bytes(previous_json.as_bytes(), diag_bytes) {
                 return;
             }
         }
-        let _ = try buffers.published_hashes.put_alloc(lsp_heap_allocator(), uri, digest);
+        try remember_document(var buffers.published_diagnostics, lsp_heap_allocator(), uri, diag_bytes);
         let version = buffers.versions.get(uri);
         region enc_r(work) {
             let alloc = mem::region_allocator(var enc_r);
@@ -1657,13 +1682,31 @@ fn insert_move_at_offset(var r: mem::Region, var text: string::String, offset: i
     return;
 }
 
+fn load_for_source(
+    io: Io,
+    var r: mem::Region,
+    buffers: LspBuffers in _,
+    var loader: project::Loader,
+    var tree: ast::Ast,
+    file: []u8,
+    source_bytes: []u8
+) -> CliError!project::LoadResult {
+    var root = string::new(var r);
+    if package_root(io, var r, file, var root) {
+        var package_name = string::new(var r);
+        let root_bytes = root.as_bytes();
+        let include_tests = project::is_test_file(file) or has_open_tests(io, var r, buffers, root_bytes);
+        return load_target(io, var r, var loader, var tree, root_bytes, var package_name, include_tests);
+    }
+    return loader.load_source(var r, var tree, file, source_bytes);
+}
+
 fn insert_move_markers_lsp(
     io: Io,
     var r: mem::Region,
     session: Session,
     buffers: LspBuffers in _,
     file: []u8,
-    uri: []u8,
     var source_text: string::String
 ) -> CliError!bool {
     var offsets = array::new<i64>(var r);
@@ -1682,8 +1725,7 @@ fn insert_move_markers_lsp(
             if mem::len(real_bytes) > 0 and !mem::equal_bytes(real_bytes, file) {
                 loader.override_source(var work, real_bytes, source_bytes);
             }
-            var package_name = string::new(var work);
-            let loaded = try load_for(io, var work, buffers, var loader, var tree, file, uri, var package_name);
+            let loaded = try load_for_source(io, var work, buffers, var loader, var tree, file, source_bytes);
             match loaded {
                 Error(failed) => {
                     if project::is_package_error(failed) {
@@ -1696,7 +1738,7 @@ fn insert_move_markers_lsp(
                         return true;
                     }
                     var markers = array::new<ast::Span>(var work);
-                    if ownership::missing_move_markers_in_region(var work, var tree, program, var markers) |_| {
+                    if ownership::missing_move_markers_for_target_in_region(var work, var tree, program, session.target, var markers) |_| {
                         return true;
                     }
                     let line_index = lsp::build_line_index(var work, source_bytes);
@@ -1731,23 +1773,12 @@ fn insert_move_markers_lsp(
     return true;
 }
 
-fn is_ascii_lf_only(bytes: []u8) -> bool {
-    for 0..mem::len(bytes) |at| {
-        let byte = bytes[at];
-        if byte >= 128 or byte == '\r' {
-            return false;
-        }
-    }
-    return true;
-}
-
 fn format_document_lsp(
     io: Io,
     var r: mem::Region,
     session: Session,
     buffers: LspBuffers in _,
     file: []u8,
-    uri: []u8,
     original: []u8,
     var out: string::String
 ) -> CliError!bool {
@@ -1755,16 +1786,7 @@ fn format_document_lsp(
         return false;
     }
     var marked = string::from_bytes(var r, original);
-    var pkg = string::new(var r);
-    let in_package = package_root(io, var r, file, var pkg);
-    if !in_package and is_ascii_lf_only(original) {
-        let inserted = try insert_move_markers(io, var r, session.libraries, file, var marked);
-        match inserted {
-            Ok => {},
-            Outside(_) => return false,
-            PackageError(_) => return false,
-        }
-    } else if !(try insert_move_markers_lsp(io, var r, session, buffers, file, uri, var marked)) {
+    if !(try insert_move_markers_lsp(io, var r, session, buffers, file, var marked)) {
         return false;
     }
     let marked_bytes = marked.as_bytes();
@@ -1789,7 +1811,7 @@ fn answer_formatting(io: Io, var r: mem::Region, session: Session, buffers: LspB
                 if buffers.documents.at(uri) |text| {
                     let original = text.as_bytes();
                     var formatted = string::new(var work);
-                    if try format_document_lsp(io, var work, session, buffers, file_bytes, uri, original, var formatted) {
+                    if try format_document_lsp(io, var work, session, buffers, file_bytes, original, var formatted) {
                         let formatted_bytes = formatted.as_bytes();
                         try encoder.begin_array_field("result");
                         if !mem::equal_bytes(formatted_bytes, original) {

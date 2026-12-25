@@ -10,7 +10,13 @@ import {
 
 let client: LanguageClient | undefined;
 let sourceWatcher: vscode.FileSystemWatcher | undefined;
-const terminalName = "Kizu";
+let lifecycle: Promise<void> = Promise.resolve();
+
+function enqueueLifecycle(action: () => Promise<void>): Promise<void> {
+  const run = lifecycle.then(action, action);
+  lifecycle = run.then(() => undefined, () => undefined);
+  return run;
+}
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const output = vscode.window.createOutputChannel("Kizu Language Server");
@@ -47,19 +53,30 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
-  await startClient(output);
+  await enqueueLifecycle(() => startClientUnlocked(output));
 }
 
 export async function deactivate(): Promise<void> {
-  await stopClient();
+  await enqueueLifecycle(() => stopClientUnlocked());
 }
 
 async function restartClient(output: vscode.OutputChannel): Promise<void> {
-  await stopClient();
-  await startClient(output);
+  await enqueueLifecycle(async () => {
+    try {
+      await stopClientUnlocked();
+    } catch {
+    }
+    await startClientUnlocked(output);
+  });
 }
 
-async function startClient(output: vscode.OutputChannel): Promise<void> {
+async function startClientUnlocked(output: vscode.OutputChannel): Promise<void> {
+  if (client || sourceWatcher) {
+    try {
+      await stopClientUnlocked();
+    } catch {
+    }
+  }
   const command = cliCommand();
   if (!validateCLICommand(command)) {
     return;
@@ -116,14 +133,18 @@ async function startClient(output: vscode.OutputChannel): Promise<void> {
   }
 }
 
-async function stopClient(): Promise<void> {
+async function stopClientUnlocked(): Promise<void> {
   const running = client;
+  const watcher = sourceWatcher;
   client = undefined;
-  if (running) {
-    await running.stop();
-  }
-  sourceWatcher?.dispose();
   sourceWatcher = undefined;
+  try {
+    if (running) {
+      await running.stop();
+    }
+  } finally {
+    watcher?.dispose();
+  }
 }
 
 async function resolveTargetDocument(targetUri?: string | vscode.Uri): Promise<vscode.TextDocument | undefined> {
@@ -173,16 +194,33 @@ async function runTargetFile(mode: "run" | "test", targetUri?: string | vscode.U
   }
 
   const libDir = configuredLibDir();
-  const terminalEnv = libDir.length > 0 ? { KIZU_LIB_DIR: libDir } : undefined;
-  const terminal = vscode.window.terminals.find(item => item.name === terminalName) ??
-    vscode.window.createTerminal({ name: terminalName, env: terminalEnv });
-  terminal.show();
   const args: string[] = [mode];
   if (mode === "test" && typeof testName === "string" && testName.length > 0) {
     args.push("--filter", testName);
   }
   args.push(document.fileName);
-  terminal.sendText(formatTerminalCommand(command, args));
+  const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+  const executionOptions: vscode.ProcessExecutionOptions = {
+    cwd: folder ? folder.uri.fsPath : path.dirname(document.fileName)
+  };
+  if (libDir.length > 0) {
+    executionOptions.env = { KIZU_LIB_DIR: libDir };
+  }
+  const execution = new vscode.ProcessExecution(command, args, executionOptions);
+  const taskName = mode === "test" ? "Test File" : "Run File";
+  const task = new vscode.Task(
+    { type: "kizu", mode },
+    folder ?? vscode.TaskScope.Workspace,
+    taskName,
+    "Kizu",
+    execution
+  );
+  task.presentationOptions = {
+    reveal: vscode.TaskRevealKind.Always,
+    panel: vscode.TaskPanelKind.Shared,
+    clear: false
+  };
+  await vscode.tasks.executeTask(task);
 }
 
 function configuredTarget(): string {
@@ -227,21 +265,6 @@ function looksLikePath(command: string): boolean {
   return path.isAbsolute(command) ||
     command.includes("/") ||
     command.includes("\\");
-}
-
-function shellQuote(value: string): string {
-  if (process.platform === "win32") {
-    return `'${value.replace(/'/g, "''")}'`;
-  }
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-function formatTerminalCommand(command: string, args: string[]): string {
-  const quotedArgs = args.map(shellQuote).join(" ");
-  if (process.platform === "win32") {
-    return `& ${shellQuote(command)} ${quotedArgs}`;
-  }
-  return `${shellQuote(command)} ${quotedArgs}`;
 }
 
 function expandHome(input: string): string {

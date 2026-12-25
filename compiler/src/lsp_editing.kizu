@@ -121,7 +121,7 @@ fn complete_member(symbol: types::Symbol, receiver: []u8, member_type: ast::Span
 }
 
 fn write_completion(
-    var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, file: []u8, cursor: Cursor, line: i64, character: i64
+    var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, cursor: Cursor, line: i64, character: i64
 ) -> CliError!void {
     try encoder.begin_array_field("result");
     if snapshot.sources.at(cursor.source_id) |entry| {
@@ -133,9 +133,9 @@ fn write_completion(
                 try complete_after_dot(var encoder, snapshot, cursor, text, first, text[first..end]);
             } else if first >= 2 and text[first - 1] == ':' and text[first - 2] == ':' {
                 let start = namespace_start(text, first - 2);
-                try complete_namespace(var r, var encoder, snapshot, file, text[start..first - 2], text[first..end]);
+                try complete_namespace(var r, var encoder, snapshot, cursor.source_id, text[start..first - 2], text[first..end]);
             } else {
-                try complete_scope(var r, var encoder, snapshot, file, cursor, text[first..end]);
+                try complete_scope(var r, var encoder, snapshot, cursor, text[first..end]);
             }
         }
     }
@@ -219,26 +219,29 @@ fn write_members(
 }
 
 fn complete_namespace(
-    var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, file: []u8, written: []u8, prefix: []u8
+    var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, id: source::SourceId, written: []u8, prefix: []u8
 ) -> CliError!void {
     var target = string::from_bytes(var r, written);
     var own_module = string::new(var r);
-    if snapshot.files.at(file) |info| {
-        own_module.append_string(var r, info.module_name);
-        var head = 0;
-        while head < mem::len(written) and byte_ident(written[head]) {
-            head = head + 1;
-        }
-        if info.namespaces.at(written[0..head]) |module_name| {
-            target.clear();
-            let mod_bytes = module_name.as_bytes();
-            target.append_bytes(var r, mod_bytes);
-            target.append_bytes(var r, written[head..mem::len(written)]);
-        } else if own_module.len() > 0 {
-            target.clear();
-            target.append_string(var r, own_module);
-            target.append_bytes(var r, "::");
-            target.append_bytes(var r, written);
+    if snapshot.sources.at(id) |entry| {
+        let source_file = entry.path.as_bytes();
+        if snapshot.files.at(source_file) |info| {
+            own_module.append_string(var r, info.module_name);
+            var head = 0;
+            while head < mem::len(written) and byte_ident(written[head]) {
+                head = head + 1;
+            }
+            if info.namespaces.at(written[0..head]) |module_name| {
+                target.clear();
+                let mod_bytes = module_name.as_bytes();
+                target.append_bytes(var r, mod_bytes);
+                target.append_bytes(var r, written[head..mem::len(written)]);
+            } else if own_module.len() > 0 {
+                target.clear();
+                target.append_string(var r, own_module);
+                target.append_bytes(var r, "::");
+                target.append_bytes(var r, written);
+            }
         }
     }
     let module_name = target.as_bytes();
@@ -262,11 +265,14 @@ fn complete_namespace(
 }
 
 fn complete_scope(
-    var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, file: []u8, cursor: Cursor, prefix: []u8
+    var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, cursor: Cursor, prefix: []u8
 ) -> CliError!void {
     var module_name = string::new(var r);
-    if snapshot.files.at(file) |info| {
-        module_name.append_string(var r, info.module_name);
+    if snapshot.sources.at(cursor.source_id) |entry| {
+        let source_file = entry.path.as_bytes();
+        if snapshot.files.at(source_file) |info| {
+            module_name.append_string(var r, info.module_name);
+        }
     }
     let own = module_name.as_bytes();
     var names = map::new<[]u8, bool>(var r);
@@ -325,7 +331,28 @@ fn call_declaration(index: types::SemanticIndex, id: source::SourceId, position:
     return ast::zero_span();
 }
 
-fn resets_static_depth(kind: token::Kind) -> bool {
+fn lexeme_shift_lt(lexemes: array::Array<lexer::Lexeme>, index: i64) -> bool {
+    if lexemes.at(index) |current| {
+        if current.kind != token::Kind::Lt {
+            return false;
+        }
+        if lexemes.at(index + 1) |next| {
+            if next.kind == token::Kind::Lt and next.start == current.end {
+                return true;
+            }
+        }
+        if index > 0 {
+            if lexemes.at(index - 1) |before| {
+                if before.kind == token::Kind::Lt and current.start == before.end {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn generic_scan_terminator(kind: token::Kind) -> bool {
     return kind == token::Kind::Semicolon or
         kind == token::Kind::LBrace or
         kind == token::Kind::RBrace or
@@ -335,7 +362,128 @@ fn resets_static_depth(kind: token::Kind) -> bool {
         kind == token::Kind::Lte or
         kind == token::Kind::Gte or
         kind == token::Kind::And or
-        kind == token::Kind::Or;
+        kind == token::Kind::Or or
+        kind == token::Kind::Plus or
+        kind == token::Kind::Minus or
+        kind == token::Kind::Asterisk or
+        kind == token::Kind::Slash or
+        kind == token::Kind::Percent or
+        kind == token::Kind::Pipe or
+        kind == token::Kind::Caret or
+        kind == token::Kind::Tilde or
+        kind == token::Kind::Eof;
+}
+
+fn followed_by_expr_operand(lexemes: array::Array<lexer::Lexeme>, text: []u8, next_idx: i64) -> bool {
+    if lexemes.at(next_idx) |next| {
+        match next.kind {
+            Int => return true,
+            Float => return true,
+            String => return true,
+            CString => return true,
+            Byte => return true,
+            True => return true,
+            False => return true,
+            Ident => {
+                let total = mem::len(text);
+                if next.start >= 0 and next.end >= next.start and next.end <= total {
+                    let raw = text[next.start..next.end];
+                    if mem::equal_bytes(raw, "in") or mem::equal_bytes(raw, "where") {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            _ => return false,
+        }
+    }
+    return false;
+}
+
+fn detect_generic_lexemes(
+    var r: mem::Region, lexemes: array::Array<lexer::Lexeme>, text: []u8
+) -> array::Array<u8> {
+    var flags = array::with_capacity<u8>(var r, lexemes.len());
+    var fill = 0;
+    while fill < lexemes.len() {
+        flags.push(var r, 0);
+        fill = fill + 1;
+    }
+    var index = 0;
+    while lexemes.at(index) |current| {
+        if current.kind != token::Kind::Lt or index == 0 or lexeme_shift_lt(lexemes, index) {
+            index = index + 1;
+            continue;
+        }
+        var preceded_by_ident = false;
+        if lexemes.at(index - 1) |previous| {
+            preceded_by_ident = previous.kind == token::Kind::Ident;
+        }
+        if !preceded_by_ident {
+            index = index + 1;
+            continue;
+        }
+        var angle_depth = 1;
+        var paren_depth = 0;
+        var bracket_depth = 0;
+        var match_index = -1;
+        var scan_prev = current.kind;
+        var cursor = index + 1;
+        var scanning = true;
+        while scanning {
+            if lexemes.at(cursor) |candidate| {
+                if candidate.kind == token::Kind::LBracket {
+                    bracket_depth = bracket_depth + 1;
+                } else if candidate.kind == token::Kind::RBracket {
+                    if bracket_depth == 0 {
+                        scanning = false;
+                    } else {
+                        bracket_depth = bracket_depth - 1;
+                    }
+                } else if candidate.kind == token::Kind::LParen {
+                    if bracket_depth == 0 and paren_depth == 0 and scan_prev != token::Kind::Function {
+                        scanning = false;
+                    } else {
+                        paren_depth = paren_depth + 1;
+                    }
+                } else if candidate.kind == token::Kind::RParen {
+                    if paren_depth == 0 {
+                        scanning = false;
+                    } else {
+                        paren_depth = paren_depth - 1;
+                    }
+                } else if paren_depth == 0 and bracket_depth == 0 {
+                    if candidate.kind == token::Kind::Lt {
+                        if scan_prev == token::Kind::Ident and !lexeme_shift_lt(lexemes, cursor) {
+                            angle_depth = angle_depth + 1;
+                        } else {
+                            scanning = false;
+                        }
+                    } else if candidate.kind == token::Kind::Gt {
+                        angle_depth = angle_depth - 1;
+                        if angle_depth == 0 {
+                            if !followed_by_expr_operand(lexemes, text, cursor + 1) {
+                                match_index = cursor;
+                            }
+                            scanning = false;
+                        }
+                    } else if generic_scan_terminator(candidate.kind) {
+                        scanning = false;
+                    }
+                }
+                scan_prev = candidate.kind;
+                cursor = cursor + 1;
+            } else {
+                scanning = false;
+            }
+        }
+        if match_index >= 0 {
+            let _ = flags.replace(index, 1);
+            let _ = flags.replace(match_index, 2);
+        }
+        index = index + 1;
+    }
+    return move flags;
 }
 
 fn active_call(
@@ -345,33 +493,28 @@ fn active_call(
         return ActiveCall { declaration: ast::zero_span(), depth: 0, parameter: 0 };
     }
     let lexemes = lexer::lex_all_in(var r, text);
+    let generic_flags = detect_generic_lexemes(var r, lexemes, text);
     var stack = array::new<ActiveCall>(var r);
     var depth = 0;
     var previous_end = ast::Position { line: 0, column: 0 };
     var before_static = previous_end;
     var static_depth = 0;
-    var prev_kind = token::Kind::Eof;
     var lex_idx = 0;
     while lexemes.at(lex_idx) |lexeme| {
+        let flag = generic_flags.get(lex_idx) orelse 0;
         lex_idx = lex_idx + 1;
         if lexeme.kind == token::Kind::Eof or lexeme.start >= end {
             break;
         }
-        if resets_static_depth(lexeme.kind) {
-            static_depth = 0;
-        }
-        if lexeme.kind == token::Kind::Lt {
-            if static_depth > 0 or prev_kind == token::Kind::Ident {
-                if static_depth == 0 {
-                    before_static = previous_end;
-                }
-                static_depth = static_depth + 1;
+        if flag == 1 {
+            if static_depth == 0 {
+                before_static = previous_end;
             }
-        } else if lexeme.kind == token::Kind::Gt and static_depth > 0 {
+            static_depth = static_depth + 1;
+        } else if flag == 2 and static_depth > 0 {
             static_depth = static_depth - 1;
             if static_depth == 0 {
                 previous_end = before_static;
-                prev_kind = lexeme.kind;
                 continue;
             }
         }
@@ -392,7 +535,7 @@ fn active_call(
             depth = depth - 1;
         } else if lexeme.kind == token::Kind::Comma {
             if stack.at_mut(stack.len() - 1) |top| {
-                if top.depth == depth {
+                if top.depth == depth and static_depth == 0 {
                     top.parameter = top.parameter + 1;
                 }
             }
@@ -402,7 +545,6 @@ fn active_call(
             scalar_len = lsp::utf8_scalar_count(text[lexeme.start..lexeme.end]);
         }
         previous_end = ast::Position { line: lexeme.line, column: lexeme.column + scalar_len };
-        prev_kind = lexeme.kind;
     }
     return stack.get(stack.len() - 1) orelse ActiveCall { declaration: ast::zero_span(), depth: 0, parameter: 0 };
 }
@@ -731,28 +873,29 @@ fn is_decl_boundary(kind: token::Kind) -> bool {
         kind == token::Kind::Public;
 }
 
-fn is_contextual_keyword(raw: []u8, prev_kind: token::Kind, next_kind: token::Kind) -> bool {
+fn is_contextual_keyword(raw: []u8, prev_kind: token::Kind, next_kind: token::Kind, top_line_start: bool) -> bool {
     if prev_kind == token::Kind::Dot or prev_kind == token::Kind::DoubleColon {
         return false;
     }
+    let decl_start = is_decl_boundary(prev_kind) or top_line_start;
     if mem::equal_bytes(raw, "test") {
-        return (prev_kind == token::Kind::Eof or prev_kind == token::Kind::Semicolon or prev_kind == token::Kind::RBrace) and
+        return decl_start and prev_kind != token::Kind::Public and
             next_kind == token::Kind::String;
     }
     if mem::equal_bytes(raw, "resource") {
-        return is_decl_boundary(prev_kind) and
+        return decl_start and
             (next_kind == token::Kind::Struct or next_kind == token::Kind::Union);
     }
     if mem::equal_bytes(raw, "type") {
-        return (is_decl_boundary(prev_kind) and next_kind == token::Kind::Ident) or
+        return (decl_start and next_kind == token::Kind::Ident) or
             next_kind == token::Kind::Lt;
     }
     if mem::equal_bytes(raw, "error") {
-        return is_decl_boundary(prev_kind) and next_kind == token::Kind::Ident;
+        return decl_start and next_kind == token::Kind::Ident;
     }
     if mem::equal_bytes(raw, "const") {
-        return (is_decl_boundary(prev_kind) and next_kind == token::Kind::Ident) or
-            prev_kind == token::Kind::Colon or prev_kind == token::Kind::Amp or prev_kind == token::Kind::Arrow;
+        return ((decl_start or prev_kind == token::Kind::String) and next_kind == token::Kind::Ident) or
+            prev_kind == token::Kind::Lt or prev_kind == token::Kind::Colon or prev_kind == token::Kind::Amp or prev_kind == token::Kind::Arrow;
     }
     if mem::equal_bytes(raw, "region") {
         return next_kind == token::Kind::Ident;
@@ -842,8 +985,10 @@ fn emit_multiline_string_tokens(
         var next = eol;
         if next < total and text[next] == '\r' {
             next = next + 1;
-        }
-        if next < total and text[next] == '\n' {
+            if next < total and text[next] == '\n' {
+                next = next + 1;
+            }
+        } else if next < total and text[next] == '\n' {
             next = next + 1;
         } else {
             break;
@@ -871,6 +1016,8 @@ fn write_semantic_tokens(var r: mem::Region, var encoder: json::Encoder in _, sn
         var previous_line = 0;
         var previous_column = 0;
         var prev_kind = token::Kind::Eof;
+        var prev_line = 0;
+        var brace_depth = 0;
         var lex_idx = 0;
         while lexemes.at(lex_idx) |lexeme| {
             let next_kind = if lexemes.at(lex_idx + 1) |peek| {
@@ -886,7 +1033,14 @@ fn write_semantic_tokens(var r: mem::Region, var encoder: json::Encoder in _, sn
                 lexeme.start + 1 < total and text[lexeme.start] == '\\' and text[lexeme.start + 1] == '\\' {
                 try emit_multiline_string_tokens(var encoder, snapshot, id, text, lexeme.start, lexeme.line, var previous_line, var previous_column);
                 prev_kind = lexeme.kind;
+                prev_line = previous_line + 1;
                 continue;
+            }
+            let top_line_start = brace_depth == 0 and lexeme.line > prev_line;
+            if lexeme.kind == token::Kind::LBrace {
+                brace_depth = brace_depth + 1;
+            } else if lexeme.kind == token::Kind::RBrace and brace_depth > 0 {
+                brace_depth = brace_depth - 1;
             }
             var tok_start = lexeme.start;
             var tok_end = lexeme.end;
@@ -929,11 +1083,12 @@ fn write_semantic_tokens(var r: mem::Region, var encoder: json::Encoder in _, sn
                             modifiers = 2;
                         }
                     }
-                } else if is_contextual_keyword(raw, prev_kind, next_kind) {
+                } else if is_contextual_keyword(raw, prev_kind, next_kind, top_line_start) {
                     kind = 9;
                 }
             }
             prev_kind = lexeme.kind;
+            prev_line = lexeme.line;
             if kind < 0 or tok_end <= tok_start {
                 continue;
             }

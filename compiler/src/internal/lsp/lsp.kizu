@@ -3,6 +3,7 @@ import compiler::internal::stdfmt;
 import std::array;
 import std::io;
 import std::json;
+import std::map;
 import std::mem;
 import std::string;
 
@@ -168,6 +169,16 @@ fn content_length(header: []u8) -> i64 {
             }
             next_line = end + 2;
         }
+        if end == line {
+            return -1;
+        }
+        var colon = line;
+        while colon < end and header[colon] != ':' {
+            colon = colon + 1;
+        }
+        if colon == line or colon >= end {
+            return -1;
+        }
         if end - line >= mem::len(name) {
             var same = true;
             for 0..mem::len(name) |index| {
@@ -227,7 +238,7 @@ fn take_from_slice(var r: mem::Region, slice: []u8, var out: string::String, var
     consumed_out = 0;
     let end = header_end(slice);
     if end < 0 {
-        if mem::len(slice) > max_header_bytes() + 4 {
+        if mem::len(slice) >= max_header_bytes() + 4 {
             return FrameStatus::Invalid;
         }
         return FrameStatus::Incomplete;
@@ -416,11 +427,14 @@ fn change_range_offset(index: LineIndex, text: []u8, line: i64, character: i64) 
 }
 
 pub fn apply_content_changes(
-    var r: mem::Region,
     heap: Allocator,
-    var doc: string::String in _,
+    var documents: map::Map<[]u8, string::String>,
+    uri: []u8,
     message: json::Value
 ) -> mem::Error!ChangeResult {
+    if !documents.contains(uri) {
+        return ChangeResult::Empty;
+    }
     if value_at(message, "params.contentChanges") |changes| {
         match changes {
             Arr(items) => {
@@ -428,67 +442,84 @@ pub fn apply_content_changes(
                     return ChangeResult::Empty;
                 }
                 var working = string::new_alloc(heap);
-                defer working.deinit(heap);
-                with doc.as_bytes() |initial| {
-                    try working.append_bytes_alloc(heap, initial);
+                errdefer working.deinit(heap);
+                if documents.at(uri) |doc| {
+                    with doc.as_bytes() |initial| {
+                        try working.append_bytes_alloc(heap, initial);
+                    }
                 }
-                var at = 0;
-                while items.at(at) |item| {
-                    at = at + 1;
-                    var replacement_buf = string::new(var r);
-                    if value_at(item, "text") |text_val| {
-                        match text_val {
-                            Str(val) => {
-                                replacement_buf.append_string(var r, val);
-                            },
-                            _ => {
-                                return ChangeResult::InvalidRange;
-                            },
-                        }
-                    } else {
-                        return ChangeResult::InvalidRange;
-                    }
-                    let replacement = replacement_buf.as_bytes();
-                    if !has(item, "range") {
-                        working.clear();
-                        try working.append_bytes_alloc(heap, replacement);
-                        continue;
-                    }
-                    let start_line = integer_at(item, "range.start.line", -1);
-                    let start_char = integer_at(item, "range.start.character", -1);
-                    let end_line = integer_at(item, "range.end.line", -1);
-                    let end_char = integer_at(item, "range.end.character", -1);
-                    if start_line < 0 or start_char < 0 or end_line < 0 or end_char < 0 {
-                        return ChangeResult::InvalidRange;
-                    }
-                    if start_line > end_line or (start_line == end_line and start_char > end_char) {
-                        return ChangeResult::InvalidRange;
-                    }
-                    region scratch(r) {
-                        var updated = string::new(var scratch);
-                        var valid = false;
-                        with working.as_bytes() |current| {
-                            let line_index = build_line_index(var scratch, current);
-                            let start_byte = change_range_offset(line_index, current, start_line, start_char);
-                            let end_byte = change_range_offset(line_index, current, end_line, end_char);
-                            if start_byte >= 0 and end_byte >= 0 and start_byte <= end_byte and end_byte <= mem::len(current) {
-                                updated.append_bytes(var scratch, current[0..start_byte]);
-                                updated.append_bytes(var scratch, replacement);
-                                updated.append_bytes(var scratch, current[end_byte..mem::len(current)]);
-                                valid = true;
+                region work(mem::page_backing()) {
+                    var at = 0;
+                    while items.at(at) |item| {
+                        at = at + 1;
+                        var replacement_buf = string::new(var work);
+                        if value_at(item, "text") |text_val| {
+                            match text_val {
+                                Str(val) => {
+                                    replacement_buf.append_string(var work, val);
+                                },
+                                _ => {
+                                    working.deinit(heap);
+                                    return ChangeResult::InvalidRange;
+                                },
                             }
-                        }
-                        if !valid {
+                        } else {
+                            working.deinit(heap);
                             return ChangeResult::InvalidRange;
                         }
-                        let updated_bytes = updated.as_bytes();
-                        working.clear();
-                        try working.append_bytes_alloc(heap, updated_bytes);
+                        let replacement = replacement_buf.as_bytes();
+                        var has_range = false;
+                        if value_at(item, "range") |range_val| {
+                            match range_val {
+                                Null => {},
+                                _ => {
+                                    has_range = true;
+                                },
+                            }
+                        }
+                        if !has_range {
+                            working.clear();
+                            try working.append_bytes_alloc(heap, replacement);
+                            continue;
+                        }
+                        let start_line = integer_at(item, "range.start.line", -1);
+                        let start_char = integer_at(item, "range.start.character", -1);
+                        let end_line = integer_at(item, "range.end.line", -1);
+                        let end_char = integer_at(item, "range.end.character", -1);
+                        if start_line < 0 or start_char < 0 or end_line < 0 or end_char < 0 {
+                            working.deinit(heap);
+                            return ChangeResult::InvalidRange;
+                        }
+                        if start_line > end_line or (start_line == end_line and start_char > end_char) {
+                            working.deinit(heap);
+                            return ChangeResult::InvalidRange;
+                        }
+                        region scratch(work) {
+                            var updated = string::new(var scratch);
+                            var valid = false;
+                            with working.as_bytes() |current| {
+                                let line_index = build_line_index(var scratch, current);
+                                let start_byte = change_range_offset(line_index, current, start_line, start_char);
+                                let end_byte = change_range_offset(line_index, current, end_line, end_char);
+                                if start_byte >= 0 and end_byte >= 0 and start_byte <= end_byte and end_byte <= mem::len(current) {
+                                    updated.append_bytes(var scratch, current[0..start_byte]);
+                                    updated.append_bytes(var scratch, replacement);
+                                    updated.append_bytes(var scratch, current[end_byte..mem::len(current)]);
+                                    valid = true;
+                                }
+                            }
+                            if !valid {
+                                working.deinit(heap);
+                                return ChangeResult::InvalidRange;
+                            }
+                            let updated_bytes = updated.as_bytes();
+                            working.clear();
+                            try working.append_bytes_alloc(heap, updated_bytes);
+                        }
                     }
                 }
-                with working.as_bytes() |final_bytes| {
-                    doc.clear();
-                    try doc.append_bytes_alloc(heap, final_bytes);
+                if try documents.put_alloc(heap, uri, move working) |old| {
+                    old.deinit(heap);
                 }
                 return ChangeResult::Ok;
             },
@@ -579,7 +610,7 @@ fn percent_decode(var r: mem::Region, raw: []u8, var out: string::String) -> boo
 pub fn path_of_uri_for_target(var r: mem::Region, uri: []u8, windows: bool, var out: string::String) -> bool {
     let scheme = "file://";
     let scheme_len = mem::len(scheme);
-    if mem::len(uri) < scheme_len or !mem::equal_bytes(uri[0..scheme_len], scheme) {
+    if mem::len(uri) < scheme_len or !equal_ascii_ci(uri[0..scheme_len], scheme) {
         return false;
     }
     var stop = mem::len(uri);
@@ -616,6 +647,12 @@ pub fn path_of_uri_for_target(var r: mem::Region, uri: []u8, windows: bool, var 
         if has_remote_host {
             if !percent_decode(var scratch, authority, var decoded_host) {
                 return false;
+            }
+            let host_check = decoded_host.as_bytes();
+            for 0..mem::len(host_check) |at| {
+                if host_check[at] == '/' or host_check[at] == '\\' {
+                    return false;
+                }
             }
         }
         var decoded = string::new(var scratch);
@@ -685,7 +722,7 @@ pub fn uri_of_path_for_target(var r: mem::Region, file: []u8, windows: bool, var
     var start = 0;
     var has_drive = false;
     if windows {
-        if mem::len(file) >= 2 and file[0] == '\\' and file[1] == '\\' {
+        if mem::len(file) >= 2 and ((file[0] == '\\' and file[1] == '\\') or (file[0] == '/' and file[1] == '/')) {
             start = 2;
         } else if mem::len(file) >= 2 and is_ascii_alpha(file[0]) and file[1] == ':' {
             out.append_byte(var r, '/');
@@ -811,9 +848,6 @@ pub fn clamp_line(line: i64) -> i64 {
 pub fn write_range(var encoder: json::Encoder, name: []u8, start_line: i64, start_character: i64, end_line: i64, end_character: i64) -> mem::Error!void {
     let safe_start_line = clamp_line(start_line);
     var safe_end_line = clamp_line(end_line);
-    if safe_end_line < safe_start_line {
-        safe_end_line = safe_start_line;
-    }
     var safe_start_char = start_character;
     if safe_start_char < 0 {
         safe_start_char = 0;
@@ -821,6 +855,12 @@ pub fn write_range(var encoder: json::Encoder, name: []u8, start_line: i64, star
     var safe_end_char = end_character;
     if safe_end_char < 0 {
         safe_end_char = 0;
+    }
+    if safe_end_line < safe_start_line {
+        safe_end_line = safe_start_line;
+        safe_end_char = safe_start_char;
+    } else if safe_end_line == safe_start_line and safe_end_char < safe_start_char {
+        safe_end_char = safe_start_char;
     }
     try encoder.begin_object_field(name);
     try encoder.begin_object_field("start");
