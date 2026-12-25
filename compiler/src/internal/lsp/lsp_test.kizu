@@ -1,3 +1,4 @@
+import std::fmt;
 import std::json;
 import std::mem;
 import std::string;
@@ -53,7 +54,61 @@ test "uri_of_path and path_of_uri roundtrip paths with spaces" {
     }
 }
 
-test "take_message reads framed JSON-RPC messages incrementally" {
+test "uri normalization handles localhost, windows drive case, UNC, NUL, and query" {
+    region r(mem::page_backing()) {
+        var local = string::new(var r);
+        testing::expect(path_of_uri_for_target(var r, "file://localhost/tmp/a.kizu?v=1#L2", false, var local));
+        let local_bytes = local.as_bytes();
+        testing::expect_equal<[]u8>("/tmp/a.kizu", local_bytes);
+
+        var win = string::new(var r);
+        testing::expect(path_of_uri_for_target(var r, "file:///c%3A/my%20work/main.kizu", true, var win));
+        var expected_win = string::from_bytes(var r, "C:");
+        expected_win.append_byte(var r, '\\');
+        expected_win.append_bytes(var r, "my work");
+        expected_win.append_byte(var r, '\\');
+        expected_win.append_bytes(var r, "main.kizu");
+        let expected_win_bytes = expected_win.as_bytes();
+        let win_bytes = win.as_bytes();
+        testing::expect_equal<[]u8>(expected_win_bytes, win_bytes);
+
+        var win_uri = string::new(var r);
+        var lower_win = string::from_bytes(var r, "c:");
+        lower_win.append_byte(var r, '\\');
+        lower_win.append_bytes(var r, "my work");
+        lower_win.append_byte(var r, '\\');
+        lower_win.append_bytes(var r, "main.kizu");
+        let lower_win_bytes = lower_win.as_bytes();
+        uri_of_path_for_target(var r, lower_win_bytes, true, var win_uri);
+        let win_uri_bytes = win_uri.as_bytes();
+        testing::expect_equal<[]u8>("file:///C%3A/my%20work/main.kizu", win_uri_bytes);
+
+        var unc = string::new(var r);
+        testing::expect(path_of_uri_for_target(var r, "file://server/share/main.kizu", true, var unc));
+        var expected_unc = string::new(var r);
+        expected_unc.append_byte(var r, '\\');
+        expected_unc.append_byte(var r, '\\');
+        expected_unc.append_bytes(var r, "server");
+        expected_unc.append_byte(var r, '\\');
+        expected_unc.append_bytes(var r, "share");
+        expected_unc.append_byte(var r, '\\');
+        expected_unc.append_bytes(var r, "main.kizu");
+        let expected_unc_bytes = expected_unc.as_bytes();
+        let unc_bytes = unc.as_bytes();
+        testing::expect_equal<[]u8>(expected_unc_bytes, unc_bytes);
+
+        var unc_uri = string::new(var r);
+        uri_of_path_for_target(var r, expected_unc_bytes, true, var unc_uri);
+        let unc_uri_bytes = unc_uri.as_bytes();
+        testing::expect_equal<[]u8>("file://server/share/main.kizu", unc_uri_bytes);
+
+        var nul_out = string::new(var r);
+        testing::expect(!path_of_uri_for_target(var r, "file:///tmp/bad%00.kizu", false, var nul_out));
+        testing::expect_equal<i64>(0, nul_out.len());
+    }
+}
+
+test "take_message reads framed JSON-RPC messages incrementally and clears out" {
     region r(mem::page_backing()) {
         var pending = string::new(var r);
         pending.append_bytes(var r, "Content-Type: text/plain");
@@ -71,7 +126,7 @@ test "take_message reads framed JSON-RPC messages incrementally" {
         }
         pending.append_bytes(var r, "wor");
 
-        var first = string::new(var r);
+        var first = string::from_bytes(var r, "stale");
         testing::expect(take_message(var r, var pending, var first) == FrameStatus::Message);
         let first_bytes = first.as_bytes();
         testing::expect_equal<[]u8>("hello", first_bytes);
@@ -87,17 +142,95 @@ test "take_message reads framed JSON-RPC messages incrementally" {
     }
 }
 
-test "Content-Length accepts whitespace and rejects malformed or overflowing values" {
+test "Content-Length accepts whitespace and rejects malformed, bare CR, or oversized values" {
     region r(mem::page_backing()) {
         var header = string::from_bytes(var r, "content-length: ");
         header.append_byte(var r, '\t');
         header.append_bytes(var r, "5 ");
         let bytes = header.as_bytes();
         testing::expect_equal<i64>(5, content_length(bytes));
+
+        var bare_cr = string::from_bytes(var r, "X-Other: 1");
+        bare_cr.append_byte(var r, '\r');
+        bare_cr.append_bytes(var r, "Content-Length: 5");
+        bare_cr.append_byte(var r, '\r');
+        bare_cr.append_byte(var r, '\n');
+        let bare_cr_bytes = bare_cr.as_bytes();
+        testing::expect_equal<i64>(-1, content_length(bare_cr_bytes));
+
+        var bare_lf = string::from_bytes(var r, "Content-Length: 5");
+        bare_lf.append_byte(var r, '\n');
+        let bare_lf_bytes = bare_lf.as_bytes();
+        testing::expect_equal<i64>(-1, content_length(bare_lf_bytes));
+
+        var oversized_header = string::new(var r);
+        for 0..66000 |_i| {
+            oversized_header.append_byte(var r, 'a');
+        }
+        var out = string::new(var r);
+        testing::expect(take_message(var r, var oversized_header, var out) == FrameStatus::Invalid);
     }
+    testing::expect_equal<i64>(-1, content_length("Content-Length: 67108865"));
+    testing::expect_equal<i64>(67108864, content_length("Content-Length: 67108864"));
     testing::expect_equal<i64>(-1, content_length("Content-Length: 9223372036854775808"));
     testing::expect_equal<i64>(-1, content_length("Content-Length: 1 2"));
     testing::expect_equal<i64>(-1, content_length("Content-Length: -2"));
+}
+
+test "Reader consumes 100 pipelined frames and compacts large peak buffers" {
+    region heap_r(mem::page_backing()) {
+        let heap = mem::region_allocator(var heap_r);
+        var reader = new_reader(heap);
+        defer reader.close();
+        region r(mem::page_backing()) {
+            var batch = string::new(var r);
+            for 0..100 |idx| {
+                var payload = string::from_bytes(var r, "{\"n\":");
+                fmt::append_i64(var r, var payload, idx);
+                payload.append_byte(var r, '}');
+                batch.append_bytes(var r, "Content-Length: ");
+                fmt::append_i64(var r, var batch, payload.len());
+                for 0..2 |_line| {
+                    batch.append_byte(var r, '\r');
+                    batch.append_byte(var r, '\n');
+                }
+                batch.append_string(var r, payload);
+            }
+            let batch_bytes = batch.as_bytes();
+            if reader.append_bytes(batch_bytes) {} else |_| {
+                testing::fail("append failed");
+            }
+            var out = string::new(var r);
+            for 0..100 |idx| {
+                testing::expect(reader.buffered(var r, var out) == FrameStatus::Message);
+                var expected = string::from_bytes(var r, "{\"n\":");
+                fmt::append_i64(var r, var expected, idx);
+                expected.append_byte(var r, '}');
+                let expected_bytes = expected.as_bytes();
+                let out_bytes = out.as_bytes();
+                testing::expect_equal<[]u8>(expected_bytes, out_bytes);
+            }
+            testing::expect_equal<i64>(0, reader.pending_len());
+            testing::expect(reader.buffered(var r, var out) == FrameStatus::Incomplete);
+
+            var large = string::new(var r);
+            large.append_bytes(var r, "Content-Length: 300000");
+            for 0..2 |_line| {
+                large.append_byte(var r, '\r');
+                large.append_byte(var r, '\n');
+            }
+            for 0..300000 |_i| {
+                large.append_byte(var r, 'x');
+            }
+            let large_bytes = large.as_bytes();
+            if reader.append_bytes(large_bytes) {} else |_| {
+                testing::fail("large append failed");
+            }
+            testing::expect(reader.buffered(var r, var out) == FrameStatus::Message);
+            testing::expect_equal<i64>(300000, out.len());
+            testing::expect_equal<i64>(0, reader.pending_capacity());
+        }
+    }
 }
 
 test "byte_offset handles supplementary characters and CRLF line endings" {
@@ -112,6 +245,38 @@ test "byte_offset handles supplementary characters and CRLF line endings" {
         testing::expect_equal<i64>(6, byte_offset(bytes, 0, 80));
         testing::expect_equal<i64>(8, byte_offset(bytes, 1, 0));
         testing::expect_equal<i64>(-1, byte_offset(bytes, 2, 0));
+    }
+}
+
+test "LineIndex handles LF, CRLF, standalone CR, clamping, and scalar offsets" {
+    region r(mem::page_backing()) {
+        var text = string::from_bytes(var r, "ab");
+        text.append_byte(var r, '\r');
+        text.append_bytes(var r, "日本😀x");
+        text.append_byte(var r, '\r');
+        text.append_byte(var r, '\n');
+        text.append_bytes(var r, "end");
+        let bytes = text.as_bytes();
+        let idx = build_line_index(var r, bytes);
+        testing::expect_equal<i64>(3, idx.line_count());
+        testing::expect_equal<i64>(2, idx.utf16_column(bytes, 0, 99));
+        testing::expect_equal<i64>(5, idx.utf16_column(bytes, 1, 99));
+        testing::expect_equal<i64>(4, idx.utf16_column(bytes, 1, 3));
+        testing::expect_equal<i64>(3, idx.byte_offset(bytes, 1, 0));
+        testing::expect_equal<i64>(9, idx.byte_offset(bytes, 1, 2));
+        testing::expect_equal<i64>(9, idx.byte_offset(bytes, 1, 3));
+        testing::expect_equal<i64>(13, idx.byte_offset(bytes, 1, 4));
+        testing::expect_equal<i64>(14, idx.byte_offset(bytes, 1, 5));
+        testing::expect_equal<i64>(16, idx.byte_offset(bytes, 2, 0));
+
+        if idx.scalar_byte_offset(bytes, 2, 4) |off| {
+            testing::expect_equal<i64>(13, off);
+        } else {
+            testing::fail("expected scalar offset");
+        }
+        let point = idx.source_position(bytes, 1, 4);
+        testing::expect_equal<i64>(2, point.line);
+        testing::expect_equal<i64>(4, point.column);
     }
 }
 
@@ -133,6 +298,95 @@ test "source positions and byte offsets agree for UTF-16 columns on CRLF lines" 
     }
 }
 
+test "apply_content_changes applies sequential UTF-16 and CRLF patches and rejects invalid ranges" {
+    region heap_r(mem::page_backing()) {
+        let heap = mem::region_allocator(var heap_r);
+        var doc = string::new_alloc(heap);
+        defer doc.deinit(heap);
+        if doc.append_bytes_alloc(heap, "let s = \"日本😀\";\r\nlet x = 1;\r\n") {} else |_| {
+            testing::fail("init failed");
+        }
+        region r(mem::page_backing()) {
+            let patch_json =
+                \\{"params":{"contentChanges":[{"range":{"start":{"line":0,"character":11},"end":{"line":0,"character":13}},"text":"🔥"},{"range":{"start":{"line":1,"character":8},"end":{"line":1,"character":9}},"text":"42"}]}}
+            ;
+            if json::decode<json::Value>(var r, patch_json) |msg| {
+                if apply_content_changes(var r, heap, var doc, msg) |status| {
+                    testing::expect(status == ChangeResult::Ok);
+                } else |_| {
+                    testing::fail("apply failed");
+                }
+            } else |_| {
+                testing::fail("json decode failed");
+            }
+            with doc.as_bytes() |doc_bytes| {
+                testing::expect_equal<[]u8>("let s = \"日本🔥\";\r\nlet x = 42;\r\n", doc_bytes);
+            }
+
+            let bad_json =
+                \\{"params":{"contentChanges":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"text":"var"},{"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":2}},"text":"bad"}]}}
+            ;
+            if json::decode<json::Value>(var r, bad_json) |msg| {
+                if apply_content_changes(var r, heap, var doc, msg) |status| {
+                    testing::expect(status == ChangeResult::InvalidRange);
+                } else |_| {
+                    testing::fail("apply failed");
+                }
+            } else |_| {
+                testing::fail("json decode failed");
+            }
+            with doc.as_bytes() |doc_bytes| {
+                testing::expect_equal<[]u8>("let s = \"日本🔥\";\r\nlet x = 42;\r\n", doc_bytes);
+            }
+
+            let oob_json =
+                \\{"params":{"contentChanges":[{"range":{"start":{"line":99,"character":0},"end":{"line":99,"character":1}},"text":"x"}]}}
+            ;
+            if json::decode<json::Value>(var r, oob_json) |msg| {
+                if apply_content_changes(var r, heap, var doc, msg) |status| {
+                    testing::expect(status == ChangeResult::InvalidRange);
+                } else |_| {
+                    testing::fail("apply failed");
+                }
+            } else |_| {
+                testing::fail("json decode failed");
+            }
+            with doc.as_bytes() |doc_bytes| {
+                testing::expect_equal<[]u8>("let s = \"日本🔥\";\r\nlet x = 42;\r\n", doc_bytes);
+            }
+        }
+    }
+}
+
+test "write_id and id_key_of support integer F64 IDs" {
+    region r(mem::page_backing()) {
+        if json::decode<json::Value>(var r, "{\"id\":1.0}") |msg| {
+            region enc_r(r) {
+                let alloc = mem::region_allocator(var enc_r);
+                var enc = json::encoder(alloc);
+                defer enc.deinit(alloc);
+                if enc.begin_object() {} else |_| { testing::fail("begin"); }
+                if write_id(var enc, msg) {} else |_| { testing::fail("write_id"); }
+                if enc.end_object() {} else |_| { testing::fail("end"); }
+                let encoded = enc.finish(var r);
+                let encoded_bytes = encoded.as_bytes();
+                testing::expect_equal<[]u8>("{\"id\":1}", encoded_bytes);
+            }
+
+            var key = string::new(var r);
+            if value_at(msg, "id") |val| {
+                testing::expect(id_key_of(var r, val, var key));
+                let key_bytes = key.as_bytes();
+                testing::expect_equal<[]u8>("i:1", key_bytes);
+            } else {
+                testing::fail("missing id");
+            }
+        } else |_| {
+            testing::fail("decode failed");
+        }
+    }
+}
+
 fn expect_workspace_root(var r: mem::Region, input: []u8, expected: []u8) -> void {
     if json::decode<json::Value>(var r, input) |message| {
         var root = string::new(var r);
@@ -145,11 +399,14 @@ fn expect_workspace_root(var r: mem::Region, input: []u8, expected: []u8) -> voi
     return;
 }
 
-test "workspace root uses root URI, the first folder, or the legacy path" {
+test "workspace root uses root URI, falls back on non-file root URI, or uses legacy path" {
     region r(mem::page_backing()) {
         expect_workspace_root(var r,
             \\{"params":{"rootUri":"file:///uri","workspaceFolders":[{"uri":"file:///first"}],"rootPath":"/path"}}
         , "/uri");
+        expect_workspace_root(var r,
+            \\{"params":{"rootUri":"untitled:workspace","workspaceFolders":[{"uri":"file:///first%20folder"}],"rootPath":"/path"}}
+        , "/first folder");
         expect_workspace_root(var r,
             \\{"params":{"rootUri":null,"workspaceFolders":[{"uri":"file:///first%20folder"},{"uri":"file:///second"}],"rootPath":"/path"}}
         , "/first folder");

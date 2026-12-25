@@ -1,9 +1,11 @@
 import compiler::internal::fsutil;
+import compiler::internal::lsp;
 import compiler::internal::project;
 import compiler::internal::stdtarget;
 import std::array;
 import std::fs;
 import std::io;
+import std::json;
 import std::map;
 import std::mem;
 import std::process;
@@ -34,9 +36,10 @@ fn snapshot_dir(io: Io, var r: mem::Region, root: []u8, name: []u8) -> CliError!
 }
 
 fn snapshot_uri(var r: mem::Region, root: []u8, name: []u8) -> string::String {
-    var uri = string::from_bytes(var r, "file://");
+    var uri = string::new(var r);
     let file = fsutil::path_join(var r, root, name);
-    uri.append_string(var r, file);
+    let file_bytes = file.as_bytes();
+    lsp::uri_of_path(var r, file_bytes, var uri);
     return move uri;
 }
 
@@ -236,7 +239,10 @@ test "local package snapshots are reused and invalidated by edits to the package
             libraries: project::Libraries { dir: lib_bytes, packages: array::new<[]u8>(var r) },
             snapshots: map::new<[]u8, Snapshot>(var r),
             valid_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_order: array::new<string::String>(var r),
             snapshot_regions: map::new<i64, mem::Region>(var r),
+            cancelled_ids: map::new<[]u8, bool>(var r),
             next_snapshot: 0,
             root: string::new(var r),
             target: stdtarget::host(),
@@ -248,5 +254,546 @@ test "local package snapshots are reused and invalidated by edits to the package
             testing::fail("the local package session could not be analyzed");
         }
         remove_snapshot_tree(io, root_bytes, var r);
+    }
+}
+
+fn lsp_test_contains_bytes(haystack: []u8, needle: []u8) -> bool {
+    if mem::index_of(haystack, needle) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn lsp_test_count_occurrences(haystack: []u8, needle: []u8) -> i64 {
+    let nlen = mem::len(needle);
+    let hlen = mem::len(haystack);
+    if nlen == 0 or nlen > hlen {
+        return 0;
+    }
+    var count = 0;
+    var at = 0;
+    while at + nlen <= hlen {
+        if mem::equal_bytes(haystack[at..at + nlen], needle) {
+            count = count + 1;
+            at = at + nlen;
+        } else {
+            at = at + 1;
+        }
+    }
+    return count;
+}
+
+test "formatting inserts move safely on lines containing Japanese and emoji" {
+    var buffers = new_lsp_buffers();
+    defer buffers.close();
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let lib_dir = snapshot_lib_dir(var r);
+        let lib_bytes = lib_dir.as_bytes();
+        let temp = try fsutil::create_temp_dir(io, var r, "kizu-lsp-fmt-utf8");
+        let temp_bytes = temp.as_bytes();
+        let root = try fsutil::real_path(io, var r, temp_bytes);
+        let root_bytes = root.as_bytes();
+        let file = fsutil::path_join(var r, root_bytes, "main.kizu");
+        let file_bytes = file.as_bytes();
+        let source_text =
+            \\import std::mem;
+            \\import std::string;
+            \\
+            \\struct Pair {
+            \\    label: []u8,
+            \\    value: string::String,
+            \\}
+            \\
+            \\fn main() -> mem::Error!void {
+            \\    let alloc = mem::page_allocator();
+            \\    let owned = try string::from_bytes_alloc(alloc, "ok");
+            \\    let pair = Pair { label: "日本😀", value: owned };
+            \\    print(pair.label);
+            \\    pair.value.deinit(alloc);
+            \\    return;
+            \\}
+            \\
+        ;
+        if fs::write_file(io, file_bytes, source_text) {} else |_| {
+            testing::fail("write failed");
+        }
+        var uri = string::new(var r);
+        lsp::uri_of_path(var r, file_bytes, var uri);
+        let uri_bytes = uri.as_bytes();
+        if remember_document(var buffers.documents, lsp_heap_allocator(), uri_bytes, source_text) {} else |_| {
+            testing::fail("remember failed");
+        }
+        var session = Session {
+            libraries: project::Libraries { dir: lib_bytes, packages: array::new<[]u8>(var r) },
+            snapshots: map::new<[]u8, Snapshot>(var r),
+            valid_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_order: array::new<string::String>(var r),
+            snapshot_regions: map::new<i64, mem::Region>(var r),
+            cancelled_ids: map::new<[]u8, bool>(var r),
+            next_snapshot: 0,
+            root: string::new(var r),
+            target: stdtarget::host(),
+            initialized: true,
+            shut_down: false
+        };
+        defer session.close_session(var r);
+        var formatted = string::new(var r);
+        if format_document_lsp(io, var r, session, buffers, file_bytes, uri_bytes, source_text, var formatted) |ok| {
+            testing::expect(ok);
+        } else |_| {
+            testing::fail("format failed");
+        }
+        let formatted_bytes = formatted.as_bytes();
+        testing::expect(lsp_test_contains_bytes(formatted_bytes, "Pair { label: \"日本😀\", value: move owned }"));
+        if parses(var r, file_bytes, formatted_bytes) |valid| {
+            testing::expect(valid);
+        } else |_| {
+            testing::fail("re-parse failed");
+        }
+        if fs::remove_file(io, file_bytes) {} else |_| {}
+        if fs::remove_dir(io, root_bytes) {} else |_| {}
+    }
+}
+
+test "out-of-bounds positions never emit negative lines in selectionRange, codeAction, and inlayHint" {
+    var buffers = new_lsp_buffers();
+    defer buffers.close();
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let lib_dir = snapshot_lib_dir(var r);
+        let lib_bytes = lib_dir.as_bytes();
+        let temp = try fsutil::create_temp_dir(io, var r, "kizu-lsp-bounds");
+        let temp_bytes = temp.as_bytes();
+        let root = try fsutil::real_path(io, var r, temp_bytes);
+        let root_bytes = root.as_bytes();
+        let file = fsutil::path_join(var r, root_bytes, "main.kizu");
+        let file_bytes = file.as_bytes();
+        let src =
+            \\fn add(a: i64, b: i64) -> i64 {
+            \\    return a + b;
+            \\}
+            \\
+            \\fn main() -> void {
+            \\    let x = add(1, 2);
+            \\    print(x);
+            \\    return;
+            \\}
+            \\
+        ;
+        if fs::write_file(io, file_bytes, src) {} else |_| {
+            testing::fail("write failed");
+        }
+        var uri = string::new(var r);
+        lsp::uri_of_path(var r, file_bytes, var uri);
+        let uri_bytes = uri.as_bytes();
+        if remember_document(var buffers.documents, lsp_heap_allocator(), uri_bytes, src) {} else |_| {
+            testing::fail("remember failed");
+        }
+        var session = Session {
+            libraries: project::Libraries { dir: lib_bytes, packages: array::new<[]u8>(var r) },
+            snapshots: map::new<[]u8, Snapshot>(var r),
+            valid_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_order: array::new<string::String>(var r),
+            snapshot_regions: map::new<i64, mem::Region>(var r),
+            cancelled_ids: map::new<[]u8, bool>(var r),
+            next_snapshot: 0,
+            root: string::new(var r),
+            target: stdtarget::host(),
+            initialized: true,
+            shut_down: false
+        };
+        defer session.close_session(var r);
+        if refresh_document(io, var r, var session, buffers, uri_bytes) {} else |_| {
+            testing::fail("refresh failed");
+        }
+        if session.snapshots.at(file_bytes) |snapshot| {
+            if snapshot.file_id(io, var r, file_bytes) |id| {
+                region enc_r(r) {
+                    let alloc = mem::region_allocator(var enc_r);
+
+                    if json::decode<json::Value>(var r, "{\"params\":{\"positions\":[{\"line\":999,\"character\":5},{\"line\":-5,\"character\":0}]}}") |msg| {
+                        var enc = json::encoder(alloc);
+                        defer enc.deinit(alloc);
+                        if enc.begin_object() {} else |_| {}
+                        if write_selection_ranges(var r, var enc, msg, snapshot, id) {} else |_| {
+                            testing::fail("selection ranges failed");
+                        }
+                        if enc.end_object() {} else |_| {}
+                        let out = enc.finish(var r);
+                        let out_bytes = out.as_bytes();
+                        testing::expect(!lsp_test_contains_bytes(out_bytes, "\"line\":-1"));
+                    } else |_| {
+                        testing::fail("decode failed");
+                    }
+
+                    if json::decode<json::Value>(var r, "{\"params\":{\"range\":{\"start\":{\"line\":999,\"character\":0},\"end\":{\"line\":1000,\"character\":0}}}}") |msg| {
+                        var enc = json::encoder(alloc);
+                        defer enc.deinit(alloc);
+                        if enc.begin_object() {} else |_| {}
+                        if write_inlay_hints(var enc, msg, snapshot, id) {} else |_| {
+                            testing::fail("inlay hints failed");
+                        }
+                        if enc.end_object() {} else |_| {}
+                        let out = enc.finish(var r);
+                        let out_bytes = out.as_bytes();
+                        testing::expect_equal<[]u8>("{\"result\":[]}", out_bytes);
+                    } else |_| {
+                        testing::fail("decode failed");
+                    }
+
+                    if json::decode<json::Value>(var r, "{\"params\":{\"range\":{\"start\":{\"line\":999,\"character\":0},\"end\":{\"line\":1000,\"character\":0}},\"context\":{\"only\":[\"quickfix.kizu\"]}}}") |msg| {
+                        testing::expect(requests_quick_fixes(msg));
+                        var enc = json::encoder(alloc);
+                        defer enc.deinit(alloc);
+                        if enc.begin_object() {} else |_| {}
+                        if write_code_actions(io, var r, var enc, msg, snapshot, file_bytes) {} else |_| {
+                            testing::fail("code actions failed");
+                        }
+                        if enc.end_object() {} else |_| {}
+                        let out = enc.finish(var r);
+                        let out_bytes = out.as_bytes();
+                        testing::expect(!lsp_test_contains_bytes(out_bytes, "\"line\":-1"));
+                    } else |_| {
+                        testing::fail("decode failed");
+                    }
+                }
+            } else {
+                testing::fail("missing file id");
+            }
+        } else {
+            testing::fail("missing snapshot");
+        }
+        if fs::remove_file(io, file_bytes) {} else |_| {}
+        if fs::remove_dir(io, root_bytes) {} else |_| {}
+    }
+}
+
+test "semantic tokens cover string quotes, empty strings, CString, multiline strings, bytes, and contextual keywords" {
+    var buffers = new_lsp_buffers();
+    defer buffers.close();
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let lib_dir = snapshot_lib_dir(var r);
+        let lib_bytes = lib_dir.as_bytes();
+        let temp = try fsutil::create_temp_dir(io, var r, "kizu-lsp-semtok");
+        let temp_bytes = temp.as_bytes();
+        let root = try fsutil::real_path(io, var r, temp_bytes);
+        let root_bytes = root.as_bytes();
+        let file = fsutil::path_join(var r, root_bytes, "main.kizu");
+        let file_bytes = file.as_bytes();
+        let src =
+            \\import std::mem;
+            \\
+            \\type Port = u16 where 1..=65535;
+            \\
+            \\resource struct Box {
+            \\    x: i64,
+            \\}
+            \\
+            \\fn (move self: Box) deinit() -> void {
+            \\    return;
+            \\}
+            \\
+            \\fn main() -> void {
+            \\    let s = "日本";
+            \\    let e = "";
+            \\    let c = c"x";
+            \\    let b = 'a';
+            \\    let raw =
+            \\        \\hello
+            \\        \\world
+            \\    ;
+            \\    region scratch(mem::page_backing()) {
+            \\        let _ = c;
+            \\        print(s);
+            \\        print(e);
+            \\        print(b);
+            \\        print(raw);
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        if fs::write_file(io, file_bytes, src) {} else |_| {
+            testing::fail("write failed");
+        }
+        var uri = string::new(var r);
+        lsp::uri_of_path(var r, file_bytes, var uri);
+        let uri_bytes = uri.as_bytes();
+        if remember_document(var buffers.documents, lsp_heap_allocator(), uri_bytes, src) {} else |_| {
+            testing::fail("remember failed");
+        }
+        var session = Session {
+            libraries: project::Libraries { dir: lib_bytes, packages: array::new<[]u8>(var r) },
+            snapshots: map::new<[]u8, Snapshot>(var r),
+            valid_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_order: array::new<string::String>(var r),
+            snapshot_regions: map::new<i64, mem::Region>(var r),
+            cancelled_ids: map::new<[]u8, bool>(var r),
+            next_snapshot: 0,
+            root: string::new(var r),
+            target: stdtarget::host(),
+            initialized: true,
+            shut_down: false
+        };
+        defer session.close_session(var r);
+        if refresh_document(io, var r, var session, buffers, uri_bytes) {} else |_| {
+            testing::fail("refresh failed");
+        }
+        if session.snapshots.at(file_bytes) |snapshot| {
+            if snapshot.file_id(io, var r, file_bytes) |id| {
+                var encoded = string::new(var r);
+                region enc_r(r) {
+                    let alloc = mem::region_allocator(var enc_r);
+                    var enc = json::encoder(alloc);
+                    defer enc.deinit(alloc);
+                    if enc.begin_object() {} else |_| {}
+                    if write_semantic_tokens(var r, var enc, snapshot, id) {} else |_| {
+                        testing::fail("semantic tokens failed");
+                    }
+                    if enc.end_object() {} else |_| {}
+                    let finished = enc.finish(var r);
+                    encoded.append_string(var r, finished);
+                }
+                let encoded_bytes = encoded.as_bytes();
+                if json::decode<json::Value>(var r, encoded_bytes) |decoded| {
+                    if lsp::value_at(decoded, "result.data") |arr_val| {
+                        match arr_val {
+                            Arr(items) => {
+                                var found_type = false;
+                                var found_where = false;
+                                var found_resource = false;
+                                var found_region = false;
+                                var found_jp_str = false;
+                                var found_empty_str = false;
+                                var found_cstr = false;
+                                var found_byte = false;
+                                var found_raw_line1 = false;
+                                var found_raw_line2 = false;
+                                var cur_line = 0;
+                                var cur_col = 0;
+                                var at = 0;
+                                while at + 4 < items.len() {
+                                    var dl = 0;
+                                    var dc = 0;
+                                    var len = 0;
+                                    var kind = 0;
+                                    if items.at(at) |v| { match v { I64(n) => { dl = n; }, _ => {}, } }
+                                    if items.at(at + 1) |v| { match v { I64(n) => { dc = n; }, _ => {}, } }
+                                    if items.at(at + 2) |v| { match v { I64(n) => { len = n; }, _ => {}, } }
+                                    if items.at(at + 3) |v| { match v { I64(n) => { kind = n; }, _ => {}, } }
+                                    cur_line = cur_line + dl;
+                                    if dl == 0 {
+                                        cur_col = cur_col + dc;
+                                    } else {
+                                        cur_col = dc;
+                                    }
+                                    if cur_line == 2 and cur_col == 0 and len == 4 and kind == 9 { found_type = true; }
+                                    if cur_line == 2 and cur_col == 16 and len == 5 and kind == 9 { found_where = true; }
+                                    if cur_line == 4 and cur_col == 0 and len == 8 and kind == 9 { found_resource = true; }
+                                    if cur_line == 13 and cur_col == 12 and len == 4 and kind == 11 { found_jp_str = true; }
+                                    if cur_line == 14 and cur_col == 12 and len == 2 and kind == 11 { found_empty_str = true; }
+                                    if cur_line == 15 and cur_col == 12 and len == 4 and kind == 11 { found_cstr = true; }
+                                    if cur_line == 16 and cur_col == 12 and len == 3 and kind == 11 { found_byte = true; }
+                                    if cur_line == 18 and cur_col == 8 and len == 7 and kind == 11 { found_raw_line1 = true; }
+                                    if cur_line == 19 and cur_col == 8 and len == 7 and kind == 11 { found_raw_line2 = true; }
+                                    if cur_line == 21 and cur_col == 4 and len == 6 and kind == 9 { found_region = true; }
+                                    at = at + 5;
+                                }
+                                testing::expect(found_type);
+                                testing::expect(found_where);
+                                testing::expect(found_resource);
+                                testing::expect(found_region);
+                                testing::expect(found_jp_str);
+                                testing::expect(found_empty_str);
+                                testing::expect(found_cstr);
+                                testing::expect(found_byte);
+                                testing::expect(found_raw_line1);
+                                testing::expect(found_raw_line2);
+                            },
+                            _ => testing::fail("expected array"),
+                        }
+                    } else {
+                        testing::fail("missing data");
+                    }
+                } else |_| {
+                    testing::fail("decode failed");
+                }
+            } else {
+                testing::fail("missing file id");
+            }
+        } else {
+            testing::fail("missing snapshot");
+        }
+        if fs::remove_file(io, file_bytes) {} else |_| {}
+        if fs::remove_dir(io, root_bytes) {} else |_| {}
+    }
+}
+
+test "signature help handles comparison operators and non-ASCII arguments" {
+    var buffers = new_lsp_buffers();
+    defer buffers.close();
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let lib_dir = snapshot_lib_dir(var r);
+        let lib_bytes = lib_dir.as_bytes();
+        let temp = try fsutil::create_temp_dir(io, var r, "kizu-lsp-sig");
+        let temp_bytes = temp.as_bytes();
+        let root = try fsutil::real_path(io, var r, temp_bytes);
+        let root_bytes = root.as_bytes();
+        let file = fsutil::path_join(var r, root_bytes, "main.kizu");
+        let file_bytes = file.as_bytes();
+        let src =
+            \\fn f(label: []u8, count: i64) -> void {
+            \\    print(label);
+            \\    print(count);
+            \\    return;
+            \\}
+            \\
+            \\fn main() -> void {
+            \\    let a = 1;
+            \\    let b = 2;
+            \\    let c = 3;
+            \\    let d = 4;
+            \\    if a < b {
+            \\        let gt = c > d;
+            \\        print(gt);
+            \\        f("日本", 5);
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        if fs::write_file(io, file_bytes, src) {} else |_| {
+            testing::fail("write failed");
+        }
+        var uri = string::new(var r);
+        lsp::uri_of_path(var r, file_bytes, var uri);
+        let uri_bytes = uri.as_bytes();
+        if remember_document(var buffers.documents, lsp_heap_allocator(), uri_bytes, src) {} else |_| {
+            testing::fail("remember failed");
+        }
+        var session = Session {
+            libraries: project::Libraries { dir: lib_bytes, packages: array::new<[]u8>(var r) },
+            snapshots: map::new<[]u8, Snapshot>(var r),
+            valid_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_order: array::new<string::String>(var r),
+            snapshot_regions: map::new<i64, mem::Region>(var r),
+            cancelled_ids: map::new<[]u8, bool>(var r),
+            next_snapshot: 0,
+            root: string::new(var r),
+            target: stdtarget::host(),
+            initialized: true,
+            shut_down: false
+        };
+        defer session.close_session(var r);
+        if refresh_document(io, var r, var session, buffers, uri_bytes) {} else |_| {
+            testing::fail("refresh failed");
+        }
+        if session.snapshots.at(file_bytes) |snapshot| {
+            if cursor_for(io, var r, snapshot, file_bytes, 14, 16) |cursor| {
+                region enc_r(r) {
+                    let alloc = mem::region_allocator(var enc_r);
+                    var enc = json::encoder(alloc);
+                    defer enc.deinit(alloc);
+                    if enc.begin_object() {} else |_| {}
+                    if write_signature_help(var r, var enc, snapshot, cursor, 14, 16) {} else |_| {
+                        testing::fail("sig help failed");
+                    }
+                    if enc.end_object() {} else |_| {}
+                    let encoded = enc.finish(var r);
+                    let encoded_bytes = encoded.as_bytes();
+                    testing::expect(lsp_test_contains_bytes(encoded_bytes, "\"activeParameter\":1"));
+                }
+            } else {
+                testing::fail("missing cursor");
+            }
+        } else {
+            testing::fail("missing snapshot");
+        }
+        if fs::remove_file(io, file_bytes) {} else |_| {}
+        if fs::remove_dir(io, root_bytes) {} else |_| {}
+    }
+}
+
+test "shared dependency diagnostics are deduplicated across multiple dependent packages" {
+    var buffers = new_lsp_buffers();
+    defer buffers.close();
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let lib_dir = snapshot_lib_dir(var r);
+        let lib_bytes = lib_dir.as_bytes();
+        let temp = try fsutil::create_temp_dir(io, var r, "kizu-lsp-dedup");
+        let temp_bytes = temp.as_bytes();
+        let root = try fsutil::real_path(io, var r, temp_bytes);
+        let root_bytes = root.as_bytes();
+        if snapshot_dir(io, var r, root_bytes, "dep") {} else |_| { testing::fail("dir"); }
+        if snapshot_dir(io, var r, root_bytes, "dep/src") {} else |_| { testing::fail("dir"); }
+        if snapshot_write(io, var r, root_bytes, "dep/kizu.toml", "[package]\nname = \"dep\"\n") {} else |_| { testing::fail("w"); }
+        if snapshot_write(io, var r, root_bytes, "dep/src/lib.kizu", "pub fn broken() -> i64 {\n    return \"bad\";\n}\n") {} else |_| { testing::fail("w"); }
+
+        if snapshot_dir(io, var r, root_bytes, "app1") {} else |_| { testing::fail("dir"); }
+        if snapshot_dir(io, var r, root_bytes, "app1/src") {} else |_| { testing::fail("dir"); }
+        if snapshot_write(io, var r, root_bytes, "app1/kizu.toml", "[package]\nname = \"app1\"\n\n[dependencies.dep]\npath = \"../dep\"\n") {} else |_| { testing::fail("w"); }
+        if snapshot_write(io, var r, root_bytes, "app1/src/main.kizu", "import dep;\nfn main() -> void { print(dep::broken()); return; }\n") {} else |_| { testing::fail("w"); }
+
+        if snapshot_dir(io, var r, root_bytes, "app2") {} else |_| { testing::fail("dir"); }
+        if snapshot_dir(io, var r, root_bytes, "app2/src") {} else |_| { testing::fail("dir"); }
+        if snapshot_write(io, var r, root_bytes, "app2/kizu.toml", "[package]\nname = \"app2\"\n\n[dependencies.dep]\npath = \"../dep\"\n") {} else |_| { testing::fail("w"); }
+        if snapshot_write(io, var r, root_bytes, "app2/src/main.kizu", "import dep;\nfn main() -> void { print(dep::broken()); return; }\n") {} else |_| { testing::fail("w"); }
+
+        let uri1 = snapshot_uri(var r, root_bytes, "app1/src/main.kizu");
+        let uri1_bytes = uri1.as_bytes();
+        let uri2 = snapshot_uri(var r, root_bytes, "app2/src/main.kizu");
+        let uri2_bytes = uri2.as_bytes();
+        let dep_file = fsutil::path_join(var r, root_bytes, "dep/src/lib.kizu");
+        let dep_bytes = dep_file.as_bytes();
+
+        if remember_document(var buffers.documents, lsp_heap_allocator(), uri1_bytes, "import dep;\nfn main() -> void { print(dep::broken()); return; }\n") {} else |_| { testing::fail("rem"); }
+        if remember_document(var buffers.documents, lsp_heap_allocator(), uri2_bytes, "import dep;\nfn main() -> void { print(dep::broken()); return; }\n") {} else |_| { testing::fail("rem"); }
+
+        var session = Session {
+            libraries: project::Libraries { dir: lib_bytes, packages: array::new<[]u8>(var r) },
+            snapshots: map::new<[]u8, Snapshot>(var r),
+            valid_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_snapshots: map::new<[]u8, Snapshot>(var r),
+            peek_order: array::new<string::String>(var r),
+            snapshot_regions: map::new<i64, mem::Region>(var r),
+            cancelled_ids: map::new<[]u8, bool>(var r),
+            next_snapshot: 0,
+            root: string::new(var r),
+            target: stdtarget::host(),
+            initialized: true,
+            shut_down: false
+        };
+        defer session.close_session(var r);
+        if refresh_document(io, var r, var session, buffers, uri1_bytes) {} else |_| { testing::fail("ref1"); }
+        if refresh_document(io, var r, var session, buffers, uri2_bytes) {} else |_| { testing::fail("ref2"); }
+
+        var diag_json = string::new(var r);
+        if encode_diagnostics_array(io, var r, session, dep_bytes, dep_bytes, var diag_json) {} else |_| {
+            testing::fail("encode failed");
+        }
+        let diag_bytes = diag_json.as_bytes();
+        testing::expect_equal<i64>(1, lsp_test_count_occurrences(diag_bytes, "\"source\":\"kizu\""));
+
+        remove_snapshot_entry(io, var r, root_bytes, "app1/src/main.kizu", true);
+        remove_snapshot_entry(io, var r, root_bytes, "app1/kizu.toml", true);
+        remove_snapshot_entry(io, var r, root_bytes, "app2/src/main.kizu", true);
+        remove_snapshot_entry(io, var r, root_bytes, "app2/kizu.toml", true);
+        remove_snapshot_entry(io, var r, root_bytes, "dep/src/lib.kizu", true);
+        remove_snapshot_entry(io, var r, root_bytes, "dep/kizu.toml", true);
+        remove_snapshot_entry(io, var r, root_bytes, "app1/src", false);
+        remove_snapshot_entry(io, var r, root_bytes, "app1", false);
+        remove_snapshot_entry(io, var r, root_bytes, "app2/src", false);
+        remove_snapshot_entry(io, var r, root_bytes, "app2", false);
+        remove_snapshot_entry(io, var r, root_bytes, "dep/src", false);
+        remove_snapshot_entry(io, var r, root_bytes, "dep", false);
+        if fs::remove_dir(io, root_bytes) {} else |_| {}
     }
 }

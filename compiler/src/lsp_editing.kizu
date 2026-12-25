@@ -94,14 +94,14 @@ fn module_prefix(qualified: []u8) -> []u8 {
     return "";
 }
 
-fn contains_scope(index: types::SemanticIndex, symbol: types::Symbol, cursor: Cursor) -> bool {
+fn contains_scope(snapshot: Snapshot, symbol: types::Symbol, cursor: Cursor) -> bool {
     if !same_file(symbol.selection, cursor.source_id) or before_position(cursor.position, symbol.selection.end) {
         return false;
     }
     if !symbol.scope.is_zero() {
         return covers(symbol.scope, cursor);
     }
-    if symbol_at_span(index, symbol.container) |owner| {
+    if symbol_at_span(snapshot, symbol.container) |owner| {
         return covers(owner.extent, cursor);
     }
     return false;
@@ -126,7 +126,7 @@ fn write_completion(
     try encoder.begin_array_field("result");
     if snapshot.sources.at(cursor.source_id) |entry| {
         let text = entry.text.as_bytes();
-        let end = lsp::byte_offset(text, line, character);
+        let end = snapshot.byte_offset(cursor.source_id, text, line, character);
         if end >= 0 {
             let first = identifier_start(text, end);
             if first >= 1 and text[first - 1] == '.' {
@@ -161,7 +161,7 @@ fn complete_after_dot(
     }
     if receiver_end > 0 and byte_ident(text[receiver_end - 1]) {
         let selected = selection_at(snapshot.index, at_receiver);
-        if symbol_at_span(snapshot.index, selected.declaration) |binding| {
+        if symbol_at_span(snapshot, selected.declaration) |binding| {
             let spelling = binding.detail.as_bytes();
             return write_members(var encoder, snapshot, cursor.source_id, spelling, prefix);
         }
@@ -189,7 +189,7 @@ fn write_members(
     }
     let base = receiver[0..end];
     var target = ast::zero_span();
-    if snapshot.index.global(base) |symbol| {
+    if snapshot.global(base) |symbol| {
         if symbol.kind == types::SymbolKind::Struct {
             target = symbol.selection;
         }
@@ -279,7 +279,7 @@ fn complete_scope(
                 continue;
             }
             if symbol.kind == types::SymbolKind::Variable or symbol.kind == types::SymbolKind::Parameter {
-                if !contains_scope(snapshot.index, symbol, cursor) {
+                if !contains_scope(snapshot, symbol, cursor) {
                     continue;
                 }
             } else {
@@ -325,30 +325,53 @@ fn call_declaration(index: types::SemanticIndex, id: source::SourceId, position:
     return ast::zero_span();
 }
 
+fn resets_static_depth(kind: token::Kind) -> bool {
+    return kind == token::Kind::Semicolon or
+        kind == token::Kind::LBrace or
+        kind == token::Kind::RBrace or
+        kind == token::Kind::Assign or
+        kind == token::Kind::Eq or
+        kind == token::Kind::NotEq or
+        kind == token::Kind::Lte or
+        kind == token::Kind::Gte or
+        kind == token::Kind::And or
+        kind == token::Kind::Or;
+}
+
 fn active_call(
     var r: mem::Region, index: types::SemanticIndex, text: []u8, cursor: Cursor, end: i64
 ) -> ActiveCall {
+    if end < 0 {
+        return ActiveCall { declaration: ast::zero_span(), depth: 0, parameter: 0 };
+    }
     let lexemes = lexer::lex_all_in(var r, text);
     var stack = array::new<ActiveCall>(var r);
     var depth = 0;
     var previous_end = ast::Position { line: 0, column: 0 };
     var before_static = previous_end;
     var static_depth = 0;
+    var prev_kind = token::Kind::Eof;
     var lex_idx = 0;
     while lexemes.at(lex_idx) |lexeme| {
         lex_idx = lex_idx + 1;
         if lexeme.kind == token::Kind::Eof or lexeme.start >= end {
             break;
         }
+        if resets_static_depth(lexeme.kind) {
+            static_depth = 0;
+        }
         if lexeme.kind == token::Kind::Lt {
-            if static_depth == 0 {
-                before_static = previous_end;
+            if static_depth > 0 or prev_kind == token::Kind::Ident {
+                if static_depth == 0 {
+                    before_static = previous_end;
+                }
+                static_depth = static_depth + 1;
             }
-            static_depth = static_depth + 1;
         } else if lexeme.kind == token::Kind::Gt and static_depth > 0 {
             static_depth = static_depth - 1;
             if static_depth == 0 {
                 previous_end = before_static;
+                prev_kind = lexeme.kind;
                 continue;
             }
         }
@@ -374,7 +397,12 @@ fn active_call(
                 }
             }
         }
-        previous_end = ast::Position { line: lexeme.line, column: lexeme.column + lexeme.end - lexeme.start };
+        var scalar_len = 0;
+        if lexeme.end >= lexeme.start and lexeme.end <= mem::len(text) {
+            scalar_len = lsp::utf8_scalar_count(text[lexeme.start..lexeme.end]);
+        }
+        previous_end = ast::Position { line: lexeme.line, column: lexeme.column + scalar_len };
+        prev_kind = lexeme.kind;
     }
     return stack.get(stack.len() - 1) orelse ActiveCall { declaration: ast::zero_span(), depth: 0, parameter: 0 };
 }
@@ -384,9 +412,12 @@ fn write_signature_help(
 ) -> CliError!void {
     if snapshot.sources.at(cursor.source_id) |entry| {
         let text = entry.text.as_bytes();
-        let end = lsp::byte_offset(text, line, character);
+        let end = snapshot.byte_offset(cursor.source_id, text, line, character);
+        if end < 0 {
+            return encoder.write_null_field("result");
+        }
         let active = active_call(var r, snapshot.index, text, cursor, end);
-        if symbol_at_span(snapshot.index, active.declaration) |symbol| {
+        if symbol_at_span(snapshot, active.declaration) |symbol| {
             let detail = symbol.detail.as_bytes();
             try encoder.begin_object_field("result");
             try encoder.begin_array_field("signatures");
@@ -414,6 +445,25 @@ fn write_signature_help(
     return encoder.write_null_field("result");
 }
 
+fn clamp_requested_position(snapshot: Snapshot, id: source::SourceId, text: []u8, line: i64, character: i64) -> ast::Position {
+    let lines = if snapshot.line_index(id) |li| {
+        li.line_count()
+    } else {
+        line_count(text)
+    };
+    if line < 0 {
+        return ast::Position { line: 1, column: 1 };
+    }
+    if line >= lines {
+        return ast::Position { line: lines + 1, column: 1 };
+    }
+    let pos = snapshot.source_position(id, text, line, if character < 0 { 0 } else { character });
+    if pos.line == 0 {
+        return ast::Position { line: lines + 1, column: 1 };
+    }
+    return pos;
+}
+
 fn requested_range(message: json::Value, snapshot: Snapshot, id: source::SourceId) -> ast::Span {
     if snapshot.sources.at(id) |entry| {
         let text = entry.text.as_bytes();
@@ -421,24 +471,22 @@ fn requested_range(message: json::Value, snapshot: Snapshot, id: source::SourceI
         let start_character = lsp::integer_at(message, "params.range.start.character", 0);
         let end_line = lsp::integer_at(message, "params.range.end.line", 0);
         let end_character = lsp::integer_at(message, "params.range.end.character", 0);
-        var end = lsp::source_position(text, end_line, end_character);
-        if end.line == 0 {
-            end = ast::Position { line: end_line + 1, column: 1 };
-        }
-        return ast::Span { source: id, start: lsp::source_position(text, start_line, start_character), end: end };
+        let start = clamp_requested_position(snapshot, id, text, start_line, start_character);
+        let end = clamp_requested_position(snapshot, id, text, end_line, end_character);
+        return ast::Span { source: id, start: start, end: end };
     }
     return ast::zero_span();
 }
 
 fn write_point(
-    var encoder: json::Encoder, sources: source::SourceMap, id: source::SourceId, field: []u8, position: ast::Position
+    var encoder: json::Encoder, snapshot: Snapshot, id: source::SourceId, field: []u8, position: ast::Position
 ) -> CliError!void {
-    if sources.at(id) |entry| {
+    if snapshot.sources.at(id) |entry| {
         let text = entry.text.as_bytes();
-        let line = position.line - 1;
+        let line = lsp::clamp_line(position.line - 1);
         try encoder.begin_object_field(field);
         try encoder.write_i64_field("line", line);
-        try encoder.write_i64_field("character", lsp::utf16_column(text, line, position.column - 1));
+        try encoder.write_i64_field("character", snapshot.utf16_column(id, text, line, position.column - 1));
         return encoder.end_object();
     }
     return;
@@ -455,7 +503,7 @@ fn write_inlay_hints(
         if symbol.inferred and same_file(symbol.selection, id) and covers(range, Cursor { source_id: id, position: symbol.selection.end }) {
             let text = symbol.detail.as_bytes();
             try encoder.begin_object();
-            try write_point(var encoder, snapshot.sources, id, "position", symbol.selection.end);
+            try write_point(var encoder, snapshot, id, "position", symbol.selection.end);
             try encoder.write_bytes_field("label", text);
             try encoder.write_i64_field("kind", 1);
             try encoder.write_bool_field("paddingLeft", true);
@@ -466,7 +514,7 @@ fn write_inlay_hints(
     while snapshot.index.calls.at(at) |call| {
         at = at + 1;
         if same_file(call.callee, id) {
-            if symbol_at_span(snapshot.index, call.declaration) |symbol| {
+            if symbol_at_span(snapshot, call.declaration) |symbol| {
                 try write_argument_hints(var encoder, snapshot, id, range, call, symbol);
             }
         }
@@ -485,7 +533,7 @@ fn write_argument_hints(
             let written = arg.name.as_bytes();
             if covers(range, Cursor { source_id: id, position: arg.span.start }) and !mem::equal_bytes(name, written) {
                 try encoder.begin_object();
-                try write_point(var encoder, snapshot.sources, id, "position", arg.span.start);
+                try write_point(var encoder, snapshot, id, "position", arg.span.start);
                 try encoder.write_bytes_field("label", name);
                 try encoder.write_i64_field("kind", 2);
                 try encoder.write_bool_field("paddingRight", true);
@@ -517,7 +565,7 @@ fn write_code_lenses(var encoder: json::Encoder, snapshot: Snapshot, id: source:
             continue;
         }
         try encoder.begin_object();
-        try write_span(var encoder, snapshot.sources, "range", symbol.selection);
+        try write_span(var encoder, snapshot, "range", symbol.selection);
         try encoder.begin_object_field("command");
         try encoder.write_bytes_field("title", title);
         try encoder.write_bytes_field("command", command);
@@ -525,6 +573,32 @@ fn write_code_lenses(var encoder: json::Encoder, snapshot: Snapshot, id: source:
         try encoder.end_object();
     }
     return encoder.end_array();
+}
+
+fn clamped_cursor_position(snapshot: Snapshot, id: source::SourceId, text: []u8, line: i64, character: i64) -> ast::Position {
+    let lines = if snapshot.line_index(id) |li| {
+        li.line_count()
+    } else {
+        line_count(text)
+    };
+    if line < 0 {
+        return ast::Position { line: 1, column: 1 };
+    }
+    if line >= lines {
+        let last_line = lines - 1;
+        let last_col = if snapshot.line_index(id) |li| {
+            li.end_scalar_column(text, last_line)
+        } else {
+            1
+        };
+        return ast::Position { line: lines, column: last_col };
+    }
+    let safe_char = if character < 0 { 0 } else { character };
+    let point = snapshot.source_position(id, text, line, safe_char);
+    if point.line < 1 {
+        return ast::Position { line: line + 1, column: 1 };
+    }
+    return point;
 }
 
 fn write_selection_ranges(
@@ -541,7 +615,7 @@ fn write_selection_ranges(
                         index = index + 1;
                         let line = lsp::integer_at(item, "line", 0);
                         let character = lsp::integer_at(item, "character", 0);
-                        let point = lsp::source_position(text, line, character);
+                        let point = clamped_cursor_position(snapshot, id, text, line, character);
                         let cursor = Cursor { source_id: id, position: point };
                         try write_selection_range(var r, var encoder, snapshot, cursor, text);
                     }
@@ -572,8 +646,13 @@ fn write_selection_range(
         current = parent;
     }
     let lines = line_count(text);
-    let end = lsp::source_position(text, lines - 1, mem::len(text));
-    let whole = ast::Span { source: cursor.source_id, start: ast::Position { line: 1, column: 1 }, end: end };
+    let end = snapshot.source_position(cursor.source_id, text, lines - 1, mem::len(text));
+    let safe_end = if end.line < 1 {
+        ast::Position { line: lines, column: 1 }
+    } else {
+        end
+    };
+    let whole = ast::Span { source: cursor.source_id, start: ast::Position { line: 1, column: 1 }, end: safe_end };
     if !same_selection(whole, current) {
         ranges.push(var r, whole);
     }
@@ -583,7 +662,7 @@ fn write_selection_range(
         if at > 0 {
             try encoder.begin_object_field("parent");
         }
-        try write_span(var encoder, snapshot.sources, "range", range);
+        try write_span(var encoder, snapshot, "range", range);
         at = at + 1;
     }
     for 0..at |_closing| {
@@ -635,6 +714,7 @@ fn token_role(kind: token::Kind, raw: []u8) -> i64 {
         Float => return 10,
         String => return 11,
         CString => return 11,
+        Byte => return 11,
         Ident => return -1,
         _ => {},
     }
@@ -644,66 +724,226 @@ fn token_role(kind: token::Kind, raw: []u8) -> i64 {
     return -1;
 }
 
+fn is_decl_boundary(kind: token::Kind) -> bool {
+    return kind == token::Kind::Eof or
+        kind == token::Kind::Semicolon or
+        kind == token::Kind::RBrace or
+        kind == token::Kind::Public;
+}
+
+fn is_contextual_keyword(raw: []u8, prev_kind: token::Kind, next_kind: token::Kind) -> bool {
+    if prev_kind == token::Kind::Dot or prev_kind == token::Kind::DoubleColon {
+        return false;
+    }
+    if mem::equal_bytes(raw, "test") {
+        return (prev_kind == token::Kind::Eof or prev_kind == token::Kind::Semicolon or prev_kind == token::Kind::RBrace) and
+            next_kind == token::Kind::String;
+    }
+    if mem::equal_bytes(raw, "resource") {
+        return is_decl_boundary(prev_kind) and
+            (next_kind == token::Kind::Struct or next_kind == token::Kind::Union);
+    }
+    if mem::equal_bytes(raw, "type") {
+        return (is_decl_boundary(prev_kind) and next_kind == token::Kind::Ident) or
+            next_kind == token::Kind::Lt;
+    }
+    if mem::equal_bytes(raw, "error") {
+        return is_decl_boundary(prev_kind) and next_kind == token::Kind::Ident;
+    }
+    if mem::equal_bytes(raw, "const") {
+        return (is_decl_boundary(prev_kind) and next_kind == token::Kind::Ident) or
+            prev_kind == token::Kind::Colon or prev_kind == token::Kind::Amp or prev_kind == token::Kind::Arrow;
+    }
+    if mem::equal_bytes(raw, "region") {
+        return next_kind == token::Kind::Ident;
+    }
+    if mem::equal_bytes(raw, "where") {
+        return prev_kind == token::Kind::Ident or prev_kind == token::Kind::Gt or
+            prev_kind == token::Kind::RParen or prev_kind == token::Kind::RBracket;
+    }
+    if mem::equal_bytes(raw, "in") {
+        return (prev_kind == token::Kind::Ident or prev_kind == token::Kind::Gt or
+            prev_kind == token::Kind::RBracket or prev_kind == token::Kind::RParen) and
+            next_kind == token::Kind::Ident;
+    }
+    return false;
+}
+
+fn emit_semantic_token(
+    var encoder: json::Encoder,
+    line: i64,
+    column: i64,
+    length: i64,
+    kind: i64,
+    modifiers: i64,
+    var previous_line: i64,
+    var previous_column: i64
+) -> CliError!void {
+    if length <= 0 or line < 0 or column < 0 {
+        return;
+    }
+    let delta_line = line - previous_line;
+    if delta_line < 0 {
+        return;
+    }
+    var delta_col = column;
+    if delta_line == 0 {
+        delta_col = column - previous_column;
+        if delta_col < 0 {
+            return;
+        }
+    }
+    try encoder.write_i64(delta_line);
+    try encoder.write_i64(delta_col);
+    try encoder.write_i64(length);
+    try encoder.write_i64(kind);
+    try encoder.write_i64(modifiers);
+    previous_line = line;
+    previous_column = column;
+    return;
+}
+
+fn line_start_for(snapshot: Snapshot, id: source::SourceId, text: []u8, line_0based: i64) -> i64 {
+    if snapshot.line_index(id) |li| {
+        let start = li.line_start(line_0based);
+        if start >= 0 {
+            return start;
+        }
+    }
+    let offset = lsp::byte_offset(text, line_0based, 0);
+    if offset >= 0 {
+        return offset;
+    }
+    return 0;
+}
+
+fn emit_multiline_string_tokens(
+    var encoder: json::Encoder,
+    snapshot: Snapshot,
+    id: source::SourceId,
+    text: []u8,
+    start_byte: i64,
+    start_line_1based: i64,
+    var previous_line: i64,
+    var previous_column: i64
+) -> CliError!void {
+    let total = mem::len(text);
+    var pos = start_byte;
+    var cur_line = lsp::clamp_line(start_line_1based - 1);
+    while pos + 1 < total and text[pos] == '\\' and text[pos + 1] == '\\' {
+        var eol = pos;
+        while eol < total and text[eol] != '\n' and text[eol] != '\r' {
+            eol = eol + 1;
+        }
+        let ls = line_start_for(snapshot, id, text, cur_line);
+        let col = lsp::utf16_width(text[ls..pos]);
+        let width = lsp::utf16_width(text[pos..eol]);
+        try emit_semantic_token(var encoder, cur_line, col, width, 11, 0, var previous_line, var previous_column);
+        var next = eol;
+        if next < total and text[next] == '\r' {
+            next = next + 1;
+        }
+        if next < total and text[next] == '\n' {
+            next = next + 1;
+        } else {
+            break;
+        }
+        while next < total and (text[next] == ' ' or text[next] == '\t') {
+            next = next + 1;
+        }
+        if next + 1 < total and text[next] == '\\' and text[next + 1] == '\\' {
+            pos = next;
+            cur_line = cur_line + 1;
+        } else {
+            break;
+        }
+    }
+    return;
+}
+
 fn write_semantic_tokens(var r: mem::Region, var encoder: json::Encoder in _, snapshot: Snapshot, id: source::SourceId) -> CliError!void {
     try encoder.begin_object_field("result");
     try encoder.begin_array_field("data");
     if snapshot.sources.at(id) |entry| {
         let text = entry.text.as_bytes();
+        let total = mem::len(text);
         let lexemes = lexer::lex_all_in(var r, text);
         var previous_line = 0;
         var previous_column = 0;
-        var line_start = 0;
-        var source_line = 1;
+        var prev_kind = token::Kind::Eof;
         var lex_idx = 0;
         while lexemes.at(lex_idx) |lexeme| {
+            let next_kind = if lexemes.at(lex_idx + 1) |peek| {
+                peek.kind
+            } else {
+                token::Kind::Eof
+            };
             lex_idx = lex_idx + 1;
             if lexeme.kind == token::Kind::Eof {
                 break;
             }
-            let raw = text[lexeme.start..lexeme.end];
+            if lexeme.kind == token::Kind::String and lexeme.start == lexeme.end and
+                lexeme.start + 1 < total and text[lexeme.start] == '\\' and text[lexeme.start + 1] == '\\' {
+                try emit_multiline_string_tokens(var encoder, snapshot, id, text, lexeme.start, lexeme.line, var previous_line, var previous_column);
+                prev_kind = lexeme.kind;
+                continue;
+            }
+            var tok_start = lexeme.start;
+            var tok_end = lexeme.end;
+            if lexeme.kind == token::Kind::String {
+                if tok_start > 0 and text[tok_start - 1] == '"' {
+                    tok_start = tok_start - 1;
+                }
+                if tok_end < total and text[tok_end] == '"' {
+                    tok_end = tok_end + 1;
+                }
+            } else if lexeme.kind == token::Kind::CString {
+                if tok_start >= 2 and text[tok_start - 2] == 'c' and text[tok_start - 1] == '"' {
+                    tok_start = tok_start - 2;
+                } else if tok_start > 0 and text[tok_start - 1] == '"' {
+                    tok_start = tok_start - 1;
+                }
+                if tok_end < total and text[tok_end] == '"' {
+                    tok_end = tok_end + 1;
+                }
+            }
+            let raw = if tok_start >= 0 and tok_end >= tok_start and tok_end <= total {
+                text[tok_start..tok_end]
+            } else {
+                ""
+            };
             var kind = token_role(lexeme.kind, raw);
             var modifiers = 0;
             if lexeme.kind == token::Kind::Ident {
                 let point = ast::Position { line: lexeme.line, column: lexeme.column };
-                if snapshot.index.symbol_at_start(id.index, point) |symbol| {
+                if snapshot.symbol_at_start(id.index, point) |symbol| {
                     kind = semantic_kind(symbol.kind);
                     modifiers = 1;
                     if symbol.kind == types::SymbolKind::Constant {
                         modifiers = modifiers + 2;
                     }
-                } else if snapshot.index.reference_at_start(id.index, point) |reference| {
-                    if symbol_at_span(snapshot.index, reference.declaration) |symbol| {
+                } else if snapshot.reference_at_start(id.index, point) |reference| {
+                    if symbol_at_span(snapshot, reference.declaration) |symbol| {
                         kind = semantic_kind(symbol.kind);
                         if symbol.kind == types::SymbolKind::Constant {
                             modifiers = 2;
                         }
                     }
+                } else if is_contextual_keyword(raw, prev_kind, next_kind) {
+                    kind = 9;
                 }
             }
-            if kind < 0 or lexeme.end <= lexeme.start {
+            prev_kind = lexeme.kind;
+            if kind < 0 or tok_end <= tok_start {
                 continue;
             }
             if line_count(raw) > 1 {
                 continue;
             }
-            while source_line < lexeme.line and line_start < lexeme.start {
-                if text[line_start] == '\n' {
-                    source_line = source_line + 1;
-                }
-                line_start = line_start + 1;
-            }
-            let line = lexeme.line - 1;
-            let column = lsp::utf16_width(text[line_start..lexeme.start]);
-            if line != previous_line {
-                previous_column = 0;
-            }
-            try encoder.write_i64(line - previous_line);
-            try encoder.write_i64(column - previous_column);
-            try encoder.write_i64(lsp::utf16_width(raw));
-            try encoder.write_i64(kind);
-            try encoder.write_i64(modifiers);
-            previous_line = line;
-            previous_column = column;
+            let line = lsp::clamp_line(lexeme.line - 1);
+            let ls = line_start_for(snapshot, id, text, line);
+            let column = lsp::utf16_width(text[ls..tok_start]);
+            try emit_semantic_token(var encoder, line, column, lsp::utf16_width(raw), kind, modifiers, var previous_line, var previous_column);
         }
     }
     try encoder.end_array();
@@ -711,10 +951,10 @@ fn write_semantic_tokens(var r: mem::Region, var encoder: json::Encoder in _, sn
 }
 
 fn write_code_actions(
-    var r: mem::Region, var encoder: json::Encoder in _, message: json::Value, snapshot: Snapshot, file: []u8
+    io: Io, var r: mem::Region, var encoder: json::Encoder in _, message: json::Value, snapshot: Snapshot, file: []u8
 ) -> CliError!void {
     try encoder.begin_array_field("result");
-    let id = snapshot.file_id(file) orelse return encoder.end_array();
+    let id = snapshot.file_id(io, var r, file) orelse return encoder.end_array();
     if requests_quick_fixes(message) {
         let range = requested_range(message, snapshot, id);
         try write_quick_fixes(var r, var encoder, snapshot, range);
