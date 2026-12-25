@@ -353,3 +353,96 @@ test "parallel and serial selection deduplicate literals deterministically" {
         testing::expect(mem::equal_bytes(serial_out.as_bytes(), parallel_out.as_bytes()));
     }
 }
+
+test "Mach-O x86_64 encodes reloc_unsigned as 8-byte non-pcrel X86_64_RELOC_UNSIGNED" {
+    region r(mem::page_backing()) {
+        var syms = new_sym_table(var r);
+        var obj = new_obj(var r, Format::MachO);
+        obj.x86 = true;
+        obj.enter(var r, var syms, SectionKind::Text);
+        let main = syms.intern(var r, "_main");
+        let callee = syms.intern(var r, "_callee");
+        let str_sym = syms.intern(var r, "Lkz_err_str");
+        let tbl_sym = syms.intern(var r, "Lkz_error_names");
+        obj.global(var r, syms, main);
+        obj.define(var r, syms, main);
+        obj.relocate(var r, syms, callee, reloc_x86_plt32());
+        obj.datum(var r, 0, 4);
+        obj.relocate(var r, syms, tbl_sym, reloc_x86_pc32());
+        obj.datum(var r, 0, 4);
+        obj.byte(var r, 0xC3);
+
+        obj.enter(var r, var syms, SectionKind::DataConst);
+        obj.align(var r, 3);
+        obj.define(var r, syms, tbl_sym);
+        obj.relocate(var r, syms, str_sym, reloc_unsigned());
+        obj.datum(var r, 0, 8);
+
+        obj.enter(var r, var syms, SectionKind::Cstring);
+        obj.define(var r, syms, str_sym);
+        obj.bytes(var r, "err");
+        obj.byte(var r, 0);
+
+        var written = string::new(var r);
+        obj.write_macho(var r, syms, 0, var written);
+        testing::expect_equal<i64>(0, obj.failure.len());
+
+        let bytes = written.as_bytes();
+        let ncmds = macho_test_u32(bytes, 16);
+        var at = 32;
+        var text_reloff = 0;
+        var text_nreloc = 0;
+        var data_reloff = 0;
+        var data_nreloc = 0;
+        for 0..ncmds |_cmd| {
+            let cmd = macho_test_u32(bytes, at);
+            let cmdsize = macho_test_u32(bytes, at + 4);
+            if cmd == 0x19 {
+                let nsects = macho_test_u32(bytes, at + 64);
+                for 0..nsects |si| {
+                    let sh = at + 72 + 80 * si;
+                    let sname = macho_test_cstr(bytes[sh..sh + 16], 0);
+                    let segname = macho_test_cstr(bytes[sh + 16..sh + 32], 0);
+                    if mem::equal_bytes(sname, "__text") and mem::equal_bytes(segname, "__TEXT") {
+                        text_reloff = macho_test_u32(bytes, sh + 56);
+                        text_nreloc = macho_test_u32(bytes, sh + 60);
+                    }
+                    if mem::equal_bytes(sname, "__const") and mem::equal_bytes(segname, "__DATA") {
+                        data_reloff = macho_test_u32(bytes, sh + 56);
+                        data_nreloc = macho_test_u32(bytes, sh + 60);
+                    }
+                }
+            }
+            at = at + cmdsize;
+        }
+        testing::expect_equal<i64>(2, text_nreloc);
+        testing::expect_equal<i64>(1, data_nreloc);
+
+        let data_info = macho_test_u32(bytes, data_reloff + 4);
+        testing::expect_equal<i64>(0, (data_info >> 24) & 1);
+        testing::expect_equal<i64>(3, (data_info >> 25) & 3);
+        testing::expect_equal<i64>(1, (data_info >> 27) & 1);
+        testing::expect_equal<i64>(0, (data_info >> 28) & 15);
+
+        var saw_branch = false;
+        var saw_signed = false;
+        for 0..text_nreloc |ri| {
+            let info = macho_test_u32(bytes, text_reloff + 8 * ri + 4);
+            let pcrel = (info >> 24) & 1;
+            let rlen = (info >> 25) & 3;
+            let rextern = (info >> 27) & 1;
+            let rtype = (info >> 28) & 15;
+            testing::expect_equal<i64>(1, pcrel);
+            testing::expect_equal<i64>(2, rlen);
+            testing::expect_equal<i64>(1, rextern);
+            if rtype == 2 {
+                saw_branch = true;
+            }
+            if rtype == 1 {
+                saw_signed = true;
+            }
+        }
+        testing::expect(saw_branch);
+        testing::expect(saw_signed);
+    }
+}
