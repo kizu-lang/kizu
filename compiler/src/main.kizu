@@ -742,6 +742,44 @@ fn open_check_session(
     return modcache::open_check_session(io, var r, identity);
 }
 
+fn record_ct_module_flags(var r: mem::Region, var loader: project::Loader, module: ir::Module) -> bool {
+    var dirty_escaped = false;
+    if !module.has_ct_secrets {
+        return false;
+    }
+    region scratch(r) {
+        var secrets = map::new<[]u8, bool>(var scratch);
+        var escaping = map::new<[]u8, bool>(var scratch);
+        var i = 0;
+        while module.ct_secret_modules.get(i) |mname| {
+            i = i + 1;
+            let text = module.names.copy_in(var scratch, mname);
+            let _ = secrets.put(var scratch, text.as_bytes(), true);
+        }
+        i = 0;
+        while module.ct_escaping_modules.get(i) |mname| {
+            i = i + 1;
+            let text = module.names.copy_in(var scratch, mname);
+            let _ = escaping.put(var scratch, text.as_bytes(), true);
+        }
+        var pi = 0;
+        while loader.tracking.plans.at_mut(pi) |plan| {
+            pi = pi + 1;
+            let pb = plan.path.as_bytes();
+            if !plan.stubbed {
+                let is_sec = secrets.contains(pb);
+                let is_esc = escaping.contains(pb);
+                plan.has_ct_secrets = is_sec;
+                plan.ct_escapes_secret = is_esc;
+                if is_esc {
+                    dirty_escaped = true;
+                }
+            }
+        }
+    }
+    return dirty_escaped;
+}
+
 fn check_attempt(
     io: Io,
     var r: mem::Region,
@@ -773,7 +811,7 @@ fn check_attempt(
     let speculative = loader.stubbed_module_count() > 0 or (use_hints and std_cached);
     match loaded {
         Error(failed) => {
-            if speculative {
+            if speculative and !(loader.tracking.check_closure_only and loader.tracking.error_in_dirty) {
                 return 0 - 1;
             }
             try report(io, var r, loader.sources, failed);
@@ -800,8 +838,9 @@ fn check_attempt(
                         try io::write_stdout_line(io, "check: ok");
                         return 0;
                     }
+                    let exact_err = !speculative or (loader.tracking.check_closure_only and loader.tracking.closure_exact);
                     if types::check_for_target_in_region(var r, var tree, program, build_target, cpu) |failed| {
-                        if speculative {
+                        if !exact_err {
                             return 0 - 1;
                         }
                         try report(io, var r, loader.sources, failed);
@@ -809,7 +848,7 @@ fn check_attempt(
                     }
                     var checker = ownership::new_checker_for_target(var r, tree, program, build_target, cpu);
                     if checker.check_program(var r, var tree, program) |failed| {
-                        if speculative {
+                        if !exact_err {
                             return 0 - 1;
                         }
                         try report(io, var r, loader.sources, failed);
@@ -820,12 +859,19 @@ fn check_attempt(
                         lowerer.skip_stubbed_functions = true;
                     }
                     if lowerer.lower(var r, var tree, program, std_errors, loader.sources) |failed| {
-                        if speculative {
+                        if speculative and (lowerer.module.ct_hit_stubbed_callee or lowerer.fragment_stitch_failed or !exact_err) {
                             return 0 - 1;
                         }
                         let located = locate_constant_time_failure(var r, var tree, program, checker, build_target, cpu, std_errors, loader.sources, move failed);
                         try report(io, var r, loader.sources, located);
                         return 1;
+                    }
+                    if speculative and (lowerer.module.ct_hit_stubbed_callee or lowerer.fragment_stitch_failed) {
+                        return 0 - 1;
+                    }
+                    let dirty_escaped = record_ct_module_flags(var r, var loader, lowerer.module);
+                    if speculative and dirty_escaped and loader.stubbed_module_count() > 0 {
+                        return 0 - 1;
                     }
                     if package_name.len() > 0 and !speculative {
                         var entry = string::new(var r);

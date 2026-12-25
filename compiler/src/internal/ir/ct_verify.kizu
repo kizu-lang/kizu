@@ -70,6 +70,8 @@ struct CtState {
     deps: array::Array<CtDep>,
     queue: array::Array<i64>,
     head: i64,
+    hit_stubbed_callee: bool,
+    secret_mods: array::Array<Name>,
 }
 
 enum CtPart {
@@ -95,6 +97,9 @@ pub fn verify_constant_time_in_region(var r: mem::Region, var module: Module) ->
         return null;
     }
     var failed = array::new<diagnostic::Diagnostic>(var r);
+    var hit_stubbed = false;
+    var secret_mods = array::new<Name>(var r);
+    var escaping_mods = array::new<Name>(var r);
     region scratch(r) {
         var state = CtState {
             functions: map::new<i64, Function>(var scratch),
@@ -102,7 +107,9 @@ pub fn verify_constant_time_in_region(var r: mem::Region, var module: Module) ->
             heads: map::new<i64, i64>(var scratch),
             deps: array::new<CtDep>(var scratch),
             queue: array::new<i64>(var scratch),
-            head: 0
+            head: 0,
+            hit_stubbed_callee: false,
+            secret_mods: array::new<Name>(var scratch)
         };
         var index = 0;
         while module.functions.get(index) |function| {
@@ -110,6 +117,11 @@ pub fn verify_constant_time_in_region(var r: mem::Region, var module: Module) ->
             let _ = state.functions.put(var scratch, name_id(module.function_name(function)), function);
         }
         seed_secret_roots(var scratch, module, var state);
+        var smi = 0;
+        while state.secret_mods.get(smi) |mod_name| {
+            smi = smi + 1;
+            secret_mods.push(var r, mod_name);
+        }
         while state.queue.get(state.head) |context| {
             state.head = state.head + 1;
             if state.contexts.at_mut(context) |entry| {
@@ -124,6 +136,33 @@ pub fn verify_constant_time_in_region(var r: mem::Region, var module: Module) ->
                 break;
             }
         }
+        hit_stubbed = state.hit_stubbed_callee;
+        if failed.len() == 0 and !hit_stubbed {
+            var seen_esc = map::new<i64, bool>(var scratch);
+            var ci = 0;
+            while state.contexts.get(ci) |entry| {
+                ci = ci + 1;
+                if entry.mask == 0 and entry.scalars == 0 and
+                    (entry.returns_secret or entry.returns_scalars or entry.writes != 0 or entry.scalar_writes != 0) {
+                    let mname = module.function_nodes.at(entry.function.node).module;
+                    if !is_empty(mname) and !seen_esc.contains(name_id(mname)) {
+                        let _ = seen_esc.put(var scratch, name_id(mname), true);
+                        escaping_mods.push(var r, mname);
+                    }
+                }
+            }
+        }
+    }
+    module.ct_hit_stubbed_callee = hit_stubbed;
+    var si = 0;
+    while secret_mods.get(si) |mname| {
+        si = si + 1;
+        module.ct_secret_modules.push(var r, mname);
+    }
+    var ei = 0;
+    while escaping_mods.get(ei) |mname| {
+        ei = ei + 1;
+        module.ct_escaping_modules.push(var r, mname);
     }
     return failed.pop();
 }
@@ -132,15 +171,22 @@ fn seed_secret_roots(var scratch: mem::Region, module: Module, var state: CtStat
     var edges = array::new<CtEdge>(var scratch);
     var edge_heads = map::new<i64, i64>(var scratch);
     var reached = map::new<i64, bool>(var scratch);
+    var seen_secret_mods = map::new<i64, bool>(var scratch);
     var pending = array::new<Function>(var scratch);
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
         let node = module.function_nodes.at(function.node);
         if module.lazy_info_of(node.name) |info| {
-            if info.ct_secret and !reached.contains(name_id(node.name)) {
-                let _ = reached.put(var scratch, name_id(node.name), true);
-                pending.push(var scratch, function);
+            if info.ct_secret {
+                if !is_empty(node.module) and !seen_secret_mods.contains(name_id(node.module)) {
+                    let _ = seen_secret_mods.put(var scratch, name_id(node.module), true);
+                    state.secret_mods.push(var scratch, node.module);
+                }
+                if !reached.contains(name_id(node.name)) {
+                    let _ = reached.put(var scratch, name_id(node.name), true);
+                    pending.push(var scratch, function);
+                }
             }
             for 0..info.call_len |call_index| {
                 let callee = name_id(module.lazy_store.names.get_or_panic(info.call_start + call_index));
@@ -158,9 +204,15 @@ fn seed_secret_roots(var scratch: mem::Region, module: Module, var state: CtStat
             while block_node.instrs.get(instr_index) |instr| {
                 instr_index = instr_index + 1;
                 let instr_node = module.instrs.at(instr.node);
-                if instr_node.op == Op::CtSecret and !reached.contains(name_id(node.name)) {
-                    let _ = reached.put(var scratch, name_id(node.name), true);
-                    pending.push(var scratch, function);
+                if instr_node.op == Op::CtSecret {
+                    if !is_empty(node.module) and !seen_secret_mods.contains(name_id(node.module)) {
+                        let _ = seen_secret_mods.put(var scratch, name_id(node.module), true);
+                        state.secret_mods.push(var scratch, node.module);
+                    }
+                    if !reached.contains(name_id(node.name)) {
+                        let _ = reached.put(var scratch, name_id(node.name), true);
+                        pending.push(var scratch, function);
+                    }
                 }
                 if instr_node.op == Op::Call and is_empty(instr_node.extern_abi) {
                     let callee = name_id(instr_node.operand);
@@ -436,6 +488,10 @@ fn visit_instr(
                     if has_body(module, callee) {
                         return visit_call(var scratch, var run_r, module, var state, var run, context, node, callee);
                     }
+                }
+                if module.stubbed_ct_callees.contains(name_id(node.operand)) and
+                    (any_memory_tainted(module, run, node) or any_arg_scalars_tainted(module, run, node)) {
+                    state.hit_stubbed_callee = true;
                 }
             }
             if any_memory_tainted(module, run, node) {
@@ -918,6 +974,17 @@ fn any_memory_tainted(module: Module, run: CtRun, node: InstrNode) -> bool {
     while node.args.get(index) |arg| {
         index = index + 1;
         if memory_tainted(module, run, arg, 8) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn any_arg_scalars_tainted(module: Module, run: CtRun, node: InstrNode) -> bool {
+    var index = 0;
+    while node.args.get(index) |arg| {
+        index = index + 1;
+        if scalars_tainted(module, run, arg, 8) {
             return true;
         }
     }
