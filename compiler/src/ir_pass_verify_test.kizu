@@ -696,3 +696,167 @@ test "SSA lowering, vectorization, and tail-recursion regressions verify across 
         }
     }
 }
+
+fn zero_copy_with_rvo_ir_source() -> []u8 {
+    return
+        \\pub struct BigStruct {
+        \\    pub data: [280000]u64,
+        \\    pub x: i64,
+        \\}
+        \\
+        \\pub struct OtherState {
+        \\    pub acc: i64,
+        \\}
+        \\
+        \\pub fn read_only_big(b: BigStruct) -> i64 {
+        \\    return b.x + cast<i64>(b.data[0]);
+        \\}
+        \\
+        \\pub fn accumulate_big(var st: OtherState, scale: i64, b: BigStruct) -> i64 {
+        \\    st.acc = st.acc + b.x * scale;
+        \\    return st.acc;
+        \\}
+        \\
+        \\pub fn mutate_slice_elem(var s: []BigStruct, v: i64) -> void {
+        \\    with s[0] |var m| {
+        \\        m.x = v;
+        \\        m.data[0] = cast<u64>(v);
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\pub fn read_slice_elem(s: []BigStruct) -> i64 {
+        \\    with s[0] |m| {
+        \\        return read_only_big(m);
+        \\    }
+        \\}
+        \\
+        \\pub fn read_slice_elem_with_let(s: []BigStruct) -> i64 {
+        \\    let m = s[0];
+        \\    return m.x + read_only_big(m);
+        \\}
+        \\
+        \\pub fn read_slice_elem_mutated(var s: []BigStruct) -> i64 {
+        \\    with s[0] |m| {
+        \\        s[0].x = 99;
+        \\        return m.x + read_only_big(m);
+        \\    }
+        \\}
+        \\
+        \\pub fn two_arg_big(b: BigStruct, extra: i64) -> i64 {
+        \\    return b.x + extra;
+        \\}
+        \\
+        \\pub fn mutate_via_ptr(p: ptr<BigStruct>) -> i64 {
+        \\    var s = unsafe mut_view_from_ptr(p, 1);
+        \\    with s[0] |var m| {
+        \\        m.x = 99;
+        \\    }
+        \\    return 1;
+        \\}
+        \\
+        \\pub fn pass_var_readonly(var s: []BigStruct) -> i64 {
+        \\    with s[0] |var m| {
+        \\        var st = OtherState { acc: 0 };
+        \\        return accumulate_big(var st, 2, m) + read_only_big(m);
+        \\    }
+        \\}
+        \\
+        \\pub fn pass_var_with_side_effect(var s: []BigStruct, p: ptr<BigStruct>) -> i64 {
+        \\    with s[0] |var m| {
+        \\        return two_arg_big(m, mutate_via_ptr(p));
+        \\    }
+        \\}
+        \\
+        \\pub fn make_big(seed: i64) -> BigStruct {
+        \\    var m = BigStruct { data: [280000]u64{}, x: seed };
+        \\    m.data[0] = cast<u64>(seed + 1);
+        \\    return m;
+        \\}
+        \\
+        \\pub fn make_big_from(src: BigStruct) -> BigStruct {
+        \\    var m = BigStruct { data: [280000]u64{}, x: 0 };
+        \\    m.x = src.x + 1;
+        \\    return m;
+        \\}
+        \\
+        \\pub fn assign_from_self(var x: BigStruct) -> i64 {
+        \\    x = make_big_from(x);
+        \\    return x.x;
+        \\}
+        \\
+    ;
+}
+
+fn ir_fn_op_count(module: ir::Module, fn_name: []u8, op: ir::Op, result_type: []u8) -> i64 {
+    var count = 0;
+    var fi = 0;
+    while module.functions.get(fi) |function| {
+        fi = fi + 1;
+        if !module.names.is(module.function_name(function), fn_name) {
+            continue;
+        }
+        let fnode = module.function_nodes.at(function.node);
+        var bi = 0;
+        while fnode.blocks.get(bi) |block| {
+            bi = bi + 1;
+            let bnode = module.blocks.at(block.node);
+            var ii = 0;
+            while bnode.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let inode = module.instrs.at(instr.node);
+                if inode.op == op {
+                    if mem::len(result_type) == 0 or module.names.is(inode.result.type_name, result_type) {
+                        count = count + 1;
+                    }
+                }
+            }
+        }
+    }
+    return count;
+}
+
+test "zero-copy with slice, readonly SliceIndex, call borrow elision, and negative soundness verify across passes" {
+    region r(mem::page_backing()) {
+        try verify_each_pass_on_every_target(io::blocking(), var r, zero_copy_with_rvo_ir_source());
+        let io = io::blocking();
+        let cached = try project::load_std_cache(io, var r, "lib/kizu");
+        match cached {
+            Error(_) => testing::fail("could not load std cache"),
+            Cache(std_cache) => {
+                var tree = ast::new(var r);
+                var loader = project::new_loader(io, var r, "lib/kizu");
+                let loaded = try loader.load_source_cached(var r, var tree, "", zero_copy_with_rvo_ir_source(), std_cache);
+                match loaded {
+                    Error(_) => testing::fail("failed to load zero-copy source"),
+                    Program(program) => {
+                        if types::check_in_region(var r, var tree, program) |_| {
+                            return testing::fail("type check failed");
+                        }
+                        var checker = ownership::new_checker(var r, tree, program);
+                        if checker.check_program(var r, var tree, program) |_| {
+                            return testing::fail("ownership check failed");
+                        }
+                        var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                        if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                            return testing::fail("ir lower failed");
+                        }
+                        testing::expect_equal<i64>(0, ir_fn_op_count(lowerer.module, "mutate_slice_elem", ir::Op::SliceIndex, "BigStruct"));
+                        testing::expect_equal<i64>(0, ir_fn_op_count(lowerer.module, "mutate_slice_elem", ir::Op::RefLoad, "BigStruct"));
+                        testing::expect(ir_fn_op_count(lowerer.module, "mutate_slice_elem", ir::Op::SlicePtr, "") >= 1);
+                        testing::expect_equal<i64>(0, ir_fn_op_count(lowerer.module, "read_slice_elem", ir::Op::SliceIndex, "BigStruct"));
+                        testing::expect_equal<i64>(0, ir_fn_op_count(lowerer.module, "read_slice_elem", ir::Op::RefLoad, "BigStruct"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "read_slice_elem_mutated", ir::Op::SliceIndex, "BigStruct"));
+                        testing::expect_equal<i64>(0, ir_fn_op_count(lowerer.module, "pass_var_readonly", ir::Op::RefLoad, "BigStruct"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "pass_var_with_side_effect", ir::Op::RefLoad, "BigStruct"));
+                        if ir::optimize_verifying_each_pass(var r, var lowerer.module, stdtarget::Target::NativeDarwinArm64, ir::OptLevel::Speed, true) |_| {
+                            return testing::fail("ir opt failed");
+                        }
+                        testing::expect_equal<i64>(0, ir_fn_op_count(lowerer.module, "read_slice_elem_with_let", ir::Op::SliceIndex, "BigStruct"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "read_slice_elem_mutated", ir::Op::SliceIndex, "BigStruct"));
+                    },
+                }
+            },
+        }
+    }
+}

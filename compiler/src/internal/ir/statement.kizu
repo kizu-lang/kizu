@@ -459,6 +459,10 @@ fn (var self: Lowerer) lower_with_stmt(var r: mem::Region, var tree: ast::Ast, s
                     if self.lower_array_element_address(var r, var tree, index, var addr) {
                         return true;
                     }
+                } else if self.module.names.is_slice_type(container) {
+                    if self.lower_slice_element_address(var r, var tree, index, true, var addr) {
+                        return true;
+                    }
                 } else {
                     if self.lower_mutable_borrow_expr(var r, var tree, statement.target, var addr) {
                         return true;
@@ -486,12 +490,36 @@ fn (var self: Lowerer) lower_with_stmt(var r: mem::Region, var tree: ast::Ast, s
         var value = empty_value();
         let target_type = self.assign_target_type(var r, tree, statement.target);
         var storage: ?Value = null;
-        if self.module.contains_atomic_cell(var r, target_type) {
+        let is_atomic = self.module.contains_atomic_cell(var r, target_type);
+        let copy_address = !is_empty(target_type) and
+            self.borrow_passing(var r, target_type, false) == Passing::CopyAddress;
+        if is_atomic or copy_address {
             storage = self.place_storage(var r, var tree, statement.target);
         }
+        if storage |_| {} else if copy_address and !is_atomic {
+            if ownership::index_expr(tree, statement.target) |index| {
+                if !index.slice {
+                    let container = self.assign_target_type(var r, tree, index.target);
+                    if self.module.names.is_slice_type(container) and
+                        self.readonly_with_slice_block_safe(var r, tree, statement.body, name) {
+                        var slice_addr = empty_value();
+                        if self.lower_slice_element_address(var r, var tree, index, false, var slice_addr) {
+                            return true;
+                        }
+                        storage = slice_addr;
+                    }
+                }
+            }
+        }
         if storage |address| {
+            var bound = address;
+            if !is_atomic and self.is_mutable_reference_type(bound.type_name) {
+                let elem = self.deref_type(var r, bound.type_name);
+                let ref_type = self.module.names.prefixed(var r, "&", elem);
+                bound = self.emit_imm1(var r, Op::Cast, ref_type, ref_type, bound);
+            }
             self.push_saved_binding(var r, name);
-            self.envs.bind(var r, self.env, name, address);
+            self.envs.bind(var r, self.env, name, bound);
         } else {
             if self.lower_expr(var r, var tree, statement.target, var value) {
                 return true;
@@ -503,6 +531,236 @@ fn (var self: Lowerer) lower_with_stmt(var r: mem::Region, var tree: ast::Ast, s
     let failed = self.lower_block(var r, var tree, statement.body);
     self.restore_block_bindings(var r, saved_base);
     return failed;
+}
+
+fn (var self: Lowerer) lower_slice_element_address(
+    var r: mem::Region, var tree: ast::Ast,
+    index: ast::IndexExpr,
+    mutable: bool,
+    var out: Value
+) -> bool {
+    var slice = empty_value();
+    if self.lower_expr(var r, var tree, index.target, var slice) {
+        return true;
+    }
+    slice = self.deref_if_reference(var r, slice);
+    let index_expr = index.index orelse return self.fail0(var r, "ir error: slice index is missing");
+    var pos = empty_value();
+    if self.lower_expr(var r, var tree, index_expr, var pos) {
+        return true;
+    }
+    pos = self.deref_if_reference(var r, pos);
+    let common_i64_type = self.common.i64_type;
+    let length = self.emit1(var r, Op::SliceLen, common_i64_type, slice);
+    let common_bounds_name = self.common.bounds_name;
+    self.check_index_in_range(var r, index.span, pos, length, common_bounds_name);
+    let elem = self.module.names.view_elem(var r, slice.type_name);
+    var ptr_type = empty_name();
+    var ref_type = empty_name();
+    if mutable {
+        ptr_type = self.module.names.wrapped(var r, "ptr<", elem, ">");
+        ref_type = self.module.names.prefixed(var r, "&var ", elem);
+    } else {
+        ptr_type = self.module.names.wrapped(var r, "ptr<const ", elem, ">");
+        ref_type = self.module.names.prefixed(var r, "&", elem);
+    }
+    let base = self.emit1(var r, Op::SlicePtr, ptr_type, slice);
+    let addr = self.emit2(var r, Op::PtrOffset, ptr_type, base, pos);
+    out = self.emit_imm1(var r, Op::Cast, ref_type, ref_type, addr);
+    return false;
+}
+
+fn (var self: Lowerer) readonly_with_slice_block_safe(
+    var r: mem::Region, tree: ast::Ast, block: ast::Block, binding: Name
+) -> bool {
+    var index = 0;
+    while ownership::block_statement_at(tree, block, index) |stmt| {
+        index = index + 1;
+        if !self.readonly_with_slice_stmt_safe(var r, tree, stmt, binding) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn (var self: Lowerer) readonly_with_slice_stmt_safe(
+    var r: mem::Region, tree: ast::Ast, stmt: ast::Statement, binding: Name
+) -> bool {
+    match tree.statements.at(stmt.node) {
+        Block(node) => {
+            var index = 0;
+            while node.statements.get(index) |inner| {
+                index = index + 1;
+                if !self.readonly_with_slice_stmt_safe(var r, tree, inner, binding) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        Let(node) => {
+            if node.mutable or same_name(self.text_name(var r, tree, node.name), binding) {
+                return false;
+            }
+            return self.readonly_with_slice_expr_safe(var r, tree, node.value, binding);
+        },
+        Return(node) => {
+            if node.value |expr| {
+                return self.readonly_with_slice_expr_safe(var r, tree, expr, binding);
+            }
+            return true;
+        },
+        Expr(node) => {
+            return self.readonly_with_slice_expr_safe(var r, tree, node.expr, binding);
+        },
+        If(node) => {
+            if !self.readonly_with_slice_expr_safe(var r, tree, node.condition, binding) {
+                return false;
+            }
+            if !self.readonly_with_slice_block_safe(var r, tree, node.consequence, binding) {
+                return false;
+            }
+            if node.alternative |alt| {
+                return self.readonly_with_slice_block_safe(var r, tree, alt, binding);
+            }
+            return true;
+        },
+        While(node) => {
+            if !self.readonly_with_slice_expr_safe(var r, tree, node.condition, binding) {
+                return false;
+            }
+            return self.readonly_with_slice_block_safe(var r, tree, node.body, binding);
+        },
+        With(node) => {
+            if node.mutable {
+                return false;
+            }
+            if !self.readonly_with_slice_expr_safe(var r, tree, node.target, binding) {
+                return false;
+            }
+            return self.readonly_with_slice_block_safe(var r, tree, node.body, binding);
+        },
+        Break(_) => return true,
+        Continue(_) => return true,
+        _ => return false,
+    }
+}
+
+fn (var self: Lowerer) readonly_with_slice_expr_safe(
+    var r: mem::Region, tree: ast::Ast, expr: ast::Expression, binding: Name
+) -> bool {
+    match tree.expressions.at(expr.node) {
+        Int(_) => return true,
+        Float(_) => return true,
+        Bool(_) => return true,
+        String(_) => return true,
+        CString(_) => return true,
+        Null(_) => return true,
+        Type(_) => return true,
+        Ident(_) => return true,
+        Comptime(node) => return self.readonly_with_slice_expr_safe(var r, tree, node.expr, binding),
+        Move(node) => return self.readonly_with_slice_expr_safe(var r, tree, node.value, binding),
+        Prefix(node) => {
+            if text_is(tree, node.operator, "var") {
+                return false;
+            }
+            return self.readonly_with_slice_expr_safe(var r, tree, node.right, binding);
+        },
+        Binary(node) => {
+            return self.readonly_with_slice_expr_safe(var r, tree, node.left, binding) and
+                self.readonly_with_slice_expr_safe(var r, tree, node.right, binding);
+        },
+        Cast(node) => return self.readonly_with_slice_expr_safe(var r, tree, node.value, binding),
+        Field(node) => return self.readonly_with_slice_expr_safe(var r, tree, node.receiver, binding),
+        Index(node) => {
+            if !self.readonly_with_slice_expr_safe(var r, tree, node.target, binding) {
+                return false;
+            }
+            if node.index |idx| {
+                if !self.readonly_with_slice_expr_safe(var r, tree, idx, binding) {
+                    return false;
+                }
+            }
+            if node.start |start| {
+                if !self.readonly_with_slice_expr_safe(var r, tree, start, binding) {
+                    return false;
+                }
+            }
+            if node.end |end| {
+                if !self.readonly_with_slice_expr_safe(var r, tree, end, binding) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        Call(node) => {
+            if ownership::field_expr(tree, node.callee) |field| {
+                if !field.namespace and !self.readonly_with_slice_call_arg_safe(var r, tree, field.receiver, binding) {
+                    return false;
+                }
+            }
+            var index = 0;
+            while ownership::arg_at(tree, node.args, index) |arg| {
+                index = index + 1;
+                if !self.readonly_with_slice_call_arg_safe(var r, tree, arg, binding) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+fn (var self: Lowerer) readonly_with_slice_call_arg_safe(
+    var r: mem::Region, tree: ast::Ast, arg: ast::Expression, binding: Name
+) -> bool {
+    if !self.readonly_with_slice_expr_safe(var r, tree, arg, binding) {
+        return false;
+    }
+    if self.expr_rooted_at_ident(var r, tree, arg, binding) {
+        return true;
+    }
+    match tree.expressions.at(arg.node) {
+        Int(_) => return true,
+        Float(_) => return true,
+        Bool(_) => return true,
+        String(_) => return true,
+        CString(_) => return true,
+        Null(_) => return true,
+        Binary(_) => return true,
+        _ => {},
+    }
+    let arg_type = self.assign_target_type(var r, tree, arg);
+    if is_empty(arg_type) {
+        return false;
+    }
+    return self.is_integer_type_name(arg_type) or self.is_float_type_name(arg_type) or
+        self.name_is(arg_type, "bool") or self.has_enum_or_error_set(arg_type);
+}
+
+fn (var self: Lowerer) expr_rooted_at_ident(
+    var r: mem::Region, tree: ast::Ast, expr: ast::Expression, target: Name
+) -> bool {
+    var cur = expr;
+    while true {
+        if ownership::ident_expr(tree, cur) |ident| {
+            let name = self.text_name(var r, tree, ident.name);
+            return same_name(name, target);
+        }
+        if ownership::field_expr(tree, cur) |field| {
+            if field.namespace {
+                return false;
+            }
+            cur = field.receiver;
+            continue;
+        }
+        if ownership::index_expr(tree, cur) |index| {
+            cur = index.target;
+            continue;
+        }
+        return false;
+    }
+    return false;
 }
 
 fn (var self: Lowerer) lower_region_stmt(var r: mem::Region, var tree: ast::Ast, statement: ast::RegionStmt) -> bool {

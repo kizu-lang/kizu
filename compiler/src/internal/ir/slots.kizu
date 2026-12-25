@@ -1355,12 +1355,17 @@ fn (var self: Lowerer) lower_call_args_as_buf(var r: mem::Region, var tree: ast:
     var index = 0;
     while ownership::arg_at(tree, args, index) |arg| {
         var want = empty_name();
+        var allow_direct = false;
         if self.view_param(params, index) |param| {
             want = param.type_name;
+            if param.passing == Passing::CopyAddress and
+                self.is_reference_type(want) and !self.is_mutable_reference_type(want) {
+                allow_direct = self.call_arg_allows_direct_shared_borrow(var r, tree, params, args, index, arg, want);
+            }
         }
         index = index + 1;
         var value = empty_value();
-        if self.lower_contextual_expr(var r, var tree, arg, want, var value) {
+        if self.lower_contextual_expr_mode(var r, var tree, arg, want, allow_direct, var value) {
             return true;
         }
         self.call_args_buf.push(var r, value);
@@ -1372,15 +1377,165 @@ fn (var self: Lowerer in tree_r) lower_call_args_as(var r: mem::Region, var tree
     var index = 0;
     while ownership::arg_at(tree, args, index) |arg| {
         var want = empty_name();
+        var allow_direct = false;
         if self.view_param(params, index) |param| {
             want = param.type_name;
+            if param.passing == Passing::CopyAddress and
+                self.is_reference_type(want) and !self.is_mutable_reference_type(want) {
+                allow_direct = self.call_arg_allows_direct_shared_borrow(var tree_r, tree, params, args, index, arg, want);
+            }
         }
         index = index + 1;
         var value = empty_value();
-        if self.lower_contextual_expr(var tree_r, var tree, arg, want, var value) {
+        if self.lower_contextual_expr_mode(var tree_r, var tree, arg, want, allow_direct, var value) {
             return true;
         }
         out.push(var r, value);
     }
     return false;
+}
+
+fn (var self: Lowerer) call_arg_allows_direct_shared_borrow(
+    var r: mem::Region,
+    tree: ast::Ast,
+    params: ParamsView,
+    args: ast::ExpressionList,
+    index: i64,
+    arg: ast::Expression,
+    want: Name
+) -> bool {
+    var later = index + 1;
+    while ownership::arg_at(tree, args, later) |later_arg| {
+        later = later + 1;
+        if call_arg_expr_may_have_side_effect(tree, later_arg) {
+            return false;
+        }
+    }
+    let sig = params.signature orelse return false;
+    let elem_type = self.deref_type(var r, want);
+    let self_param_index = index + params.offset;
+    let count = self.signature_param_count(sig);
+    var p_idx = 0;
+    while p_idx < count {
+        if p_idx != self_param_index {
+            if self.signature_param(sig, p_idx) |other| {
+                if ir_writable_param_pointee(self.module, other) |pointee| {
+                    region scratch(r) {
+                        if ir_types_may_overlap(var scratch, self.module, pointee, elem_type) {
+                            var distinct = false;
+                            if p_idx >= params.offset {
+                                if ownership::arg_at(tree, args, p_idx - params.offset) |other_arg| {
+                                    distinct = self.distinct_fresh_local_slots(var r, tree, arg, other_arg);
+                                }
+                            }
+                            if !distinct {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p_idx = p_idx + 1;
+    }
+    return true;
+}
+
+fn (var self: Lowerer) is_fresh_local_slot(name: Name) -> bool {
+    if !self.has_slot(name) or self.is_storage_param(name) {
+        return false;
+    }
+    let value = self.envs.get(self.env, name) orelse return false;
+    return !self.is_lent_place_value(value.name);
+}
+
+fn (var self: Lowerer) distinct_fresh_local_slots(
+    var r: mem::Region, tree: ast::Ast, first: ast::Expression, second: ast::Expression
+) -> bool {
+    let a = borrow_target_expr(tree, first);
+    let b = borrow_target_expr(tree, second);
+    let id_a = ownership::ident_expr(tree, a) orelse return false;
+    let id_b = ownership::ident_expr(tree, b) orelse return false;
+    let name_a = self.text_name(var r, tree, id_a.name);
+    let name_b = self.text_name(var r, tree, id_b.name);
+    if same_name(name_a, name_b) {
+        return false;
+    }
+    return self.is_fresh_local_slot(name_a) and self.is_fresh_local_slot(name_b);
+}
+
+fn call_arg_expr_may_have_side_effect(tree: ast::Ast, expr: ast::Expression) -> bool {
+    match tree.expressions.at(expr.node) {
+        Int(_) => return false,
+        Float(_) => return false,
+        Bool(_) => return false,
+        String(_) => return false,
+        CString(_) => return false,
+        Null(_) => return false,
+        Type(_) => return false,
+        Ident(_) => return false,
+        TypeApply(_) => return false,
+        Comptime(node) => return call_arg_expr_may_have_side_effect(tree, node.expr),
+        Move(node) => return call_arg_expr_may_have_side_effect(tree, node.value),
+        Prefix(node) => return call_arg_expr_may_have_side_effect(tree, node.right),
+        Binary(node) => {
+            return call_arg_expr_may_have_side_effect(tree, node.left) or
+                call_arg_expr_may_have_side_effect(tree, node.right);
+        },
+        Cast(node) => return call_arg_expr_may_have_side_effect(tree, node.value),
+        Field(node) => return call_arg_expr_may_have_side_effect(tree, node.receiver),
+        Deref(node) => return call_arg_expr_may_have_side_effect(tree, node.receiver),
+        Index(node) => {
+            if call_arg_expr_may_have_side_effect(tree, node.target) {
+                return true;
+            }
+            if node.index |idx| {
+                if call_arg_expr_may_have_side_effect(tree, idx) {
+                    return true;
+                }
+            }
+            if node.start |start| {
+                if call_arg_expr_may_have_side_effect(tree, start) {
+                    return true;
+                }
+            }
+            if node.end |end| {
+                if call_arg_expr_may_have_side_effect(tree, end) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        StructLiteral(node) => {
+            var idx = 0;
+            while node.fields.get(idx) |field| {
+                idx = idx + 1;
+                if call_arg_expr_may_have_side_effect(tree, field.value) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        BufferLiteral(node) => {
+            var idx = 0;
+            while node.elements.get(idx) |elem| {
+                idx = idx + 1;
+                if call_arg_expr_may_have_side_effect(tree, elem) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        VectorLiteral(node) => {
+            var idx = 0;
+            while node.lanes.get(idx) |lane| {
+                idx = idx + 1;
+                if call_arg_expr_may_have_side_effect(tree, lane) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        _ => return true,
+    }
 }

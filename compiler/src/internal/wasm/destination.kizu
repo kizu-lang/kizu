@@ -1,5 +1,6 @@
 import compiler::internal::ir;
 import compiler::internal::typ;
+import std::array;
 import std::mem;
 
 enum DestinationKind {
@@ -47,6 +48,7 @@ fn (var self: Emitter) direct_destination(kind: DestinationKind, target: ir::Val
 }
 
 fn (var self: Emitter) plan_destinations(var r: mem::Region, module: ir::Module, function: ir::FunctionNode, uses: PlaceUses) -> void {
+    self.plan_nrvo_destination(var r, module, function, uses);
     var b = 0;
     while function.blocks.get(b) |block| {
         let body = module.blocks.at(block.node);
@@ -56,6 +58,7 @@ fn (var self: Emitter) plan_destinations(var r: mem::Region, module: ir::Module,
             let node = module.instrs.at(instr.node);
             if destination_producer(node) and !self.is_option_local(node.result.name) and
                 !self.is_mv_local(node.result.name) and !self.has_place(node.result.name) and
+                !self.has_destination(node.result.name) and
                 self.is_memory_type(var r, module, node.result.type_name) {
                 self.plan_destination(var r, module, body, uses, node, b, p);
             }
@@ -114,11 +117,15 @@ fn (var self: Emitter) plan_destination(
         dest.commit = use.position;
     }
     if node.op == ir::Op::RefLoad {
-        let storage = private_array_storage(module, body, uses, node, b, p) orelse return;
-        if dest.kind == DestinationKind::Place and !can_initialize_array_place(module, body, uses, storage, dest, b, use.position) {
+        if private_array_storage(module, body, uses, node, b, p) |storage| {
+            if dest.kind == DestinationKind::Place and !can_initialize_array_place(module, body, uses, storage, dest, b, use.position) {
+                return;
+            }
+            let _ = self.destinations.put(var r, ir::name_id(storage.name), dest);
+        } else if dest.kind == DestinationKind::Return and use.position == body.instrs.len() and
+            wasm_ref_load_return_clean(module, body, p + 1, body.instrs.len()) {} else {
             return;
         }
-        let _ = self.destinations.put(var r, ir::name_id(storage.name), dest);
     } else if dest.kind == DestinationKind::Place and !self.can_write_place_early(module, body, uses, node, dest, b, p, use.position) {
         return;
     }
@@ -255,10 +262,8 @@ fn (var self: Emitter) can_write_place_early(
         var index = 0;
         while node.args.get(index) |arg| {
             index = index + 1;
-            if uses.defs.get(ir::name_id(arg.name)) |def| {
-                if module.instrs.at(def.instr.node).op != ir::Op::Const {
-                    return false;
-                }
+            if !is_constructor_scalar(module, arg.type_name) {
+                return false;
             }
         }
     } else if node.op == ir::Op::StructNew {
@@ -298,9 +303,6 @@ fn (self: Emitter) is_closed_constructor(module: ir::Module, call: ir::InstrNode
     }
     let callee = self.functions_by_name.get(ir::name_id(call.operand)) orelse return false;
     let function = module.function_nodes.at(callee.node);
-    if function.blocks.len() != 1 {
-        return false;
-    }
     var index = 0;
     while function.params.get(index) |param| {
         index = index + 1;
@@ -308,16 +310,323 @@ fn (self: Emitter) is_closed_constructor(module: ir::Module, call: ir::InstrNode
             return false;
         }
     }
-    let body = module.blocks.at(function.blocks.get_or_panic(0).node);
-    var p = 0;
-    while body.instrs.get(p) |instr| {
-        p = p + 1;
-        let node = module.instrs.at(instr.node);
-        if !is_constructor_instruction(node.op) {
-            return false;
+    var bi = 0;
+    while function.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let body = module.blocks.at(block.node);
+        var p = 0;
+        while body.instrs.get(p) |instr| {
+            p = p + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == ir::Op::Call or node.op == ir::Op::CallIndirect or
+                node.op == ir::Op::VolatileLoad or node.op == ir::Op::VolatileStore or
+                node.op == ir::Op::AtomicLoad or node.op == ir::Op::AtomicStore or
+                node.op == ir::Op::AtomicRmw or node.op == ir::Op::AtomicCas or
+                node.op == ir::Op::AtomicFence or node.op == ir::Op::SlicePtr or
+                node.op == ir::Op::SliceIndex or node.op == ir::Op::SliceStore or
+                node.op == ir::Op::PtrOffset or node.op == ir::Op::VectorLoad or
+                node.op == ir::Op::VectorStore {
+                return false;
+            }
         }
     }
     return true;
+}
+
+fn wasm_ref_load_return_clean(module: ir::Module, body: ir::BlockNode, start: i64, end: i64) -> bool {
+    var k = start;
+    while k < end {
+        let step = module.instrs.at(body.instrs.get_or_panic(k).node);
+        let traits = ir::op_traits(step.op);
+        if traits.mem != ir::MemEffect::None or traits.trap != ir::TrapKind::Never {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn wasm_nrvo_in_list(list: array::Array<i64>, name: ir::Name) -> bool {
+    let id = ir::name_id(name);
+    var i = 0;
+    while list.get(i) |item| {
+        if item == id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn wasm_nrvo_push_unique(var r: mem::Region, var list: array::Array<i64>, name: ir::Name) -> bool {
+    if wasm_nrvo_in_list(list, name) {
+        return false;
+    }
+    list.push(var r, ir::name_id(name));
+    return true;
+}
+
+fn (var self: Emitter) wasm_param_may_alias_result(var r: mem::Region, module: ir::Module, param: ir::Param) -> bool {
+    if module.names.is_reference_type(param.type_name) or module.names.is_slice_type(param.type_name) {
+        return true;
+    }
+    let text = ir::name_text(module.names, param.type_name);
+    let bytes = text.as_bytes();
+    if mem::starts_with(bytes, "ptr<") or mem::starts_with(bytes, "?ptr<") {
+        return true;
+    }
+    return self.is_memory_type(var r, module, param.type_name);
+}
+
+fn (var self: Emitter) plan_nrvo_destination(
+    var r: mem::Region, module: ir::Module, function: ir::FunctionNode, uses: PlaceUses
+) -> void {
+    if self.current_multi_value or function.blocks.len() == 0 or
+        !self.is_memory_type(var r, module, function.return_type) {
+        return;
+    }
+    let entry_block = module.blocks.at(function.blocks.get_or_panic(0).node);
+    var bi = 0;
+    while function.blocks.get(bi) |blk| {
+        bi = bi + 1;
+        let bnode = module.blocks.at(blk.node);
+        var si = 0;
+        while bnode.terminator.successor(si) |succ| {
+            si = si + 1;
+            if ir::same_name(succ, entry_block.name) {
+                return;
+            }
+        }
+    }
+    var has_mem_param = false;
+    var pi = 0;
+    while function.params.get(pi) |param| {
+        pi = pi + 1;
+        if self.wasm_param_may_alias_result(var r, module, param) {
+            has_mem_param = true;
+            break;
+        }
+    }
+    var p = 0;
+    while entry_block.instrs.get(p) |cand_instr| {
+        let slot_pos = p;
+        p = p + 1;
+        let slot_node = module.instrs.at(cand_instr.node);
+        if slot_node.op != ir::Op::LocalSlot {
+            continue;
+        }
+        let init = slot_node.args.get(0) orelse continue;
+        if !ir::same_name(init.type_name, function.return_type) {
+            continue;
+        }
+        let slot_name = slot_node.result.name;
+        var ret_count = 0;
+        var returns_ok = true;
+        region check_r(r) {
+            var ret_loads = array::new<i64>(var check_r);
+            bi = 0;
+            while function.blocks.get(bi) |blk| {
+                bi = bi + 1;
+                let bnode = module.blocks.at(blk.node);
+                let term = bnode.terminator;
+                if term.op != ir::TermOp::Return {
+                    continue;
+                }
+                if !ir::same_name(term.value.type_name, function.return_type) {
+                    returns_ok = false;
+                    break;
+                }
+                let u_idx = uses.first(term.value.name);
+                if uses.list.get(u_idx) |u| {
+                    if u.next >= 0 {
+                        returns_ok = false;
+                        break;
+                    }
+                } else {
+                    returns_ok = false;
+                    break;
+                }
+                ret_count = ret_count + 1;
+                var found_load = false;
+                var li = bnode.instrs.len() - 1;
+                while li >= 0 {
+                    let lnode = module.instrs.at(bnode.instrs.get_or_panic(li).node);
+                    if ir::same_name(lnode.result.name, term.value.name) {
+                        if lnode.op == ir::Op::RefLoad {
+                            if lnode.args.get(0) |src| {
+                                if ir::same_name(src.name, slot_name) {
+                                    found_load = true;
+                                    ret_loads.push(var check_r, ir::name_id(lnode.result.name));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    let traits = ir::op_traits(lnode.op);
+                    if traits.mem != ir::MemEffect::None or traits.trap != ir::TrapKind::Never {
+                        break;
+                    }
+                    li = li - 1;
+                }
+                if !found_load {
+                    returns_ok = false;
+                    break;
+                }
+            }
+            if !returns_ok or ret_count == 0 {
+                continue;
+            }
+            var derived = array::new<i64>(var check_r);
+            derived.push(var check_r, ir::name_id(slot_name));
+            var grew = true;
+            var rounds = 0;
+            while grew and rounds < 8 {
+                grew = false;
+                rounds = rounds + 1;
+                bi = 0;
+                while function.blocks.get(bi) |blk| {
+                    bi = bi + 1;
+                    let bnode = module.blocks.at(blk.node);
+                    var ii = 0;
+                    while bnode.instrs.get(ii) |ins| {
+                        ii = ii + 1;
+                        let in_node = module.instrs.at(ins.node);
+                        if in_node.op == ir::Op::FieldAddr or in_node.op == ir::Op::BufferAddr or
+                            in_node.op == ir::Op::BufferAsBytes or in_node.op == ir::Op::SlicePtr or
+                            in_node.op == ir::Op::PtrOffset or in_node.op == ir::Op::UnionPayloadRef or
+                            in_node.op == ir::Op::Cast or in_node.op == ir::Op::Id {
+                            if in_node.args.get(0) |a0| {
+                                if wasm_nrvo_in_list(derived, a0.name) and !ir::is_empty(in_node.result.name) {
+                                    if wasm_nrvo_push_unique(var check_r, var derived, in_node.result.name) {
+                                        grew = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            var min_pos = slot_pos;
+            if has_mem_param {
+                min_pos = 0;
+            }
+            var safe = true;
+            bi = 0;
+            while function.blocks.get(bi) |blk| {
+                let cur_b = bi;
+                bi = bi + 1;
+                let bnode = module.blocks.at(blk.node);
+                var ii = 0;
+                while bnode.instrs.get(ii) |ins| {
+                    let cur_p = ii;
+                    ii = ii + 1;
+                    let in_node = module.instrs.at(ins.node);
+                    var ai = 0;
+                    while in_node.args.get(ai) |arg| {
+                        if wasm_nrvo_in_list(derived, arg.name) {
+                            var allowed = false;
+                            if ai == 0 and (in_node.op == ir::Op::RefLoad or in_node.op == ir::Op::RefStore or
+                                in_node.op == ir::Op::FieldRef or in_node.op == ir::Op::FieldRefSet or
+                                in_node.op == ir::Op::FieldAddr or in_node.op == ir::Op::BufferAddr or
+                                in_node.op == ir::Op::BufferAsBytes or in_node.op == ir::Op::SlicePtr or
+                                in_node.op == ir::Op::PtrOffset or in_node.op == ir::Op::UnionPayloadRef or
+                                in_node.op == ir::Op::Cast or in_node.op == ir::Op::Id or
+                                in_node.op == ir::Op::SliceLen or in_node.op == ir::Op::SliceIndex or
+                                in_node.op == ir::Op::SliceStore or in_node.op == ir::Op::SliceFill or
+                                in_node.op == ir::Op::SliceCompare or in_node.op == ir::Op::VectorLoad or
+                                in_node.op == ir::Op::VectorStore) {
+                                allowed = true;
+                            } else if in_node.op == ir::Op::Call and ir::is_empty(in_node.extern_abi) {
+                                if self.functions_by_name.get(ir::name_id(in_node.operand)) |callee| {
+                                    if module.function_param(callee, ai) |cparam| {
+                                        if module.names.is_reference_type(cparam.type_name) {
+                                            allowed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !allowed {
+                                safe = false;
+                                break;
+                            }
+                        }
+                        ai = ai + 1;
+                    }
+                    if !safe {
+                        break;
+                    }
+                    var fi = 0;
+                    while in_node.fields.get(fi) |field| {
+                        fi = fi + 1;
+                        if wasm_nrvo_in_list(derived, field.value.name) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    var inc_i = 0;
+                    while in_node.incoming.get(inc_i) |inc| {
+                        inc_i = inc_i + 1;
+                        if wasm_nrvo_in_list(derived, inc.value.name) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if !safe {
+                        break;
+                    }
+                    if has_mem_param and (cur_b > 0 or cur_p >= min_pos) {
+                        if in_node.op == ir::Op::Call or in_node.op == ir::Op::CallIndirect or
+                            in_node.op == ir::Op::VolatileLoad or in_node.op == ir::Op::VolatileStore or
+                            in_node.op == ir::Op::AtomicLoad or in_node.op == ir::Op::AtomicStore or
+                            in_node.op == ir::Op::AtomicRmw or in_node.op == ir::Op::AtomicCas or
+                            in_node.op == ir::Op::AtomicFence {
+                            safe = false;
+                            break;
+                        }
+                        let eff = ir::op_traits(in_node.op).mem;
+                        if eff != ir::MemEffect::None {
+                            var own_mem = false;
+                            if in_node.args.get(0) |a0| {
+                                if wasm_nrvo_in_list(derived, a0.name) {
+                                    own_mem = true;
+                                }
+                            }
+                            if !own_mem {
+                                safe = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !safe {
+                    break;
+                }
+                if wasm_nrvo_in_list(derived, bnode.terminator.value.name) or
+                    wasm_nrvo_in_list(derived, bnode.terminator.cond.name) {
+                    safe = false;
+                    break;
+                }
+            }
+            if !safe {
+                continue;
+            }
+            let ret_dest = Destination {
+                kind: DestinationKind::Return,
+                target: ir::empty_value(),
+                offset: 0,
+                generation: self.generation,
+                commit: -1
+            };
+            let _ = self.destinations.put(var r, ir::name_id(slot_name), ret_dest);
+            var ri = 0;
+            while ret_loads.get(ri) |rl_id| {
+                ri = ri + 1;
+                let _ = self.destinations.put(var r, rl_id, ret_dest);
+            }
+            return;
+        }
+    }
+    return;
 }
 
 fn is_constructor_instruction(op: ir::Op) -> bool {

@@ -66,3 +66,169 @@ test "nested fields of a struct larger than the wasm stack are read and written 
         }
     }
 }
+
+fn wasm_big_struct_zero_copy_source() -> []u8 {
+    return
+        \\import std::mem;
+        \\
+        \\struct BigStruct {
+        \\    data: [280000]u64,
+        \\    x: i64,
+        \\}
+        \\
+        \\struct MedStruct {
+        \\    data: [64]i64,
+        \\    x: i64,
+        \\}
+        \\
+        \\struct OtherState {
+        \\    acc: i64,
+        \\}
+        \\
+        \\fn make_big(seed: i64) -> BigStruct {
+        \\    var m = BigStruct { data: [280000]u64{}, x: seed };
+        \\    m.data[0] = cast<u64>(seed + 1);
+        \\    m.data[279999] = cast<u64>(seed + 2);
+        \\    return m;
+        \\}
+        \\
+        \\fn read_only_big(b: BigStruct) -> i64 {
+        \\    return b.x + cast<i64>(b.data[0]) + cast<i64>(b.data[279999]);
+        \\}
+        \\
+        \\fn accumulate_big(var st: OtherState, scale: i64, b: BigStruct) -> i64 {
+        \\    st.acc = st.acc + b.x * scale + cast<i64>(b.data[0]);
+        \\    return st.acc;
+        \\}
+        \\
+        \\fn init_big_slice(var s: []BigStruct, seed: i64) -> void {
+        \\    with s[0] |var m| {
+        \\        m = make_big(seed);
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn mutate_big_slice(var s: []BigStruct, v: i64) -> void {
+        \\    with s[0] |var m| {
+        \\        m.x = v;
+        \\        m.data[279999] = cast<u64>(v + 10);
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn read_big_slice(s: []BigStruct) -> i64 {
+        \\    with s[0] |m| {
+        \\        return read_only_big(m);
+        \\    }
+        \\}
+        \\
+        \\fn make_med(seed: i64) -> MedStruct {
+        \\    var m = MedStruct { data: [64]i64{}, x: seed };
+        \\    m.data[0] = seed + 2;
+        \\    return m;
+        \\}
+        \\
+        \\fn make_med_from(src: MedStruct) -> MedStruct {
+        \\    var m = MedStruct { data: [64]i64{}, x: 0 };
+        \\    m.x = src.x + 1;
+        \\    m.data[0] = src.data[0] + 10;
+        \\    return m;
+        \\}
+        \\
+        \\fn two_arg_med(m: MedStruct, extra: i64) -> i64 {
+        \\    return m.x * 100 + extra;
+        \\}
+        \\
+        \\fn mutate_med_ptr(p: ptr<MedStruct>) -> i64 {
+        \\    var s = unsafe mut_view_from_ptr(p, 1);
+        \\    with s[0] |var m| {
+        \\        m.x = 99;
+        \\    }
+        \\    return 7;
+        \\}
+        \\
+        \\fn main() {
+        \\    region r(mem::page_backing()) {
+        \\        let elem_bytes = cast<i64>(mem::size_of<BigStruct>());
+        \\        let raw = r.alloc_bytes(elem_bytes);
+        \\        let typed = unsafe cast<ptr<BigStruct>>(raw);
+        \\        var slice = unsafe mut_view_from_ptr(typed, 1);
+        \\        init_big_slice(var slice, 10);
+        \\        mutate_big_slice(var slice, 42);
+        \\        let sum1 = read_big_slice(slice);
+        \\        var acc_res = 0;
+        \\        with slice[0] |var m| {
+        \\            var st = OtherState { acc: 1 };
+        \\            acc_res = accumulate_big(var st, 2, m);
+        \\        }
+        \\        let mraw = r.alloc_bytes(cast<i64>(mem::size_of<MedStruct>()));
+        \\        let mp = unsafe cast<ptr<MedStruct>>(mraw);
+        \\        var ms = unsafe mut_view_from_ptr(mp, 1);
+        \\        ms[0] = make_med(4);
+        \\        var snap1 = 0;
+        \\        with ms[0] |m| {
+        \\            ms[0].x = 77;
+        \\            snap1 = m.x;
+        \\        }
+        \\        ms[0] = make_med(4);
+        \\        var snap2 = 0;
+        \\        with ms[0] |var m| {
+        \\            snap2 = two_arg_med(m, mutate_med_ptr(mp));
+        \\        }
+        \\        var x = make_med(20);
+        \\        x = make_med_from(x);
+        \\        print(sum1);
+        \\        print(",");
+        \\        print(acc_res);
+        \\        print(",");
+        \\        print(snap1);
+        \\        print(",");
+        \\        print(snap2);
+        \\        print(",");
+        \\        print(x.x);
+        \\        print(",");
+        \\        print(x.data[0]);
+        \\        print("=");
+        \\    }
+        \\}
+    ;
+}
+
+test "2.23 MB struct with slice borrow, readonly pass, NRVO, and aliasing guards run on wasm32-wasi without shadow stack overflow" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let node = try runtime_mbt_find_node(io, var r);
+        if node.len() == 0 {
+            try io::write_stderr_line(io, "wasm place: node is required to run the wasm32-wasi build; not run");
+            return;
+        }
+        let directory = try fsutil::create_temp_dir(io, var r, "kizu-wasm-big-zero-copy");
+        let directory_bytes = directory.as_bytes();
+        let module_path = fsutil::path_join(var r, directory_bytes, "module.wasm");
+        let module_bytes = module_path.as_bytes();
+        defer runtime_mbt_cleanup(io, directory_bytes, module_bytes);
+        var problem = string::new(var r);
+        try runtime_mbt_build(io, var r, wasm_big_struct_zero_copy_source(), module_bytes, var problem);
+        with problem.as_bytes() |built| {
+            testing::expect_equal<[]u8>("", built);
+        }
+        var argv = array::new<array::Array<string::String>>(var r);
+        let empty_args = array::new<string::String>(var r);
+        argv.push(var r, move empty_args);
+        var results = array::new<RuntimeMbtResult>(var r);
+        let node_bytes = node.as_bytes();
+        try runtime_mbt_run_wasi(io, var r, node_bytes, module_bytes, argv, var results, var problem);
+        let ran = problem.as_bytes();
+        testing::expect_equal<[]u8>("", ran);
+        testing::expect_equal<i64>(1, results.len());
+        if results.at(0) |res| {
+            let code = res.code.as_bytes();
+            let stdout = res.stdout.as_bytes();
+            var printed = string::new(var r);
+            try runtime_mbt_append_fields(var r, var printed, stdout);
+            let printed_bytes = printed.as_bytes();
+            testing::expect_equal<[]u8>("0", code);
+            testing::expect_equal<[]u8>("105 , 96 , 4 , 407 , 21 , 32", printed_bytes);
+        }
+    }
+}

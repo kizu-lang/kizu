@@ -1,0 +1,148 @@
+import compiler::internal::ir;
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::testing;
+
+fn build_big_struct_type(var mem_r: mem::Region, var module: ir::Module) -> ir::Name {
+    let big_name = module.names.intern(var mem_r, "BigStruct");
+    let data_type = module.names.intern(var mem_r, "[280000]u64");
+    let i64_name = module.names.intern(var mem_r, "i64");
+    let data_field = module.names.intern(var mem_r, "data");
+    let x_field = module.names.intern(var mem_r, "x");
+    var fields = array::new<ir::Field>(var mem_r);
+    fields.push(var mem_r, ir::Field { name: data_field, type_name: data_type });
+    fields.push(var mem_r, ir::Field { name: x_field, type_name: i64_name });
+    let declared = ir::Struct { name: big_name, fields: move fields };
+    if module.structs.put(var mem_r, "BigStruct", move declared) |_| {}
+    return big_name;
+}
+
+fn add_test_fn(
+    var mem_r: mem::Region, var module: ir::Module, name: ir::Name, move params: array::Array<ir::Param>, return_type: ir::Name
+) -> ir::Function {
+    let fnode = ir::FunctionNode {
+        name: name,
+        params: move params,
+        return_type: return_type,
+        blocks: array::new<ir::Block>(var mem_r),
+        export_abi: ir::empty_name(),
+        export_name: ir::empty_name(),
+        module: ir::empty_name(),
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
+        var_params: 0,
+        instance: false,
+        cpu: stdtarget::Cpu::Baseline
+    };
+    let handle = module.function_nodes.add(var mem_r, move fnode);
+    let func = ir::Function { node: handle };
+    module.functions.push(var mem_r, func);
+    return func;
+}
+
+fn total_slot_bytes(func: MFunction) -> i64 {
+    var total = 0;
+    var i = 0;
+    while func.slots.get(i) |slot| {
+        i = i + 1;
+        total = total + slot.size;
+    }
+    return total;
+}
+
+test "direct NRVO eliminates 2.23 MB stack slots for scalar-arg constructor and preserves safe copy for aliased input" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |arch_i| {
+            let arch = if arch_i == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            var module = ir::new_module(var mem_r);
+            module.optimized = true;
+            let big_name = build_big_struct_type(var mem_r, var module);
+            let mut_big = module.names.intern(var mem_r, "&var BigStruct");
+            let ref_big = module.names.intern(var mem_r, "&BigStruct");
+            let data_type = module.names.intern(var mem_r, "[280000]u64");
+            let i64_name = module.names.intern(var mem_r, "i64");
+            let void_name = module.names.intern(var mem_r, "void");
+            let data_field = module.names.intern(var mem_r, "data");
+            let x_field = module.names.intern(var mem_r, "x");
+            let entry_name = module.names.intern(var mem_r, "entry");
+
+            let f_nrvo_name = module.names.intern(var mem_r, "make_big");
+            let seed_name = module.names.intern(var mem_r, "%seed");
+            let buf_val = ir::Value { name: module.names.intern(var mem_r, "%b0"), type_name: data_type };
+            let st_val = ir::Value { name: module.names.intern(var mem_r, "%s0"), type_name: big_name };
+            let slot_val = ir::Value { name: module.names.intern(var mem_r, "%m0"), type_name: mut_big };
+            let load_val = ir::Value { name: module.names.intern(var mem_r, "%r0"), type_name: big_name };
+            var nrvo_params = array::new<ir::Param>(var mem_r);
+            nrvo_params.push(var mem_r, ir::Param { name: seed_name, type_name: i64_name, passing: ir::Passing::Value });
+            let f_nrvo = add_test_fn(var mem_r, var module, f_nrvo_name, move nrvo_params, big_name);
+            let b_nrvo = module.add_block(var mem_r, f_nrvo, entry_name);
+            let _ = module.emit_instr0(var mem_r, b_nrvo, buf_val, ir::Op::BufferNew, ir::empty_name(), ir::empty_name());
+            var s_instr = ir::blank_instr_in(var mem_r, st_val, ir::Op::StructNew, ir::empty_name(), ir::empty_name());
+            s_instr.fields.push(var mem_r, ir::FieldArg { name: data_field, value: buf_val });
+            s_instr.fields.push(var mem_r, ir::FieldArg { name: x_field, value: ir::Value { name: seed_name, type_name: i64_name } });
+            let _ = module.add_instr(var mem_r, b_nrvo, move s_instr);
+            let _ = module.emit_instr1(var mem_r, b_nrvo, slot_val, ir::Op::LocalSlot, ir::empty_name(), ir::empty_name(), st_val);
+            let _ = module.emit_instr2(var mem_r, b_nrvo, ir::Value { name: ir::empty_name(), type_name: void_name }, ir::Op::FieldRefSet, x_field, ir::empty_name(), slot_val, ir::Value { name: seed_name, type_name: i64_name });
+            let _ = module.emit_instr1(var mem_r, b_nrvo, load_val, ir::Op::RefLoad, ir::empty_name(), ir::empty_name(), slot_val);
+            module.set_terminator(b_nrvo, ir::return_terminator(load_val));
+
+            let f_alias_name = module.names.intern(var mem_r, "make_big_from");
+            let src_name = module.names.intern(var mem_r, "%src");
+            let buf_a = ir::Value { name: module.names.intern(var mem_r, "%ab0"), type_name: data_type };
+            let st_a = ir::Value { name: module.names.intern(var mem_r, "%as0"), type_name: big_name };
+            let slot_a = ir::Value { name: module.names.intern(var mem_r, "%am0"), type_name: mut_big };
+            let fx_a = ir::Value { name: module.names.intern(var mem_r, "%afx"), type_name: i64_name };
+            let load_a = ir::Value { name: module.names.intern(var mem_r, "%ar0"), type_name: big_name };
+            var alias_params = array::new<ir::Param>(var mem_r);
+            alias_params.push(var mem_r, ir::Param { name: src_name, type_name: ref_big, passing: ir::Passing::CopyAddress });
+            let f_alias = add_test_fn(var mem_r, var module, f_alias_name, move alias_params, big_name);
+            let b_alias = module.add_block(var mem_r, f_alias, entry_name);
+            let _ = module.emit_instr0(var mem_r, b_alias, buf_a, ir::Op::BufferNew, ir::empty_name(), ir::empty_name());
+            let zero_val = ir::Value { name: module.names.intern(var mem_r, "%z0"), type_name: i64_name };
+            let zero_text = module.names.intern(var mem_r, "0");
+            let _ = module.emit_instr0(var mem_r, b_alias, zero_val, ir::Op::Const, ir::empty_name(), zero_text);
+            var sa_instr = ir::blank_instr_in(var mem_r, st_a, ir::Op::StructNew, ir::empty_name(), ir::empty_name());
+            sa_instr.fields.push(var mem_r, ir::FieldArg { name: data_field, value: buf_a });
+            sa_instr.fields.push(var mem_r, ir::FieldArg { name: x_field, value: zero_val });
+            let _ = module.add_instr(var mem_r, b_alias, move sa_instr);
+            let _ = module.emit_instr1(var mem_r, b_alias, slot_a, ir::Op::LocalSlot, ir::empty_name(), ir::empty_name(), st_a);
+            let _ = module.emit_instr1(var mem_r, b_alias, fx_a, ir::Op::FieldRef, x_field, ir::empty_name(), ir::Value { name: src_name, type_name: ref_big });
+            let _ = module.emit_instr2(var mem_r, b_alias, ir::Value { name: ir::empty_name(), type_name: void_name }, ir::Op::FieldRefSet, x_field, ir::empty_name(), slot_a, fx_a);
+            let _ = module.emit_instr1(var mem_r, b_alias, load_a, ir::Op::RefLoad, ir::empty_name(), ir::empty_name(), slot_a);
+            module.set_terminator(b_alias, ir::return_terminator(load_a));
+
+            let f_fwd_name = module.names.intern(var mem_r, "init_slot");
+            let dst_name = module.names.intern(var mem_r, "%dst");
+            let seed2_name = module.names.intern(var mem_r, "%seed2");
+            let call_val = ir::Value { name: module.names.intern(var mem_r, "%c0"), type_name: big_name };
+            var fwd_params = array::new<ir::Param>(var mem_r);
+            fwd_params.push(var mem_r, ir::Param { name: dst_name, type_name: mut_big, passing: ir::Passing::CallerStorage });
+            fwd_params.push(var mem_r, ir::Param { name: seed2_name, type_name: i64_name, passing: ir::Passing::Value });
+            let f_fwd = add_test_fn(var mem_r, var module, f_fwd_name, move fwd_params, void_name);
+            let b_fwd = module.add_block(var mem_r, f_fwd, entry_name);
+            let _ = module.emit_instr1(var mem_r, b_fwd, call_val, ir::Op::Call, f_nrvo_name, ir::empty_name(), ir::Value { name: seed2_name, type_name: i64_name });
+            let _ = module.emit_instr2(var mem_r, b_fwd, ir::Value { name: ir::empty_name(), type_name: void_name }, ir::Op::RefStore, ir::empty_name(), ir::empty_name(), ir::Value { name: dst_name, type_name: mut_big }, call_val);
+            module.set_terminator(b_fwd, ir::return_terminator(ir::Value { name: ir::empty_name(), type_name: void_name }));
+
+            var sel = new_selector(var mem_r, arch);
+            sel.index_functions(var mem_r, module);
+
+            if sel.select_function(var mem_r, module, f_nrvo) |_| {
+                testing::fail("select_function failed on make_big");
+            }
+            testing::expect_equal<i64>(0, total_slot_bytes(sel.func));
+
+            if sel.select_function(var mem_r, module, f_fwd) |_| {
+                testing::fail("select_function failed on init_slot");
+            }
+            testing::expect_equal<i64>(0, total_slot_bytes(sel.func));
+
+            if sel.select_function(var mem_r, module, f_alias) |_| {
+                testing::fail("select_function failed on make_big_from");
+            }
+            testing::expect_equal<i64>(2240008, total_slot_bytes(sel.func));
+        }
+    }
+}
