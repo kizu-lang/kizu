@@ -9,6 +9,7 @@ pub fn main() -> std::quic::HandshakeFailure!void {
     try expect_crypto_overflow_close();
     try expect_retry_binding();
     try expect_input_validation();
+    try expect_pn_width_growth_split();
     return;
 }
 
@@ -422,6 +423,463 @@ fn expect_bad_retry(secret: [16]u8, peer: std::quic::PeerAddress, token: []u8, n
         std::testing::expect(false);
     } else |err| {
         std::testing::expect(err == std::quic::Error::InvalidRetryToken);
+    }
+    return;
+}
+
+fn pump_endpoints(
+    io: Io, allocator: Allocator, var client: std::quic::Endpoint, var server: std::quic::Endpoint,
+    client_addr: std::net::SocketAddr, server_addr: std::net::SocketAddr, var clock: i64
+) -> std::quic::HandshakeFailure!void {
+    var buf = [1200]u8{};
+    let wire = buf.as_mut_bytes();
+    for 0..64 |_| {
+        var moved = false;
+        while true {
+            let t = std::time::instant(clock);
+            if (try client.poll_transmit(allocator, var wire, t)) |tx| {
+                moved = true;
+                try server.handle_datagram(io, allocator, wire[0..tx.len], client_addr, t);
+            } else { break; }
+        }
+        while true {
+            let t = std::time::instant(clock);
+            if (try server.poll_transmit(allocator, var wire, t)) |tx| {
+                moved = true;
+                try client.handle_datagram(io, allocator, wire[0..tx.len], server_addr, t);
+            } else { break; }
+        }
+        clock = clock + 1;
+        if !moved { break; }
+    }
+    return;
+}
+
+test "QUIC splits lost full-MTU STREAM chunk when pn_width grows without starving control frames" {
+    try expect_pn_width_growth_split();
+}
+
+fn expect_pn_width_growth_split() -> std::quic::HandshakeFailure!void {
+    let allocator = std::mem::page_allocator();
+    let io = std::testing::failing_io();
+    let start = std::time::instant(0);
+    let cert_time = std::time::unix_seconds(1893456000);
+
+    var client_roots = std::array::new_alloc<std::string::String>(allocator);
+    errdefer client_roots.deinit(allocator);
+    let client_cert = try std::crypto::x509::decode_pem(allocator, certificate_pem(), "CERTIFICATE");
+    try client_roots.push_alloc(allocator, move client_cert);
+    var client_protos = std::array::new_alloc<std::string::String>(allocator);
+    errdefer client_protos.deinit(allocator);
+    let client_alpn = try std::string::from_bytes_alloc(allocator, "h3");
+    try client_protos.push_alloc(allocator, move client_alpn);
+    let client_host = try std::string::from_bytes_alloc(allocator, "localhost");
+    let client_tls = std::quic::client_tls(allocator, move client_host, move client_roots, move client_protos);
+    errdefer client_tls.deinit(allocator);
+
+    var server_chain = std::array::new_alloc<std::string::String>(allocator);
+    errdefer server_chain.deinit(allocator);
+    let server_cert = try std::crypto::x509::decode_pem(allocator, certificate_pem(), "CERTIFICATE");
+    try server_chain.push_alloc(allocator, move server_cert);
+    let server_key = try std::crypto::x509::decode_pem(allocator, private_key_pem(), "PRIVATE KEY");
+    errdefer server_key.deinit(allocator);
+    var server_protos = std::array::new_alloc<std::string::String>(allocator);
+    errdefer server_protos.deinit(allocator);
+    let server_alpn = try std::string::from_bytes_alloc(allocator, "h3");
+    try server_protos.push_alloc(allocator, move server_alpn);
+    let server_tls = std::quic::server_tls(allocator, move server_chain, move server_key, move server_protos);
+    errdefer server_tls.deinit(allocator);
+
+    var config = std::quic::endpoint_config();
+    config.group = std::tls::NamedGroup::X25519;
+    let client_addr = std::net::socket_addr_v4(127, 0, 0, 1, 50001);
+    let server_addr = std::net::socket_addr_v4(127, 0, 0, 1, 4433);
+
+    var client = try std::quic::endpoint(
+        io, allocator, std::tls::Role::Client, config, move client_tls,
+        std::tls::predictable_entropy("pn-split-client"), start, cert_time
+    );
+    defer client.deinit(allocator);
+    var server = try std::quic::endpoint(
+        io, allocator, std::tls::Role::Server, config, move server_tls,
+        std::tls::predictable_entropy("pn-split-server"), start, cert_time
+    );
+    defer server.deinit(allocator);
+
+    let client_handle = try client.connect(io, allocator, server_addr, start);
+    var clock: i64 = 1;
+    try pump_endpoints(io, allocator, var client, var server, client_addr, server_addr, var clock);
+    let server_handle = server.accept() orelse return std::quic::Error::InvalidPacket;
+
+    var s1: std::quic::QuicStreamId = std::quic::QuicStreamId::MIN;
+    var s2: std::quic::QuicStreamId = std::quic::QuicStreamId::MIN;
+    var s3: std::quic::QuicStreamId = std::quic::QuicStreamId::MIN;
+    var expected = [1169]u8{};
+    for 0..1169 |i| {
+        expected[i] = cast<u8>((i * 37 + 13) % 251);
+    }
+    if client.take_connection(client_handle) |var conn| {
+        defer client.return_connection(move conn);
+        std::testing::expect(conn.confirmed());
+        s1 = try conn.open_bidi(allocator);
+        s2 = try conn.open_bidi(allocator);
+        s3 = try conn.open_bidi(allocator);
+        std::testing::expect_equal<i64>(1169, try conn.write_stream(allocator, s1, expected.as_bytes(), true));
+    } else {
+        return std::quic::Error::InvalidConnectionId;
+    }
+
+    var wire_buf = [1200]u8{};
+    let wire = wire_buf.as_mut_bytes();
+    let dropped = (try client.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+    std::testing::expect_equal<i64>(1200, dropped.len);
+    clock = clock + 1;
+
+    var trigger_buf = [1200]u8{};
+    let trigger = trigger_buf.as_mut_bytes();
+    var trigger_len: i64 = 0;
+    for 0..132 |step| {
+        if client.take_connection(client_handle) |var conn| {
+            defer client.return_connection(move conn);
+            std::testing::expect_equal<i64>(1, try conn.write_stream(allocator, s2, "a", false));
+        } else {
+            return std::quic::Error::InvalidConnectionId;
+        }
+        let tx = (try client.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+        if step == 2 {
+            for 0..tx.len |i| { trigger[i] = wire[i]; }
+            trigger_len = tx.len;
+        }
+        clock = clock + 1;
+    }
+    std::testing::expect(trigger_len > 0);
+
+    try server.handle_datagram(io, allocator, trigger[0..trigger_len], client_addr, std::time::instant(clock));
+    let ack_tx = (try server.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+    try client.handle_datagram(io, allocator, wire[0..ack_tx.len], server_addr, std::time::instant(clock));
+    clock = clock + 1;
+
+    var s4: std::quic::QuicStreamId = std::quic::QuicStreamId::MIN;
+    if client.take_connection(client_handle) |var conn| {
+        defer client.return_connection(move conn);
+        try conn.reset_stream(allocator, s3, 42);
+        s4 = try conn.open_bidi(allocator);
+        std::testing::expect_equal<i64>(19, try conn.write_stream(allocator, s4, "control-not-starved", true));
+    } else {
+        return std::quic::Error::InvalidConnectionId;
+    }
+
+    let split1 = (try client.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+    std::testing::expect_equal<i64>(1200, split1.len);
+    try server.handle_datagram(io, allocator, wire[0..split1.len], client_addr, std::time::instant(clock));
+    clock = clock + 1;
+
+    var out1 = [1200]u8{};
+    if server.take_connection(server_handle) |var conn| {
+        defer server.return_connection(move conn);
+        let first_part = try conn.read_stream(allocator, s1, var out1.as_mut_bytes(), 1200);
+        std::testing::expect(!first_part.fin and first_part.bytes == 1168);
+    } else {
+        return std::quic::Error::InvalidConnectionId;
+    }
+
+    let split2 = (try client.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+    std::testing::expect(split2.len > 0 and split2.len < 100);
+    try server.handle_datagram(io, allocator, wire[0..split2.len], client_addr, std::time::instant(clock));
+    clock = clock + 1;
+
+    if server.take_connection(server_handle) |var conn| {
+        defer server.return_connection(move conn);
+        var tail = [16]u8{};
+        let second_part = try conn.read_stream(allocator, s1, var tail.as_mut_bytes(), 16);
+        std::testing::expect(second_part.fin and second_part.bytes == 1);
+        out1[1168] = tail[0];
+        let out1_bytes = out1.as_bytes();
+        std::testing::expect_equal<[]u8>(expected.as_bytes(), out1_bytes[0..1169]);
+    } else {
+        return std::quic::Error::InvalidConnectionId;
+    }
+
+    try pump_endpoints(io, allocator, var client, var server, client_addr, server_addr, var clock);
+
+    if server.take_connection(server_handle) |var conn| {
+        defer server.return_connection(move conn);
+        var saw_reset = false;
+        while conn.poll_event() |event| {
+            match event {
+                StreamReset(info) => {
+                    if info.stream_id == s3 and info.error_code == 42 {
+                        saw_reset = true;
+                    }
+                },
+                _ => {},
+            }
+        }
+        std::testing::expect(saw_reset);
+
+        var out4 = [64]u8{};
+        let r4 = try conn.read_stream(allocator, s4, var out4.as_mut_bytes(), 64);
+        std::testing::expect(r4.fin and r4.bytes == 19);
+        let out4_bytes = out4.as_bytes();
+        std::testing::expect_equal<[]u8>("control-not-starved", out4_bytes[0..19]);
+    } else {
+        return std::quic::Error::InvalidConnectionId;
+    }
+    return;
+}
+
+test "QUIC delayed ACK for original packet ACKs full range after split retransmission drops prefix" {
+    try expect_delayed_ack_after_split_retransmit();
+}
+
+fn expect_delayed_ack_after_split_retransmit() -> std::quic::HandshakeFailure!void {
+    let allocator = std::mem::page_allocator();
+    let io = std::testing::failing_io();
+    let start = std::time::instant(0);
+    let cert_time = std::time::unix_seconds(1893456000);
+
+    var client_roots = std::array::new_alloc<std::string::String>(allocator);
+    errdefer client_roots.deinit(allocator);
+    let client_cert = try std::crypto::x509::decode_pem(allocator, certificate_pem(), "CERTIFICATE");
+    try client_roots.push_alloc(allocator, move client_cert);
+    var client_protos = std::array::new_alloc<std::string::String>(allocator);
+    errdefer client_protos.deinit(allocator);
+    let client_alpn = try std::string::from_bytes_alloc(allocator, "h3");
+    try client_protos.push_alloc(allocator, move client_alpn);
+    let client_host = try std::string::from_bytes_alloc(allocator, "localhost");
+    let client_tls = std::quic::client_tls(allocator, move client_host, move client_roots, move client_protos);
+    errdefer client_tls.deinit(allocator);
+
+    var server_chain = std::array::new_alloc<std::string::String>(allocator);
+    errdefer server_chain.deinit(allocator);
+    let server_cert = try std::crypto::x509::decode_pem(allocator, certificate_pem(), "CERTIFICATE");
+    try server_chain.push_alloc(allocator, move server_cert);
+    let server_key = try std::crypto::x509::decode_pem(allocator, private_key_pem(), "PRIVATE KEY");
+    errdefer server_key.deinit(allocator);
+    var server_protos = std::array::new_alloc<std::string::String>(allocator);
+    errdefer server_protos.deinit(allocator);
+    let server_alpn = try std::string::from_bytes_alloc(allocator, "h3");
+    try server_protos.push_alloc(allocator, move server_alpn);
+    let server_tls = std::quic::server_tls(allocator, move server_chain, move server_key, move server_protos);
+    errdefer server_tls.deinit(allocator);
+
+    var config = std::quic::endpoint_config();
+    config.group = std::tls::NamedGroup::X25519;
+    let client_addr = std::net::socket_addr_v4(127, 0, 0, 1, 50002);
+    let server_addr = std::net::socket_addr_v4(127, 0, 0, 1, 4434);
+
+    var client = try std::quic::endpoint(
+        io, allocator, std::tls::Role::Client, config, move client_tls,
+        std::tls::predictable_entropy("split-delayed-ack-client"), start, cert_time
+    );
+    defer client.deinit(allocator);
+    var server = try std::quic::endpoint(
+        io, allocator, std::tls::Role::Server, config, move server_tls,
+        std::tls::predictable_entropy("split-delayed-ack-server"), start, cert_time
+    );
+    defer server.deinit(allocator);
+
+    let client_handle = try client.connect(io, allocator, server_addr, start);
+    var clock: i64 = 1;
+    try pump_endpoints(io, allocator, var client, var server, client_addr, server_addr, var clock);
+    let server_handle = server.accept() orelse return std::quic::Error::InvalidPacket;
+
+    var s1: std::quic::QuicStreamId = std::quic::QuicStreamId::MIN;
+    var s2: std::quic::QuicStreamId = std::quic::QuicStreamId::MIN;
+    var expected = [1169]u8{};
+    for 0..1169 |i| {
+        expected[i] = cast<u8>((i * 41 + 9) % 251);
+    }
+    if client.take_connection(client_handle) |var conn| {
+        defer client.return_connection(move conn);
+        std::testing::expect(conn.confirmed());
+        s1 = try conn.open_uni(allocator);
+        s2 = try conn.open_bidi(allocator);
+        std::testing::expect_equal<i64>(1169, try conn.write_stream(allocator, s1, expected.as_bytes(), true));
+    } else {
+        return std::quic::Error::InvalidConnectionId;
+    }
+
+    var original_buf = [1200]u8{};
+    let original = original_buf.as_mut_bytes();
+    let orig_tx = (try client.poll_transmit(allocator, var original, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+    std::testing::expect_equal<i64>(1200, orig_tx.len);
+    clock = clock + 1;
+
+    var wire_buf = [1200]u8{};
+    let wire = wire_buf.as_mut_bytes();
+    var trigger_buf = [1200]u8{};
+    let trigger = trigger_buf.as_mut_bytes();
+    var trigger_len: i64 = 0;
+    for 0..132 |step| {
+        if client.take_connection(client_handle) |var conn| {
+            defer client.return_connection(move conn);
+            std::testing::expect_equal<i64>(1, try conn.write_stream(allocator, s2, "b", false));
+        } else {
+            return std::quic::Error::InvalidConnectionId;
+        }
+        let tx = (try client.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+        if step == 2 {
+            for 0..tx.len |i| { trigger[i] = wire[i]; }
+            trigger_len = tx.len;
+        }
+        clock = clock + 1;
+    }
+    std::testing::expect(trigger_len > 0);
+
+    try server.handle_datagram(io, allocator, trigger[0..trigger_len], client_addr, std::time::instant(clock));
+    let ack_trigger = (try server.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+    try client.handle_datagram(io, allocator, wire[0..ack_trigger.len], server_addr, std::time::instant(clock));
+    clock = clock + 1;
+
+    let dropped_prefix = (try client.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+    std::testing::expect_equal<i64>(1200, dropped_prefix.len);
+    clock = clock + 1;
+
+    let suffix_tx = (try client.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+    std::testing::expect(suffix_tx.len > 0 and suffix_tx.len < 100);
+    clock = clock + 1;
+
+    try server.handle_datagram(io, allocator, original[0..orig_tx.len], client_addr, std::time::instant(clock));
+    if server.take_connection(server_handle) |var conn| {
+        defer server.return_connection(move conn);
+        var recv_buf = [1200]u8{};
+        let read = try conn.read_stream(allocator, s1, var recv_buf.as_mut_bytes(), 1200);
+        std::testing::expect(read.fin and read.bytes == 1169);
+        let recv_bytes = recv_buf.as_bytes();
+        std::testing::expect_equal<[]u8>(expected.as_bytes(), recv_bytes[0..1169]);
+    } else {
+        return std::quic::Error::InvalidConnectionId;
+    }
+
+    let delayed_ack = (try server.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+    try client.handle_datagram(io, allocator, wire[0..delayed_ack.len], server_addr, std::time::instant(clock));
+    clock = clock + 1;
+
+    if client.take_connection(client_handle) |var conn| {
+        defer client.return_connection(move conn);
+        std::testing::expect(try conn.release_stream(allocator, s1));
+    } else {
+        return std::quic::Error::InvalidConnectionId;
+    }
+    return;
+}
+
+test "QUIC caps packet payload by remaining congestion window and still emits ACK when full" {
+    try expect_cwnd_packing_and_ack_delivery();
+}
+
+fn expect_cwnd_packing_and_ack_delivery() -> std::quic::HandshakeFailure!void {
+    let allocator = std::mem::page_allocator();
+    let io = std::testing::failing_io();
+    let start = std::time::instant(0);
+    let cert_time = std::time::unix_seconds(1893456000);
+
+    var client_roots = std::array::new_alloc<std::string::String>(allocator);
+    errdefer client_roots.deinit(allocator);
+    let client_cert = try std::crypto::x509::decode_pem(allocator, certificate_pem(), "CERTIFICATE");
+    try client_roots.push_alloc(allocator, move client_cert);
+    var client_protos = std::array::new_alloc<std::string::String>(allocator);
+    errdefer client_protos.deinit(allocator);
+    let client_alpn = try std::string::from_bytes_alloc(allocator, "h3");
+    try client_protos.push_alloc(allocator, move client_alpn);
+    let client_host = try std::string::from_bytes_alloc(allocator, "localhost");
+    let client_tls = std::quic::client_tls(allocator, move client_host, move client_roots, move client_protos);
+    errdefer client_tls.deinit(allocator);
+
+    var server_chain = std::array::new_alloc<std::string::String>(allocator);
+    errdefer server_chain.deinit(allocator);
+    let server_cert = try std::crypto::x509::decode_pem(allocator, certificate_pem(), "CERTIFICATE");
+    try server_chain.push_alloc(allocator, move server_cert);
+    let server_key = try std::crypto::x509::decode_pem(allocator, private_key_pem(), "PRIVATE KEY");
+    errdefer server_key.deinit(allocator);
+    var server_protos = std::array::new_alloc<std::string::String>(allocator);
+    errdefer server_protos.deinit(allocator);
+    let server_alpn = try std::string::from_bytes_alloc(allocator, "h3");
+    try server_protos.push_alloc(allocator, move server_alpn);
+    let server_tls = std::quic::server_tls(allocator, move server_chain, move server_key, move server_protos);
+    errdefer server_tls.deinit(allocator);
+
+    var config = std::quic::endpoint_config();
+    config.group = std::tls::NamedGroup::X25519;
+    let client_addr = std::net::socket_addr_v4(127, 0, 0, 1, 50003);
+    let server_addr = std::net::socket_addr_v4(127, 0, 0, 1, 4435);
+
+    var client = try std::quic::endpoint(
+        io, allocator, std::tls::Role::Client, config, move client_tls,
+        std::tls::predictable_entropy("cwnd-ack-client"), start, cert_time
+    );
+    defer client.deinit(allocator);
+    var server = try std::quic::endpoint(
+        io, allocator, std::tls::Role::Server, config, move server_tls,
+        std::tls::predictable_entropy("cwnd-ack-server"), start, cert_time
+    );
+    defer server.deinit(allocator);
+
+    let client_handle = try client.connect(io, allocator, server_addr, start);
+    var clock: i64 = 1;
+    try pump_endpoints(io, allocator, var client, var server, client_addr, server_addr, var clock);
+    let server_handle = server.accept() orelse return std::quic::Error::InvalidPacket;
+
+    var client_stream: std::quic::QuicStreamId = std::quic::QuicStreamId::MIN;
+    var prime_buf = [200]u8{};
+    for 0..200 |i| { prime_buf[i] = cast<u8>(i % 251); }
+    if client.take_connection(client_handle) |var conn| {
+        defer client.return_connection(move conn);
+        client_stream = try conn.open_uni(allocator);
+        std::testing::expect_equal<i64>(200, try conn.write_stream(allocator, client_stream, prime_buf.as_bytes(), false));
+    } else {
+        return std::quic::Error::InvalidConnectionId;
+    }
+    try pump_endpoints(io, allocator, var client, var server, client_addr, server_addr, var clock);
+
+    var bulk = [16000]u8{};
+    for 0..16000 |i| { bulk[i] = cast<u8>((i * 7 + 5) % 251); }
+    if client.take_connection(client_handle) |var conn| {
+        defer client.return_connection(move conn);
+        let written = try conn.write_stream(allocator, client_stream, bulk.as_bytes(), true);
+        std::testing::expect(written >= 14000);
+    } else {
+        return std::quic::Error::InvalidConnectionId;
+    }
+
+    var wire_buf = [1200]u8{};
+    let wire = wire_buf.as_mut_bytes();
+    var saw_partial_cwnd = false;
+    for 0..32 |_| {
+        let t = std::time::instant(clock);
+        if (try client.poll_transmit(allocator, var wire, t)) |tx| {
+            if tx.len < 1200 {
+                saw_partial_cwnd = true;
+            }
+            clock = clock + 1;
+        } else {
+            break;
+        }
+    }
+    std::testing::expect(saw_partial_cwnd);
+
+    var server_stream: std::quic::QuicStreamId = std::quic::QuicStreamId::MIN;
+    if server.take_connection(server_handle) |var conn| {
+        defer server.return_connection(move conn);
+        server_stream = try conn.open_uni(allocator);
+        std::testing::expect_equal<i64>(5, try conn.write_stream(allocator, server_stream, "hello", true));
+    } else {
+        return std::quic::Error::InvalidConnectionId;
+    }
+    let srv_tx = (try server.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+    try client.handle_datagram(io, allocator, wire[0..srv_tx.len], server_addr, std::time::instant(clock));
+    clock = clock + 1;
+
+    let ack_only = (try client.poll_transmit(allocator, var wire, std::time::instant(clock))) orelse return std::quic::Error::InvalidPacket;
+    std::testing::expect(ack_only.len > 0 and ack_only.len < 100);
+    try server.handle_datagram(io, allocator, wire[0..ack_only.len], client_addr, std::time::instant(clock));
+
+    if server.take_connection(server_handle) |var conn| {
+        defer server.return_connection(move conn);
+        std::testing::expect(try conn.release_stream(allocator, server_stream));
+    } else {
+        return std::quic::Error::InvalidConnectionId;
     }
     return;
 }

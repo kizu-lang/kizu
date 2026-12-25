@@ -274,6 +274,10 @@ pub fn (var self: Engine) poll_event() -> ?Event {
 pub fn (var self: Engine) poll_transmit(
     allocator: Allocator, var out: std::string::String, max_bytes: i64
 ) -> std::mem::Error!i64 {
+    if max_bytes <= 0 {
+        return 0;
+    }
+    try self.flush_conn_window_credit(allocator);
     let count = minimum(max_bytes, self.output.len() - self.output_at);
     if count <= 0 {
         return 0;
@@ -288,6 +292,7 @@ pub fn (var self: Engine) poll_transmit(
         self.output.clear();
         self.output_at = 0;
     }
+    if self.flush_conn_window_credit(allocator) {} else |_| {}
     return count;
 }
 
@@ -387,7 +392,7 @@ fn (var self: Engine) receive(allocator: Allocator, bytes: []u8, now: i64) -> Fa
             try self.input.append_bytes_alloc(allocator, bytes[cursor..cursor + count]);
             cursor = cursor + count;
             if self.input.len() < frame_header_size {
-                return;
+                break;
             }
         }
         let header = parse_frame(self.input.as_bytes());
@@ -405,6 +410,7 @@ fn (var self: Engine) receive(allocator: Allocator, bytes: []u8, now: i64) -> Fa
             try self.dispatch(allocator, header, view, now);
         }
     }
+    if self.flush_conn_window_credit(allocator) {} else |_| {}
     return;
 }
 
@@ -648,6 +654,24 @@ fn (var self: Engine) drop_stream(allocator: Allocator, raw: u32) -> void {
     self.remember_closed(raw);
 }
 
+fn (var self: Engine) flush_conn_window_credit(allocator: Allocator) -> std::mem::Error!void {
+    if self.discarded <= 0 or self.closed {
+        return;
+    }
+    let size = frame_header_size + 4;
+    if self.room() < size + control_reserve {
+        return;
+    }
+    if self.output.len() + size > self.dos.outbound_bytes {
+        self.compact_output();
+    }
+    let bytes = pack_u32(cast<u32>(self.discarded));
+    try append_frame(allocator, var self.output, window_frame, 0, 0, bytes.as_bytes());
+    self.conn_recv = self.conn_recv + self.discarded;
+    self.discarded = 0;
+    return;
+}
+
 fn (var self: Engine) reap(allocator: Allocator, raw: u32) -> void {
     var done = false;
     if self.streams.at(raw) |stream| {
@@ -870,6 +894,7 @@ pub fn (var self: Engine) reset_stream(
     }
     try self.queue_u32(allocator, reset_frame, raw, error_code);
     self.drop_stream(allocator, raw);
+    if self.flush_conn_window_credit(allocator) {} else |_| {}
     return;
 }
 
@@ -944,10 +969,16 @@ pub fn (var self: Engine) read_data(
         return Error::StreamClosed;
     }
     if max <= 0 {
+        try self.flush_conn_window_credit(allocator);
         return StreamRead { bytes: 0, end_stream: ended };
     }
-    let conn_credit = credit + self.discarded;
-    if conn_credit > 0 and !self.closed and self.room() < 26 + goaway_reserve {
+    if credit == 0 {
+        try self.flush_conn_window_credit(allocator);
+        self.reap(allocator, raw);
+        return StreamRead { bytes: 0, end_stream: ended };
+    }
+    let needed = if stream_credit { 26 + goaway_reserve } else { 13 + goaway_reserve };
+    if !self.closed and self.room() < needed {
         return Error::QueueFull;
     }
     let previous = out.len();
@@ -958,7 +989,8 @@ pub fn (var self: Engine) read_data(
             try out.append_bytes_alloc(allocator, bytes[stream.read_at..stream.read_at + count]);
         }
     }
-    if conn_credit > 0 and !self.closed {
+    let conn_credit = credit + self.discarded;
+    if !self.closed {
         self.compact_output();
         let before = self.output.len();
         errdefer truncate_buffer(var self.output, before);

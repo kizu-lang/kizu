@@ -1,25 +1,92 @@
 struct SendChoice {
     send: Transmission,
+    remainder: Transmission,
+    pending_index: i64,
     retry_slot: i64,
     retry_number: u64,
     fresh: bool,
-    control_queue: bool,
+    control_index: i64,
     stream_index: i64,
 }
 
 fn no_send() -> SendChoice {
-    return SendChoice { send: Transmission::None, retry_slot: -1, retry_number: 0, fresh: false, control_queue: false, stream_index: -1 };
+    return SendChoice {
+        send: Transmission::None, remainder: Transmission::None, pending_index: -1, retry_slot: -1,
+        retry_number: 0, fresh: false, control_index: -1, stream_index: -1,
+    };
 }
 
-fn (self: SentPackets) pending(probe: bool) -> SendChoice {
+fn max_frame_payload(remaining: i64, fixed_header: i64) -> i64 {
+    let budget = remaining - fixed_header;
+    if budget < 2 { return 0; }
+    if budget <= 64 { return budget - 1; }
+    if budget == 65 { return 63; }
+    if budget <= 16385 { return budget - 2; }
+    if budget <= 16387 { return 16383; }
+    return budget - 4;
+}
+
+fn control_frame_size(frame: Frame) -> i64 {
+    return match frame {
+        Padding => 1,
+        Ping => 1,
+        HandshakeDone => 1,
+        ResetStream(value) => 1 + varint_length(value.stream_id) + varint_length(value.error_code) + varint_length(value.final_size),
+        StopSending(value) => 1 + varint_length(value.stream_id) + varint_length(value.error_code),
+        MaxData(value) => 1 + varint_length(value),
+        MaxStreamData(value) => 1 + varint_length(value.stream_id) + varint_length(value.maximum),
+        MaxStreams(value) => 1 + varint_length(value.maximum),
+        DataBlocked(value) => 1 + varint_length(value),
+        StreamDataBlocked(value) => 1 + varint_length(value.stream_id) + varint_length(value.limit),
+        StreamsBlocked(value) => 1 + varint_length(value.limit),
+        NewConnectionId(value) => 1 + varint_length(value.sequence) + varint_length(value.retire_prior_to) + varint_length(wire_int(cast<i64>(value.cid.len))) + cast<i64>(value.cid.len) + 16,
+        RetireConnectionId(value) => 1 + varint_length(value),
+        PathChallenge(_) => 9,
+        PathResponse(_) => 9,
+        _ => 0x7fff_ffff,
+    };
+}
+
+fn stream_chunk_fits(chunk: StreamChunk, remaining: i64) -> bool {
+    let fixed = 1 + varint_length(chunk.id) + varint_length(chunk.offset);
+    if chunk.length == 0 {
+        return remaining >= fixed + 1;
+    }
+    return max_frame_payload(remaining, fixed) > 0;
+}
+
+fn crypto_chunk_fits(chunk: CryptoChunk, remaining: i64) -> bool {
+    let fixed = 1 + varint_length(wire_int(chunk.offset));
+    if chunk.length == 0 {
+        return remaining >= fixed + 1;
+    }
+    return max_frame_payload(remaining, fixed) > 0;
+}
+
+fn transmission_fits(send: Transmission, remaining: i64) -> bool {
+    return match send {
+        None => false,
+        Crypto(chunk) => crypto_chunk_fits(chunk, remaining),
+        Stream(chunk) => stream_chunk_fits(chunk, remaining),
+        Control(frame) => control_frame_size(frame) <= remaining,
+    };
+}
+
+fn (self: SentPackets) pending(probe: bool, remaining: i64) -> SendChoice {
+    for 0..self.pending_retransmits.len() |index| {
+        let entry = self.pending_retransmits.get_or_panic(index);
+        if transmission_fits(entry, remaining) {
+            var choice = no_send();
+            choice.send = entry;
+            choice.pending_index = index;
+            return choice;
+        }
+    }
     var best = no_send();
     var number: u64 = 0;
     for 0..self.packets.len() |slot| {
         let packet = self.packets.get_or_panic(slot);
-        match packet.send {
-            None => { continue; },
-            _ => {},
-        }
+        if !transmission_fits(packet.send, remaining) { continue; }
         let lost = packet.state == PacketDelivery::Lost;
         if !lost and !(probe and packet.state == PacketDelivery::Sent and packet.ack_eliciting) { continue; }
         if best.retry_slot >= 0 and number < packet.number { continue; }
@@ -31,35 +98,122 @@ fn (self: SentPackets) pending(probe: bool) -> SendChoice {
     return best;
 }
 
-fn (self: Epoch) crypto_choice(output_length: i64, probe: bool, limit: i64) -> SendChoice {
-    let pending = self.delivery.pending(probe);
-    if pending.retry_slot >= 0 { return pending; }
-    let remaining = output_length - self.sent;
-    if remaining <= 0 or limit <= 0 { return no_send(); }
+fn (self: Epoch) crypto_choice(output_length: i64, probe: bool, remaining: i64) -> SendChoice {
+    let pending = self.delivery.pending(probe, remaining);
+    if pending.pending_index >= 0 or pending.retry_slot >= 0 { return pending; }
+    let remaining_crypto = output_length - self.sent;
+    if remaining_crypto <= 0 { return no_send(); }
+    let fixed = 1 + varint_length(wire_int(self.sent));
+    let max_len = max_frame_payload(remaining, fixed);
+    if max_len <= 0 { return no_send(); }
     return SendChoice {
-        send: Transmission::Crypto(CryptoChunk { offset: self.sent, length: std::math::min<i64>(limit, remaining) }),
-        retry_slot: -1, retry_number: 0, fresh: true, control_queue: false, stream_index: -1,
+        send: Transmission::Crypto(CryptoChunk { offset: self.sent, length: std::math::min<i64>(max_len, remaining_crypto) }),
+        remainder: Transmission::None, pending_index: -1, retry_slot: -1, retry_number: 0, fresh: true, control_index: -1, stream_index: -1,
     };
 }
 
-fn (self: Handshake) app_choice(limit: i64, probe: bool) -> SendChoice {
-    let retry = self.application.delivery.pending(probe);
-    if retry.retry_slot >= 0 { return retry; }
+fn (var self: Handshake) app_pending(probe: bool, remaining: i64) -> SendChoice {
+    var index: i64 = 0;
+    while index < self.application.delivery.pending_retransmits.len() {
+        let entry = self.application.delivery.pending_retransmits.get_or_panic(index);
+        match entry {
+            Stream(original) => {
+                if self.transport.streams.at(original.id) |stream| {
+                    if stream.send.retry_chunk(original) |trimmed| {
+                        if stream_chunk_fits(trimmed, remaining) {
+                            var choice = no_send();
+                            choice.send = Transmission::Stream(trimmed);
+                            choice.pending_index = index;
+                            return choice;
+                        }
+                        index = index + 1;
+                    } else {
+                        let _ = self.application.delivery.pending_retransmits.remove(index) catch break;
+                    }
+                } else {
+                    let _ = self.application.delivery.pending_retransmits.remove(index) catch break;
+                }
+            },
+            Control(frame) => {
+                if control_frame_size(frame) <= remaining {
+                    var choice = no_send();
+                    choice.send = entry;
+                    choice.pending_index = index;
+                    return choice;
+                }
+                index = index + 1;
+            },
+            _ => {
+                let _ = self.application.delivery.pending_retransmits.remove(index) catch break;
+            },
+        }
+    }
+    var best = no_send();
+    var number: u64 = 0;
+    for 0..self.application.delivery.packets.len() |slot| {
+        let packet = self.application.delivery.packets.get_or_panic(slot);
+        let lost = packet.state == PacketDelivery::Lost;
+        if !lost and !(probe and packet.state == PacketDelivery::Sent and packet.ack_eliciting) { continue; }
+        var resolved = Transmission::None;
+        var fits = false;
+        match packet.send {
+            Stream(original) => {
+                if self.transport.streams.at(original.id) |stream| {
+                    if stream.send.retry_chunk(original) |trimmed| {
+                        if stream_chunk_fits(trimmed, remaining) {
+                            resolved = Transmission::Stream(trimmed);
+                            fits = true;
+                        }
+                    } else if lost {
+                        self.application.delivery.set_state(slot, PacketDelivery::Retried, false);
+                    }
+                } else if lost {
+                    self.application.delivery.set_state(slot, PacketDelivery::Retried, false);
+                }
+            },
+            Control(frame) => {
+                if control_frame_size(frame) <= remaining {
+                    resolved = packet.send;
+                    fits = true;
+                }
+            },
+            _ => {},
+        }
+        if !fits { continue; }
+        if best.retry_slot >= 0 and number < packet.number { continue; }
+        number = packet.number;
+        best.send = resolved;
+        best.retry_slot = slot;
+        best.retry_number = packet.number;
+    }
+    return best;
+}
+
+fn (var self: Handshake) app_choice(remaining: i64, probe: bool) -> SendChoice {
+    let retry = self.app_pending(probe, remaining);
+    if retry.pending_index >= 0 or retry.retry_slot >= 0 { return retry; }
     var choice = no_send();
-    if self.done_pending {
+    if self.done_pending and remaining >= 1 {
         choice.send = Transmission::Control(Frame::HandshakeDone);
         choice.fresh = true;
         return choice;
     }
-    if self.transport.control.get(0) |control| {
-        choice.send = Transmission::Control(control);
-        choice.control_queue = true;
-        return choice;
+    for 0..self.transport.control.len() |index| {
+        if self.transport.control.get(index) |control| {
+            if control_frame_size(control) <= remaining {
+                choice.send = Transmission::Control(control);
+                choice.control_index = index;
+                return choice;
+            }
+        }
     }
     if self.transport.recv_credit_dirty {
-        choice.send = Transmission::Control(Frame::MaxData(wire_int(self.transport.recv_credit)));
-        choice.fresh = true;
-        return choice;
+        let frame = Frame::MaxData(wire_int(self.transport.recv_credit));
+        if control_frame_size(frame) <= remaining {
+            choice.send = Transmission::Control(frame);
+            choice.fresh = true;
+            return choice;
+        }
     }
     let count = self.transport.streams.len();
     for 0..count |offset| {
@@ -67,16 +221,34 @@ fn (self: Handshake) app_choice(limit: i64, probe: bool) -> SendChoice {
         let id = self.transport.streams.key_at(index) orelse continue;
         if self.transport.streams.at(id) |stream| {
             if stream.recv.credit_dirty {
-                choice.send = Transmission::Control(Frame::MaxStreamData(MaxStreamDataFrame { stream_id: id, maximum: wire_int(stream.recv.credit) }));
-                choice.fresh = true;
-                choice.stream_index = index;
-                return choice;
+                let frame = Frame::MaxStreamData(MaxStreamDataFrame { stream_id: id, maximum: wire_int(stream.recv.credit) });
+                if control_frame_size(frame) <= remaining {
+                    choice.send = Transmission::Control(frame);
+                    choice.fresh = true;
+                    choice.stream_index = index;
+                    return choice;
+                }
             }
-            if stream.send.next_chunk(id, limit) |chunk| {
-                choice.send = Transmission::Stream(chunk);
-                choice.fresh = true;
-                choice.stream_index = index;
-                return choice;
+            if stream.send.state == SendState::Send {
+                let fixed = 1 + varint_length(id) + varint_length(wire_int(stream.send.sent));
+                if stream.send.written > stream.send.sent {
+                    let max_len = max_frame_payload(remaining, fixed);
+                    if max_len > 0 {
+                        if stream.send.next_chunk(id, max_len) |chunk| {
+                            choice.send = Transmission::Stream(chunk);
+                            choice.fresh = true;
+                            choice.stream_index = index;
+                            return choice;
+                        }
+                    }
+                } else if stream.send.fin and remaining >= fixed + 1 {
+                    if stream.send.next_chunk(id, 0) |chunk| {
+                        choice.send = Transmission::Stream(chunk);
+                        choice.fresh = true;
+                        choice.stream_index = index;
+                        return choice;
+                    }
+                }
             }
         }
     }
@@ -138,7 +310,8 @@ fn (var self: Epoch) transmit_crypto(
     var cc: Congestion, rtt: RttEstimator, var out: []u8
 ) -> Failure!i64 {
     if !self.ready { return 0; }
-    let limit = std::mem::len(out) - try self.overhead(kind, local, peer, std::mem::len(token));
+    let overhead = try self.overhead(kind, local, peer, std::mem::len(token));
+    let limit = std::math::min<i64>(1452, std::mem::len(out) - overhead);
     if limit < 4 { return 0; }
     var storage = [1452]u8{};
     let payload = storage.as_mut_bytes();
@@ -152,25 +325,63 @@ fn (var self: Epoch) transmit_crypto(
         if self.ack {
             cursor = write_ack(self.numbers, var payload[0..limit]) catch return 0;
         }
-        choice = self.crypto_choice(std::mem::len(crypto), probe, limit - cursor - 17);
-        var fit = true;
-        match choice.send {
-            Crypto(chunk) => {
-                let end = chunk.offset + chunk.length;
-                let frame = CryptoFrame { offset: wire_int(chunk.offset), bytes: FrameBytes { start: chunk.offset, end: end } };
-                if encode_frame(Frame::Crypto(frame), crypto, var payload[cursor..limit]) |length| {
-                    cursor = cursor + length;
-                    eliciting = true;
-                } else |_| { fit = false; }
-            },
-            _ => {
-                if probe and cursor < limit {
-                    cursor = cursor + try encode_frame(Frame::Ping, "", var payload[cursor..limit]);
-                    eliciting = true;
-                }
-            },
+        var frame_limit = limit;
+        if !probe and kind != PacketKind::Initial {
+            let number = VarInt::try_from(self.next_number) orelse return Error::AeadLimitReached;
+            let width = try packet_number_width(number, self.delivery.largest_acked);
+            let min_body = std::math::max<i64>(4 - width, 0);
+            let cwnd = cc.window - cc.in_flight;
+            if cwnd < overhead + min_body {
+                frame_limit = 0;
+            } else {
+                frame_limit = std::math::min<i64>(limit, cwnd - overhead);
+            }
         }
-        if !fit { choice = no_send(); }
+        let remaining = frame_limit - cursor;
+        if remaining > 0 {
+            choice = self.crypto_choice(std::mem::len(crypto), probe, remaining);
+            var updated: ?CryptoChunk = null;
+            var remainder: Transmission = Transmission::None;
+            var fit = true;
+            match choice.send {
+                Crypto(original) => {
+                    let fixed = 1 + varint_length(wire_int(original.offset));
+                    let max_len = max_frame_payload(remaining, fixed);
+                    if original.length > 0 and max_len > 0 {
+                        let take = std::math::min<i64>(original.length, max_len);
+                        let sent = CryptoChunk { offset: original.offset, length: take };
+                        let frame = CryptoFrame { offset: wire_int(sent.offset), bytes: FrameBytes { start: sent.offset, end: sent.offset + sent.length } };
+                        if encode_frame(Frame::Crypto(frame), crypto, var payload[cursor..frame_limit]) |length| {
+                            cursor = cursor + length;
+                            eliciting = true;
+                            updated = sent;
+                            if take < original.length {
+                                remainder = Transmission::Crypto(CryptoChunk {
+                                    offset: original.offset + take, length: original.length - take,
+                                });
+                            }
+                        } else |_| { fit = false; }
+                    } else { fit = false; }
+                },
+                _ => {
+                    if probe and cursor < frame_limit {
+                        cursor = cursor + try encode_frame(Frame::Ping, "", var payload[cursor..frame_limit]);
+                        eliciting = true;
+                    }
+                },
+            }
+            if !fit { choice = no_send(); }
+            if updated |chunk| {
+                choice.send = Transmission::Crypto(chunk);
+                choice.remainder = remainder;
+            }
+        }
+    }
+    if choice.pending_index < 0 and choice.retry_slot >= 0 {
+        match choice.remainder {
+            None => {},
+            _ => try self.delivery.reserve_retransmit(),
+        }
     }
     let written = try self.send_packet(kind, local, peer, token, var payload, cursor, if kind == PacketKind::Initial { 1200 } else { 0 }, choice.send, eliciting, probe or close != null, now, var address, var cc, rtt, var out);
     if written != 0 {
@@ -180,10 +391,24 @@ fn (var self: Epoch) transmit_crypto(
 }
 
 fn (var self: Epoch) commit_choice(choice: SendChoice) -> void {
-    if choice.retry_slot >= 0 {
+    if choice.pending_index >= 0 {
+        match choice.remainder {
+            None => {
+                let _ = self.delivery.pending_retransmits.remove(choice.pending_index) catch return;
+            },
+            _ => {
+                let _ = self.delivery.pending_retransmits.replace(choice.pending_index, choice.remainder);
+            },
+        }
+    } else if choice.retry_slot >= 0 {
         let slot = self.delivery.slot(choice.retry_number);
-        if self.delivery.packets.get_or_panic(slot).state == PacketDelivery::Lost {
+        let packet = self.delivery.packets.get_or_panic(slot);
+        if packet.number == choice.retry_number and packet.state == PacketDelivery::Lost {
             self.delivery.set_state(slot, PacketDelivery::Retried, false);
+            match choice.remainder {
+                None => {},
+                _ => self.delivery.push_retransmit(choice.remainder),
+            }
         }
     }
     if choice.fresh {
@@ -200,8 +425,8 @@ fn (var self: Handshake) app_commit(choice: SendChoice) -> void {
     if choice.stream_index >= 0 {
         self.transport.schedule = choice.stream_index + 1;
     }
-    if choice.control_queue {
-        let _ = self.transport.control.remove(0) catch return;
+    if choice.control_index >= 0 {
+        let _ = self.transport.control.remove(choice.control_index) catch return;
     }
     if !choice.fresh { return; }
     match choice.send {
@@ -225,7 +450,8 @@ fn (var self: Handshake) app_commit(choice: SendChoice) -> void {
 
 fn (var self: Handshake) transmit_app(close: ?std::quic::VarInt, probe: bool, now: std::time::Instant, var out: []u8) -> Failure!i64 {
     if !self.application.ready { return 0; }
-    let limit = std::mem::len(out) - try self.application.overhead(PacketKind::OneRtt, self.local, self.peer, 0);
+    let overhead = try self.application.overhead(PacketKind::OneRtt, self.local, self.peer, 0);
+    let limit = std::math::min<i64>(1452, std::mem::len(out) - overhead);
     if limit < 4 { return 0; }
     var storage = [1452]u8{};
     let payload = storage.as_mut_bytes();
@@ -245,52 +471,88 @@ fn (var self: Handshake) transmit_app(close: ?std::quic::VarInt, probe: bool, no
         if self.application.ack {
             cursor = write_ack(self.application.numbers, var payload[0..limit]) catch return 0;
         }
-        let available = limit - cursor - 25;
-        while available > 0 {
-            choice = self.app_choice(available, probe);
-            let retry_slot = choice.retry_slot;
-            let fresh = choice.fresh;
+        var frame_limit = limit;
+        if !probe {
+            let number = VarInt::try_from(self.application.next_number) orelse return Error::AeadLimitReached;
+            let width = try packet_number_width(number, self.application.delivery.largest_acked);
+            let min_body = std::math::max<i64>(4 - width, 0);
+            let cwnd = self.transport.cc.window - self.transport.cc.in_flight;
+            if cwnd < overhead + min_body {
+                frame_limit = 0;
+            } else {
+                frame_limit = std::math::min<i64>(limit, cwnd - overhead);
+            }
+        }
+        let remaining = frame_limit - cursor;
+        if remaining > 0 {
+            choice = self.app_choice(remaining, probe);
             var updated: ?StreamChunk = null;
-            var stale = false;
+            var remainder: Transmission = Transmission::None;
             var fit = true;
             match choice.send {
                 Stream(original) => {
-                    if self.transport.streams.at(original.id) |stream| {
-                        var chunk = StreamChunk { id: original.id, offset: original.offset, length: original.length, fin: original.fin };
-                        if !fresh {
-                            if stream.send.retry_chunk(original) |retry| { chunk = retry; }
-                            else { stale = true; }
+                    let chunk = StreamChunk {
+                        id: original.id, offset: original.offset, length: original.length, fin: original.fin,
+                    };
+                    if self.transport.streams.at(chunk.id) |stream| {
+                        let fixed = 1 + varint_length(chunk.id) + varint_length(chunk.offset);
+                        if chunk.length == 0 {
+                            if remaining >= fixed + 1 {
+                                let frame = StreamFrame {
+                                    stream_id: chunk.id, offset: chunk.offset, bytes: FrameBytes { start: 0, end: 0 }, fin: chunk.fin,
+                                };
+                                cursor = cursor + try encode_frame(Frame::Stream(frame), stream_bytes, var payload[cursor..frame_limit]);
+                                eliciting = true;
+                                updated = chunk;
+                            } else { fit = false; }
+                        } else {
+                            let max_len = max_frame_payload(remaining, fixed);
+                            if max_len > 0 {
+                                let take = std::math::min<i64>(chunk.length, max_len);
+                                let partial = take < chunk.length;
+                                let sent = StreamChunk {
+                                    id: chunk.id, offset: chunk.offset, length: take, fin: chunk.fin and !partial,
+                                };
+                                stream.send.buffer.copy(cast<i64>(sent.offset), sent.length, var stream_bytes);
+                                let frame = StreamFrame {
+                                    stream_id: sent.id, offset: sent.offset, bytes: FrameBytes { start: 0, end: sent.length }, fin: sent.fin,
+                                };
+                                cursor = cursor + try encode_frame(Frame::Stream(frame), stream_bytes, var payload[cursor..frame_limit]);
+                                eliciting = true;
+                                updated = sent;
+                                if partial {
+                                    remainder = Transmission::Stream(StreamChunk {
+                                        id: chunk.id, offset: wire_int(cast<i64>(chunk.offset) + take),
+                                        length: chunk.length - take, fin: chunk.fin,
+                                    });
+                                }
+                            } else { fit = false; }
                         }
-                        if !stale and chunk.length <= available {
-                            stream.send.buffer.copy(cast<i64>(chunk.offset), chunk.length, var stream_bytes);
-                            let frame = StreamFrame {
-                                stream_id: chunk.id, offset: chunk.offset, bytes: FrameBytes { start: 0, end: chunk.length }, fin: chunk.fin,
-                            };
-                            cursor = cursor + try encode_frame(Frame::Stream(frame), stream_bytes, var payload[cursor..limit]);
-                            eliciting = true;
-                            updated = chunk;
-                        } else { fit = false; }
-                    } else { stale = true; }
+                    } else { fit = false; }
                 },
                 Control(frame) => {
-                    if encode_frame(frame, "", var payload[cursor..limit]) |length| {
+                    if encode_frame(frame, "", var payload[cursor..frame_limit]) |length| {
                         cursor = cursor + length;
                         eliciting = true;
                     } else |_| { fit = false; }
                 },
                 _ => {},
             }
-            if stale and retry_slot >= 0 {
-                self.application.delivery.forget_send(retry_slot);
-                continue;
-            }
             if !fit { choice = no_send(); }
-            if updated |chunk| { choice.send = Transmission::Stream(chunk); }
-            break;
+            if updated |chunk| {
+                choice.send = Transmission::Stream(chunk);
+                choice.remainder = remainder;
+            }
         }
-        if !eliciting and (probe or (self.transport.update_start orelse 0xffff_ffff_ffff_ffff) == self.application.next_number) and cursor < limit {
-            cursor = cursor + try encode_frame(Frame::Ping, "", var payload[cursor..limit]);
+        if !eliciting and (probe or (self.transport.update_start != null and !self.transport.update_eliciting_sent)) and cursor < frame_limit {
+            cursor = cursor + try encode_frame(Frame::Ping, "", var payload[cursor..frame_limit]);
             eliciting = true;
+        }
+    }
+    if choice.pending_index < 0 and choice.retry_slot >= 0 {
+        match choice.remainder {
+            None => {},
+            _ => try self.application.delivery.reserve_retransmit(),
         }
     }
     let included_ack = close == null and self.application.ack;
@@ -300,6 +562,9 @@ fn (var self: Handshake) transmit_app(close: ?std::quic::VarInt, probe: bool, no
     );
     if written != 0 {
         self.app_commit(choice);
+        if eliciting and self.transport.update_start != null {
+            self.transport.update_eliciting_sent = true;
+        }
         if included_ack { self.transport.read_update_unacked = false; }
     }
     return written;
@@ -382,4 +647,357 @@ fn (var self: Handshake) poll_at(var out: []u8, now: std::time::Instant) -> Fail
         }
     }
     return cursor;
+}
+
+test "QUIC splits lost full-MTU STREAM chunk after NEW_CONNECTION_ID rotates to a longer CID" {
+    let alloc = std::mem::page_allocator();
+    let local_cid = try connection_id("clientid");
+    let peer_cid = try connection_id("serverid");
+    let long_cid = try connection_id("0123456789abcdefghij");
+    let params = connection_parameters();
+    var client = try new_handshake(
+        alloc, std::tls::Role::Client, std::tls::NamedGroup::X25519,
+        std::tls::predictable_entropy("cid-split"), local_cid, peer_cid, peer_cid, peer_cid, null, params
+    );
+    defer client.deinit(alloc);
+
+    var c2s_secret = [32]u8{};
+    var s2c_secret = [32]u8{};
+    c2s_secret[0] = 17;
+    s2c_secret[0] = 29;
+    let c2s_keys = try packet_keys(std::tls::CipherSuite::Aes128GcmSha256, c2s_secret);
+    let s2c_keys = try packet_keys(std::tls::CipherSuite::Aes128GcmSha256, s2c_secret);
+    client.application.write = c2s_keys;
+    client.application_write_next = try c2s_keys.next();
+    client.application_read = try application_read_keys(s2c_keys);
+    client.application.ready = true;
+    client.initial.discard();
+    client.handshake.discard();
+    client.status = HandshakeStatus::Confirmed;
+    client.remote_params = params;
+    client.remote_params_known = true;
+    client.transport.send_credit = cast<i64>(params.initial_max_data);
+    client.transport.send_limits[0] = cast<u64>(params.initial_max_streams_bidi);
+    client.transport.send_limits[1] = cast<u64>(params.initial_max_streams_uni);
+    try client.transport.peer_ids.push_alloc(alloc, RemoteCid { sequence: 0, id: peer_cid, token: null });
+
+    let s1 = try client.open_stream(alloc, false);
+    let s2 = try client.open_stream(alloc, false);
+    let s3 = try client.open_stream(alloc, false);
+    var expected = [1169]u8{};
+    for 0..1169 |i| {
+        expected[i] = cast<u8>((i * 43 + 7) % 251);
+    }
+    if client.transport.streams.at_mut(stream_varint(s1)) |var stream| {
+        std::testing::expect_equal<i64>(1169, try stream.send.write(alloc, expected.as_bytes(), true, 65536));
+        client.transport.send_reserved = client.transport.send_reserved + 1169;
+    }
+
+    var wire_buf = [1200]u8{};
+    let wire = wire_buf.as_mut_bytes();
+    let t0 = std::time::instant(10);
+    let lost_len = try client.poll_at(var wire, t0);
+    std::testing::expect_equal<i64>(1200, lost_len);
+
+    for 0..3 |step| {
+        if client.transport.streams.at_mut(stream_varint(s2)) |var stream| {
+            std::testing::expect_equal<i64>(1, try stream.send.write(alloc, "x", false, 65536));
+            client.transport.send_reserved = client.transport.send_reserved + 1;
+        }
+        let n = try client.poll_at(var wire, std::time::instant(11 + step));
+        std::testing::expect(n > 0);
+    }
+
+    var peer_payload = [128]u8{};
+    let peer_bytes = peer_payload.as_mut_bytes();
+    var peer_cursor: i64 = 0;
+    peer_bytes[0] = 2;
+    peer_bytes[1] = 3;
+    peer_bytes[2] = 0;
+    peer_bytes[3] = 0;
+    peer_bytes[4] = 0;
+    peer_cursor = 5;
+    var token = [16]u8{};
+    token[0] = 99;
+    let ncid = NewConnectionIdFrame { sequence: 1, retire_prior_to: 1, cid: long_cid, token: token };
+    peer_cursor = peer_cursor + try encode_frame(Frame::NewConnectionId(ncid), "", var peer_bytes[peer_cursor..128]);
+    var peer_pkt_buf = [256]u8{};
+    let peer_pkt = peer_pkt_buf.as_mut_bytes();
+    let peer_spec = PacketSpec {
+        kind: PacketKind::OneRtt, dcid: local_cid, scid: peer_cid, number: 0, pn_width: 1, spin: false, key_phase: false,
+    };
+    let peer_len = try seal_packet(s2c_keys, peer_spec, "", peer_bytes[0..peer_cursor], var peer_pkt);
+    let empty_certs = std::array::new_alloc<std::string::String>(alloc);
+    defer empty_certs.deinit(alloc);
+    let empty_protos = std::array::new_alloc<std::string::String>(alloc);
+    defer empty_protos.deinit(alloc);
+    try client.receive_at(
+        std::testing::failing_io(), alloc, var peer_pkt[0..peer_len], "", empty_certs, "", empty_protos, 0, std::time::instant(20)
+    );
+    std::testing::expect_equal<i64>(20, cast<i64>(client.peer.len));
+    std::testing::expect(client.peer.equals(long_cid));
+    std::testing::expect(client.application.delivery.packets.get_or_panic(client.application.delivery.slot(0)).state == PacketDelivery::Lost);
+
+    std::testing::expect(try client.reset_send(alloc, stream_varint(s3), 77));
+
+    var server_space = packet_number_space();
+    var recv_buf = [1169]u8{};
+    var received_len: i64 = 0;
+    var stream_frames: i64 = 0;
+    var saw_fin = false;
+    var saw_retire = false;
+    var saw_reset = false;
+    var plain_buf = [1200]u8{};
+    let plain = plain_buf.as_mut_bytes();
+
+    for 0..10 |step| {
+        let len = try client.poll_at(var wire, std::time::instant(30 + step));
+        if len == 0 { break; }
+        let opened = try open_packet_with_cid_length(c2s_keys, 20, var server_space, var wire[0..len], var plain) orelse return Error::InvalidPacket;
+        var cursor: i64 = 0;
+        while cursor < opened.length {
+            let frame = try decode_frame(PacketKind::OneRtt, std::tls::Role::Client, plain[0..opened.length], var cursor);
+            match frame {
+                Stream(sf) => {
+                    if sf.stream_id == stream_varint(s1) {
+                        let data = sf.bytes.slice(plain[0..opened.length]);
+                        let off = cast<i64>(sf.offset);
+                        std::testing::expect_equal<i64>(received_len, off);
+                        for 0..std::mem::len(data) |j| {
+                            recv_buf[off + j] = data[j];
+                        }
+                        received_len = received_len + std::mem::len(data);
+                        stream_frames = stream_frames + 1;
+                        if stream_frames == 1 {
+                            std::testing::expect(!sf.fin);
+                        }
+                        if sf.fin {
+                            saw_fin = true;
+                        }
+                    }
+                },
+                RetireConnectionId(seq) => {
+                    if seq == 0 { saw_retire = true; }
+                },
+                ResetStream(rs) => {
+                    if rs.stream_id == stream_varint(s3) and rs.error_code == 77 {
+                        saw_reset = true;
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    std::testing::expect_equal<i64>(2, stream_frames);
+    std::testing::expect(saw_fin);
+    std::testing::expect_equal<i64>(1169, received_len);
+    std::testing::expect_equal<[]u8>(expected.as_bytes(), recv_buf.as_bytes());
+    std::testing::expect(saw_retire);
+    std::testing::expect(saw_reset);
+}
+
+test "QUIC splits lost full-MTU CRYPTO chunk when an ACK shrinks available payload" {
+    let alloc = std::mem::page_allocator();
+    let local_cid = try connection_id("clientid");
+    let peer_cid = try connection_id("serverid");
+    var ep = try epoch(alloc, std::tls::EncryptionLevel::Handshake);
+    defer ep.deinit(alloc);
+    var secret = [32]u8{};
+    secret[0] = 55;
+    let keys = try packet_keys(std::tls::CipherSuite::Aes128GcmSha256, secret);
+    ep.write = keys;
+    ep.ready = true;
+    var crypto_data = [1200]u8{};
+    for 0..1200 |i| {
+        crypto_data[i] = cast<u8>((i * 19 + 3) % 251);
+    }
+    var address = amplification_limit(true);
+    var cc = congestion(1200);
+    let rtt = rtt_estimator();
+    var out_buf = [1200]u8{};
+    let out = out_buf.as_mut_bytes();
+    let first_len = try ep.transmit_crypto(
+        PacketKind::Handshake, local_cid, peer_cid, "", crypto_data.as_bytes(), false, null,
+        std::time::instant(0), var address, var cc, rtt, var out
+    );
+    std::testing::expect_equal<i64>(1200, first_len);
+    let original_sent = ep.sent;
+    std::testing::expect(original_sent > 1100);
+
+    let slot0 = ep.delivery.slot(0);
+    ep.delivery.set_state(slot0, PacketDelivery::Lost, false);
+    cc.in_flight = 0;
+    ep.numbers.record(0);
+    ep.ack = true;
+
+    var recv_space = packet_number_space();
+    var plain_buf = [1200]u8{};
+    let plain = plain_buf.as_mut_bytes();
+    var reassembled = [1200]u8{};
+    var received: i64 = 0;
+    var crypto_frames: i64 = 0;
+    for 0..2 |step| {
+        let len = try ep.transmit_crypto(
+            PacketKind::Handshake, local_cid, peer_cid, "", crypto_data.as_bytes(), false, null,
+            std::time::instant(1 + step), var address, var cc, rtt, var out
+        );
+        std::testing::expect(len > 0);
+        let opened = try open_packet(keys, var recv_space, var out[0..len], var plain) orelse return Error::InvalidPacket;
+        var cursor: i64 = 0;
+        while cursor < opened.length {
+            let frame = try decode_frame(PacketKind::Handshake, std::tls::Role::Client, plain[0..opened.length], var cursor);
+            match frame {
+                Crypto(cf) => {
+                    let slice = cf.bytes.slice(plain[0..opened.length]);
+                    let off = cast<i64>(cf.offset);
+                    std::testing::expect_equal<i64>(received, off);
+                    for 0..std::mem::len(slice) |j| {
+                        reassembled[off + j] = slice[j];
+                    }
+                    received = received + std::mem::len(slice);
+                    crypto_frames = crypto_frames + 1;
+                },
+                _ => {},
+            }
+        }
+    }
+    let expected_crypto = crypto_data.as_bytes();
+    let actual_crypto = reassembled.as_bytes();
+    std::testing::expect_equal<i64>(2, crypto_frames);
+    std::testing::expect_equal<i64>(original_sent, received);
+    std::testing::expect_equal<[]u8>(expected_crypto[0..original_sent], actual_crypto[0..original_sent]);
+}
+
+test "QUIC caps app payload by remaining cwnd when ACK and stream data are both pending" {
+    let alloc = std::mem::page_allocator();
+    let local_cid = try connection_id("clientid");
+    let peer_cid = try connection_id("serverid");
+    let params = connection_parameters();
+    var client = try new_handshake(
+        alloc, std::tls::Role::Client, std::tls::NamedGroup::X25519,
+        std::tls::predictable_entropy("cwnd-cap"), local_cid, peer_cid, peer_cid, peer_cid, null, params
+    );
+    defer client.deinit(alloc);
+
+    var c2s_secret = [32]u8{};
+    var s2c_secret = [32]u8{};
+    c2s_secret[0] = 31;
+    s2c_secret[0] = 37;
+    let c2s_keys = try packet_keys(std::tls::CipherSuite::Aes128GcmSha256, c2s_secret);
+    let s2c_keys = try packet_keys(std::tls::CipherSuite::Aes128GcmSha256, s2c_secret);
+    client.application.write = c2s_keys;
+    client.application_write_next = try c2s_keys.next();
+    client.application_read = try application_read_keys(s2c_keys);
+    client.application.ready = true;
+    client.initial.discard();
+    client.handshake.discard();
+    client.status = HandshakeStatus::Confirmed;
+    client.remote_params = params;
+    client.remote_params_known = true;
+    client.transport.send_credit = cast<i64>(params.initial_max_data);
+    client.transport.send_limits[0] = cast<u64>(params.initial_max_streams_bidi);
+    client.transport.send_limits[1] = cast<u64>(params.initial_max_streams_uni);
+
+    let s1 = try client.open_stream(alloc, true);
+    var data = [3000]u8{};
+    for 0..3000 |i| { data[i] = cast<u8>(i % 251); }
+    if client.transport.streams.at_mut(stream_varint(s1)) |var stream| {
+        std::testing::expect_equal<i64>(3000, try stream.send.write(alloc, data.as_bytes(), true, 65536));
+        client.transport.send_reserved = client.transport.send_reserved + 3000;
+    }
+
+    client.transport.cc.in_flight = client.transport.cc.window - 1180;
+    client.application.numbers.record(0);
+    client.application.ack = true;
+
+    var wire_buf = [1200]u8{};
+    let wire = wire_buf.as_mut_bytes();
+    let len1 = try client.poll_at(var wire, std::time::instant(10));
+    std::testing::expect(len1 > 0 and len1 <= 1180);
+    std::testing::expect(client.transport.cc.in_flight <= client.transport.cc.window);
+
+    var space = packet_number_space();
+    var plain_buf = [1200]u8{};
+    let plain = plain_buf.as_mut_bytes();
+    let opened1 = try open_packet_with_cid_length(c2s_keys, 8, var space, var wire[0..len1], var plain) orelse return Error::InvalidPacket;
+    var cursor: i64 = 0;
+    var saw_ack1 = false;
+    var saw_stream1 = false;
+    while cursor < opened1.length {
+        let frame = try decode_frame(PacketKind::OneRtt, std::tls::Role::Client, plain[0..opened1.length], var cursor);
+        match frame {
+            Ack(_) => { saw_ack1 = true; },
+            Stream(_) => { saw_stream1 = true; },
+            _ => {},
+        }
+    }
+    std::testing::expect(saw_ack1);
+    std::testing::expect(saw_stream1);
+
+    client.transport.cc.in_flight = client.transport.cc.window;
+    client.application.numbers.record(1);
+    client.application.ack = true;
+    let len2 = try client.poll_at(var wire, std::time::instant(11));
+    std::testing::expect(len2 > 0 and len2 < 100);
+    let opened2 = try open_packet_with_cid_length(c2s_keys, 8, var space, var wire[0..len2], var plain) orelse return Error::InvalidPacket;
+    cursor = 0;
+    var saw_ack2 = false;
+    var saw_stream2 = false;
+    while cursor < opened2.length {
+        let frame = try decode_frame(PacketKind::OneRtt, std::tls::Role::Client, plain[0..opened2.length], var cursor);
+        match frame {
+            Ack(_) => { saw_ack2 = true; },
+            Stream(_) => { saw_stream2 = true; },
+            _ => {},
+        }
+    }
+    std::testing::expect(saw_ack2);
+    std::testing::expect(!saw_stream2);
+}
+
+test "QUIC checks stream_chunk_fits after retry_chunk advances past ACKed prefix" {
+    let alloc = std::mem::page_allocator();
+    let local_cid = try connection_id("clientid");
+    let peer_cid = try connection_id("serverid");
+    let params = connection_parameters();
+    var client = try new_handshake(
+        alloc, std::tls::Role::Client, std::tls::NamedGroup::X25519,
+        std::tls::predictable_entropy("trim-fit"), local_cid, peer_cid, peer_cid, peer_cid, null, params
+    );
+    defer client.deinit(alloc);
+
+    client.application.ready = true;
+    client.status = HandshakeStatus::Confirmed;
+    client.remote_params = params;
+    client.remote_params_known = true;
+    client.transport.send_credit = cast<i64>(params.initial_max_data);
+    client.transport.send_limits[0] = cast<u64>(params.initial_max_streams_bidi);
+    client.transport.send_limits[1] = cast<u64>(params.initial_max_streams_uni);
+
+    let s1 = try client.open_stream(alloc, false);
+    let raw_id = stream_varint(s1);
+    var data = [70]u8{};
+    for 0..70 |i| { data[i] = cast<u8>(i); }
+    if client.transport.streams.at_mut(raw_id) |var stream| {
+        std::testing::expect_equal<i64>(70, try stream.send.write(alloc, data.as_bytes(), false, 65536));
+        stream.send.sent_chunk(StreamChunk { id: raw_id, offset: 0, length: 65, fin: false });
+        stream.send.ack_chunk(StreamChunk { id: raw_id, offset: 0, length: 64, fin: false });
+    }
+
+    let lost_chunk = StreamChunk { id: raw_id, offset: 63, length: 2, fin: false };
+    client.application.delivery.record(0, std::time::instant(0), 100, Transmission::Stream(lost_chunk), true);
+    client.application.delivery.set_state(client.application.delivery.slot(0), PacketDelivery::Lost, false);
+    client.done_pending = true;
+
+    let choice = client.app_choice(5, false);
+    match choice.send {
+        Control(frame) => {
+            match frame {
+                HandshakeDone => {},
+                _ => std::testing::expect(false),
+            }
+        },
+        _ => std::testing::expect(false),
+    }
 }

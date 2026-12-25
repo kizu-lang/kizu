@@ -100,3 +100,321 @@ fn test_head_deadline(allocator: Allocator) -> Failure!void {
 test "an incomplete field section has its own deadline" {
     test_head_deadline(std::mem::page_allocator()) catch std::testing::expect(false);
 }
+
+fn drain_engine(allocator: Allocator, var engine: Engine, var out: std::string::String) -> Failure!void {
+    while true {
+        let count = try engine.poll_transmit(allocator, var out, 16384);
+        if count == 0 {
+            break;
+        }
+    }
+    return;
+}
+
+fn transfer_wire(
+    allocator: Allocator, var from: Engine, var to: Engine, now: std::time::Instant, var wire: std::string::String
+) -> Failure!void {
+    wire.clear();
+    try drain_engine(allocator, var from, var wire);
+    if wire.len() > 0 {
+        let bytes = wire.as_bytes();
+        try to.feed_bytes(allocator, bytes, now);
+    }
+    return;
+}
+
+fn has_conn_window_update(wire: []u8, expected: u32) -> bool {
+    let size = std::mem::len(wire);
+    var cursor: i64 = 0;
+    while cursor + frame_header_size <= size {
+        let header = parse_frame(wire[cursor..cursor + frame_header_size]);
+        let end = cursor + frame_header_size + header.length;
+        if end > size {
+            break;
+        }
+        if header.kind == window_frame and header.stream == 0 and header.length == 4 {
+            let increment = read_u32(wire, cursor + frame_header_size) & 0x7fff_ffff;
+            if increment == expected {
+                return true;
+            }
+        }
+        cursor = end;
+    }
+    return false;
+}
+
+fn make_pattern(allocator: Allocator, length: i64, seed: u8) -> Failure!std::string::String {
+    var data = std::string::new_alloc(allocator);
+    errdefer data.deinit(allocator);
+    for 0..length |index| {
+        let byte = cast<u8>((index * 31 + cast<i64>(seed)) % 251);
+        try data.append_byte_alloc(allocator, byte);
+    }
+    return move data;
+}
+
+fn open_post(
+    allocator: Allocator, var client: Engine, target: []u8, now: std::time::Instant
+) -> Failure!StreamId {
+    let url = try std::http::parse_url(allocator, target);
+    defer url.deinit(allocator);
+    let headers = std::http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    return try client.open_request(allocator, "POST", url, headers, false, now);
+}
+
+fn exchange_initial(
+    allocator: Allocator, var client: Engine, var server: Engine, now: std::time::Instant
+) -> Failure!void {
+    var wire = std::string::new_alloc(allocator);
+    defer wire.deinit(allocator);
+    try transfer_wire(allocator, var client, var server, now, var wire);
+    try transfer_wire(allocator, var server, var client, now, var wire);
+    try transfer_wire(allocator, var client, var server, now, var wire);
+    return;
+}
+
+fn test_reset_stream_replenishes_conn_window(allocator: Allocator) -> Failure!void {
+    let now = std::time::instant(0);
+    var dos = default_dos_limits();
+    dos.connection_recv_window = 65535;
+    var client = try client_engine_new(allocator, default_settings(), dos, now);
+    defer client.deinit(allocator);
+    var server = try server_engine_new(allocator, default_settings(), dos, now);
+    defer server.deinit(allocator);
+    try exchange_initial(allocator, var client, var server, now);
+
+    var wire = std::string::new_alloc(allocator);
+    defer wire.deinit(allocator);
+    let s1 = try open_post(allocator, var client, "http://localhost/upload", now);
+    let body1 = try make_pattern(allocator, initial_window, 7);
+    defer body1.deinit(allocator);
+    std::testing::expect_equal<i64>(initial_window, try client.write_data(allocator, s1, body1.as_bytes(), true));
+    std::testing::expect_equal<i64>(0, client.conn_send);
+    try transfer_wire(allocator, var client, var server, now, var wire);
+    std::testing::expect_equal<i64>(0, server.conn_recv);
+
+    var before_reset = std::string::new_alloc(allocator);
+    defer before_reset.deinit(allocator);
+    try drain_engine(allocator, var server, var before_reset);
+    std::testing::expect(!has_conn_window_update(before_reset.as_bytes(), cast<u32>(initial_window)));
+
+    try server.reset_stream(allocator, s1, 8);
+    std::testing::expect_equal<i64>(initial_window, server.conn_recv);
+    std::testing::expect_equal<i64>(0, server.discarded);
+    try transfer_wire(allocator, var server, var client, now, var wire);
+    std::testing::expect(has_conn_window_update(wire.as_bytes(), cast<u32>(initial_window)));
+    std::testing::expect_equal<i64>(initial_window, client.conn_send);
+
+    let s3 = try open_post(allocator, var client, "http://localhost/next", now);
+    let body3 = try make_pattern(allocator, initial_window, 19);
+    defer body3.deinit(allocator);
+    std::testing::expect_equal<i64>(initial_window, try client.write_data(allocator, s3, body3.as_bytes(), true));
+    try transfer_wire(allocator, var client, var server, now, var wire);
+    std::testing::expect_equal<i64>(0, server.conn_recv);
+
+    var received = std::string::new_alloc(allocator);
+    defer received.deinit(allocator);
+    let read = try server.read_data(allocator, s3, var received, initial_window);
+    std::testing::expect(read.end_stream and read.bytes == initial_window);
+    std::testing::expect_equal<[]u8>(body3.as_bytes(), received.as_bytes());
+    std::testing::expect_equal<i64>(initial_window, server.conn_recv);
+    return;
+}
+
+test "HTTP/2 reset_stream immediately replenishes connection receive window" {
+    test_reset_stream_replenishes_conn_window(std::mem::page_allocator()) catch std::testing::expect(false);
+}
+
+fn test_discarded_late_data_replenishes_conn_window(allocator: Allocator) -> Failure!void {
+    let now = std::time::instant(0);
+    var dos = default_dos_limits();
+    dos.connection_recv_window = 65535;
+    var client = try client_engine_new(allocator, default_settings(), dos, now);
+    defer client.deinit(allocator);
+    var server = try server_engine_new(allocator, default_settings(), dos, now);
+    defer server.deinit(allocator);
+    try exchange_initial(allocator, var client, var server, now);
+
+    var wire = std::string::new_alloc(allocator);
+    defer wire.deinit(allocator);
+    let s1 = try open_post(allocator, var client, "http://localhost/race", now);
+    try transfer_wire(allocator, var client, var server, now, var wire);
+
+    try server.reset_stream(allocator, s1, 8);
+    var held_reset = std::string::new_alloc(allocator);
+    defer held_reset.deinit(allocator);
+    try drain_engine(allocator, var server, var held_reset);
+
+    let late_body = try make_pattern(allocator, initial_window, 41);
+    defer late_body.deinit(allocator);
+    std::testing::expect_equal<i64>(initial_window, try client.write_data(allocator, s1, late_body.as_bytes(), true));
+    std::testing::expect_equal<i64>(0, client.conn_send);
+    try transfer_wire(allocator, var client, var server, now, var wire);
+
+    std::testing::expect_equal<i64>(initial_window, server.conn_recv);
+    std::testing::expect_equal<i64>(0, server.discarded);
+    {
+        let held_bytes = held_reset.as_bytes();
+        try client.feed_bytes(allocator, held_bytes, now);
+    }
+    try transfer_wire(allocator, var server, var client, now, var wire);
+    std::testing::expect(has_conn_window_update(wire.as_bytes(), cast<u32>(initial_window)));
+    std::testing::expect_equal<i64>(initial_window, client.conn_send);
+
+    let s3 = try open_post(allocator, var client, "http://localhost/after-late", now);
+    let body3 = try make_pattern(allocator, initial_window, 53);
+    defer body3.deinit(allocator);
+    std::testing::expect_equal<i64>(initial_window, try client.write_data(allocator, s3, body3.as_bytes(), true));
+    try transfer_wire(allocator, var client, var server, now, var wire);
+
+    var received = std::string::new_alloc(allocator);
+    defer received.deinit(allocator);
+    let read = try server.read_data(allocator, s3, var received, initial_window);
+    std::testing::expect(read.end_stream and read.bytes == initial_window);
+    std::testing::expect_equal<[]u8>(body3.as_bytes(), received.as_bytes());
+    return;
+}
+
+test "HTTP/2 discarded late DATA on reset stream replenishes connection receive window" {
+    test_discarded_late_data_replenishes_conn_window(std::mem::page_allocator()) catch std::testing::expect(false);
+}
+
+fn has_goaway_frame(wire: []u8) -> bool {
+    let size = std::mem::len(wire);
+    var cursor: i64 = 0;
+    while cursor + frame_header_size <= size {
+        let header = parse_frame(wire[cursor..cursor + frame_header_size]);
+        let end = cursor + frame_header_size + header.length;
+        if end > size {
+            break;
+        }
+        if header.kind == goaway_frame {
+            return true;
+        }
+        cursor = end;
+    }
+    return false;
+}
+
+fn test_peer_reset_replenishes_conn_window(allocator: Allocator) -> Failure!void {
+    let now = std::time::instant(0);
+    var dos = default_dos_limits();
+    dos.connection_recv_window = 65535;
+    var client = try client_engine_new(allocator, default_settings(), dos, now);
+    defer client.deinit(allocator);
+    var server = try server_engine_new(allocator, default_settings(), dos, now);
+    defer server.deinit(allocator);
+    try exchange_initial(allocator, var client, var server, now);
+
+    var wire = std::string::new_alloc(allocator);
+    defer wire.deinit(allocator);
+    let s1 = try open_post(allocator, var client, "http://localhost/peer-reset", now);
+    let body1 = try make_pattern(allocator, initial_window, 71);
+    defer body1.deinit(allocator);
+    std::testing::expect_equal<i64>(initial_window, try client.write_data(allocator, s1, body1.as_bytes(), false));
+    try client.reset_stream(allocator, s1, 8);
+    try transfer_wire(allocator, var client, var server, now, var wire);
+
+    std::testing::expect_equal<i64>(initial_window, server.conn_recv);
+    std::testing::expect_equal<i64>(0, server.discarded);
+    try transfer_wire(allocator, var server, var client, now, var wire);
+    std::testing::expect(has_conn_window_update(wire.as_bytes(), cast<u32>(initial_window)));
+    std::testing::expect_equal<i64>(initial_window, client.conn_send);
+
+    let s3 = try open_post(allocator, var client, "http://localhost/after-peer-reset", now);
+    let body3 = try make_pattern(allocator, initial_window, 83);
+    defer body3.deinit(allocator);
+    std::testing::expect_equal<i64>(initial_window, try client.write_data(allocator, s3, body3.as_bytes(), true));
+    try transfer_wire(allocator, var client, var server, now, var wire);
+
+    var received = std::string::new_alloc(allocator);
+    defer received.deinit(allocator);
+    let read = try server.read_data(allocator, s3, var received, initial_window);
+    std::testing::expect(read.end_stream and read.bytes == initial_window);
+    std::testing::expect_equal<[]u8>(body3.as_bytes(), received.as_bytes());
+    return;
+}
+
+test "HTTP/2 peer RST_STREAM immediately replenishes connection receive window" {
+    test_peer_reset_replenishes_conn_window(std::mem::page_allocator()) catch std::testing::expect(false);
+}
+
+fn test_deferred_window_update_under_queue_pressure(allocator: Allocator) -> Failure!void {
+    let now = std::time::instant(0);
+    var client_dos = default_dos_limits();
+    client_dos.connection_recv_window = 65535;
+    var server_dos = default_dos_limits();
+    server_dos.connection_recv_window = 65535;
+    server_dos.outbound_bytes = 200;
+    var client = try client_engine_new(allocator, default_settings(), client_dos, now);
+    defer client.deinit(allocator);
+    var server = try server_engine_new(allocator, default_settings(), server_dos, now);
+    defer server.deinit(allocator);
+    try exchange_initial(allocator, var client, var server, now);
+
+    var wire = std::string::new_alloc(allocator);
+    defer wire.deinit(allocator);
+    let s1 = try open_post(allocator, var client, "http://localhost/pressure", now);
+    let body1 = try make_pattern(allocator, 4096, 97);
+    defer body1.deinit(allocator);
+    std::testing::expect_equal<i64>(4096, try client.write_data(allocator, s1, body1.as_bytes(), false));
+    try transfer_wire(allocator, var client, var server, now, var wire);
+    std::testing::expect_equal<i64>(initial_window - 4096, server.conn_recv);
+
+    var resp_headers = std::http::headers_new(allocator);
+    defer resp_headers.deinit(allocator);
+    try server.send_response_head(allocator, s1, 200, resp_headers, null, false);
+    let filler = try make_pattern(allocator, 256, 13);
+    defer filler.deinit(allocator);
+    let _ = try server.write_data(allocator, s1, filler.as_bytes(), false);
+    try server.probe_peer(allocator, [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 }, now);
+    try server.queue(allocator, ping_frame, ack_flag, 0, "abcdefgh");
+    std::testing::expect(server.room() < 13 + goaway_reserve);
+
+    while server.poll_event() |_| {}
+    try client.reset_stream(allocator, s1, 8);
+    try transfer_wire(allocator, var client, var server, now, var wire);
+
+    std::testing::expect(!server.closed);
+    std::testing::expect_equal<i64>(4096, server.discarded);
+    std::testing::expect_equal<i64>(initial_window - 4096, server.conn_recv);
+
+    var saw_reset = false;
+    var saw_closed = false;
+    while server.poll_event() |event| {
+        match event {
+            StreamReset(info) => {
+                if info.stream_id == s1 and info.error_code == 8 {
+                    saw_reset = true;
+                }
+            },
+            ConnectionClosed(_) => {
+                saw_closed = true;
+            },
+            _ => {},
+        }
+    }
+    std::testing::expect(saw_reset);
+    std::testing::expect(!saw_closed);
+
+    var drained = std::string::new_alloc(allocator);
+    defer drained.deinit(allocator);
+    try drain_engine(allocator, var server, var drained);
+    std::testing::expect(!has_goaway_frame(drained.as_bytes()));
+    std::testing::expect(has_conn_window_update(drained.as_bytes(), 4096));
+    std::testing::expect_equal<i64>(0, server.discarded);
+    std::testing::expect_equal<i64>(initial_window, server.conn_recv);
+
+    {
+        let drained_bytes = drained.as_bytes();
+        try client.feed_bytes(allocator, drained_bytes, now);
+    }
+    std::testing::expect(!client.closed);
+    std::testing::expect_equal<i64>(initial_window, client.conn_send);
+    return;
+}
+
+test "HTTP/2 peer RST_STREAM under outbound queue pressure defers WINDOW_UPDATE without GOAWAY" {
+    test_deferred_window_update_under_queue_pressure(std::mem::page_allocator()) catch std::testing::expect(false);
+}
