@@ -860,3 +860,156 @@ test "zero-copy with slice, readonly SliceIndex, call borrow elision, and negati
         }
     }
 }
+
+fn zero_copy_soundness_ir_source() -> []u8 {
+    return
+        \\import std::array;
+        \\
+        \\pub struct MedStruct {
+        \\    pub data: [64]i64,
+        \\    pub x: i64,
+        \\}
+        \\
+        \\pub struct ArrayState {
+        \\    pub items: array::Array<MedStruct>,
+        \\}
+        \\
+        \\pub unsafe struct PtrWrapper {
+        \\    p: ptr<MedStruct>,
+        \\}
+        \\
+        \\pub fn make_med(seed: i64) -> MedStruct {
+        \\    var m = MedStruct { data: [64]i64{}, x: seed };
+        \\    m.data[0] = seed + 1;
+        \\    return m;
+        \\}
+        \\
+        \\pub fn push_and_read(var st: ArrayState, m: MedStruct) -> i64 {
+        \\    st.items[0].x = 99;
+        \\    return m.x;
+        \\}
+        \\
+        \\pub fn c1_array_state(var st: ArrayState, s: []MedStruct) -> i64 {
+        \\    let m = s[0];
+        \\    return push_and_read(var st, m);
+        \\}
+        \\
+        \\pub fn mutate_wrapper(w: PtrWrapper, m: MedStruct) -> i64 {
+        \\    var s = unsafe mut_view_from_ptr(w.p, 1);
+        \\    s[0].x = 99;
+        \\    return m.x;
+        \\}
+        \\
+        \\pub fn c1_wrapper_borrow(var s: []MedStruct, w: PtrWrapper) -> i64 {
+        \\    with s[0] |var m| {
+        \\        return mutate_wrapper(w, m);
+        \\    }
+        \\}
+        \\
+        \\pub fn mutate_slice_param(var s: []MedStruct, m: MedStruct) -> i64 {
+        \\    s[0].x = 99;
+        \\    return m.x;
+        \\}
+        \\
+        \\pub fn c2_slice_var(var s: []MedStruct, p: ptr<MedStruct>) -> i64 {
+        \\    with s[0] |var x| {
+        \\        var alias_s = unsafe mut_view_from_ptr(p, 1);
+        \\        return mutate_slice_param(var alias_s, x);
+        \\    }
+        \\}
+        \\
+        \\pub fn mutate_ptr(p: ptr<MedStruct>) -> i64 {
+        \\    var s = unsafe mut_view_from_ptr(p, 1);
+        \\    s[0].x = 99;
+        \\    return 1;
+        \\}
+        \\
+        \\pub fn read_only_med(m: MedStruct) -> i64 {
+        \\    return m.x + m.data[0];
+        \\}
+        \\
+        \\pub fn c3_orelse_bypass(s: []MedStruct, opt_p: ?ptr<MedStruct>, p: ptr<MedStruct>) -> i64 {
+        \\    with s[0] |m| {
+        \\        let _ = mutate_ptr(opt_p orelse p);
+        \\        return m.x + read_only_med(m);
+        \\    }
+        \\}
+        \\
+        \\pub fn c3_with_shadow(s: []MedStruct, p: ptr<MedStruct>) -> i64 {
+        \\    with s[0] |m| {
+        \\        with p |m| {
+        \\            let _ = mutate_ptr(m);
+        \\        }
+        \\        return m.x + read_only_med(m);
+        \\    }
+        \\}
+        \\
+        \\pub fn c3_place_alias(var s: []MedStruct, var t: []MedStruct) -> i64 {
+        \\    with s[0] |var x| {
+        \\        with x |m| {
+        \\            t[0].x = 99;
+        \\            return m.x;
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\pub fn generic_pair<T>(var first: T, replacement: T, m: MedStruct) -> i64 {
+        \\    first = replacement;
+        \\    return m.x;
+        \\}
+        \\
+        \\pub fn m1_generic_alias(var s: []MedStruct, var t: []MedStruct) -> i64 {
+        \\    with s[0] |var m| {
+        \\        with t[0] |var alias_m| {
+        \\            return generic_pair<MedStruct>(var alias_m, make_med(99), m);
+        \\        }
+        \\    }
+        \\}
+        \\
+    ;
+}
+
+test "zero-copy fail-closed guards keep snapshot copies for C-1, C-2, C-3, and M-1 across all optimizer targets" {
+    region r(mem::page_backing()) {
+        try verify_each_pass_on_every_target(io::blocking(), var r, zero_copy_soundness_ir_source());
+        let io = io::blocking();
+        let cached = try project::load_std_cache(io, var r, "lib/kizu");
+        match cached {
+            Error(_) => testing::fail("could not load std cache"),
+            Cache(std_cache) => {
+                var tree = ast::new(var r);
+                var loader = project::new_loader(io, var r, "lib/kizu");
+                let loaded = try loader.load_source_cached(var r, var tree, "", zero_copy_soundness_ir_source(), std_cache);
+                match loaded {
+                    Error(_) => testing::fail("failed to load soundness source"),
+                    Program(program) => {
+                        if types::check_in_region(var r, var tree, program) |_| {
+                            return testing::fail("type check failed");
+                        }
+                        var checker = ownership::new_checker(var r, tree, program);
+                        if checker.check_program(var r, var tree, program) |_| {
+                            return testing::fail("ownership check failed");
+                        }
+                        var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                        if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                            return testing::fail("ir lower failed");
+                        }
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "c1_array_state", ir::Op::SliceIndex, "MedStruct"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "c1_wrapper_borrow", ir::Op::RefLoad, "MedStruct"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "c2_slice_var", ir::Op::RefLoad, "MedStruct"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "c3_orelse_bypass", ir::Op::SliceIndex, "MedStruct"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "c3_with_shadow", ir::Op::SliceIndex, "MedStruct"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "c3_place_alias", ir::Op::RefLoad, "MedStruct"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "m1_generic_alias", ir::Op::RefLoad, "MedStruct"));
+                        if ir::optimize_verifying_each_pass(var r, var lowerer.module, stdtarget::Target::NativeDarwinArm64, ir::OptLevel::Speed, true) |_| {
+                            return testing::fail("ir opt failed");
+                        }
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "c1_array_state", ir::Op::SliceIndex, "MedStruct"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "c3_orelse_bypass", ir::Op::SliceIndex, "MedStruct"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "c3_with_shadow", ir::Op::SliceIndex, "MedStruct"));
+                    },
+                }
+            },
+        }
+    }
+}

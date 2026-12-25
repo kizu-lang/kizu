@@ -1,3 +1,5 @@
+import compiler::internal::stdprim;
+import compiler::internal::typ;
 import std::array;
 import std::map;
 import std::mem;
@@ -337,97 +339,237 @@ fn is_readonly_slice_ref_type(module: Module, type_name: Name) -> bool {
     return module.unions.contains(bytes);
 }
 
-fn ir_type_contains(var scratch: mem::Region, module: Module, container: Name, target: Name, depth: i64) -> bool {
-    if same_name(container, target) {
+pub enum ParamAlias {
+    NoAlias,
+    OverlapCallerStorage,
+    MayAlias,
+}
+
+pub fn is_derived_pointer_op(op: Op) -> bool {
+    return op == Op::FieldAddr or op == Op::BufferAddr or
+        op == Op::BufferAsBytes or op == Op::SlicePtr or
+        op == Op::SliceSlice or op == Op::SliceFromPtr or
+        op == Op::PtrOffset or op == Op::PtrValue or
+        op == Op::UnionPayloadRef or op == Op::Cast or
+        op == Op::Id or op == Op::CtSecret or
+        op == Op::CtDeclassify;
+}
+
+pub fn is_pure_non_alias_scalar(module: Module, type_name: Name) -> bool {
+    if is_empty(type_name) {
+        return false;
+    }
+    let resolved = module.scalar_type(type_name);
+    let text = name_text(module.names, resolved);
+    return is_pure_non_alias_scalar_bytes(module, text.as_bytes(), 8);
+}
+
+fn is_pure_non_alias_scalar_bytes(module: Module, bytes: []u8, depth: i64) -> bool {
+    if depth <= 0 or mem::len(bytes) == 0 {
+        return false;
+    }
+    if mem::equal_bytes(bytes, "void") or mem::equal_bytes(bytes, "bool") or
+        mem::equal_bytes(bytes, "i8") or mem::equal_bytes(bytes, "u8") or
+        mem::equal_bytes(bytes, "i16") or mem::equal_bytes(bytes, "u16") or
+        mem::equal_bytes(bytes, "i32") or mem::equal_bytes(bytes, "u32") or
+        mem::equal_bytes(bytes, "i64") or mem::equal_bytes(bytes, "u64") or
+        mem::equal_bytes(bytes, "f32") or mem::equal_bytes(bytes, "f64") {
         return true;
     }
-    if depth <= 0 {
-        return true;
-    }
-    if module.names.is_buffer_type(container) {
-        let elem_text = name_text(module.names, container);
-        let elem_bytes = elem_text.as_bytes();
-        var close = 0;
-        while close < mem::len(elem_bytes) and elem_bytes[close] != ']' {
-            close = close + 1;
-        }
-        if close + 1 < mem::len(elem_bytes) {
-            let elem_slice = elem_bytes[close + 1..mem::len(elem_bytes)];
-            if module.names.lookup(elem_slice) |elem| {
-                return ir_type_contains(var scratch, module, elem, target, depth - 1);
+    if module.has_constrained_types {
+        if module.names.lookup(bytes) |nominal| {
+            let base = module.scalar_type(nominal);
+            if !same_name(nominal, base) {
+                let base_text = name_text(module.names, base);
+                return is_pure_non_alias_scalar_bytes(module, base_text.as_bytes(), depth - 1);
             }
         }
+    }
+    return module.enums.contains(bytes) or module.error_sets.contains(bytes);
+}
+
+pub fn cast_produces_address(module: Module, node: InstrNode) -> bool {
+    if node.op != Op::Cast {
+        return false;
+    }
+    return !is_pure_non_alias_scalar(module, node.result.type_name);
+}
+
+pub fn is_pure_plain_data(module: Module, type_name: Name) -> bool {
+    if is_empty(type_name) {
+        return false;
+    }
+    let text = name_text(module.names, type_name);
+    return is_pure_plain_data_bytes(module, text.as_bytes(), 8);
+}
+
+fn is_pure_plain_data_bytes(module: Module, bytes: []u8, depth: i64) -> bool {
+    if depth <= 0 or mem::len(bytes) == 0 {
+        return false;
+    }
+    if stdprim::is_atomic_cell(bytes) {
+        return false;
+    }
+    if typ::is_func_spelling(bytes) or mem::starts_with(bytes, "&") or
+        mem::starts_with(bytes, "[]") or mem::starts_with(bytes, "ptr<") or
+        mem::starts_with(bytes, "?ptr<") {
+        return false;
+    }
+    if is_pure_non_alias_scalar_bytes(module, bytes, depth) {
         return true;
     }
-    let text = name_text(module.names, container);
-    let bytes = text.as_bytes();
+    if typ::is_vector(bytes) {
+        return true;
+    }
+    if mem::len(bytes) >= 4 and bytes[0] == '[' and bytes[1] >= '0' and bytes[1] <= '9' {
+        var close = 1;
+        while close < mem::len(bytes) and bytes[close] >= '0' and bytes[close] <= '9' {
+            close = close + 1;
+        }
+        if close < mem::len(bytes) and bytes[close] == ']' and close + 1 < mem::len(bytes) {
+            return is_pure_plain_data_bytes(module, bytes[close + 1..mem::len(bytes)], depth - 1);
+        }
+        return false;
+    }
     if module.structs.at(bytes) |declared| {
         var index = 0;
         while declared.fields.get(index) |field| {
             index = index + 1;
-            if ir_type_contains(var scratch, module, field.type_name, target, depth - 1) {
-                return true;
+            let field_text = name_text(module.names, field.type_name);
+            if !is_pure_plain_data_bytes(module, field_text.as_bytes(), depth - 1) {
+                return false;
             }
         }
-        return false;
+        return true;
     }
     if module.unions.at(bytes) |declared| {
         var index = 0;
         while declared.variants.key_at(index) |key| {
             index = index + 1;
             if declared.variants.get(key) |variant| {
-                if !is_empty(variant.payload) and ir_type_contains(var scratch, module, variant.payload, target, depth - 1) {
-                    return true;
+                if !is_empty(variant.payload) {
+                    let payload_text = name_text(module.names, variant.payload);
+                    if !is_pure_plain_data_bytes(module, payload_text.as_bytes(), depth - 1) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    if typ::optional_elem(bytes) |elem| {
+        return is_pure_plain_data_bytes(module, elem, depth - 1);
+    }
+    if typ::error_union_success(bytes) |succ| {
+        return is_pure_plain_data_bytes(module, succ, depth - 1);
+    }
+    return false;
+}
+
+fn ir_type_bytes_contains(module: Module, container: []u8, target: []u8, depth: i64) -> bool {
+    if mem::equal_bytes(container, target) {
+        return true;
+    }
+    if depth <= 0 or mem::len(container) == 0 or mem::len(target) == 0 {
+        return true;
+    }
+    if !is_pure_plain_data_bytes(module, container, depth) or !is_pure_plain_data_bytes(module, target, depth) {
+        return true;
+    }
+    if mem::equal_bytes(container, "u8") or mem::equal_bytes(target, "u8") {
+        return true;
+    }
+    if is_pure_non_alias_scalar_bytes(module, container, depth) or typ::is_vector(container) {
+        return false;
+    }
+    if mem::len(container) >= 4 and container[0] == '[' and container[1] >= '0' and container[1] <= '9' {
+        var close = 1;
+        while close < mem::len(container) and container[close] >= '0' and container[close] <= '9' {
+            close = close + 1;
+        }
+        if close < mem::len(container) and container[close] == ']' and close + 1 < mem::len(container) {
+            return ir_type_bytes_contains(module, container[close + 1..mem::len(container)], target, depth - 1);
+        }
+        return true;
+    }
+    if module.structs.at(container) |declared| {
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let field_text = name_text(module.names, field.type_name);
+            if ir_type_bytes_contains(module, field_text.as_bytes(), target, depth - 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if module.unions.at(container) |declared| {
+        var index = 0;
+        while declared.variants.key_at(index) |key| {
+            index = index + 1;
+            if declared.variants.get(key) |variant| {
+                if !is_empty(variant.payload) {
+                    let payload_text = name_text(module.names, variant.payload);
+                    if ir_type_bytes_contains(module, payload_text.as_bytes(), target, depth - 1) {
+                        return true;
+                    }
                 }
             }
         }
         return false;
     }
-    if mem::starts_with(bytes, "?") {
-        let elem_slice = bytes[1..mem::len(bytes)];
-        if module.names.lookup(elem_slice) |elem| {
-            return ir_type_contains(var scratch, module, elem, target, depth - 1);
-        }
-        return true;
+    if typ::optional_elem(container) |elem| {
+        return ir_type_bytes_contains(module, elem, target, depth - 1);
     }
-    var bang = 0;
-    while bang < mem::len(bytes) {
-        if bytes[bang] == '!' {
-            let succ_slice = bytes[bang + 1..mem::len(bytes)];
-            if module.names.lookup(succ_slice) |succ| {
-                return ir_type_contains(var scratch, module, succ, target, depth - 1);
-            }
-            return true;
-        }
-        bang = bang + 1;
+    if typ::error_union_success(container) |succ| {
+        return ir_type_bytes_contains(module, succ, target, depth - 1);
     }
-    return false;
+    return true;
 }
 
-fn ir_types_may_overlap(var scratch: mem::Region, module: Module, first: Name, second: Name) -> bool {
-    return ir_type_contains(var scratch, module, first, second, 6) or
-        ir_type_contains(var scratch, module, second, first, 6);
+fn ir_types_may_overlap_bytes(module: Module, first: []u8, second: []u8) -> bool {
+    return ir_type_bytes_contains(module, first, second, 8) or
+        ir_type_bytes_contains(module, second, first, 8);
 }
 
-fn ir_writable_param_pointee(module: Module, param: Param) -> ?Name {
+fn ir_param_alias_for_elem_name(module: Module, param: Param, elem_type: Name) -> ParamAlias {
+    let elem_text = name_text(module.names, elem_type);
+    return ir_param_alias_for_elem(module, param, elem_text.as_bytes());
+}
+
+fn ir_param_alias_for_elem(module: Module, param: Param, elem_bytes: []u8) -> ParamAlias {
     let text = name_text(module.names, param.type_name);
     let bytes = text.as_bytes();
     if param.passing == Passing::CallerStorage or mem::starts_with(bytes, "&var ") {
-        if mem::starts_with(bytes, "&var ") {
-            return module.names.lookup(bytes[5..mem::len(bytes)]);
+        if !mem::starts_with(bytes, "&var ") {
+            return ParamAlias::MayAlias;
         }
-        return param.type_name;
+        let pointee = bytes[5..mem::len(bytes)];
+        if !is_pure_plain_data_bytes(module, pointee, 8) {
+            return ParamAlias::MayAlias;
+        }
+        if ir_types_may_overlap_bytes(module, pointee, elem_bytes) {
+            return ParamAlias::OverlapCallerStorage;
+        }
+        return ParamAlias::NoAlias;
     }
-    if mem::starts_with(bytes, "[]") {
-        return module.names.lookup(bytes[2..mem::len(bytes)]);
+    if param.passing == Passing::CopyAddress {
+        if !mem::starts_with(bytes, "&") or mem::starts_with(bytes, "&var ") {
+            return ParamAlias::MayAlias;
+        }
+        let pointee = bytes[1..mem::len(bytes)];
+        if !is_pure_plain_data_bytes(module, pointee, 8) {
+            return ParamAlias::MayAlias;
+        }
+        return ParamAlias::NoAlias;
     }
-    if mem::starts_with(bytes, "ptr<") and !mem::starts_with(bytes, "ptr<const ") and mem::len(bytes) > 5 {
-        return module.names.lookup(bytes[4..mem::len(bytes) - 1]);
+    if param.passing == Passing::Value {
+        if !is_pure_plain_data_bytes(module, bytes, 8) {
+            return ParamAlias::MayAlias;
+        }
+        return ParamAlias::NoAlias;
     }
-    if mem::starts_with(bytes, "?ptr<") and !mem::starts_with(bytes, "?ptr<const ") and mem::len(bytes) > 6 {
-        return module.names.lookup(bytes[5..mem::len(bytes) - 1]);
-    }
-    return null;
+    return ParamAlias::MayAlias;
 }
 
 fn ir_param_matches_copy_address(module: Module, param: Param, elem_type: Name) -> bool {
@@ -444,41 +586,171 @@ fn ir_param_matches_copy_address(module: Module, param: Param, elem_type: Name) 
     return mem::equal_bytes(bytes[1..mem::len(bytes)], elem_bytes);
 }
 
-fn call_may_alias_slice_elem(
-    var scratch: mem::Region, module: Module, callee: Function, skip_arg: i64, elem_type: Name
-) -> bool {
+fn ir_op_safe_in_non_aliasing_callee(module: Module, node: InstrNode) -> bool {
+    match node.op {
+        Const => return true,
+        Phi => return true,
+        Id => return true,
+        Unary => return true,
+        Binary => return true,
+        CondFail => return true,
+        PanicFail => return true,
+        StructNew => return true,
+        BufferNew => return true,
+        LocalSlot => return true,
+        Field => return true,
+        FieldRef => return true,
+        FieldSet => return true,
+        FieldRefSet => return true,
+        FieldAddr => return true,
+        RefLoad => return true,
+        RefStore => return true,
+        BufferAsBytes => return true,
+        BufferAddr => return true,
+        SliceLen => return true,
+        SlicePtr => return true,
+        PtrOffset => return true,
+        PtrHas => return true,
+        PtrValue => return true,
+        SliceIndex => return true,
+        SliceSlice => return true,
+        SliceStore => return true,
+        SliceFill => return true,
+        SliceCompare => return true,
+        OptNull => return true,
+        OptSome => return true,
+        OptHas => return true,
+        OptValue => return true,
+        ErrorOk => return true,
+        ErrorError => return true,
+        ErrorTry => return true,
+        ErrorHas => return true,
+        ErrorValue => return true,
+        ErrorCode => return true,
+        UnionNew => return true,
+        UnionTag => return true,
+        UnionLoad => return true,
+        UnionPayload => return true,
+        UnionPayloadRef => return true,
+        FloatBits => return true,
+        FloatFromBits => return true,
+        FloatSqrt => return true,
+        FloatAbs => return true,
+        FloatFloor => return true,
+        FloatCeil => return true,
+        FloatTrunc => return true,
+        FloatFma => return is_empty(node.operand),
+        IntPopcount => return true,
+        IntCtz => return true,
+        IntClz => return true,
+        IntBswap => return true,
+        IntMulWide => return true,
+        IntAddCarry => return true,
+        IntSubBorrow => return true,
+        VectorNew => return true,
+        VectorLane => return true,
+        VectorLoad => return true,
+        VectorStore => return true,
+        VectorTbl16 => return true,
+        VectorLookupNibble => return true,
+        VectorShr4 => return true,
+        VectorSdot => return true,
+        VectorCompare => return true,
+        VectorSelect => return true,
+        VectorAny => return true,
+        VectorAll => return true,
+        VectorConvert => return true,
+        VectorPair => return true,
+        VectorBitmask => return true,
+        VectorReduceAdd => return true,
+        TableGet => return true,
+        CtSecret => return true,
+        CtDeclassify => return true,
+        Cast => {
+            if !cast_produces_address(module, node) {
+                return true;
+            }
+            if node.args.get(0) |a0| {
+                return module.names.is_reference_type(a0.type_name) and
+                    module.names.is_reference_type(node.result.type_name);
+            }
+            return false;
+        },
+        _ => return false,
+    }
+}
+
+fn callee_body_no_external_write(module: Module, callee: Function, elem_bytes: []u8, depth: i64) -> bool {
+    if depth <= 0 {
+        return false;
+    }
+    let fnode = module.function_nodes.at(callee.node);
+    if module.unsafe_functions.contains(name_id(fnode.name)) {
+        return false;
+    }
+    var bi = 0;
+    while fnode.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let bnode = module.blocks.at(block.node);
+        var ii = 0;
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.cleanups.len() > 0 {
+                return false;
+            }
+            if node.op == Op::Call {
+                if !is_empty(node.extern_abi) {
+                    return false;
+                }
+                let sub_text = name_text(module.names, node.operand);
+                let sub = module.function_named(sub_text.as_bytes()) orelse return false;
+                let sub_count = module.function_param_count(sub);
+                var spi = 0;
+                while spi < sub_count {
+                    if module.function_param(sub, spi) |sparam| {
+                        if ir_param_alias_for_elem(module, sparam, elem_bytes) != ParamAlias::NoAlias {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                    spi = spi + 1;
+                }
+                if !callee_body_no_external_write(module, sub, elem_bytes, depth - 1) {
+                    return false;
+                }
+                continue;
+            }
+            if !ir_op_safe_in_non_aliasing_callee(module, node) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn call_may_alias_slice_elem(module: Module, callee: Function, skip_arg: i64, elem_type: Name) -> bool {
+    if !is_pure_plain_data(module, elem_type) {
+        return true;
+    }
+    let elem_text = name_text(module.names, elem_type);
+    let elem_bytes = elem_text.as_bytes();
     let count = module.function_param_count(callee);
     var index = 0;
     while index < count {
         if index != skip_arg {
             if module.function_param(callee, index) |param| {
-                if ir_writable_param_pointee(module, param) |pointee| {
-                    if ir_types_may_overlap(var scratch, module, pointee, elem_type) {
-                        return true;
-                    }
-                }
-            }
-        }
-        index = index + 1;
-    }
-    return false;
-}
-
-fn indirect_call_may_alias_slice_elem(
-    var scratch: mem::Region, module: Module, node: InstrNode, skip_param: i64, elem_type: Name
-) -> bool {
-    var index = 0;
-    while node.call_params.get(index) |param| {
-        if index != skip_param {
-            if ir_writable_param_pointee(module, param) |pointee| {
-                if ir_types_may_overlap(var scratch, module, pointee, elem_type) {
+                if ir_param_alias_for_elem(module, param, elem_bytes) != ParamAlias::NoAlias {
                     return true;
                 }
+            } else {
+                return true;
             }
         }
         index = index + 1;
     }
-    return false;
+    return !callee_body_no_external_write(module, callee, elem_bytes, 4);
 }
 
 fn instr_may_write_memory(module: Module, instr: Instr) -> bool {
@@ -550,16 +822,9 @@ fn narrow_readonly_slice_indexes(
                             if module.function_named(op_bytes) |callee| {
                                 if module.function_param(callee, arg_i) |param| {
                                     if ir_param_matches_copy_address(module, param, cand.value.type_name) and
-                                        !call_may_alias_slice_elem(var scratch, module, callee, arg_i, cand.value.type_name) {
+                                        !call_may_alias_slice_elem(module, callee, arg_i, cand.value.type_name) {
                                         valid = true;
                                     }
-                                }
-                            }
-                        } else if node.op == Op::CallIndirect and arg_i >= 1 {
-                            if node.call_params.get(arg_i - 1) |param| {
-                                if ir_param_matches_copy_address(module, param, cand.value.type_name) and
-                                    !indirect_call_may_alias_slice_elem(var scratch, module, node, arg_i - 1, cand.value.type_name) {
-                                    valid = true;
                                 }
                             }
                         }
@@ -670,27 +935,23 @@ fn narrow_readonly_slice_indexes(
                     let _ = index_snapshot_address(var r, var block_r, var module, res, slice, sub, false, var output);
                     continue;
                 }
-                var rewrote_use = false;
                 if module.instrs.at_mut(instr.node) |node| {
                     if node.op == Op::Field and node.args.len() > 0 {
                         let a0 = node.args.get_or_panic(0);
                         if accepted.get(name_id(a0.name)) |ref_type| {
                             node.op = Op::FieldRef;
                             node.args[0] = Value { name: a0.name, type_name: ref_type };
-                            rewrote_use = true;
                         }
-                    } else if node.op == Op::Call or node.op == Op::CallIndirect {
+                    } else if node.op == Op::Call {
                         var ai = 0;
                         while node.args.get(ai) |arg| {
                             if accepted.get(name_id(arg.name)) |ref_type| {
                                 node.args[ai] = Value { name: arg.name, type_name: ref_type };
-                                rewrote_use = true;
                             }
                             ai = ai + 1;
                         }
                     }
                 }
-                let _ = rewrote_use;
                 if changed {
                     output.push(var block_r, instr);
                 }

@@ -492,21 +492,23 @@ fn (var self: Lowerer) lower_with_stmt(var r: mem::Region, var tree: ast::Ast, s
         var storage: ?Value = null;
         let is_atomic = self.module.contains_atomic_cell(var r, target_type);
         let copy_address = !is_empty(target_type) and
-            self.borrow_passing(var r, target_type, false) == Passing::CopyAddress;
-        if is_atomic or copy_address {
+            self.borrow_passing(var r, target_type, false) == Passing::CopyAddress and
+            is_pure_plain_data(self.module, target_type);
+        if is_atomic {
             storage = self.place_storage(var r, var tree, statement.target);
-        }
-        if storage |_| {} else if copy_address and !is_atomic {
-            if ownership::index_expr(tree, statement.target) |index| {
-                if !index.slice {
-                    let container = self.assign_target_type(var r, tree, index.target);
-                    if self.module.names.is_slice_type(container) and
-                        self.readonly_with_slice_block_safe(var r, tree, statement.body, name) {
-                        var slice_addr = empty_value();
-                        if self.lower_slice_element_address(var r, var tree, index, false, var slice_addr) {
-                            return true;
+        } else if copy_address and self.readonly_with_slice_block_safe(var r, tree, statement.body, name) {
+            storage = self.place_storage(var r, var tree, statement.target);
+            if storage |_| {} else {
+                if ownership::index_expr(tree, statement.target) |index| {
+                    if !index.slice {
+                        let container = self.assign_target_type(var r, tree, index.target);
+                        if self.module.names.is_slice_type(container) {
+                            var slice_addr = empty_value();
+                            if self.lower_slice_element_address(var r, var tree, index, false, var slice_addr) {
+                                return true;
+                            }
+                            storage = slice_addr;
                         }
-                        storage = slice_addr;
                     }
                 }
             }
@@ -613,6 +615,15 @@ fn (var self: Lowerer) readonly_with_slice_stmt_safe(
             return self.readonly_with_slice_expr_safe(var r, tree, node.expr, binding);
         },
         If(node) => {
+            if node.capture_mutable {
+                return false;
+            }
+            if !text_empty(tree, node.capture) and same_name(self.text_name(var r, tree, node.capture), binding) {
+                return false;
+            }
+            if !text_empty(tree, node.err_capture) and same_name(self.text_name(var r, tree, node.err_capture), binding) {
+                return false;
+            }
             if !self.readonly_with_slice_expr_safe(var r, tree, node.condition, binding) {
                 return false;
             }
@@ -625,13 +636,19 @@ fn (var self: Lowerer) readonly_with_slice_stmt_safe(
             return true;
         },
         While(node) => {
+            if node.capture_mutable {
+                return false;
+            }
+            if !text_empty(tree, node.capture) and same_name(self.text_name(var r, tree, node.capture), binding) {
+                return false;
+            }
             if !self.readonly_with_slice_expr_safe(var r, tree, node.condition, binding) {
                 return false;
             }
             return self.readonly_with_slice_block_safe(var r, tree, node.body, binding);
         },
         With(node) => {
-            if node.mutable {
+            if node.mutable or same_name(self.text_name(var r, tree, node.binding), binding) {
                 return false;
             }
             if !self.readonly_with_slice_expr_safe(var r, tree, node.target, binding) {
@@ -669,7 +686,13 @@ fn (var self: Lowerer) readonly_with_slice_expr_safe(
             return self.readonly_with_slice_expr_safe(var r, tree, node.left, binding) and
                 self.readonly_with_slice_expr_safe(var r, tree, node.right, binding);
         },
-        Cast(node) => return self.readonly_with_slice_expr_safe(var r, tree, node.value, binding),
+        Cast(node) => {
+            let target = self.resolve_ast_type(var r, tree, node.target_type);
+            if !is_pure_non_alias_scalar(self.module, target) {
+                return false;
+            }
+            return self.readonly_with_slice_expr_safe(var r, tree, node.value, binding);
+        },
         Field(node) => return self.readonly_with_slice_expr_safe(var r, tree, node.receiver, binding),
         Index(node) => {
             if !self.readonly_with_slice_expr_safe(var r, tree, node.target, binding) {
@@ -693,10 +716,8 @@ fn (var self: Lowerer) readonly_with_slice_expr_safe(
             return true;
         },
         Call(node) => {
-            if ownership::field_expr(tree, node.callee) |field| {
-                if !field.namespace and !self.readonly_with_slice_call_arg_safe(var r, tree, field.receiver, binding) {
-                    return false;
-                }
+            if !self.readonly_with_call_callee_safe(var r, tree, node.callee, binding) {
+                return false;
             }
             var index = 0;
             while ownership::arg_at(tree, node.args, index) |arg| {
@@ -708,6 +729,82 @@ fn (var self: Lowerer) readonly_with_slice_expr_safe(
             return true;
         },
         _ => return false,
+    }
+}
+
+fn (var self: Lowerer) readonly_with_call_callee_safe(
+    var r: mem::Region, tree: ast::Ast, callee: ast::Expression, binding: Name
+) -> bool {
+    match tree.expressions.at(callee.node) {
+        Ident(ident) => {
+            let cname = self.text_name(var r, tree, ident.name);
+            if self.envs.get(self.env, cname) |_| {
+                return false;
+            }
+            let sub = self.signature_named(cname) orelse return false;
+            return self.ast_callee_is_safe_for_borrow(var r, tree, sub, false, 4);
+        },
+        Field(field) => {
+            if field.namespace {
+                let qname = self.expression_name(var r, tree, callee);
+                if self.name_is(qname, "std::testing::expect") or
+                    self.name_is(qname, "std::testing::expect_equal") {
+                    return true;
+                }
+                let sub = self.signature_named(qname) orelse return false;
+                return self.ast_callee_is_safe_for_borrow(var r, tree, sub, false, 4);
+            }
+            if !self.readonly_with_slice_call_arg_safe(var r, tree, field.receiver, binding) {
+                return false;
+            }
+            let key = ownership::method_call_key(tree, callee);
+            if !self.resolved_method_call(callee, key) {
+                return false;
+            }
+            var position = 0;
+            var matched = false;
+            while self.resolved_method_signature_at(callee, key, position) |sub| {
+                position = position + 1;
+                matched = true;
+                if !self.ast_callee_is_safe_for_borrow(var r, tree, sub, false, 4) {
+                    return false;
+                }
+            }
+            return matched;
+        },
+        TypeApply(ta) => {
+            let tname = self.expression_name(var r, tree, ta.callee);
+            return self.name_is(tname, "std::testing::expect_equal");
+        },
+        _ => return false,
+    }
+}
+
+fn (var self: Lowerer) readonly_with_call_return_type(
+    var r: mem::Region, tree: ast::Ast, callee: ast::Expression
+) -> ?Name {
+    match tree.expressions.at(callee.node) {
+        Ident(ident) => {
+            let cname = self.text_name(var r, tree, ident.name);
+            let sub = self.signature_named(cname) orelse return null;
+            return self.signature_return(sub);
+        },
+        Field(field) => {
+            if field.namespace {
+                let qname = self.expression_name(var r, tree, callee);
+                let sub = self.signature_named(qname) orelse return null;
+                return self.signature_return(sub);
+            }
+            let key = ownership::method_call_key(tree, callee);
+            if self.resolved_method_signature_at(callee, key, 0) |sub| {
+                if self.resolved_method_signature_at(callee, key, 1) |_| {
+                    return null;
+                }
+                return self.signature_return(sub);
+            }
+            return null;
+        },
+        _ => return null,
     }
 }
 
@@ -727,15 +824,38 @@ fn (var self: Lowerer) readonly_with_slice_call_arg_safe(
         String(_) => return true,
         CString(_) => return true,
         Null(_) => return true,
-        Binary(_) => return true,
+        Prefix(node) => {
+            if text_is(tree, node.operator, "var") {
+                return false;
+            }
+            return self.readonly_with_slice_call_arg_safe(var r, tree, node.right, binding);
+        },
+        Binary(node) => {
+            let kind = binary_op_kind(tree, node.operator);
+            if kind == 2 or kind == 3 {
+                return false;
+            }
+            return self.readonly_with_slice_call_arg_safe(var r, tree, node.left, binding) and
+                self.readonly_with_slice_call_arg_safe(var r, tree, node.right, binding);
+        },
+        Cast(node) => {
+            let target = self.resolve_ast_type(var r, tree, node.target_type);
+            return is_pure_non_alias_scalar(self.module, target);
+        },
+        Call(node) => {
+            if self.readonly_with_call_return_type(var r, tree, node.callee) |ret_type| {
+                var resolved = ret_type;
+                if self.has_type_bindings or self.module.names.has_any_meta {
+                    resolved = self.resolve_bound_type(var r, ret_type);
+                }
+                return is_pure_plain_data(self.module, resolved);
+            }
+            return false;
+        },
         _ => {},
     }
     let arg_type = self.assign_target_type(var r, tree, arg);
-    if is_empty(arg_type) {
-        return false;
-    }
-    return self.is_integer_type_name(arg_type) or self.is_float_type_name(arg_type) or
-        self.name_is(arg_type, "bool") or self.has_enum_or_error_set(arg_type);
+    return is_pure_non_alias_scalar(self.module, arg_type);
 }
 
 fn (var self: Lowerer) expr_rooted_at_ident(
