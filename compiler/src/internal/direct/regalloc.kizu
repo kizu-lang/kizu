@@ -69,7 +69,7 @@ fn is_cold_saved(reg: i64, arch: Arch) -> bool {
         if reg >= 0 and reg < arg_regs(arch) {
             return true;
         }
-    } else if reg >= caller_saved_first() and reg <= caller_saved_last(arch) {
+    } else if reg == 8 or (reg >= caller_saved_first() and reg <= caller_saved_last(arch)) {
         return true;
     }
     return (reg >= float_caller_saved_first(arch) and reg < float_caller_saved_end(arch)) or
@@ -821,6 +821,504 @@ fn fuse_multiply_adds(var mem_r: mem::Region, var func: MFunction) -> void {
     return;
 }
 
+fn is_valid_eor_shift_gpr(reg: i64) -> bool {
+    if reg == reg_zr() or is_vreg(reg) {
+        return true;
+    }
+    return reg >= 0 and reg < 31;
+}
+
+fn is_known_u32_eor_operand(reg: i64, defs_at: array::Array<i64>, def_inst: array::Array<MInst>, depth: i64) -> bool {
+    if reg == reg_zr() {
+        return true;
+    }
+    if depth >= 4 or !is_vreg(reg) {
+        return false;
+    }
+    let id = reg - first_vreg();
+    if id < 0 or id >= defs_at.len() or defs_at.get_or_panic(id) != 1 {
+        return false;
+    }
+    let inst = def_inst.get_or_panic(id);
+    if (inst.op == MOp::RorImm or inst.op == MOp::Ror or inst.op == MOp::Rol or
+        inst.op == MOp::Bswap or inst.op == MOp::Clz or inst.op == MOp::Ctz or
+        inst.op == MOp::Popcnt or inst.op == MOp::EorShift) and inst.width == 4 {
+        return true;
+    }
+    if (inst.op == MOp::Load or inst.op == MOp::LoadIdx or inst.op == MOp::Extend) and !inst.signed and inst.width <= 4 {
+        return true;
+    }
+    if (inst.op == MOp::MovImm or inst.op == MOp::AndImm) and inst.imm >= 0 and inst.imm <= 4294967295 {
+        return true;
+    }
+    if inst.op == MOp::CSet {
+        return true;
+    }
+    if inst.op == MOp::Mov {
+        return is_known_u32_eor_operand(inst.rn, defs_at, def_inst, depth + 1);
+    }
+    if inst.op == MOp::Eor or inst.op == MOp::Orr or inst.op == MOp::And {
+        return is_known_u32_eor_operand(inst.rn, defs_at, def_inst, depth + 1) and
+            is_known_u32_eor_operand(inst.rm, defs_at, def_inst, depth + 1);
+    }
+    if inst.op == MOp::AndNot {
+        return is_known_u32_eor_operand(inst.rm, defs_at, def_inst, depth + 1);
+    }
+    return false;
+}
+
+fn fuse_arm64_eor_shift(var mem_r: mem::Region, var func: MFunction) -> bool {
+    let nv = func.vregs;
+    if nv <= 1 {
+        return false;
+    }
+    var has_eor = false;
+    var has_shift = false;
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        block_id = block_id + 1;
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            ii = ii + 1;
+            if inst.op == MOp::Eor {
+                has_eor = true;
+            } else if inst.op == MOp::RorImm or inst.op == MOp::LsrImm or inst.op == MOp::LslImm or inst.op == MOp::AsrImm {
+                has_shift = true;
+            }
+        }
+    }
+    if !has_eor or !has_shift {
+        return false;
+    }
+    var count = array::with_capacity<i64>(var mem_r, nv);
+    var defs_at = array::with_capacity<i64>(var mem_r, nv);
+    var def_inst = array::with_capacity<MInst>(var mem_r, nv);
+    let empty_inst = blank(MOp::Trap);
+    for 0..nv |_index| {
+        count.push(var mem_r, 0);
+        defs_at.push(var mem_r, 0);
+        def_inst.push(var mem_r, empty_inst);
+    }
+    var rbuf = array::new<i64>(var mem_r);
+    var dbuf = array::new<i64>(var mem_r);
+    block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        block_id = block_id + 1;
+        var inst_index = 0;
+        while block.insts.get(inst_index) |inst| {
+            inst_index = inst_index + 1;
+            reads(inst, var rbuf, var mem_r, func.copies);
+            for 0..rbuf.len() |ri| {
+                let r = rbuf.get_or_panic(ri);
+                if is_vreg(r) {
+                    bump(var count, r - first_vreg());
+                }
+            }
+            defs(inst, var dbuf, var mem_r, func.copies);
+            for 0..dbuf.len() |di| {
+                let r = dbuf.get_or_panic(di);
+                if is_vreg(r) {
+                    let id = r - first_vreg();
+                    bump(var defs_at, id);
+                    def_inst[id] = inst;
+                }
+            }
+        }
+        if is_vreg(block.treg) {
+            bump(var count, block.treg - first_vreg());
+        }
+    }
+    var changed = false;
+    block_id = 0;
+    while func.blocks.at_mut(block_id) |block| {
+        block_id = block_id + 1;
+        var inst_index = 0;
+        while inst_index < block.insts.len() {
+            let inst = block.insts.get_or_panic(inst_index);
+            inst_index = inst_index + 1;
+            if inst.op != MOp::Eor or !is_valid_eor_shift_gpr(inst.rd) {
+                continue;
+            }
+            var look = inst_index - 2;
+            while look >= 0 {
+                let earlier = block.insts.get_or_panic(look);
+                if mop_traits(earlier.op).is_barrier_or_call {
+                    break;
+                }
+                var shift_kind = 0 - 1;
+                var shift_width = 8;
+                var shift_imm = 0;
+                if earlier.op == MOp::LslImm and earlier.imm >= 0 and earlier.imm < 64 {
+                    shift_kind = 0;
+                    shift_width = 8;
+                    shift_imm = earlier.imm;
+                } else if earlier.op == MOp::LsrImm and earlier.imm >= 0 and earlier.imm < 64 {
+                    shift_kind = 1;
+                    shift_width = 8;
+                    shift_imm = earlier.imm;
+                } else if earlier.op == MOp::AsrImm and earlier.imm >= 0 and earlier.imm < 64 {
+                    shift_kind = 2;
+                    shift_width = 8;
+                    shift_imm = earlier.imm;
+                } else if earlier.op == MOp::RorImm and (earlier.width == 4 or earlier.width == 8) {
+                    shift_kind = 3;
+                    shift_width = earlier.width;
+                    shift_imm = if earlier.width == 4 { earlier.imm & 31 } else { earlier.imm & 63 };
+                }
+                if shift_kind < 0 or !is_vreg(earlier.rd) or !is_valid_eor_shift_gpr(earlier.rn) {
+                    look = look - 1;
+                    continue;
+                }
+                let id = earlier.rd - first_vreg();
+                if count.get_or_panic(id) != 1 or defs_at.get_or_panic(id) != 1 {
+                    look = look - 1;
+                    continue;
+                }
+                var other = reg_none();
+                if inst.rm == earlier.rd and inst.rn != earlier.rd {
+                    other = inst.rn;
+                } else if inst.rn == earlier.rd and inst.rm != earlier.rd {
+                    other = inst.rm;
+                } else {
+                    look = look - 1;
+                    continue;
+                }
+                if !is_valid_eor_shift_gpr(other) {
+                    look = look - 1;
+                    continue;
+                }
+                if shift_width == 4 and !is_known_u32_eor_operand(other, defs_at, def_inst, 0) {
+                    look = look - 1;
+                    continue;
+                }
+                var clean = true;
+                var between = look + 1;
+                while between < inst_index - 1 {
+                    let middle = block.insts.get_or_panic(between);
+                    between = between + 1;
+                    if mop_traits(middle.op).is_barrier_or_call {
+                        clean = false;
+                        break;
+                    }
+                    if writes_rd(middle.op) and middle.rd == earlier.rn {
+                        clean = false;
+                        break;
+                    }
+                }
+                if clean {
+                    var fused = blank(MOp::EorShift);
+                    fused.rd = inst.rd;
+                    fused.rn = other;
+                    fused.rm = earlier.rn;
+                    fused.width = shift_width;
+                    fused.disp = shift_kind;
+                    fused.imm = shift_imm;
+                    fused.loc_id = inst.loc_id;
+                    block.insts[inst_index - 1] = fused;
+                    if is_vreg(inst.rd) {
+                        let did = inst.rd - first_vreg();
+                        if defs_at.get_or_panic(did) == 1 {
+                            def_inst[did] = fused;
+                        }
+                    }
+                    count[id] = 0;
+                    changed = true;
+                    break;
+                }
+                look = look - 1;
+            }
+        }
+    }
+    return changed;
+}
+
+fn is_add_chain_node(inst: MInst, def_count: array::Array<i64>, nv: i64) -> bool {
+    if inst.op != MOp::Add or !is_vreg(inst.rd) or !is_vreg(inst.rn) or !is_vreg(inst.rm) {
+        return false;
+    }
+    let did = inst.rd - first_vreg();
+    let nid = inst.rn - first_vreg();
+    let mid = inst.rm - first_vreg();
+    if did >= nv or nid >= nv or mid >= nv {
+        return false;
+    }
+    return def_count.get_or_panic(did) == 1;
+}
+
+fn reassociate_add_chains(var mem_r: mem::Region, var func: MFunction) -> bool {
+    let nv = func.vregs;
+    if nv < 4 {
+        return false;
+    }
+    var use_count = array::with_capacity<i64>(var mem_r, nv);
+    var def_count = array::with_capacity<i64>(var mem_r, nv);
+    for 0..nv |_i| {
+        use_count.push(var mem_r, 0);
+        def_count.push(var mem_r, 0);
+    }
+    var rbuf = array::new<i64>(var mem_r);
+    var dbuf = array::new<i64>(var mem_r);
+    var bi = 0;
+    while func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            ii = ii + 1;
+            reads(inst, var rbuf, var mem_r, func.copies);
+            for 0..rbuf.len() |ri| {
+                let r = rbuf.get_or_panic(ri);
+                if is_vreg(r) {
+                    let id = r - first_vreg();
+                    if id < nv {
+                        bump(var use_count, id);
+                    }
+                }
+            }
+            defs(inst, var dbuf, var mem_r, func.copies);
+            for 0..dbuf.len() |di| {
+                let r = dbuf.get_or_panic(di);
+                if is_vreg(r) {
+                    let id = r - first_vreg();
+                    if id < nv {
+                        bump(var def_count, id);
+                    }
+                }
+            }
+        }
+        if is_vreg(block.treg) {
+            let tid = block.treg - first_vreg();
+            if tid < nv {
+                bump(var use_count, tid);
+            }
+        }
+    }
+    var changed = false;
+    bi = 0;
+    while func.blocks.at_mut(bi) |block| {
+        bi = bi + 1;
+        let n = block.insts.len();
+        if n < 4 {
+            continue;
+        }
+        var add_count = 0;
+        for 0..n |i| {
+            if block.insts.get_or_panic(i).op == MOp::Add {
+                add_count = add_count + 1;
+            }
+        }
+        if add_count < 2 {
+            continue;
+        }
+        var def_pos = array::with_capacity<i64>(var mem_r, nv);
+        var last_def = array::with_capacity<i64>(var mem_r, nv);
+        var depth = array::with_capacity<i64>(var mem_r, nv);
+        var consumed_by_add = array::with_capacity<bool>(var mem_r, n);
+        var epoch = array::with_capacity<i64>(var mem_r, n);
+        for 0..nv |_i| {
+            def_pos.push(var mem_r, 0 - 1);
+            last_def.push(var mem_r, 0 - 1);
+            depth.push(var mem_r, 0);
+        }
+        var cur_epoch = 0;
+        for 0..n |i| {
+            let inst = block.insts.get_or_panic(i);
+            if mop_traits(inst.op).is_barrier_or_call {
+                cur_epoch = cur_epoch + 1;
+            }
+            epoch.push(var mem_r, cur_epoch);
+            consumed_by_add.push(var mem_r, false);
+            var max_in = 0;
+            reads(inst, var rbuf, var mem_r, func.copies);
+            for 0..rbuf.len() |ri| {
+                let r = rbuf.get_or_panic(ri);
+                if is_vreg(r) {
+                    let id = r - first_vreg();
+                    if id < nv and depth.get_or_panic(id) > max_in {
+                        max_in = depth.get_or_panic(id);
+                    }
+                }
+            }
+            let lat = if inst.op == MOp::EorShift { 2 } else { 1 };
+            defs(inst, var dbuf, var mem_r, func.copies);
+            for 0..dbuf.len() |di| {
+                let r = dbuf.get_or_panic(di);
+                if is_vreg(r) {
+                    let id = r - first_vreg();
+                    if id < nv {
+                        last_def[id] = i;
+                        if def_count.get_or_panic(id) == 1 {
+                            def_pos[id] = i;
+                            depth[id] = max_in + lat;
+                        }
+                    }
+                }
+            }
+        }
+        for 0..n |i| {
+            let inst = block.insts.get_or_panic(i);
+            if !is_add_chain_node(inst, def_count, nv) {
+                continue;
+            }
+            for 0..2 |side| {
+                let opnd = if side == 0 { inst.rn } else { inst.rm };
+                let oid = opnd - first_vreg();
+                if use_count.get_or_panic(oid) == 1 and def_count.get_or_panic(oid) == 1 {
+                    let p = def_pos.get_or_panic(oid);
+                    if p >= 0 and p < i and epoch.get_or_panic(p) == epoch.get_or_panic(i) and
+                        is_add_chain_node(block.insts.get_or_panic(p), def_count, nv) {
+                        consumed_by_add[p] = true;
+                    }
+                }
+            }
+        }
+        var replace_start = array::with_capacity<i64>(var mem_r, n);
+        var replace_len = array::with_capacity<i64>(var mem_r, n);
+        for 0..n |_i| {
+            replace_start.push(var mem_r, 0 - 1);
+            replace_len.push(var mem_r, 0);
+        }
+        var extra_insts = array::new<MInst>(var mem_r);
+        var stack = array::new<i64>(var mem_r);
+        var leaves = array::new<i64>(var mem_r);
+        var leaf_depths = array::new<i64>(var mem_r);
+        var block_changed = false;
+        for 0..n |i| {
+            let root = block.insts.get_or_panic(i);
+            if consumed_by_add.get_or_panic(i) or !is_add_chain_node(root, def_count, nv) {
+                continue;
+            }
+            stack.clear(mem::page_allocator());
+            leaves.clear(mem::page_allocator());
+            leaf_depths.clear(mem::page_allocator());
+            stack.push(var mem_r, root.rm);
+            stack.push(var mem_r, root.rn);
+            var ok = true;
+            var steps = 0;
+            var min_pos = i;
+            while stack.pop() |reg| {
+                steps = steps + 1;
+                if steps > 24 or !is_vreg(reg) {
+                    ok = false;
+                    break;
+                }
+                let id = reg - first_vreg();
+                if id >= nv {
+                    ok = false;
+                    break;
+                }
+                if use_count.get_or_panic(id) == 1 and def_count.get_or_panic(id) == 1 {
+                    let p = def_pos.get_or_panic(id);
+                    if p >= 0 and p < i and epoch.get_or_panic(p) == epoch.get_or_panic(i) {
+                        let sub = block.insts.get_or_panic(p);
+                        if is_add_chain_node(sub, def_count, nv) {
+                            if p < min_pos {
+                                min_pos = p;
+                            }
+                            stack.push(var mem_r, sub.rm);
+                            stack.push(var mem_r, sub.rn);
+                            continue;
+                        }
+                    }
+                }
+                leaves.push(var mem_r, reg);
+                leaf_depths.push(var mem_r, depth.get_or_panic(id));
+            }
+            if !ok or leaves.len() < 3 or leaves.len() > 12 {
+                continue;
+            }
+            var scan_p = min_pos;
+            while ok and scan_p < i {
+                let mid = block.insts.get_or_panic(scan_p);
+                scan_p = scan_p + 1;
+                if mop_traits(mid.op).is_barrier_or_call {
+                    ok = false;
+                    break;
+                }
+                defs(mid, var dbuf, var mem_r, func.copies);
+                for 0..dbuf.len() |di| {
+                    let d = dbuf.get_or_panic(di);
+                    if is_vreg(d) {
+                        let did = d - first_vreg();
+                        if def_count.get_or_panic(did) != 1 {
+                            for 0..leaves.len() |li| {
+                                if leaves.get_or_panic(li) == d {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            var sorted = true;
+            for 1..leaves.len() |k| {
+                if leaf_depths.get_or_panic(k) < leaf_depths.get_or_panic(k - 1) {
+                    sorted = false;
+                    break;
+                }
+            }
+            if sorted {
+                continue;
+            }
+            for 1..leaves.len() |k| {
+                let key_r = leaves.get_or_panic(k);
+                let key_d = leaf_depths.get_or_panic(k);
+                var j = k - 1;
+                while j >= 0 and leaf_depths.get_or_panic(j) > key_d {
+                    leaves[j + 1] = leaves.get_or_panic(j);
+                    leaf_depths[j + 1] = leaf_depths.get_or_panic(j);
+                    j = j - 1;
+                }
+                leaves[j + 1] = key_r;
+                leaf_depths[j + 1] = key_d;
+            }
+            let base_extra = extra_insts.len();
+            var cur = leaves.get_or_panic(0);
+            for 1..leaves.len() |k| {
+                var add_i = blank(MOp::Add);
+                add_i.rn = cur;
+                add_i.rm = leaves.get_or_panic(k);
+                add_i.loc_id = root.loc_id;
+                if k == leaves.len() - 1 {
+                    add_i.rd = root.rd;
+                } else {
+                    let tmp = first_vreg() + func.vregs;
+                    func.vregs = func.vregs + 1;
+                    add_i.rd = tmp;
+                }
+                extra_insts.push(var mem_r, add_i);
+                cur = add_i.rd;
+            }
+            replace_start[i] = base_extra;
+            replace_len[i] = leaves.len() - 1;
+            block_changed = true;
+            changed = true;
+        }
+        if block_changed {
+            var rebuilt = array::with_capacity<MInst>(var mem_r, n + extra_insts.len());
+            for 0..n |i| {
+                let rs = replace_start.get_or_panic(i);
+                if rs >= 0 {
+                    let rl = replace_len.get_or_panic(i);
+                    for 0..rl |k| {
+                        rebuilt.push(var mem_r, extra_insts.get_or_panic(rs + k));
+                    }
+                } else {
+                    rebuilt.push(var mem_r, block.insts.get_or_panic(i));
+                }
+            }
+            block.insts = move rebuilt;
+        }
+    }
+    return changed;
+}
+
 fn fits_frame_offset(off: i64) -> bool {
     return off >= 0 - 1073741824 and off <= 1073741823;
 }
@@ -1541,6 +2039,7 @@ fn cse_op_bit(op: MOp) -> i64 {
         AddShift => 1 << 16,
         SubShift => 1 << 17,
         AddLsr => 1 << 18,
+        EorShift => 1 << 36,
         SMulH => 1 << 19,
         UMulH => 1 << 20,
         AndImm => 1 << 21,
@@ -4724,11 +5223,12 @@ fn unwrap_le_byte_load(block: MBlock, reg_in: i64, last_def: array::Array<i64>, 
     return 0 - 1;
 }
 
-fn fuse_le_loads_in_block(var mem_r: mem::Region, var block: MBlock, nv: i64, copies: array::Array<Copy>) -> bool {
+fn fuse_le_loads_in_block(var mem_r: mem::Region, var block: MBlock, var vregs: i64, copies: array::Array<Copy>) -> bool {
     let n = block.insts.len();
     if n < 8 {
         return false;
     }
+    let nv = vregs;
     var or_count = 0;
     var byte_loads = 0;
     for 0..n |i| {
@@ -4746,6 +5246,9 @@ fn fuse_le_loads_in_block(var mem_r: mem::Region, var block: MBlock, nv: i64, co
     var def_count = array::with_capacity<i64>(var mem_r, nv);
     var last_def = array::with_capacity<i64>(var mem_r, nv);
     var consumed = array::with_capacity<bool>(var mem_r, n);
+    var has_bswap = array::with_capacity<bool>(var mem_r, n);
+    var bswap_at = array::with_capacity<MInst>(var mem_r, n);
+    let empty_bswap = blank(MOp::Trap);
     for 0..nv |_i| {
         def_count.push(var mem_r, 0);
         last_def.push(var mem_r, 0 - 1);
@@ -4759,6 +5262,8 @@ fn fuse_le_loads_in_block(var mem_r: mem::Region, var block: MBlock, nv: i64, co
         }
         epoch.push(var mem_r, cur_epoch);
         consumed.push(var mem_r, false);
+        has_bswap.push(var mem_r, false);
+        bswap_at.push(var mem_r, empty_bswap);
         defs(inst, var writes, var mem_r, copies);
         for 0..writes.len() |wi| {
             let r = writes.get_or_panic(wi);
@@ -4772,6 +5277,7 @@ fn fuse_le_loads_in_block(var mem_r: mem::Region, var block: MBlock, nv: i64, co
     var stack = array::new<i64>(var mem_r);
     var seen_ors = array::new<i64>(var mem_r);
     var changed = false;
+    var be_count = 0;
     var i = n - 1;
     while i >= 0 {
         let inst = block.insts.get_or_panic(i);
@@ -4790,10 +5296,9 @@ fn fuse_le_loads_in_block(var mem_r: mem::Region, var block: MBlock, nv: i64, co
         var has_first = false;
         var base_reg = reg_none();
         var root_idx = reg_none();
-        var leaf0_pos = 0 - 1;
         var leaf_mask = 0;
         var leaf_count = 0;
-        var base_off = 0;
+        var leaf_pos = [8]i64{ 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1 };
         var offsets = [8]i64{ 0, 0, 0, 0, 0, 0, 0, 0 };
         var steps = 0;
         while stack.pop() |reg| {
@@ -4803,7 +5308,7 @@ fn fuse_le_loads_in_block(var mem_r: mem::Region, var block: MBlock, nv: i64, co
                 break;
             }
             let id = reg - first_vreg();
-            if def_count.get_or_panic(id) != 1 {
+            if id >= nv or def_count.get_or_panic(id) != 1 {
                 valid = false;
                 break;
             }
@@ -4869,42 +5374,70 @@ fn fuse_le_loads_in_block(var mem_r: mem::Region, var block: MBlock, nv: i64, co
             leaf_mask = leaf_mask | (1 << lane);
             leaf_count = leaf_count + 1;
             offsets[lane] = cur_off;
-            if lane == 0 {
-                leaf0_pos = lpos;
-                base_off = cur_off;
-            }
+            leaf_pos[lane] = lpos;
         }
-        if valid and (leaf_mask == 15 or leaf_mask == 255) and leaf0_pos >= 0 {
+        if valid and (leaf_mask == 15 or leaf_mask == 255) {
             let width = if leaf_mask == 255 { 8 } else { 4 };
-            for 0..width |lane| {
-                if offsets[lane] != base_off + lane {
-                    valid = false;
-                    break;
-                }
-            }
-            if valid {
-                let leaf0 = block.insts.get_or_panic(leaf0_pos);
-                if kind_idx {
-                    if is_vreg(leaf0.rm) and last_def.get_or_panic(leaf0.rm - first_vreg()) >= leaf0_pos {
-                        valid = false;
+            var is_le = leaf_pos[0] >= 0;
+            let le_base = offsets[0];
+            if is_le {
+                for 0..width |lane| {
+                    if offsets[lane] != le_base + lane {
+                        is_le = false;
+                        break;
                     }
                 }
-                if valid {
+            }
+            var is_be = !is_le and leaf_pos[width - 1] >= 0;
+            let be_base = offsets[width - 1];
+            if is_be {
+                for 0..width |lane| {
+                    if offsets[lane] != be_base + (width - 1 - lane) {
+                        is_be = false;
+                        break;
+                    }
+                }
+            }
+            if is_le or is_be {
+                let anchor_pos = if is_le { leaf_pos[0] } else { leaf_pos[width - 1] };
+                let anchor = block.insts.get_or_panic(anchor_pos);
+                var ok = true;
+                if kind_idx {
+                    if is_vreg(anchor.rm) and last_def.get_or_panic(anchor.rm - first_vreg()) >= anchor_pos {
+                        ok = false;
+                    }
+                }
+                if ok {
                     var fused = blank(if kind_idx { MOp::LoadIdx } else { MOp::Load });
-                    fused.rd = inst.rd;
-                    fused.rn = leaf0.rn;
+                    fused.rn = anchor.rn;
                     fused.width = width;
                     fused.signed = false;
                     fused.loc_id = inst.loc_id;
                     if kind_idx {
-                        fused.rm = leaf0.rm;
+                        fused.rm = anchor.rm;
                         fused.imm = 0;
-                        fused.disp = leaf0.disp;
+                        fused.disp = anchor.disp;
                     } else {
-                        fused.imm = leaf0.imm;
-                        fused.slot = leaf0.slot;
+                        fused.imm = anchor.imm;
+                        fused.slot = anchor.slot;
                     }
-                    block.insts[i] = fused;
+                    if is_le {
+                        fused.rd = inst.rd;
+                        block.insts[i] = fused;
+                    } else {
+                        let tmp = first_vreg() + vregs;
+                        vregs = vregs + 1;
+                        fused.rd = tmp;
+                        block.insts[i] = fused;
+                        var bswap = blank(MOp::Bswap);
+                        bswap.rd = inst.rd;
+                        bswap.rn = tmp;
+                        bswap.width = width;
+                        bswap.loc_id = inst.loc_id;
+                        has_bswap[i] = true;
+                        bswap_at[i] = bswap;
+                        be_count = be_count + 1;
+                    }
                     for 0..seen_ors.len() |si| {
                         consumed[seen_ors.get_or_panic(si)] = true;
                     }
@@ -4914,11 +5447,21 @@ fn fuse_le_loads_in_block(var mem_r: mem::Region, var block: MBlock, nv: i64, co
         }
         i = i - 1;
     }
+    if be_count > 0 {
+        var rebuilt = array::with_capacity<MInst>(var mem_r, n + be_count);
+        for 0..n |idx| {
+            rebuilt.push(var mem_r, block.insts.get_or_panic(idx));
+            if has_bswap.get_or_panic(idx) {
+                rebuilt.push(var mem_r, bswap_at.get_or_panic(idx));
+            }
+        }
+        block.insts = move rebuilt;
+    }
     return changed;
 }
 
 fn block_has_le_shift(block: MBlock) -> bool {
-    if block.insts.len() < 12 {
+    if block.insts.len() < 10 {
         return false;
     }
     var i = 0;
@@ -4932,15 +5475,14 @@ fn block_has_le_shift(block: MBlock) -> bool {
 }
 
 fn fuse_le_loads(var mem_r: mem::Region, var func: MFunction) -> bool {
-    let nv = func.vregs;
-    if nv <= 1 {
+    if func.vregs <= 1 {
         return false;
     }
     var changed = false;
     var bi = 0;
     while func.blocks.at_mut(bi) |block| {
         bi = bi + 1;
-        if block_has_le_shift(block) and fuse_le_loads_in_block(var mem_r, var block, nv, func.copies) {
+        if block_has_le_shift(block) and fuse_le_loads_in_block(var mem_r, var block, var func.vregs, func.copies) {
             changed = true;
         }
     }
@@ -4977,6 +5519,7 @@ fn is_pure_sched_op(op: MOp) -> bool {
         AddShift => true,
         SubShift => true,
         AddLsr => true,
+        EorShift => true,
         MAdd => true,
         MSub => true,
         SMulH => true,
@@ -5013,20 +5556,24 @@ fn sched_inst_ok(inst: MInst) -> bool {
     return true;
 }
 
-fn sched_window_peak(var mem_r: mem::Region, insts: array::Array<MInst>, nv: i64, copies: array::Array<Copy>) -> i64 {
+fn sched_true_peak(
+    var mem_r: mem::Region,
+    insts: array::Array<MInst>,
+    nv: i64,
+    copies: array::Array<Copy>,
+    dies_in_win: array::Array<bool>,
+    is_live_out: array::Array<bool>,
+    win_uses: array::Array<i64>,
+    live_in_count: i64
+) -> i64 {
     let len = insts.len();
     var last_use = array::with_capacity<i64>(var mem_r, nv);
-    var is_local = array::with_capacity<bool>(var mem_r, nv);
     for 0..nv |_i| {
         last_use.push(var mem_r, 0 - 1);
-        is_local.push(var mem_r, false);
     }
     var rbuf = array::new<i64>(var mem_r);
     for 0..len |i| {
         let inst = insts.get_or_panic(i);
-        if is_vreg(inst.rd) {
-            is_local[inst.rd - first_vreg()] = true;
-        }
         reads(inst, var rbuf, var mem_r, copies);
         for 0..rbuf.len() |ri| {
             let r = rbuf.get_or_panic(ri);
@@ -5035,24 +5582,27 @@ fn sched_window_peak(var mem_r: mem::Region, insts: array::Array<MInst>, nv: i64
             }
         }
     }
-    var live = 0;
-    var peak = 0;
+    var live = live_in_count;
+    var peak = live;
     for 0..len |i| {
         let inst = insts.get_or_panic(i);
-        if is_vreg(inst.rd) and last_use.get_or_panic(inst.rd - first_vreg()) > i {
-            live = live + 1;
-            if live > peak {
-                peak = live;
-            }
-        }
         reads(inst, var rbuf, var mem_r, copies);
         for 0..rbuf.len() |ri| {
             let r = rbuf.get_or_panic(ri);
             if is_vreg(r) {
                 let id = r - first_vreg();
-                if is_local.get_or_panic(id) and last_use.get_or_panic(id) == i {
+                if dies_in_win.get_or_panic(id) and last_use.get_or_panic(id) == i {
                     live = live - 1;
                     last_use[id] = 0 - 1;
+                }
+            }
+        }
+        if is_vreg(inst.rd) {
+            let did = inst.rd - first_vreg();
+            if win_uses.get_or_panic(did) > 0 or is_live_out.get_or_panic(did) {
+                live = live + 1;
+                if live > peak {
+                    peak = live;
                 }
             }
         }
@@ -5060,93 +5610,284 @@ fn sched_window_peak(var mem_r: mem::Region, insts: array::Array<MInst>, nv: i64
     return peak;
 }
 
-fn schedule_pure_window(var outer_r: mem::Region, var block: MBlock, start: i64, end: i64, nv: i64, copies: array::Array<Copy>) -> bool {
+fn schedule_pressure_window(
+    var outer_r: mem::Region,
+    var block: MBlock,
+    start: i64,
+    end: i64,
+    nv: i64,
+    copies: array::Array<Copy>,
+    total_uses: array::Array<i64>,
+    gpr_limit: i64
+) -> bool {
     let len = end - start;
-    if len < 32 {
+    if len < 32 or len > 1024 {
         return false;
     }
     region mem_r(outer_r) {
         var def_idx = array::with_capacity<i64>(var mem_r, nv);
         var read_seen = array::with_capacity<bool>(var mem_r, nv);
+        var win_uses = array::with_capacity<i64>(var mem_r, nv);
+        var dies_in_win = array::with_capacity<bool>(var mem_r, nv);
+        var is_live_out = array::with_capacity<bool>(var mem_r, nv);
+        var after_read = array::with_capacity<bool>(var mem_r, nv);
+        var after_redef = array::with_capacity<bool>(var mem_r, nv);
+        var rem_uses = array::with_capacity<i64>(var mem_r, nv);
         for 0..nv |_i| {
             def_idx.push(var mem_r, 0 - 1);
             read_seen.push(var mem_r, false);
+            win_uses.push(var mem_r, 0);
+            dies_in_win.push(var mem_r, false);
+            is_live_out.push(var mem_r, false);
+            after_read.push(var mem_r, false);
+            after_redef.push(var mem_r, false);
+            rem_uses.push(var mem_r, 0);
         }
         var rbuf = array::new<i64>(var mem_r);
-        var int_uses = array::with_capacity<i64>(var mem_r, len);
-        for 0..len |_i| {
-            int_uses.push(var mem_r, 0);
-        }
+        var dbuf = array::new<i64>(var mem_r);
+        var touched = array::new<i64>(var mem_r);
+        var orig = array::with_capacity<MInst>(var mem_r, len);
         for 0..len |i| {
             let inst = block.insts.get_or_panic(start + i);
+            orig.push(var mem_r, inst);
             reads(inst, var rbuf, var mem_r, copies);
             for 0..rbuf.len() |ri| {
                 let r = rbuf.get_or_panic(ri);
                 if is_vreg(r) {
                     let id = r - first_vreg();
-                    read_seen[id] = true;
-                    let producer = def_idx.get_or_panic(id);
-                    if producer >= 0 {
-                        int_uses[producer] = int_uses.get_or_panic(producer) + 1;
+                    if !read_seen.get_or_panic(id) and def_idx.get_or_panic(id) < 0 {
+                        touched.push(var mem_r, id);
                     }
+                    read_seen[id] = true;
+                    win_uses[id] = win_uses.get_or_panic(id) + 1;
                 }
             }
             let did = inst.rd - first_vreg();
             if def_idx.get_or_panic(did) >= 0 or read_seen.get_or_panic(did) {
                 return false;
             }
+            touched.push(var mem_r, did);
             def_idx[did] = i;
         }
-        var emitted = array::with_capacity<bool>(var mem_r, len);
-        var state = array::with_capacity<i64>(var mem_r, len);
-        var orig = array::with_capacity<MInst>(var mem_r, len);
+        var pos = end;
+        while pos < block.insts.len() {
+            let inst = block.insts.get_or_panic(pos);
+            pos = pos + 1;
+            reads(inst, var rbuf, var mem_r, copies);
+            for 0..rbuf.len() |ri| {
+                let r = rbuf.get_or_panic(ri);
+                if is_vreg(r) {
+                    let id = r - first_vreg();
+                    if !after_redef.get_or_panic(id) {
+                        after_read[id] = true;
+                    }
+                }
+            }
+            defs(inst, var dbuf, var mem_r, copies);
+            for 0..dbuf.len() |di| {
+                let r = dbuf.get_or_panic(di);
+                if is_vreg(r) {
+                    after_redef[r - first_vreg()] = true;
+                }
+            }
+        }
+        if is_vreg(block.treg) {
+            let tid = block.treg - first_vreg();
+            if !after_redef.get_or_panic(tid) {
+                after_read[tid] = true;
+            }
+        }
+        let has_total = total_uses.len() == nv;
+        var live_in_count = 0;
+        for 0..touched.len() |ti| {
+            let id = touched.get_or_panic(ti);
+            let wu = win_uses.get_or_panic(id);
+            rem_uses[id] = wu;
+            let ext = if has_total { total_uses.get_or_panic(id) - wu } else if after_read.get_or_panic(id) { 1 } else { 0 };
+            if def_idx.get_or_panic(id) >= 0 {
+                if ext > 0 or after_read.get_or_panic(id) {
+                    is_live_out[id] = true;
+                    dies_in_win[id] = false;
+                } else if wu > 0 {
+                    dies_in_win[id] = true;
+                }
+            } else {
+                live_in_count = live_in_count + 1;
+                if (after_redef.get_or_panic(id) and !after_read.get_or_panic(id)) or
+                    (block.term == Term::Return and has_total and ext <= 0) {
+                    dies_in_win[id] = true;
+                }
+            }
+        }
+        let before_peak = sched_true_peak(var mem_r, orig, nv, copies, dies_in_win, is_live_out, win_uses, live_in_count);
+        if before_peak <= gpr_limit {
+            return false;
+        }
+        var pred_count = array::with_capacity<i64>(var mem_r, len);
+        var succ_head = array::with_capacity<i64>(var mem_r, len);
+        for 0..len |_i| {
+            pred_count.push(var mem_r, 0);
+            succ_head.push(var mem_r, 0 - 1);
+        }
+        var succ_to = array::new<i64>(var mem_r);
+        var succ_next = array::new<i64>(var mem_r);
         for 0..len |i| {
-            emitted.push(var mem_r, false);
-            state.push(var mem_r, 0);
-            orig.push(var mem_r, block.insts.get_or_panic(start + i));
+            let inst = orig.get_or_panic(i);
+            reads(inst, var rbuf, var mem_r, copies);
+            var p0 = 0 - 1;
+            var p1 = 0 - 1;
+            for 0..rbuf.len() |ri| {
+                let r = rbuf.get_or_panic(ri);
+                if is_vreg(r) {
+                    let p = def_idx.get_or_panic(r - first_vreg());
+                    if p >= 0 and p != p0 and p != p1 {
+                        if p0 < 0 {
+                            p0 = p;
+                        } else if p1 < 0 {
+                            p1 = p;
+                        }
+                        pred_count[i] = pred_count.get_or_panic(i) + 1;
+                        let edge = succ_to.len();
+                        succ_to.push(var mem_r, i);
+                        succ_next.push(var mem_r, succ_head.get_or_panic(p));
+                        succ_head[p] = edge;
+                    }
+                }
+            }
+        }
+        var ready = array::new<i64>(var mem_r);
+        for 0..len |i| {
+            if pred_count.get_or_panic(i) == 0 {
+                ready.push(var mem_r, i);
+            }
         }
         var reordered = array::with_capacity<MInst>(var mem_r, len);
-        var stack = array::new<i64>(var mem_r);
-        for 0..len |sink| {
-            if int_uses.get_or_panic(sink) != 0 or emitted.get_or_panic(sink) {
-                continue;
-            }
-            stack.push(var mem_r, sink);
-            while stack.len() > 0 {
-                let top_i = stack.len() - 1;
-                let cur = stack.get_or_panic(top_i);
-                if emitted.get_or_panic(cur) {
-                    let _ = stack.pop();
-                    continue;
+        while ready.len() > 0 {
+            var best_pos = 0;
+            var best_u = ready.get_or_panic(0);
+            var best_delta = 999;
+            var best_lo = 999;
+            var best_load = 999;
+            var best_local = 999;
+            var best_min_rem = 999;
+            for 0..ready.len() |rpos| {
+                let u = ready.get_or_panic(rpos);
+                let inst = orig.get_or_panic(u);
+                reads(inst, var rbuf, var mem_r, copies);
+                var kills = 0;
+                var has_local = 1;
+                var min_rem = 999;
+                for 0..rbuf.len() |ri| {
+                    let r = rbuf.get_or_panic(ri);
+                    if !is_vreg(r) {
+                        continue;
+                    }
+                    let id = r - first_vreg();
+                    if def_idx.get_or_panic(id) >= 0 {
+                        has_local = 0;
+                    }
+                    var dup = false;
+                    for 0..ri |prev| {
+                        if rbuf.get_or_panic(prev) == r {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if dup {
+                        continue;
+                    }
+                    if dies_in_win.get_or_panic(id) {
+                        var occ = 1;
+                        for ri + 1..rbuf.len() |nxt| {
+                            if rbuf.get_or_panic(nxt) == r {
+                                occ = occ + 1;
+                            }
+                        }
+                        let rem = rem_uses.get_or_panic(id) - occ;
+                        if rem <= 0 {
+                            kills = kills + 1;
+                        }
+                        if rem < min_rem {
+                            min_rem = rem;
+                        }
+                    }
                 }
-                if state.get_or_panic(cur) == 0 {
-                    state[cur] = 1;
-                    let inst = orig.get_or_panic(cur);
-                    reads(inst, var rbuf, var mem_r, copies);
-                    var ri = rbuf.len() - 1;
-                    while ri >= 0 {
-                        let r = rbuf.get_or_panic(ri);
-                        ri = ri - 1;
-                        if is_vreg(r) {
-                            let p = def_idx.get_or_panic(r - first_vreg());
-                            if p >= 0 and !emitted.get_or_panic(p) {
-                                stack.push(var mem_r, p);
+                let did = inst.rd - first_vreg();
+                let def_cost = if win_uses.get_or_panic(did) > 0 or is_live_out.get_or_panic(did) { 1 } else { 0 };
+                let delta = def_cost - kills;
+                let lo_pen = if is_live_out.get_or_panic(did) and delta >= 0 { 1 } else { 0 };
+                var is_load = if inst.op == MOp::Load or inst.op == MOp::LoadIdx { 1 } else { 0 };
+                if is_load == 1 {
+                    var se = succ_head.get_or_panic(u);
+                    while se >= 0 {
+                        if pred_count.get_or_panic(succ_to.get_or_panic(se)) == 1 {
+                            is_load = 0;
+                            break;
+                        }
+                        se = succ_next.get_or_panic(se);
+                    }
+                }
+                var better = false;
+                if delta < best_delta {
+                    better = true;
+                } else if delta == best_delta {
+                    if lo_pen < best_lo {
+                        better = true;
+                    } else if lo_pen == best_lo {
+                        if is_load < best_load {
+                            better = true;
+                        } else if is_load == best_load {
+                            if has_local < best_local {
+                                better = true;
+                            } else if has_local == best_local {
+                                if min_rem < best_min_rem {
+                                    better = true;
+                                } else if min_rem == best_min_rem and u < best_u {
+                                    better = true;
+                                }
                             }
                         }
                     }
-                } else {
-                    let _ = stack.pop();
-                    emitted[cur] = true;
-                    reordered.push(var mem_r, orig.get_or_panic(cur));
                 }
+                if better {
+                    best_pos = rpos;
+                    best_u = u;
+                    best_delta = delta;
+                    best_lo = lo_pen;
+                    best_load = is_load;
+                    best_local = has_local;
+                    best_min_rem = min_rem;
+                }
+            }
+            let last_r = ready.len() - 1;
+            ready[best_pos] = ready.get_or_panic(last_r);
+            let _ = ready.pop();
+            let chosen = orig.get_or_panic(best_u);
+            reordered.push(var mem_r, chosen);
+            reads(chosen, var rbuf, var mem_r, copies);
+            for 0..rbuf.len() |ri| {
+                let r = rbuf.get_or_panic(ri);
+                if is_vreg(r) {
+                    let id = r - first_vreg();
+                    rem_uses[id] = rem_uses.get_or_panic(id) - 1;
+                }
+            }
+            var edge = succ_head.get_or_panic(best_u);
+            while edge >= 0 {
+                let s = succ_to.get_or_panic(edge);
+                let rem_p = pred_count.get_or_panic(s) - 1;
+                pred_count[s] = rem_p;
+                if rem_p == 0 {
+                    ready.push(var mem_r, s);
+                }
+                edge = succ_next.get_or_panic(edge);
             }
         }
         if reordered.len() != len {
             return false;
         }
-        let before = sched_window_peak(var mem_r, orig, nv, copies);
-        let after = sched_window_peak(var mem_r, reordered, nv, copies);
-        if after >= before {
+        let after_peak = sched_true_peak(var mem_r, reordered, nv, copies, dies_in_win, is_live_out, win_uses, live_in_count);
+        if after_peak >= before_peak {
             return false;
         }
         for 0..len |i| {
@@ -5156,6 +5897,11 @@ fn schedule_pure_window(var outer_r: mem::Region, var block: MBlock, start: i64,
         return true;
     }
     return false;
+}
+
+fn schedule_pure_window(var outer_r: mem::Region, var block: MBlock, start: i64, end: i64, nv: i64, copies: array::Array<Copy>) -> bool {
+    var empty_uses = array::new<i64>(var outer_r);
+    return schedule_pressure_window(var outer_r, var block, start, end, nv, copies, empty_uses, 0);
 }
 
 fn is_trap_only_block(func: MFunction, block_id: i64) -> bool {
@@ -5307,31 +6053,75 @@ fn sink_pure_past_guard(var mem_r: mem::Region, var func: MFunction) -> void {
     return;
 }
 
-fn schedule_pure_alu(var mem_r: mem::Region, var func: MFunction) -> void {
+fn schedule_pressure_in_block(var mem_r: mem::Region, var block: MBlock, nv: i64, copies: array::Array<Copy>, total_uses: array::Array<i64>, gpr_limit: i64) -> bool {
+    let n = block.insts.len();
+    if n < 32 {
+        return false;
+    }
+    var changed = false;
+    var pos = 0;
+    while pos < n {
+        while pos < n and !sched_inst_ok(block.insts.get_or_panic(pos)) {
+            pos = pos + 1;
+        }
+        let start = pos;
+        while pos < n and sched_inst_ok(block.insts.get_or_panic(pos)) {
+            pos = pos + 1;
+        }
+        if pos - start >= 32 {
+            if schedule_pressure_window(var mem_r, var block, start, pos, nv, copies, total_uses, gpr_limit) {
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+fn schedule_pure_alu(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
     let nv = func.vregs;
     if nv < 16 {
         return;
     }
+    var has_candidate = false;
     var bi = 0;
+    while func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        if block.insts.len() >= 32 {
+            has_candidate = true;
+            break;
+        }
+    }
+    if !has_candidate {
+        return;
+    }
+    var total_uses = array::with_capacity<i64>(var mem_r, nv);
+    for 0..nv |_i| {
+        total_uses.push(var mem_r, 0);
+    }
+    var rbuf = array::new<i64>(var mem_r);
+    bi = 0;
+    while func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            ii = ii + 1;
+            reads(inst, var rbuf, var mem_r, func.copies);
+            for 0..rbuf.len() |ri| {
+                let r = rbuf.get_or_panic(ri);
+                if is_vreg(r) {
+                    bump(var total_uses, r - first_vreg());
+                }
+            }
+        }
+        if is_vreg(block.treg) {
+            bump(var total_uses, block.treg - first_vreg());
+        }
+    }
+    let gpr_limit = if is_x86(arch) { 12 } else { 24 };
+    bi = 0;
     while func.blocks.at_mut(bi) |block| {
         bi = bi + 1;
-        let n = block.insts.len();
-        if n < 40 {
-            continue;
-        }
-        var pos = 0;
-        while pos < n {
-            while pos < n and !sched_inst_ok(block.insts.get_or_panic(pos)) {
-                pos = pos + 1;
-            }
-            let start = pos;
-            while pos < n and sched_inst_ok(block.insts.get_or_panic(pos)) {
-                pos = pos + 1;
-            }
-            if pos - start >= 32 {
-                let _ = schedule_pure_window(var mem_r, var block, start, pos, nv, func.copies);
-            }
-        }
+        let _ = schedule_pressure_in_block(var mem_r, var block, nv, func.copies, total_uses, gpr_limit);
     }
     return;
 }
@@ -5375,6 +6165,8 @@ fn run_passes_named_evex(var mem_r: mem::Region, var func: MFunction, arch: Arch
     fold_indexed_addresses_opt(var mem_r, var func, arch, optimized);
     if optimized and fuse_le_loads(var mem_r, var func) {
         remove_dead(var mem_r, var func);
+        fold_indexed_addresses_opt(var mem_r, var func, arch, optimized);
+        remove_dead(var mem_r, var func);
     }
     if func.slots.len() > 0 {
         remove_dead(var mem_r, var func);
@@ -5414,6 +6206,17 @@ fn run_passes_named_evex(var mem_r: mem::Region, var func: MFunction, arch: Arch
     }
     if optimized and fold_narrow_extends(var mem_r, var func) {
         if propagate_local_copies(var mem_r, var func) {}
+        remove_dead(var mem_r, var func);
+    }
+    if optimized and fuse_le_loads(var mem_r, var func) {
+        remove_dead(var mem_r, var func);
+        fold_indexed_addresses_opt(var mem_r, var func, arch, optimized);
+        remove_dead(var mem_r, var func);
+    }
+    if optimized and arch == Arch::Arm64 and fuse_arm64_eor_shift(var mem_r, var func) {
+        remove_dead(var mem_r, var func);
+    }
+    if optimized and reassociate_add_chains(var mem_r, var func) {
         remove_dead(var mem_r, var func);
     }
     if optimized and sink_switch_loads(var mem_r, var func) {
@@ -5482,7 +6285,7 @@ fn run_passes_named_evex(var mem_r: mem::Region, var func: MFunction, arch: Arch
     }
     if optimized {
         sink_pure_past_guard(var mem_r, var func);
-        schedule_pure_alu(var mem_r, var func);
+        schedule_pure_alu(var mem_r, var func, arch);
     }
     assert_mir_valid(var mem_r, func, "direct/pre_regalloc");
     return split_float_calls;
@@ -6541,6 +7344,9 @@ fn is_u32_vreg(
     if (inst.op == MOp::Load or inst.op == MOp::LoadIdx) and !inst.signed and inst.width <= 4 {
         return true;
     }
+    if (inst.op == MOp::RorImm or inst.op == MOp::EorShift) and inst.width == 4 {
+        return true;
+    }
     if inst.op == MOp::Extend and !inst.signed and inst.width <= 4 {
         if inst.width < 4 or needs_upper32.get_or_panic(id) {
             return true;
@@ -6598,6 +7404,9 @@ fn low32_preserving_op(inst: MInst) -> bool {
         LslImm => inst.imm >= 0 and inst.imm < 32,
         AddShift => inst.slot == 0 and inst.imm >= 0 and inst.imm < 32,
         SubShift => inst.slot == 0 and inst.imm >= 0 and inst.imm < 32,
+        RorImm => inst.width == 4,
+        Bswap => inst.width == 4,
+        EorShift => inst.width == 4 or (inst.disp == 0 and inst.imm >= 0 and inst.imm < 32),
         _ => false,
     };
 }
@@ -6674,6 +7483,9 @@ fn fold_narrow_extends(var mem_r: mem::Region, var func: MFunction) -> bool {
                 for 0..block.insts.len() |i| {
                     let inst = block.insts.get_or_panic(i);
                     if inst.op == MOp::Extend and inst.width <= 4 {
+                        continue;
+                    }
+                    if (inst.op == MOp::RorImm or inst.op == MOp::Bswap or inst.op == MOp::EorShift) and inst.width == 4 {
                         continue;
                     }
                     if (inst.op == MOp::Store or inst.op == MOp::StoreIdx) and inst.width >= 1 and inst.width <= 4 {
@@ -7905,6 +8717,7 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
         capture_extended_arguments(var func);
     }
     let last_saved = if use_x86_bp { 24 } else { callee_saved_last(arch) };
+    let allow_x8 = can_use_arm64_x8(func, arch);
     var order = move order_in;
     let nv = func.vregs;
     let nb = func.blocks.len();
@@ -8586,6 +9399,12 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
             }
         }
         let wants_float = float.get_or_panic(v) and !(crosses and float_callee_saved_end(arch) == first_float_reg());
+        if optimized and !wants_float and def_count.get_or_panic(v) == 1 {
+            let drain_v = sink.get_or_panic(v);
+            if drain_v >= 0 and spill.get_or_panic(drain_v - first_vreg()) >= 0 {
+                weight[v] = weight.get_or_panic(v) / 2;
+            }
+        }
         candidates.clear(mem::page_allocator());
         let mate = partner.get_or_panic(v);
         if mate >= 0 {
@@ -8647,6 +9466,9 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
             }
         } else {
             if !crosses {
+                if allow_x8 {
+                    candidates.push(var mem_r, 8);
+                }
                 for caller_saved_first()..caller_saved_last(arch) + 1 |r| {
                     candidates.push(var mem_r, r);
                 }
@@ -8669,7 +9491,7 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
         var candidate_index = 0;
         while candidates.get(candidate_index) |r| {
             candidate_index = candidate_index + 1;
-            if !may_take(ranges, marks, v, r, crosses, wants_float, is_zmm, arch, last_saved) {
+            if !may_take(ranges, marks, v, r, crosses, wants_float, is_zmm, arch, last_saved, allow_x8) {
                 continue;
             }
             if register_free(ranges, holders, cursor, copy_of, write_at, write_next, write_first, v, r) {
@@ -8696,16 +9518,24 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
         }
         var best_reg = 0 - 1;
         var best_cost = weight.get_or_panic(v);
+        var best_end = 0 - 1;
         candidate_index = 0;
         while candidates.get(candidate_index) |r| {
             candidate_index = candidate_index + 1;
-            if !may_take(ranges, marks, v, r, crosses, wants_float, is_zmm, arch, last_saved) {
+            if !may_take(ranges, marks, v, r, crosses, wants_float, is_zmm, arch, last_saved, allow_x8) {
                 continue;
             }
             let cost = holders_weight(ranges, holders, cursor, weight, v, r);
             if cost < best_cost {
                 best_cost = cost;
+                best_end = holders_seg_to(ranges, holders, cursor, v, r);
                 best_reg = r;
+            } else if cost == best_cost and best_reg >= 0 {
+                let end_pos = holders_seg_to(ranges, holders, cursor, v, r);
+                if end_pos > best_end {
+                    best_end = end_pos;
+                    best_reg = r;
+                }
             }
         }
         if best_reg < 0 {
@@ -9341,7 +10171,36 @@ fn closes_cycle(avoid_first: array::Array<i64>, avoid_next: array::Array<i64>, a
     return false;
 }
 
-fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float: bool, is_zmm: bool, arch: Arch, last_saved: i64) -> bool {
+fn can_use_arm64_x8(func: MFunction, arch: Arch) -> bool {
+    if arch != Arch::Arm64 or func.extended_args {
+        return false;
+    }
+    var bi = 0;
+    while func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        if block.treg == 8 {
+            return false;
+        }
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            ii = ii + 1;
+            if inst.rd == 8 or inst.rn == 8 or inst.rm == 8 or inst.ra == 8 or inst.rx == 8 {
+                return false;
+            }
+            if inst.op == MOp::ParCopy {
+                for 0..inst.imm |ci| {
+                    let copy = func.copies.get_or_panic(inst.slot + ci);
+                    if copy.dst == 8 or (!copy.src_imm and copy.src == 8) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float: bool, is_zmm: bool, arch: Arch, last_saved: i64, allow_x8: bool) -> bool {
     if float or is_float_reg(reg) {
         if !float or !is_float_reg(reg) {
             return false;
@@ -9362,6 +10221,9 @@ fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float
     }
     if crosses and reg < callee_saved_first() {
         return false;
+    }
+    if allow_x8 and reg == 8 {
+        return true;
     }
     if reg < arg_regs(arch) {
         return !marks.spans(ranges, v, 1 + reg);
@@ -9429,6 +10291,24 @@ fn holders_weight(ranges: Ranges, holders: Holders, cursor: array::Array<i64>, w
         other = holders.next.get_or_panic(other);
     }
     return total;
+}
+
+fn holders_seg_to(ranges: Ranges, holders: Holders, cursor: array::Array<i64>, v: i64, reg: i64) -> i64 {
+    var furthest = 0 - 1;
+    var other = holders.first.get_or_panic(reg);
+    while other >= 0 {
+        if holders.active.get_or_panic(other) or ranges.intersect_from(v, cursor.get_or_panic(other)) {
+            let cur = cursor.get_or_panic(other);
+            if cur >= 0 {
+                let seg_end = ranges.seg_to.get_or_panic(cur);
+                if seg_end > furthest {
+                    furthest = seg_end;
+                }
+            }
+        }
+        other = holders.next.get_or_panic(other);
+    }
+    return furthest;
 }
 
 fn evict(var mem_r: mem::Region, var func: MFunction, ranges: Ranges, var phys: array::Array<i64>, var spill: array::Array<i64>, remat: array::Array<MInst>, var holders: Holders, var set: array::Array<i64>, v: i64, reg: i64) -> void {
@@ -9907,6 +10787,7 @@ fn scratch_preserving_inst(arch: Arch, inst: MInst, reg: i64) -> bool {
         LsrImm => true,
         AsrImm => true,
         RorImm => true,
+        EorShift => true,
         FrameAddr => if x86 { fits_i32(inst.imm) } else { inst.imm >= 0 and inst.imm <= 4095 },
         _ => false,
     };
