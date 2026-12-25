@@ -77,11 +77,54 @@ test "Wasm error_union_parts ignores unsafe and extern C function pointers retur
         if emitter.error_union_parts(var r, "extern \"c\" fn(i64) -> MyErr!i64") |_| {
             testing::fail("unexpected error union split for extern c fn(");
         }
+        if emitter.error_union_parts(var r, "Holder<fn(i64) -> MyErr!i64>") |_| {
+            testing::fail("unexpected error union split for generic struct containing fn returning error union");
+        }
+        if emitter.error_union_parts(var r, "Box<unsafe fn(i64) -> MyErr!i64>") |_| {
+            testing::fail("unexpected error union split for Box containing unsafe fn returning error union");
+        }
+        if emitter.error_union_parts(var r, "std::mem::Box<unsafe fn(i64) -> MyErr!i64>") |_| {
+            testing::fail("unexpected error union split for std::mem::Box containing unsafe fn returning error union");
+        }
+        if emitter.error_union_parts(var r, "MyErr!Holder<fn(i64) -> OtherErr!i64>") |parts| {
+            testing::expect_equal<[]u8>("MyErr", parts.err.as_bytes());
+            testing::expect_equal<[]u8>("Holder<fn(i64) -> OtherErr!i64>", parts.success.as_bytes());
+        } else {
+            testing::fail("expected MyErr!Holder<fn(i64) -> OtherErr!i64> to split as error union");
+        }
         if emitter.error_union_parts(var r, "MyErr!i64") |parts| {
             testing::expect_equal<[]u8>("MyErr", parts.err.as_bytes());
             testing::expect_equal<[]u8>("i64", parts.success.as_bytes());
         } else {
             testing::fail("expected MyErr!i64 to split as error union");
+        }
+    }
+}
+
+test "Wasm function pointer layout load and store support extern C function types" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        var emitter = new_wasm_emitter(var r, WasmTarget::Wasi, stack_size());
+        let c_fn = "extern \"c\" fn(i64) -> i64";
+        testing::expect(is_wasm_function_pointer_type(c_fn));
+        let outcome = emitter.type_layout_bytes(var r, module, c_fn);
+        match outcome {
+            Error(failed) => testing::fail(failed.message.as_bytes()),
+            Layout(layout) => {
+                testing::expect_equal<i64>(4, layout.size);
+                testing::expect_equal<i64>(4, layout.align);
+            },
+        }
+        let c_fn_name = module.names.intern(var r, c_fn);
+        if wasm_load_op(module, c_fn_name) |op| {
+            testing::expect_equal<[]u8>("i32.load", op);
+        } else {
+            testing::fail("expected i32.load for extern C function pointer");
+        }
+        if wasm_store_op(module, c_fn_name) |op| {
+            testing::expect_equal<[]u8>("i32.store", op);
+        } else {
+            testing::fail("expected i32.store for extern C function pointer");
         }
     }
 }
@@ -447,6 +490,402 @@ test "Wasm direct place_alias phi cycle swaps sub-structs without infinite loop"
             \\assert.equal(direct_alias_cycle(1n, 65536, 65600), 122n);
             \\assert.equal(direct_alias_cycle(2n, 65536, 65600), 211n);
             \\assert.equal(direct_alias_cycle(3n, 65536, 65600), 122n);
+        ;
+        try run_node_wasm_check(var r, module, script);
+    }
+}
+
+test "Wasm nested loop double back-edge preserves outer loop phi on inner back-edge" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let i64_type = module.names.intern(var r, "i64");
+        let bool_type = module.names.intern(var r, "bool");
+        let browser = module.names.intern(var r, "browser");
+        let fn_name = module.names.intern(var r, "double_backedge_sum");
+        let fn_node = ir::FunctionNode {
+            name: fn_name,
+            params: array::new<ir::Param>(var r),
+            return_type: i64_type,
+            blocks: array::new<ir::Block>(var r),
+            export_abi: browser,
+            export_name: fn_name,
+            workgroup_x: 0,
+            workgroup_y: 0,
+            workgroup_z: 0,
+            var_params: 0,
+            module: ir::empty_name(),
+            instance: false,
+            cpu: stdtarget::Cpu::Baseline
+        };
+        let func = ir::Function { node: module.function_nodes.add(var r, move fn_node) };
+        module.functions.push(var r, func);
+
+        let b_entry_name = module.names.intern(var r, "entry");
+        let b_outer_name = module.names.intern(var r, "h_outer");
+        let b_inner_name = module.names.intern(var r, "h_inner");
+        let b_body_name = module.names.intern(var r, "b_inner");
+        let b_exit_name = module.names.intern(var r, "exit");
+        let b_entry = module.add_block(var r, func, b_entry_name);
+        let b_outer = module.add_block(var r, func, b_outer_name);
+        let b_inner = module.add_block(var r, func, b_inner_name);
+        let b_body = module.add_block(var r, func, b_body_name);
+        let b_exit = module.add_block(var r, func, b_exit_name);
+
+        let c0 = ir::Value { name: module.names.intern(var r, "%c0"), type_name: i64_type };
+        let c1 = ir::Value { name: module.names.intern(var r, "%c1"), type_name: i64_type };
+        let c2 = ir::Value { name: module.names.intern(var r, "%c2"), type_name: i64_type };
+        let c3 = ir::Value { name: module.names.intern(var r, "%c3"), type_name: i64_type };
+        let c10 = ir::Value { name: module.names.intern(var r, "%c10"), type_name: i64_type };
+        let lit0 = module.names.intern(var r, "0");
+        let lit1 = module.names.intern(var r, "1");
+        let lit2 = module.names.intern(var r, "2");
+        let lit3 = module.names.intern(var r, "3");
+        let lit10 = module.names.intern(var r, "10");
+        let _ = module.emit_instr0(var r, b_entry, c0, ir::Op::Const, ir::empty_name(), lit0);
+        let _ = module.emit_instr0(var r, b_entry, c1, ir::Op::Const, ir::empty_name(), lit1);
+        let _ = module.emit_instr0(var r, b_entry, c2, ir::Op::Const, ir::empty_name(), lit2);
+        let _ = module.emit_instr0(var r, b_entry, c3, ir::Op::Const, ir::empty_name(), lit3);
+        let _ = module.emit_instr0(var r, b_entry, c10, ir::Op::Const, ir::empty_name(), lit10);
+        module.set_terminator(b_entry, ir::jump_terminator(b_outer_name));
+
+        let i_phi = ir::Value { name: module.names.intern(var r, "%i"), type_name: i64_type };
+        let x_phi = ir::Value { name: module.names.intern(var r, "%x"), type_name: i64_type };
+        let acc_phi = ir::Value { name: module.names.intern(var r, "%acc"), type_name: i64_type };
+        let i_next = ir::Value { name: module.names.intern(var r, "%i_next"), type_name: i64_type };
+        let x_next = ir::Value { name: module.names.intern(var r, "%x_next"), type_name: i64_type };
+        let acc_inner = ir::Value { name: module.names.intern(var r, "%acc_inner"), type_name: i64_type };
+        let outer_done = ir::Value { name: module.names.intern(var r, "%outer_done"), type_name: bool_type };
+
+        var pi = ir::blank_instr_in(var r, i_phi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        pi.incoming.push(var r, ir::Incoming { block: b_entry_name, value: c0 });
+        pi.incoming.push(var r, ir::Incoming { block: b_body_name, value: i_next });
+        let _ = module.add_instr(var r, b_outer, move pi);
+
+        var px = ir::blank_instr_in(var r, x_phi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        px.incoming.push(var r, ir::Incoming { block: b_entry_name, value: c1 });
+        px.incoming.push(var r, ir::Incoming { block: b_body_name, value: x_next });
+        let _ = module.add_instr(var r, b_outer, move px);
+
+        var pacc = ir::blank_instr_in(var r, acc_phi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        pacc.incoming.push(var r, ir::Incoming { block: b_entry_name, value: c0 });
+        pacc.incoming.push(var r, ir::Incoming { block: b_body_name, value: acc_inner });
+        let _ = module.add_instr(var r, b_outer, move pacc);
+
+        let op_ge = module.names.intern(var r, ">=");
+        let op_add = module.names.intern(var r, "+");
+        let _ = module.emit_instr2(var r, b_outer, outer_done, ir::Op::Binary, op_ge, ir::empty_name(), i_phi, c3);
+        module.set_terminator(b_outer, ir::branch_terminator(outer_done, b_exit_name, b_inner_name));
+
+        let j_phi = ir::Value { name: module.names.intern(var r, "%j"), type_name: i64_type };
+        let acc_in = ir::Value { name: module.names.intern(var r, "%acc_in"), type_name: i64_type };
+        let j_next = ir::Value { name: module.names.intern(var r, "%j_next"), type_name: i64_type };
+        let to_outer = ir::Value { name: module.names.intern(var r, "%to_outer"), type_name: bool_type };
+
+        var pj = ir::blank_instr_in(var r, j_phi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        pj.incoming.push(var r, ir::Incoming { block: b_outer_name, value: c0 });
+        pj.incoming.push(var r, ir::Incoming { block: b_body_name, value: j_next });
+        let _ = module.add_instr(var r, b_inner, move pj);
+
+        var pacc_in = ir::blank_instr_in(var r, acc_in, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        pacc_in.incoming.push(var r, ir::Incoming { block: b_outer_name, value: acc_phi });
+        pacc_in.incoming.push(var r, ir::Incoming { block: b_body_name, value: acc_inner });
+        let _ = module.add_instr(var r, b_inner, move pacc_in);
+        module.set_terminator(b_inner, ir::jump_terminator(b_body_name));
+
+        let _ = module.emit_instr2(var r, b_body, acc_inner, ir::Op::Binary, op_add, ir::empty_name(), acc_in, x_phi);
+        let _ = module.emit_instr2(var r, b_body, j_next, ir::Op::Binary, op_add, ir::empty_name(), j_phi, c1);
+        let _ = module.emit_instr2(var r, b_body, x_next, ir::Op::Binary, op_add, ir::empty_name(), x_phi, c10);
+        let _ = module.emit_instr2(var r, b_body, i_next, ir::Op::Binary, op_add, ir::empty_name(), i_phi, c1);
+        let _ = module.emit_instr2(var r, b_body, to_outer, ir::Op::Binary, op_ge, ir::empty_name(), j_next, c2);
+        module.set_terminator(b_body, ir::branch_terminator(to_outer, b_outer_name, b_inner_name));
+
+        module.set_terminator(b_exit, ir::return_terminator(acc_phi));
+        add_dummy_main(var r, var module);
+
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const {double_backedge_sum} = new WebAssembly.Instance(wasm, {kizu: {write() {}}}).exports;
+            \\assert.equal(double_backedge_sum(), 66n);
+        ;
+        try run_node_wasm_check(var r, module, script);
+    }
+}
+
+test "Wasm loop branch preserves nullable pointer phi aliased via PtrValue on exit" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let i64_type = module.names.intern(var r, "i64");
+        let u8_type = module.names.intern(var r, "u8");
+        let bool_type = module.names.intern(var r, "bool");
+        let opt_ptr_type = module.names.intern(var r, "?ptr<u8>");
+        let ptr_type = module.names.intern(var r, "ptr<u8>");
+        let browser = module.names.intern(var r, "browser");
+        let fn_name = module.names.intern(var r, "ptr_value_exit");
+
+        let n_val = ir::Value { name: module.names.intern(var r, "%n"), type_name: i64_type };
+        let p0 = ir::Value { name: module.names.intern(var r, "%p0"), type_name: opt_ptr_type };
+        let p1 = ir::Value { name: module.names.intern(var r, "%p1"), type_name: opt_ptr_type };
+        var params = array::new<ir::Param>(var r);
+        params.push(var r, ir::Param { name: n_val.name, type_name: i64_type, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: p0.name, type_name: opt_ptr_type, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: p1.name, type_name: opt_ptr_type, passing: ir::Passing::Value });
+        let fn_node = ir::FunctionNode {
+            name: fn_name,
+            params: move params,
+            return_type: u8_type,
+            blocks: array::new<ir::Block>(var r),
+            export_abi: browser,
+            export_name: fn_name,
+            workgroup_x: 0,
+            workgroup_y: 0,
+            workgroup_z: 0,
+            var_params: 0,
+            module: ir::empty_name(),
+            instance: false,
+            cpu: stdtarget::Cpu::Baseline
+        };
+        let func = ir::Function { node: module.function_nodes.add(var r, move fn_node) };
+        module.functions.push(var r, func);
+
+        let b_entry_name = module.names.intern(var r, "entry");
+        let b_loop_name = module.names.intern(var r, "loop");
+        let b_exit_name = module.names.intern(var r, "exit");
+        let b_entry = module.add_block(var r, func, b_entry_name);
+        let b_loop = module.add_block(var r, func, b_loop_name);
+        let b_exit = module.add_block(var r, func, b_exit_name);
+
+        let c0 = ir::Value { name: module.names.intern(var r, "%c0"), type_name: i64_type };
+        let c1 = ir::Value { name: module.names.intern(var r, "%c1"), type_name: i64_type };
+        let lit0 = module.names.intern(var r, "0");
+        let lit1 = module.names.intern(var r, "1");
+        let op_sub = module.names.intern(var r, "-");
+        let op_gt = module.names.intern(var r, ">");
+        let _ = module.emit_instr0(var r, b_entry, c0, ir::Op::Const, ir::empty_name(), lit0);
+        let _ = module.emit_instr0(var r, b_entry, c1, ir::Op::Const, ir::empty_name(), lit1);
+        module.set_terminator(b_entry, ir::jump_terminator(b_loop_name));
+
+        let k_phi = ir::Value { name: module.names.intern(var r, "%k"), type_name: i64_type };
+        let p_phi = ir::Value { name: module.names.intern(var r, "%p"), type_name: opt_ptr_type };
+        let q_val = ir::Value { name: module.names.intern(var r, "%q"), type_name: ptr_type };
+        let k_next = ir::Value { name: module.names.intern(var r, "%k_next"), type_name: i64_type };
+        let cont = ir::Value { name: module.names.intern(var r, "%cont"), type_name: bool_type };
+
+        var pk = ir::blank_instr_in(var r, k_phi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        pk.incoming.push(var r, ir::Incoming { block: b_entry_name, value: n_val });
+        pk.incoming.push(var r, ir::Incoming { block: b_loop_name, value: k_next });
+        let _ = module.add_instr(var r, b_loop, move pk);
+
+        var pp = ir::blank_instr_in(var r, p_phi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        pp.incoming.push(var r, ir::Incoming { block: b_entry_name, value: p0 });
+        pp.incoming.push(var r, ir::Incoming { block: b_loop_name, value: p1 });
+        let _ = module.add_instr(var r, b_loop, move pp);
+
+        let _ = module.emit_instr1(var r, b_loop, q_val, ir::Op::PtrValue, ir::empty_name(), ir::empty_name(), p_phi);
+        let _ = module.emit_instr2(var r, b_loop, k_next, ir::Op::Binary, op_sub, ir::empty_name(), k_phi, c1);
+        let _ = module.emit_instr2(var r, b_loop, cont, ir::Op::Binary, op_gt, ir::empty_name(), k_phi, c0);
+        module.set_terminator(b_loop, ir::branch_terminator(cont, b_loop_name, b_exit_name));
+
+        let loaded = ir::Value { name: module.names.intern(var r, "%loaded"), type_name: u8_type };
+        let _ = module.emit_instr1(var r, b_exit, loaded, ir::Op::RefLoad, ir::empty_name(), ir::empty_name(), q_val);
+        module.set_terminator(b_exit, ir::return_terminator(loaded));
+        add_dummy_main(var r, var module);
+
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const {ptr_value_exit, memory} = new WebAssembly.Instance(wasm, {kizu: {write() {}}}).exports;
+            \\const mem8 = new Uint8Array(memory.buffer);
+            \\mem8[65536] = 42;
+            \\mem8[65537] = 99;
+            \\assert.equal(ptr_value_exit(0n, 65536, 65537), 42);
+            \\assert.equal(ptr_value_exit(1n, 65536, 65537), 99);
+        ;
+        try run_node_wasm_check(var r, module, script);
+    }
+}
+
+test "Wasm loop branch preserves memory phi aliased via FieldAddr on dominated and merge exits" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let i64_type = module.names.intern(var r, "i64");
+        let bool_type = module.names.intern(var r, "bool");
+        let pair_type = module.names.intern(var r, "Pair");
+        let ref_i64_type = module.names.intern(var r, "&i64");
+        let fx = module.names.intern(var r, "x");
+        let fy = module.names.intern(var r, "y");
+        let browser = module.names.intern(var r, "browser");
+
+        var pair_fields = array::new<ir::Field>(var r);
+        pair_fields.push(var r, ir::Field { name: fx, type_name: i64_type });
+        pair_fields.push(var r, ir::Field { name: fy, type_name: i64_type });
+        let _ = module.structs.put(var r, "Pair", ir::Struct { name: pair_type, fields: move pair_fields });
+
+        {
+            let fn_name = module.names.intern(var r, "field_addr_dom_exit");
+            let n_val = ir::Value { name: module.names.intern(var r, "%n"), type_name: i64_type };
+            let a_val = ir::Value { name: module.names.intern(var r, "%a"), type_name: pair_type };
+            let b_val = ir::Value { name: module.names.intern(var r, "%b"), type_name: pair_type };
+            var params = array::new<ir::Param>(var r);
+            params.push(var r, ir::Param { name: n_val.name, type_name: i64_type, passing: ir::Passing::Value });
+            params.push(var r, ir::Param { name: a_val.name, type_name: pair_type, passing: ir::Passing::Value });
+            params.push(var r, ir::Param { name: b_val.name, type_name: pair_type, passing: ir::Passing::Value });
+            let fn_node = ir::FunctionNode {
+                name: fn_name,
+                params: move params,
+                return_type: i64_type,
+                blocks: array::new<ir::Block>(var r),
+                export_abi: browser,
+                export_name: fn_name,
+                workgroup_x: 0,
+                workgroup_y: 0,
+                workgroup_z: 0,
+                var_params: 0,
+                module: ir::empty_name(),
+                instance: false,
+                cpu: stdtarget::Cpu::Baseline
+            };
+            let func = ir::Function { node: module.function_nodes.add(var r, move fn_node) };
+            module.functions.push(var r, func);
+
+            let b_entry_name = module.names.intern(var r, "entry");
+            let b_loop_name = module.names.intern(var r, "loop");
+            let b_exit_name = module.names.intern(var r, "exit");
+            let b_entry = module.add_block(var r, func, b_entry_name);
+            let b_loop = module.add_block(var r, func, b_loop_name);
+            let b_exit = module.add_block(var r, func, b_exit_name);
+
+            let c0 = ir::Value { name: module.names.intern(var r, "%c0"), type_name: i64_type };
+            let c1 = ir::Value { name: module.names.intern(var r, "%c1"), type_name: i64_type };
+            let lit0 = module.names.intern(var r, "0");
+            let lit1 = module.names.intern(var r, "1");
+            let op_sub = module.names.intern(var r, "-");
+            let op_gt = module.names.intern(var r, ">");
+            let _ = module.emit_instr0(var r, b_entry, c0, ir::Op::Const, ir::empty_name(), lit0);
+            let _ = module.emit_instr0(var r, b_entry, c1, ir::Op::Const, ir::empty_name(), lit1);
+            module.set_terminator(b_entry, ir::jump_terminator(b_loop_name));
+
+            let k_phi = ir::Value { name: module.names.intern(var r, "%k"), type_name: i64_type };
+            let s_phi = ir::Value { name: module.names.intern(var r, "%s"), type_name: pair_type };
+            let px = ir::Value { name: module.names.intern(var r, "%px"), type_name: ref_i64_type };
+            let k_next = ir::Value { name: module.names.intern(var r, "%k_next"), type_name: i64_type };
+            let cont = ir::Value { name: module.names.intern(var r, "%cont"), type_name: bool_type };
+
+            var pk = ir::blank_instr_in(var r, k_phi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            pk.incoming.push(var r, ir::Incoming { block: b_entry_name, value: n_val });
+            pk.incoming.push(var r, ir::Incoming { block: b_loop_name, value: k_next });
+            let _ = module.add_instr(var r, b_loop, move pk);
+
+            var ps = ir::blank_instr_in(var r, s_phi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            ps.incoming.push(var r, ir::Incoming { block: b_entry_name, value: a_val });
+            ps.incoming.push(var r, ir::Incoming { block: b_loop_name, value: b_val });
+            let _ = module.add_instr(var r, b_loop, move ps);
+
+            let _ = module.emit_instr1(var r, b_loop, px, ir::Op::FieldAddr, fx, ir::empty_name(), s_phi);
+            let _ = module.emit_instr2(var r, b_loop, k_next, ir::Op::Binary, op_sub, ir::empty_name(), k_phi, c1);
+            let _ = module.emit_instr2(var r, b_loop, cont, ir::Op::Binary, op_gt, ir::empty_name(), k_phi, c0);
+            module.set_terminator(b_loop, ir::branch_terminator(cont, b_loop_name, b_exit_name));
+
+            let loaded = ir::Value { name: module.names.intern(var r, "%loaded"), type_name: i64_type };
+            let _ = module.emit_instr1(var r, b_exit, loaded, ir::Op::RefLoad, ir::empty_name(), ir::empty_name(), px);
+            module.set_terminator(b_exit, ir::return_terminator(loaded));
+        }
+
+        {
+            let fn_name = module.names.intern(var r, "field_addr_merge_exit");
+            let abort_val = ir::Value { name: module.names.intern(var r, "%abort"), type_name: bool_type };
+            let n_val = ir::Value { name: module.names.intern(var r, "%n"), type_name: i64_type };
+            let a_val = ir::Value { name: module.names.intern(var r, "%a"), type_name: pair_type };
+            let b_val = ir::Value { name: module.names.intern(var r, "%b"), type_name: pair_type };
+            var params = array::new<ir::Param>(var r);
+            params.push(var r, ir::Param { name: abort_val.name, type_name: bool_type, passing: ir::Passing::Value });
+            params.push(var r, ir::Param { name: n_val.name, type_name: i64_type, passing: ir::Passing::Value });
+            params.push(var r, ir::Param { name: a_val.name, type_name: pair_type, passing: ir::Passing::Value });
+            params.push(var r, ir::Param { name: b_val.name, type_name: pair_type, passing: ir::Passing::Value });
+            let fn_node = ir::FunctionNode {
+                name: fn_name,
+                params: move params,
+                return_type: i64_type,
+                blocks: array::new<ir::Block>(var r),
+                export_abi: browser,
+                export_name: fn_name,
+                workgroup_x: 0,
+                workgroup_y: 0,
+                workgroup_z: 0,
+                var_params: 0,
+                module: ir::empty_name(),
+                instance: false,
+                cpu: stdtarget::Cpu::Baseline
+            };
+            let func = ir::Function { node: module.function_nodes.add(var r, move fn_node) };
+            module.functions.push(var r, func);
+
+            let b_entry_name = module.names.intern(var r, "entry");
+            let b_loop_name = module.names.intern(var r, "loop");
+            let b_merge_name = module.names.intern(var r, "merge_exit");
+            let b_entry = module.add_block(var r, func, b_entry_name);
+            let b_loop = module.add_block(var r, func, b_loop_name);
+            let b_merge = module.add_block(var r, func, b_merge_name);
+
+            let c0 = ir::Value { name: module.names.intern(var r, "%c0"), type_name: i64_type };
+            let c1 = ir::Value { name: module.names.intern(var r, "%c1"), type_name: i64_type };
+            let b_addr = ir::Value { name: module.names.intern(var r, "%b_addr"), type_name: ref_i64_type };
+            let lit0 = module.names.intern(var r, "0");
+            let lit1 = module.names.intern(var r, "1");
+            let op_sub = module.names.intern(var r, "-");
+            let op_gt = module.names.intern(var r, ">");
+            let _ = module.emit_instr0(var r, b_entry, c0, ir::Op::Const, ir::empty_name(), lit0);
+            let _ = module.emit_instr0(var r, b_entry, c1, ir::Op::Const, ir::empty_name(), lit1);
+            let _ = module.emit_instr1(var r, b_entry, b_addr, ir::Op::FieldAddr, fx, ir::empty_name(), b_val);
+            module.set_terminator(b_entry, ir::branch_terminator(abort_val, b_merge_name, b_loop_name));
+
+            let k_phi = ir::Value { name: module.names.intern(var r, "%k"), type_name: i64_type };
+            let s_phi = ir::Value { name: module.names.intern(var r, "%s"), type_name: pair_type };
+            let px = ir::Value { name: module.names.intern(var r, "%px"), type_name: ref_i64_type };
+            let k_next = ir::Value { name: module.names.intern(var r, "%k_next"), type_name: i64_type };
+            let cont = ir::Value { name: module.names.intern(var r, "%cont"), type_name: bool_type };
+
+            var pk = ir::blank_instr_in(var r, k_phi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            pk.incoming.push(var r, ir::Incoming { block: b_entry_name, value: n_val });
+            pk.incoming.push(var r, ir::Incoming { block: b_loop_name, value: k_next });
+            let _ = module.add_instr(var r, b_loop, move pk);
+
+            var ps = ir::blank_instr_in(var r, s_phi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            ps.incoming.push(var r, ir::Incoming { block: b_entry_name, value: a_val });
+            ps.incoming.push(var r, ir::Incoming { block: b_loop_name, value: b_val });
+            let _ = module.add_instr(var r, b_loop, move ps);
+
+            let _ = module.emit_instr1(var r, b_loop, px, ir::Op::FieldAddr, fx, ir::empty_name(), s_phi);
+            let _ = module.emit_instr2(var r, b_loop, k_next, ir::Op::Binary, op_sub, ir::empty_name(), k_phi, c1);
+            let _ = module.emit_instr2(var r, b_loop, cont, ir::Op::Binary, op_gt, ir::empty_name(), k_phi, c0);
+            module.set_terminator(b_loop, ir::branch_terminator(cont, b_loop_name, b_merge_name));
+
+            let out_ptr = ir::Value { name: module.names.intern(var r, "%out_ptr"), type_name: ref_i64_type };
+            let loaded = ir::Value { name: module.names.intern(var r, "%loaded"), type_name: i64_type };
+            var pout = ir::blank_instr_in(var r, out_ptr, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            pout.incoming.push(var r, ir::Incoming { block: b_entry_name, value: b_addr });
+            pout.incoming.push(var r, ir::Incoming { block: b_loop_name, value: px });
+            let _ = module.add_instr(var r, b_merge, move pout);
+            let _ = module.emit_instr1(var r, b_merge, loaded, ir::Op::RefLoad, ir::empty_name(), ir::empty_name(), out_ptr);
+            module.set_terminator(b_merge, ir::return_terminator(loaded));
+        }
+
+        add_dummy_main(var r, var module);
+
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const {field_addr_dom_exit, field_addr_merge_exit, memory} = new WebAssembly.Instance(wasm, {kizu: {write() {}}}).exports;
+            \\const dv = new DataView(memory.buffer);
+            \\dv.setBigInt64(65536, 11n, true);
+            \\dv.setBigInt64(65544, 22n, true);
+            \\dv.setBigInt64(65600, 99n, true);
+            \\dv.setBigInt64(65608, 88n, true);
+            \\assert.equal(field_addr_dom_exit(0n, 65536, 65600), 11n);
+            \\assert.equal(field_addr_dom_exit(1n, 65536, 65600), 99n);
+            \\assert.equal(field_addr_merge_exit(0, 0n, 65536, 65600), 11n);
+            \\assert.equal(field_addr_merge_exit(0, 1n, 65536, 65600), 99n);
+            \\assert.equal(field_addr_merge_exit(1, 0n, 65536, 65600), 99n);
         ;
         try run_node_wasm_check(var r, module, script);
     }

@@ -1,7 +1,15 @@
+import compiler::internal::ast;
 import compiler::internal::fsutil;
+import compiler::internal::ir;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import compiler::internal::wasm;
 import std::array;
 import std::io;
 import std::mem;
+import std::process;
 import std::string;
 import std::testing;
 
@@ -67,7 +75,7 @@ test "nested fields of a struct larger than the wasm stack are read and written 
     }
 }
 
-fn wasm_pr03_regressions_source() -> []u8 {
+fn wasm_phi_simd_types_regressions_source() -> []u8 {
     return
         \\import std::mem;
         \\import std::math;
@@ -80,6 +88,10 @@ fn wasm_pr03_regressions_source() -> []u8 {
         \\type SmallF32 = f32 where -100.0..=100.0;
         \\
         \\struct Empty {}
+        \\
+        \\struct Holder<T> {
+        \\    f: T,
+        \\}
         \\
         \\struct Pair {
         \\    x: i64,
@@ -109,6 +121,13 @@ fn wasm_pr03_regressions_source() -> []u8 {
         \\    return x;
         \\}
         \\
+        \\fn safe_ok(x: i64) -> DangerErr!i64 {
+        \\    if x < 0 {
+        \\        return DangerErr::Boom;
+        \\    }
+        \\    return x + 5;
+        \\}
+        \\
         \\unsafe fn danger_ok(x: i64) -> DangerErr!i64 {
         \\    if x < 0 {
         \\        return DangerErr::Boom;
@@ -118,6 +137,16 @@ fn wasm_pr03_regressions_source() -> []u8 {
         \\
         \\fn get_danger_fp() -> unsafe fn(i64) -> DangerErr!i64 {
         \\    return danger_ok;
+        \\}
+        \\
+        \\fn call_holder_and_boxed_fp(alloc: Allocator) -> i64 {
+        \\    let h = Holder<fn(i64) -> DangerErr!i64> { f: safe_ok };
+        \\    let hf = h.f;
+        \\    let r1 = hf(10) catch -1;
+        \\    let boxed = mem::box<unsafe fn(i64) -> DangerErr!i64>(alloc, danger_ok) catch return -2;
+        \\    let fp = boxed.take(alloc);
+        \\    let r2 = unsafe fp(20) catch -3;
+        \\    return r1 + r2;
         \\}
         \\
         \\fn swap_fields(n_in: i64, a: Wrap, b: Wrap) -> i64 {
@@ -188,6 +217,7 @@ fn wasm_pr03_regressions_source() -> []u8 {
         \\    let fill0 = cast<i64>(buf[0]) * 10 + cast<i64>(buf[1]);
         \\    let alloc = mem::page_allocator();
         \\    let zst_ok = check_zst_box(alloc);
+        \\    let holder_ok = call_holder_and_boxed_fp(alloc);
         \\    print(r1);
         \\    print(r2);
         \\    print(r3);
@@ -199,26 +229,27 @@ fn wasm_pr03_regressions_source() -> []u8 {
         \\    print(sw);
         \\    print(fill0);
         \\    print(zst_ok);
+        \\    print(holder_ok);
         \\    print("=");
         \\}
     ;
 }
 
-test "WASM PR-03 end-to-end regressions pass on WASI" {
+test "WASM phi constrained scalar unsafe fn fill loop and ZST Box regressions pass on WASI" {
     region r(mem::page_backing()) {
         let io = io::blocking();
         let node = try runtime_mbt_find_node(io, var r);
         if node.len() == 0 {
-            try io::write_stderr_line(io, "wasm pr03: node is required to run the wasm32-wasi build; not run");
+            try io::write_stderr_line(io, "wasm regressions: node is required to run the wasm32-wasi build; not run");
             return;
         }
-        let directory = try fsutil::create_temp_dir(io, var r, "kizu-wasm-pr03");
+        let directory = try fsutil::create_temp_dir(io, var r, "kizu-wasm-regressions");
         let directory_bytes = directory.as_bytes();
         let module_path = fsutil::path_join(var r, directory_bytes, "module.wasm");
         let module_bytes = module_path.as_bytes();
         defer runtime_mbt_cleanup(io, directory_bytes, module_bytes);
         var problem = string::new(var r);
-        try runtime_mbt_build(io, var r, wasm_pr03_regressions_source(), module_bytes, var problem);
+        try runtime_mbt_build(io, var r, wasm_phi_simd_types_regressions_source(), module_bytes, var problem);
         with problem.as_bytes() |built| {
             testing::expect_equal<[]u8>("", built);
         }
@@ -238,7 +269,196 @@ test "WASM PR-03 end-to-end regressions pass on WASI" {
             try runtime_mbt_append_fields(var r, var printed, stdout);
             let printed_bytes = printed.as_bytes();
             testing::expect_equal<[]u8>("0", code);
-            testing::expect_equal<[]u8>("0 300 500 1 1 -2147483648 3 42 120 70 1", printed_bytes);
+            testing::expect_equal<[]u8>("0 300 500 1 1 -2147483648 3 42 120 70 1 45", printed_bytes);
+        }
+    }
+}
+
+fn wasm_constrained_browser_source() -> []u8 {
+    return
+        \\type BigU64 = u64 where 0..=18446744073709551615;
+        \\type SmallI8 = i8 where -128..=127;
+        \\type SmallU8 = u8 where 0..=255;
+        \\type ConstrainedI32 = i32 where -2147483648..=2147483647;
+        \\
+        \\fn echo_big(x: BigU64) -> BigU64 {
+        \\    return x;
+        \\}
+        \\
+        \\fn narrow_i8(x: SmallI8) -> i32 {
+        \\    return cast<i32>(x.get());
+        \\}
+        \\
+        \\fn narrow_u8(x: SmallU8) -> i32 {
+        \\    return cast<i32>(x.get());
+        \\}
+        \\
+        \\fn bump_c32(p: ptr<i32>) -> ConstrainedI32 {
+        \\    let cur = unsafe ptr_read(p);
+        \\    unsafe ptr_write(p, cur + 1);
+        \\    let out: ConstrainedI32 = -1;
+        \\    return out;
+        \\}
+        \\
+        \\fn main() {
+        \\    let a: BigU64 = 1;
+        \\    let b: SmallI8 = -1;
+        \\    let c: SmallU8 = 1;
+        \\    let _ = echo_big(a);
+        \\    let _ = narrow_i8(b);
+        \\    let _ = narrow_u8(c);
+        \\    var cell: i32 = 0;
+        \\    let _ = bump_c32(unsafe ptr_from_int<ptr<i32>>(0));
+        \\    let _ = cell;
+        \\}
+    ;
+}
+
+fn wasm_place_append_hex_byte(var r: mem::Region, var out: string::String, byte: u8) -> void {
+    let digits = "0123456789abcdef";
+    let high = cast<i64>((byte >> 4) & 15);
+    let low = cast<i64>(byte & 15);
+    out.append_byte(var r, digits[high]);
+    out.append_byte(var r, digits[low]);
+    return;
+}
+
+test "WASM constrained scalar browser exports and signed division avoid double evaluation" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let node = try runtime_mbt_find_node(io, var r);
+        if node.len() == 0 {
+            try io::write_stderr_line(io, "wasm browser regressions: node is required; not run");
+            return;
+        }
+        let cached = try project::load_std_cache(io, var r, "lib/kizu");
+        match cached {
+            Error(_) => testing::fail("std cache could not be read"),
+            Cache(std_cache) => {
+                let target = stdtarget::Target::WasmBrowser;
+                let cpu = stdtarget::Cpu::Baseline;
+                var tree = ast::new(var r);
+                var loader = project::new_loader(io, var r, "lib/kizu");
+                let loaded = try loader.load_source_cached(var r, var tree, "browser_cases.kizu", wasm_constrained_browser_source(), std_cache);
+                match loaded {
+                    Error(failed) => {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                    },
+                    Program(program) => {
+                        if types::check_for_target_in_region(var r, var tree, program, target, cpu) |failed| {
+                            let text = failed.error_in(var r, loader.sources);
+                            testing::fail(text.as_bytes());
+                            return;
+                        }
+                        var checker = ownership::new_checker_for_target(var r, tree, program, target, cpu);
+                        if checker.check_program(var r, var tree, program) |failed| {
+                            let text = failed.error_in(var r, loader.sources);
+                            testing::fail(text.as_bytes());
+                            return;
+                        }
+                        var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, cpu);
+                        if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |failed| {
+                            let text = failed.error_in(var r, loader.sources);
+                            testing::fail(text.as_bytes());
+                            return;
+                        }
+                        let browser = lowerer.module.names.intern(var r, "browser");
+                        var bump_fn_name = ir::empty_name();
+                        var c32_type = ir::empty_name();
+                        var fn_idx = 0;
+                        while lowerer.module.functions.get(fn_idx) |func| {
+                            fn_idx = fn_idx + 1;
+                            let fn_name = lowerer.module.function_nodes.at(func.node).name;
+                            if lowerer.module.names.is(fn_name, "echo_big") or
+                                lowerer.module.names.is(fn_name, "narrow_i8") or
+                                lowerer.module.names.is(fn_name, "narrow_u8") {
+                                if lowerer.module.function_nodes.at_mut(func.node) |var fnode| {
+                                    fnode.export_abi = browser;
+                                    fnode.export_name = fn_name;
+                                }
+                            }
+                            if lowerer.module.names.is(fn_name, "bump_c32") {
+                                let fnode = lowerer.module.function_nodes.at(func.node);
+                                bump_fn_name = fnode.name;
+                                c32_type = fnode.return_type;
+                            }
+                        }
+                        testing::expect(!ir::is_empty(bump_fn_name));
+                        testing::expect(!ir::is_empty(c32_type));
+                        let ptr_i32 = lowerer.module.names.intern(var r, "ptr<i32>");
+                        let cdiv_name = lowerer.module.names.intern(var r, "cdiv_once");
+                        let p_val = ir::Value { name: lowerer.module.names.intern(var r, "%p"), type_name: ptr_i32 };
+                        let a_val = ir::Value { name: lowerer.module.names.intern(var r, "%a"), type_name: c32_type };
+                        var params = array::new<ir::Param>(var r);
+                        params.push(var r, ir::Param { name: p_val.name, type_name: ptr_i32, passing: ir::Passing::Value });
+                        params.push(var r, ir::Param { name: a_val.name, type_name: c32_type, passing: ir::Passing::Value });
+                        let cdiv_node = ir::FunctionNode {
+                            name: cdiv_name,
+                            params: move params,
+                            return_type: c32_type,
+                            blocks: array::new<ir::Block>(var r),
+                            export_abi: browser,
+                            export_name: cdiv_name,
+                            workgroup_x: 0,
+                            workgroup_y: 0,
+                            workgroup_z: 0,
+                            var_params: 0,
+                            module: ir::empty_name(),
+                            instance: false,
+                            cpu: cpu
+                        };
+                        let cdiv_fn = ir::Function { node: lowerer.module.function_nodes.add(var r, move cdiv_node) };
+                        lowerer.module.functions.push(var r, cdiv_fn);
+                        let entry_blk_name = lowerer.module.names.intern(var r, "entry");
+                        let b_entry = lowerer.module.add_block(var r, cdiv_fn, entry_blk_name);
+                        let div_val = ir::Value { name: lowerer.module.names.intern(var r, "%d"), type_name: c32_type };
+                        let quot_val = ir::Value { name: lowerer.module.names.intern(var r, "%q"), type_name: c32_type };
+                        let op_div = lowerer.module.names.intern(var r, "/");
+                        let _ = lowerer.module.emit_instr1(var r, b_entry, div_val, ir::Op::Call, bump_fn_name, ir::empty_name(), p_val);
+                        let _ = lowerer.module.emit_instr2(var r, b_entry, quot_val, ir::Op::Binary, op_div, ir::empty_name(), a_val, div_val);
+                        lowerer.module.set_terminator(b_entry, ir::return_terminator(quot_val));
+
+                        keep_target_program(var r, var lowerer.module, "browser");
+                        var encoded = string::new(var r);
+                        if wasm::emit_browser_binary_in_region(var r, lowerer.module, var encoded) |failed| {
+                            let text = failed.error_in(var r, loader.sources);
+                            testing::fail(text.as_bytes());
+                            return;
+                        }
+                        var hex = string::new(var r);
+                        let bytes = encoded.as_bytes();
+                        var idx = 0;
+                        while idx < mem::len(bytes) {
+                            wasm_place_append_hex_byte(var r, var hex, bytes[idx]);
+                            idx = idx + 1;
+                        }
+                        let script =
+                            \\const assert = require('node:assert/strict');
+                            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+                            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() {}}}).exports;
+                            \\const dv = new DataView(ex.memory.buffer);
+                            \\assert.equal(BigInt.asUintN(64, ex.echo_big(0x123456789abcdef0n)), 0x123456789abcdef0n);
+                            \\assert.equal(ex.narrow_i8(0xff), -1);
+                            \\assert.equal(ex.narrow_u8(0x1ff), 255);
+                            \\dv.setInt32(65536, 0, true);
+                            \\assert.equal(ex.cdiv_once(65536, -2147483648), -2147483648);
+                            \\assert.equal(dv.getInt32(65536, true), 1);
+                        ;
+                        var argv = array::new<string::String>(var r);
+                        let exec_path = string::from_bytes(var r, node.as_bytes());
+                        argv.push(var r, move exec_path);
+                        let eval_flag = string::from_bytes(var r, "-e");
+                        argv.push(var r, move eval_flag);
+                        let script_arg = string::from_bytes(var r, script);
+                        argv.push(var r, move script_arg);
+                        let hex_arg = string::from_bytes(var r, hex.as_bytes());
+                        argv.push(var r, move hex_arg);
+                        let child = try process::run(io, var r, argv);
+                        testing::expect_equal<i64>(0, child.status);
+                    },
+                }
+            },
         }
     }
 }

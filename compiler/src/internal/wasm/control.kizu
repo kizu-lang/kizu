@@ -2032,7 +2032,9 @@ fn (var self: Emitter) write_branch_to(
     source: ir::Name,
     target: ir::Name
 ) -> ?diagnostic::Diagnostic {
-    self.write_phi_copies(var r, module, node, s, source, target);
+    if self.write_phi_copies(var r, module, node, s, source, target) |failed| {
+        return move failed;
+    }
     let source_index = s.index_of(module, source);
     let target_index = s.index_of(module, target);
     let label = self.own(var r, module, target);
@@ -2104,14 +2106,15 @@ fn (var self: Emitter) write_loop_branch(
     if ir::same_name(back, other) or !s.is_back_edge(source_index, back_index) {
         return null;
     }
-    if !s.is_back_edge(source_index, other_index) and
-        self.reads_phis_below(var r, module, node, s, other_index, back_index) {
+    if self.reads_phis_below(var r, module, node, s, other_index, back_index) {
         return null;
     }
-    if self.edge_reads_phis(var r, module, node, s, source, other_index, back_index, cond_expr) {
+    if self.edge_reads_phis(var r, module, node, s, source, other_index, back_index, term.cond.name, cond_expr) {
         return null;
     }
-    self.write_phi_copies(var r, module, node, s, source, back);
+    if self.write_phi_copies(var r, module, node, s, source, back) |failed| {
+        return move failed;
+    }
     var cond = cond_expr;
     if negate {
         var negated = wasm_template(var r, "(i32.eqz ");
@@ -2133,8 +2136,14 @@ fn (var self: Emitter) edge_reads_phis(
     source: ir::Name,
     target: i64,
     header: i64,
+    cond_name: ir::Name,
     cond: Sym
 ) -> bool {
+    var phis = map::new<i64, bool>(var r);
+    self.phis_and_casts(var r, module, function, header, var phis);
+    if !ir::is_empty(cond_name) and phis.contains(ir::name_id(cond_name)) {
+        return true;
+    }
     var reads = array::new<Sym>(var r);
     reads.push(var r, cond);
     let target_block = function.blocks.get_or_panic(target);
@@ -2150,14 +2159,25 @@ fn (var self: Emitter) edge_reads_phis(
         while instr_node.incoming.get(incoming_index) |incoming| {
             incoming_index = incoming_index + 1;
             if ir::same_name(incoming.block, source) {
+                if phis.contains(ir::name_id(incoming.value.name)) {
+                    return true;
+                }
                 let info = self.peek_value_of(var r, module, incoming.value);
                 reads.push(var r, info.expr);
             }
         }
     }
+    var reads_mem = false;
+    var read_index = 0;
+    while reads.get(read_index) |read| {
+        read_index = read_index + 1;
+        if self.names.expression_has_word(read, "load") or self.names.expression_has_word(read, "call") {
+            reads_mem = true;
+            break;
+        }
+    }
     let header_block = function.blocks.get_or_panic(header);
     let header_node = module.blocks.at(header_block.node);
-    let cond_reads_mem = self.names.expression_has_word(cond, "load") or self.names.expression_has_word(cond, "call");
     instr_index = 0;
     while header_node.instrs.get(instr_index) |instr| {
         instr_index = instr_index + 1;
@@ -2165,13 +2185,13 @@ fn (var self: Emitter) edge_reads_phis(
         if instr_node.op != ir::Op::Phi {
             continue;
         }
-        if cond_reads_mem and self.has_phi_cell(var r, module, instr_node.result) {
+        if reads_mem and self.has_phi_cell(var r, module, instr_node.result) {
             return true;
         }
         let name_text = ir::name_text(module.names, instr_node.result.name);
         let name_bytes = name_text.as_bytes();
         let assigned = self.local_expr(var r, name_bytes);
-        var read_index = 0;
+        read_index = 0;
         while reads.get(read_index) |read| {
             read_index = read_index + 1;
             if self.names.expression_contains(read, assigned) {
@@ -2245,7 +2265,7 @@ fn (var self: Emitter) phis_and_casts(
     while header_node.instrs.get(instr_index) |instr| {
         instr_index = instr_index + 1;
         let instr_node = module.instrs.at(instr.node);
-        if instr_node.op == ir::Op::Phi {
+        if instr_node.op == ir::Op::Phi and !ir::is_empty(instr_node.result.name) {
             let _ = phis.put(var r, ir::name_id(instr_node.result.name), true);
         }
     }
@@ -2260,26 +2280,37 @@ fn (var self: Emitter) phis_and_casts(
             while block_node.instrs.get(instr_index) |instr| {
                 instr_index = instr_index + 1;
                 let instr_node = module.instrs.at(instr.node);
+                if ir::is_empty(instr_node.result.name) or
+                    phis.contains(ir::name_id(instr_node.result.name)) {
+                    continue;
+                }
+                if instr_node.op == ir::Op::Phi {
+                    var incoming_index = 0;
+                    var hits = false;
+                    while instr_node.incoming.get(incoming_index) |incoming| {
+                        incoming_index = incoming_index + 1;
+                        if phis.contains(ir::name_id(incoming.value.name)) {
+                            hits = true;
+                            break;
+                        }
+                    }
+                    if hits {
+                        let _ = phis.put(var r, ir::name_id(instr_node.result.name), true);
+                        grown = true;
+                    }
+                    continue;
+                }
                 if instr_node.args.len() < 1 {
                     continue;
                 }
-                let is_alias_op = instr_node.op == ir::Op::Cast or
-                    instr_node.op == ir::Op::Id or
-                    instr_node.op == ir::Op::CtSecret or
-                    instr_node.op == ir::Op::CtDeclassify or
-                    instr_node.op == ir::Op::Field or
-                    instr_node.op == ir::Op::FieldRef or
+                let is_alias_op = ir::op_traits(instr_node.op).alias != ir::AliasKind::None or
                     instr_node.op == ir::Op::FieldSet or
-                    instr_node.op == ir::Op::ErrorTry or
-                    instr_node.op == ir::Op::ErrorValue or
-                    instr_node.op == ir::Op::OptValue or
-                    instr_node.op == ir::Op::UnionPayload;
+                    instr_node.op == ir::Op::ErrorTry;
                 if !is_alias_op {
                     continue;
                 }
                 let source = instr_node.args.get_or_panic(0);
-                if phis.contains(ir::name_id(source.name)) and
-                    !phis.contains(ir::name_id(instr_node.result.name)) {
+                if phis.contains(ir::name_id(source.name)) {
                     let _ = phis.put(var r, ir::name_id(instr_node.result.name), true);
                     grown = true;
                 }
@@ -2371,10 +2402,10 @@ fn (var self: Emitter) write_phi_copies(
     s: Structure,
     source: ir::Name,
     target: ir::Name
-) -> void {
+) -> ?diagnostic::Diagnostic {
     let target_index = s.index_of(module, target);
     if target_index < 0 {
-        return;
+        return null;
     }
     let block = function.blocks.get_or_panic(target_index);
     let node = module.blocks.at(block.node);
@@ -2429,6 +2460,13 @@ fn (var self: Emitter) write_phi_copies(
                 self.write_memory_copy(var r, park.expr, read, park.size);
                 held = park.expr;
             } else {
+                if self.has_phi_cell(var r, module, parked) {
+                    let owned = self.own(var r, module, parked.name);
+                    return self.fail(var r,
+                        "wasm error: missing phi-park slot for memory phi `%s`",
+                        Arg::Str(owned)
+                    );
+                }
                 let wt = wasm_type(module, parked.type_name);
                 let temp = self.pick_phi_temp_local(var r, wt, pending);
                 self.use_local(var r, temp, wt);
@@ -2461,7 +2499,7 @@ fn (var self: Emitter) write_phi_copies(
         pending[ready] = PhiCopy { dst: next.dst, src: next.src, done: true };
         remaining = remaining - 1;
     }
-    return;
+    return null;
 }
 
 fn (var self: Emitter) phi_copy_read(

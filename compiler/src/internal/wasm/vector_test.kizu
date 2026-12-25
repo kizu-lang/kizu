@@ -2,6 +2,8 @@ import compiler::internal::ir;
 import compiler::internal::stdtarget;
 import std::array;
 import std::mem;
+import std::string;
+import std::testing;
 
 test "Wasm wide SIMD compare bitmask select shift mask reduce and reduce_add emit valid accurate code" {
     region r(mem::page_backing()) {
@@ -370,5 +372,138 @@ test "Wasm wide SIMD compare bitmask select shift mask reduce and reduce_add emi
             \\assert.equal(ex.wide_u8x64_ops(66300, 66400), ((16 * (1 + 2 + 3 + 4)) + 1 + 1) & 255);
         ;
         try run_node_wasm_check(var r, module, script);
+    }
+}
+
+test "Wasm wide VectorAny and VectorAll do not sink across memory writes" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let browser = module.names.intern(var r, "browser");
+        let bool_t = module.names.intern(var r, "bool");
+        let void_t = module.names.intern(var r, "void");
+        let u8x32_t = module.names.intern(var r, "u8x32");
+        let box_t = module.names.intern(var r, "MaskBox");
+        let ref_box_t = module.names.intern(var r, "&var MaskBox");
+        let f_mask = module.names.intern(var r, "mask");
+        let entry_name = module.names.intern(var r, "entry");
+        let op_and = module.names.intern(var r, "&");
+
+        var box_fields = array::new<ir::Field>(var r);
+        box_fields.push(var r, ir::Field { name: f_mask, type_name: u8x32_t });
+        let _ = module.structs.put(var r, "MaskBox", ir::Struct { name: box_t, fields: move box_fields });
+
+        for 0..2 |kind| {
+            let fn_name = module.names.intern(var r, if kind == 0 { "any_before_zero" } else { "all_before_zero" });
+            let p = ir::Value { name: module.names.intern(var r, "%p"), type_name: ref_box_t };
+            let zeros = ir::Value { name: module.names.intern(var r, "%zeros"), type_name: u8x32_t };
+            let flag = ir::Value { name: module.names.intern(var r, "%flag"), type_name: bool_t };
+            var params = array::new<ir::Param>(var r);
+            params.push(var r, ir::Param { name: p.name, type_name: ref_box_t, passing: ir::Passing::Value });
+            params.push(var r, ir::Param { name: zeros.name, type_name: u8x32_t, passing: ir::Passing::Value });
+            params.push(var r, ir::Param { name: flag.name, type_name: bool_t, passing: ir::Passing::Value });
+            let fnode = ir::FunctionNode {
+                name: fn_name,
+                params: move params,
+                return_type: bool_t,
+                blocks: array::new<ir::Block>(var r),
+                export_abi: browser,
+                export_name: fn_name,
+                workgroup_x: 0,
+                workgroup_y: 0,
+                workgroup_z: 0,
+                var_params: 0,
+                module: ir::empty_name(),
+                instance: false,
+                cpu: stdtarget::Cpu::Baseline
+            };
+            let func = ir::Function { node: module.function_nodes.add(var r, move fnode) };
+            module.functions.push(var r, func);
+            let b = module.add_block(var r, func, entry_name);
+            let v = ir::Value { name: module.names.intern(var r, "%v"), type_name: u8x32_t };
+            let reduced = ir::Value { name: module.names.intern(var r, "%red"), type_name: bool_t };
+            let empty_res = ir::Value { name: ir::empty_name(), type_name: void_t };
+            let out = ir::Value { name: module.names.intern(var r, "%out"), type_name: bool_t };
+            let _ = module.emit_instr1(var r, b, v, ir::Op::FieldRef, f_mask, ir::empty_name(), p);
+            let op = if kind == 0 { ir::Op::VectorAny } else { ir::Op::VectorAll };
+            let _ = module.emit_instr1(var r, b, reduced, op, ir::empty_name(), ir::empty_name(), v);
+            let _ = module.emit_instr2(var r, b, empty_res, ir::Op::FieldRefSet, f_mask, ir::empty_name(), p, zeros);
+            let _ = module.emit_instr2(var r, b, out, ir::Op::Binary, op_and, ir::empty_name(), reduced, flag);
+            module.set_terminator(b, ir::return_terminator(out));
+        }
+
+        add_dummy_main(var r, var module);
+
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const {any_before_zero, all_before_zero, memory} = new WebAssembly.Instance(wasm, {kizu: {write() {}}}).exports;
+            \\const mem8 = new Uint8Array(memory.buffer);
+            \\mem8.fill(0, 65600, 65632);
+            \\mem8.fill(255, 65536, 65568);
+            \\assert.equal(any_before_zero(65536, 65600, 1), 1);
+            \\assert.equal(mem8[65536], 0);
+            \\mem8.fill(255, 65536, 65568);
+            \\assert.equal(all_before_zero(65536, 65600, 1), 1);
+            \\assert.equal(mem8[65536], 0);
+            \\mem8.fill(255, 65536, 65568);
+            \\mem8[65550] = 0;
+            \\assert.equal(all_before_zero(65536, 65600, 1), 0);
+            \\mem8.fill(0, 65536, 65568);
+            \\mem8[65567] = 1;
+            \\assert.equal(any_before_zero(65536, 65600, 1), 1);
+        ;
+        try run_node_wasm_check(var r, module, script);
+    }
+}
+
+test "Wasm vector.bitmask rejects 64-lane wide vector with 32-bit result type" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let browser = module.names.intern(var r, "browser");
+        let i64_t = module.names.intern(var r, "i64");
+        let u32_t = module.names.intern(var r, "u32");
+        let ptr_u8 = module.names.intern(var r, "ptr<u8>");
+        let u8x64_t = module.names.intern(var r, "u8x64");
+        let entry_name = module.names.intern(var r, "entry");
+        let lit0 = module.names.intern(var r, "0");
+
+        let fn_name = module.names.intern(var r, "bad_bitmask");
+        let p = ir::Value { name: module.names.intern(var r, "%p"), type_name: ptr_u8 };
+        var params = array::new<ir::Param>(var r);
+        params.push(var r, ir::Param { name: p.name, type_name: ptr_u8, passing: ir::Passing::Value });
+        let fnode = ir::FunctionNode {
+            name: fn_name,
+            params: move params,
+            return_type: u32_t,
+            blocks: array::new<ir::Block>(var r),
+            export_abi: browser,
+            export_name: fn_name,
+            workgroup_x: 0,
+            workgroup_y: 0,
+            workgroup_z: 0,
+            var_params: 0,
+            module: ir::empty_name(),
+            instance: false,
+            cpu: stdtarget::Cpu::Baseline
+        };
+        let func = ir::Function { node: module.function_nodes.add(var r, move fnode) };
+        module.functions.push(var r, func);
+        let b = module.add_block(var r, func, entry_name);
+        let z = ir::Value { name: module.names.intern(var r, "%z"), type_name: i64_t };
+        let v = ir::Value { name: module.names.intern(var r, "%v"), type_name: u8x64_t };
+        let bits = ir::Value { name: module.names.intern(var r, "%bits"), type_name: u32_t };
+        let _ = module.emit_instr0(var r, b, z, ir::Op::Const, ir::empty_name(), lit0);
+        let _ = module.emit_instr2(var r, b, v, ir::Op::VectorLoad, ir::empty_name(), ir::empty_name(), p, z);
+        let _ = module.emit_instr1(var r, b, bits, ir::Op::VectorBitmask, ir::empty_name(), ir::empty_name(), v);
+        module.set_terminator(b, ir::return_terminator(bits));
+        add_dummy_main(var r, var module);
+
+        var wasm = string::new(var r);
+        if emit_browser_binary_in_region(var r, module, var wasm) |failed| {
+            let msg = failed.message.as_bytes();
+            testing::expect(wasm_bytes_contain(msg, "too narrow"));
+        } else {
+            testing::fail("expected vector.bitmask on u8x64 returning u32 to fail");
+        }
     }
 }
