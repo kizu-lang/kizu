@@ -1,0 +1,149 @@
+import compiler::internal::buildcache;
+import compiler::internal::buildplan;
+import compiler::internal::project;
+import compiler::internal::sha256;
+import std::array;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn raw32_of(var r: mem::Region, text: []u8) -> string::String {
+    let raw = sha256::blake3_bytes(text);
+    return string::from_bytes(var r, raw.as_bytes());
+}
+
+fn raw16_of(var r: mem::Region, text: []u8) -> string::String {
+    let raw = sha256::blake3_bytes(text);
+    let view = raw.as_bytes();
+    return string::from_bytes(var r, view[0..16]);
+}
+
+test "zstd test cache blob round-trips entries and noop snapshot" {
+    region r(mem::page_backing()) {
+        var entries = array::new<TestCacheEntry>(var r);
+        let id_a = raw16_of(var r, "test-a");
+        let dig_a = raw32_of(var r, "digest-a");
+        entries.push(var r, TestCacheEntry {
+            id_hash: move id_a,
+            digest: move dig_a
+        });
+        let id_b = raw16_of(var r, "test-b");
+        let dig_b = raw32_of(var r, "digest-b");
+        entries.push(var r, TestCacheEntry {
+            id_hash: move id_b,
+            digest: move dig_b
+        });
+        var snap = buildplan::empty_snapshot(var r);
+        let fp_a = string::from_bytes(var r, "/app/src/a.kizu");
+        let fd_a = raw32_of(var r, "file-a");
+        snap.files.push(var r, buildplan::SnapshotFile {
+            path: move fp_a,
+            digest: move fd_a,
+            has_stamp: true,
+            stamp: buildcache::FileStamp {
+                dev: 1,
+                ino: 99,
+                mode: 33188,
+                size: 256,
+                mtime_sec: 1700000000,
+                mtime_nsec: 100,
+                ctime_sec: 1700000000,
+                ctime_nsec: 100
+            }
+        });
+        let dp_src = string::from_bytes(var r, "/app/src");
+        let dd_src = raw32_of(var r, "dir-src");
+        snap.dirs.push(var r, buildplan::SnapshotDigest {
+            path: move dp_src,
+            digest: move dd_src
+        });
+        let pp_app = string::from_bytes(var r, "/app");
+        let pd_app = raw32_of(var r, "path-app");
+        snap.paths.push(var r, buildplan::SnapshotDigest {
+            path: move pp_app,
+            digest: move pd_app
+        });
+        let data = TestCacheData {
+            context_digest: raw32_of(var r, "ctx-1"),
+            entries: move entries,
+            has_noop: true,
+            noop_cached_count: 2,
+            noop_total_count: 2,
+            snapshot: move snap
+        };
+        var blob = string::new(var r);
+        testing::expect(encode_test_cache_blob(var r, data, var blob));
+        let blob_bytes = blob.as_bytes();
+        testing::expect(mem::starts_with(blob_bytes, test_cache_magic()));
+        if decode_test_cache_blob(var r, blob_bytes) |decoded| {
+            testing::expect(decoded.entries.len() == 2);
+            testing::expect(decoded.has_noop);
+            testing::expect(decoded.noop_cached_count == 2);
+            testing::expect(decoded.noop_total_count == 2);
+            testing::expect(decoded.snapshot.files.len() == 1);
+            testing::expect(decoded.snapshot.dirs.len() == 1);
+            testing::expect(decoded.snapshot.paths.len() == 1);
+            if decoded.entries.at(0) |e0| {
+                let want_id = raw16_of(var r, "test-a");
+                let want_dig = raw32_of(var r, "digest-a");
+                testing::expect_equal<[]u8>(want_id.as_bytes(), e0.id_hash.as_bytes());
+                testing::expect_equal<[]u8>(want_dig.as_bytes(), e0.digest.as_bytes());
+            }
+        } else {
+            testing::fail("expected valid test cache blob to decode");
+        }
+    }
+}
+
+test "corrupted, truncated, and oversized-count test cache blobs are safely rejected" {
+    region r(mem::page_backing()) {
+        var entries = array::new<TestCacheEntry>(var r);
+        let id_1 = raw16_of(var r, "t1");
+        let dig_1 = raw32_of(var r, "d1");
+        entries.push(var r, TestCacheEntry {
+            id_hash: move id_1,
+            digest: move dig_1
+        });
+        let data = TestCacheData {
+            context_digest: raw32_of(var r, "ctx-2"),
+            entries: move entries,
+            has_noop: false,
+            noop_cached_count: 0,
+            noop_total_count: 0,
+            snapshot: buildplan::empty_snapshot(var r)
+        };
+        var blob = string::new(var r);
+        testing::expect(encode_test_cache_blob(var r, data, var blob));
+        let bytes = blob.as_bytes();
+
+        var flipped = string::new(var r);
+        flipped.append_bytes(var r, bytes[0..10]);
+        flipped.append_byte(var r, bytes[10] ^ 1);
+        flipped.append_bytes(var r, bytes[11..mem::len(bytes)]);
+        if decode_test_cache_blob(var r, flipped.as_bytes()) |_| {
+            testing::fail("flipped byte should fail checksum");
+        }
+        if decode_test_cache_blob(var r, bytes[0..mem::len(bytes) - 1]) |_| {
+            testing::fail("truncated blob should fail");
+        }
+        if decode_test_cache_blob(var r, "not a cache") |_| {
+            testing::fail("garbage should fail");
+        }
+
+        var crafted_raw = string::new(var r);
+        let ctx = raw32_of(var r, "ctx-oom");
+        crafted_raw.append_bytes(var r, ctx.as_bytes());
+        project::pack_put_uvarint(var r, var crafted_raw, 100000);
+        crafted_raw.append_byte(var r, 0);
+        var crafted = string::from_bytes(var r, test_cache_magic());
+        project::pack_put_u32_le(var r, var crafted, 0);
+        project::pack_put_u64_le(var r, var crafted, crafted_raw.len());
+        project::pack_put_u64_le(var r, var crafted, crafted_raw.len());
+        crafted.append_bytes(var r, crafted_raw.as_bytes());
+        let sum = sha256::blake3_bytes(crafted.as_bytes());
+        crafted.append_bytes(var r, sum.as_bytes());
+        if decode_test_cache_blob(var r, crafted.as_bytes()) |_| {
+            testing::fail("oversized entry_count exceeding remaining bytes should be rejected before allocation");
+        }
+    }
+}

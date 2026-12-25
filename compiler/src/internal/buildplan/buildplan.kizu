@@ -1253,3 +1253,275 @@ fn restore_exec_plan_at(
         return false;
     }
 }
+
+pub struct SnapshotFile {
+    pub path: string::String,
+    pub digest: string::String,
+    pub has_stamp: bool,
+    pub stamp: buildcache::FileStamp,
+}
+
+pub struct SnapshotDigest {
+    pub path: string::String,
+    pub digest: string::String,
+}
+
+pub struct InputSnapshot {
+    pub files: array::Array<SnapshotFile>,
+    pub dirs: array::Array<SnapshotDigest>,
+    pub paths: array::Array<SnapshotDigest>,
+}
+
+pub fn empty_snapshot(var r: mem::Region) -> InputSnapshot {
+    return InputSnapshot {
+        files: array::new<SnapshotFile>(var r),
+        dirs: array::new<SnapshotDigest>(var r),
+        paths: array::new<SnapshotDigest>(var r)
+    };
+}
+
+fn empty_stamp() -> buildcache::FileStamp {
+    return buildcache::FileStamp {
+        dev: 0,
+        ino: 0,
+        mode: 0,
+        size: 0,
+        mtime_sec: 0,
+        mtime_nsec: 0,
+        ctime_sec: 0,
+        ctime_nsec: 0
+    };
+}
+
+fn hex_to_raw32(var r: mem::Region, hex: []u8, var out: string::String) -> bool {
+    var raw = [32]u8{};
+    if !sha256::parse_hex_32(hex, var raw) {
+        return false;
+    }
+    out.append_bytes(var r, raw.as_bytes());
+    return true;
+}
+
+fn same_raw32_digest(bytes: []u8, want_raw32: []u8) -> bool {
+    let actual = sha256::blake3_bytes(bytes);
+    return mem::equal_bytes(actual.as_bytes(), want_raw32);
+}
+
+fn file_matches_raw32(io: Io, var r: mem::Region, file: []u8, want_raw32: []u8) -> bool {
+    region scratch(r) {
+        let text = fsutil::read_file(io, var scratch, file, mem::Limit::Unlimited) catch return false;
+        return same_raw32_digest(text.as_bytes(), want_raw32);
+    }
+}
+
+fn dir_matches_raw32(io: Io, var r: mem::Region, dir: []u8, want_raw32: []u8) -> bool {
+    region dir_r(r) {
+        let entries = fs::read_dir(io, var dir_r, dir) catch return false;
+        region scratch(r) {
+            var listing = string::new(var scratch);
+            append_listing(var scratch, entries, var listing);
+            return same_raw32_digest(listing.as_bytes(), want_raw32);
+        }
+    }
+}
+
+fn path_matches_raw32(io: Io, var r: mem::Region, file: []u8, want_raw32: []u8) -> bool {
+    region scratch(r) {
+        if fsutil::real_path(io, var scratch, file) |resolved| {
+            return same_raw32_digest(resolved.as_bytes(), want_raw32);
+        } else |err| {
+            match err {
+                NotFound => return same_raw32_digest("", want_raw32),
+                _ => return false,
+            }
+        }
+    }
+    return false;
+}
+
+pub fn (self: InputLog) export_snapshot(
+    io: Io,
+    var r: mem::Region,
+    var out: InputSnapshot
+) -> bool {
+    if !self.enabled or !self.stable {
+        return false;
+    }
+    region scratch(r) {
+        var fkeys = array::new<string::String>(var scratch);
+        var idx = 0;
+        while self.files.key_at(idx) |k| {
+            idx = idx + 1;
+            let copy = string::from_bytes(var scratch, k);
+            fkeys.push(var scratch, move copy);
+        }
+        if sort::strings(var fkeys) {} else |_| {}
+        for 0..fkeys.len() |i| {
+            if fkeys.at(i) |k| {
+                let kb = k.as_bytes();
+                if self.files.at(kb) |hex_dig| {
+                    var raw_dig = string::new(var r);
+                    if !hex_to_raw32(var r, hex_dig.as_bytes(), var raw_dig) {
+                        return false;
+                    }
+                    var has_stamp = false;
+                    var stamp = empty_stamp();
+                    let current = buildcache::stamp_file(io, var scratch, kb);
+                    if self.prior_used.get(kb) |expected| {
+                        if current |after| {
+                            if !buildcache::stamps_equal(after, expected) {
+                                return false;
+                            }
+                            has_stamp = true;
+                            stamp = after;
+                        } else {
+                            return false;
+                        }
+                    } else if current |st| {
+                        if self.file_sizes.get(kb) |recorded_size| {
+                            if st.size == recorded_size and buildcache::stamp_settled(st, self.started_at_ms) {
+                                has_stamp = true;
+                                stamp = st;
+                            }
+                        }
+                    }
+                    let pcopy = string::from_bytes(var r, kb);
+                    out.files.push(var r, SnapshotFile {
+                        path: move pcopy,
+                        digest: move raw_dig,
+                        has_stamp: has_stamp,
+                        stamp: stamp
+                    });
+                }
+            }
+        }
+        var dkeys = array::new<string::String>(var scratch);
+        idx = 0;
+        while self.dirs.key_at(idx) |k| {
+            idx = idx + 1;
+            let copy = string::from_bytes(var scratch, k);
+            dkeys.push(var scratch, move copy);
+        }
+        if sort::strings(var dkeys) {} else |_| {}
+        for 0..dkeys.len() |i| {
+            if dkeys.at(i) |k| {
+                let kb = k.as_bytes();
+                if self.dirs.at(kb) |hex_dig| {
+                    var raw_dig = string::new(var r);
+                    if !hex_to_raw32(var r, hex_dig.as_bytes(), var raw_dig) {
+                        return false;
+                    }
+                    let pcopy = string::from_bytes(var r, kb);
+                    out.dirs.push(var r, SnapshotDigest {
+                        path: move pcopy,
+                        digest: move raw_dig
+                    });
+                }
+            }
+        }
+        var pkeys = array::new<string::String>(var scratch);
+        idx = 0;
+        while self.paths.key_at(idx) |k| {
+            idx = idx + 1;
+            let copy = string::from_bytes(var scratch, k);
+            pkeys.push(var scratch, move copy);
+        }
+        if sort::strings(var pkeys) {} else |_| {}
+        for 0..pkeys.len() |i| {
+            if pkeys.at(i) |k| {
+                let kb = k.as_bytes();
+                if self.paths.at(kb) |hex_dig| {
+                    var raw_dig = string::new(var r);
+                    if !hex_to_raw32(var r, hex_dig.as_bytes(), var raw_dig) {
+                        return false;
+                    }
+                    let pcopy = string::from_bytes(var r, kb);
+                    out.paths.push(var r, SnapshotDigest {
+                        path: move pcopy,
+                        digest: move raw_dig
+                    });
+                }
+            }
+        }
+    }
+    return true;
+}
+
+pub fn verify_snapshot(io: Io, var r: mem::Region, snap: InputSnapshot) -> bool {
+    let now_ms = time::unix_millis(io);
+    region scratch(r) {
+        var idx = 0;
+        while snap.files.at(idx) |item| {
+            idx = idx + 1;
+            let path_bytes = item.path.as_bytes();
+            let want = item.digest.as_bytes();
+            if mem::len(want) != 32 {
+                return false;
+            }
+            if item.has_stamp {
+                if buildcache::stamp_file(io, var scratch, path_bytes) |current| {
+                    if buildcache::stamps_equal(current, item.stamp) and buildcache::stamp_settled(current, now_ms) {
+                        continue;
+                    }
+                }
+            }
+            if !file_matches_raw32(io, var scratch, path_bytes, want) {
+                return false;
+            }
+        }
+        idx = 0;
+        while snap.dirs.at(idx) |item| {
+            idx = idx + 1;
+            let path_bytes = item.path.as_bytes();
+            let want = item.digest.as_bytes();
+            if mem::len(want) != 32 or !dir_matches_raw32(io, var scratch, path_bytes, want) {
+                return false;
+            }
+        }
+        idx = 0;
+        while snap.paths.at(idx) |item| {
+            idx = idx + 1;
+            let path_bytes = item.path.as_bytes();
+            let want = item.digest.as_bytes();
+            if mem::len(want) != 32 or !path_matches_raw32(io, var scratch, path_bytes, want) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+pub fn (self: InputLog) append_prefix_files_digest(
+    var r: mem::Region,
+    prefix: []u8,
+    var out: string::String
+) -> void {
+    region scratch(r) {
+        var keys = array::new<string::String>(var scratch);
+        var idx = 0;
+        while self.files.key_at(idx) |k| {
+            idx = idx + 1;
+            if mem::len(prefix) == 0 or mem::starts_with(k, prefix) {
+                let copy = string::from_bytes(var scratch, k);
+                keys.push(var scratch, move copy);
+            }
+        }
+        if sort::strings(var keys) {} else |_| {}
+        var buf = string::from_bytes(var scratch, "kizu-std-inputs-v1\n");
+        buf.append_bytes(var scratch, prefix);
+        buf.append_byte(var scratch, '\n');
+        for 0..keys.len() |i| {
+            if keys.at(i) |k| {
+                let kb = k.as_bytes();
+                if self.files.at(kb) |dig| {
+                    buf.append_bytes(var scratch, kb);
+                    buf.append_byte(var scratch, ' ');
+                    buf.append_bytes(var scratch, dig.as_bytes());
+                    buf.append_byte(var scratch, '\n');
+                }
+            }
+        }
+        sha256::append_blake3_hex_digest_in(var r, buf.as_bytes(), var out);
+    }
+    return;
+}
