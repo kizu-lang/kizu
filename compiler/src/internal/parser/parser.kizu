@@ -36,6 +36,7 @@ pub struct Parser {
     type_sites: array::Array<ast::Span>,
     pub kept_bodies: array::Array<i64>,
     pub record_bodies: bool,
+    pub keep_alloc_summary_bodies: bool,
     pub body_ranges: array::Array<i64>,
     pub static_bodies: array::Array<i64>,
     pub private_fn_ranges: array::Array<i64>,
@@ -159,6 +160,7 @@ pub fn new(var r: mem::Region, move scanner: lexer::Lexer) -> Parser {
         type_sites: array::new<ast::Span>(var r),
         kept_bodies: array::new<i64>(var r),
         record_bodies: false,
+        keep_alloc_summary_bodies: false,
         body_ranges: array::new<i64>(var r),
         static_bodies: array::new<i64>(var r),
         private_fn_ranges: array::new<i64>(var r),
@@ -199,6 +201,7 @@ pub fn (var self: Parser) reset_source(
     self.type_sites.clear(page);
     self.kept_bodies.clear(page);
     self.record_bodies = false;
+    self.keep_alloc_summary_bodies = false;
     self.body_ranges.clear(page);
     self.static_bodies.clear(page);
     self.private_fn_ranges.clear(page);
@@ -271,6 +274,7 @@ pub fn (var self: Parser) reset_prelexed(
     self.type_sites.clear(page);
     self.kept_bodies.clear(page);
     self.record_bodies = false;
+    self.keep_alloc_summary_bodies = false;
     self.body_ranges.clear(page);
     self.static_bodies.clear(page);
     self.private_fn_ranges.clear(page);
@@ -1080,7 +1084,8 @@ fn (var self: Parser) parse_function_after_fn(
         let skippable = self.parse_block_stmt(var r, var tree);
         value.body = skippable;
         if self.record_bodies and self.current_kind() == token::Kind::RBrace {
-            if ast::returns_static_view(tree, skippable) {
+            if ast::returns_static_view(tree, skippable) or
+                (self.keep_alloc_summary_bodies and needs_alloc_summary_body(tree, value.signature)) {
                 self.static_bodies.push(var r, open);
                 self.saw_kept_body = true;
             } else {
@@ -1136,6 +1141,98 @@ fn can_skip_function_body(tree: ast::Ast, signature: ast::FunctionSignature) -> 
         }
     }
     return true;
+}
+
+fn is_plain_primitive_name(name: []u8) -> bool {
+    return mem::equal_bytes(name, "i8") or
+        mem::equal_bytes(name, "i16") or
+        mem::equal_bytes(name, "i32") or
+        mem::equal_bytes(name, "i64") or
+        mem::equal_bytes(name, "u8") or
+        mem::equal_bytes(name, "u16") or
+        mem::equal_bytes(name, "u32") or
+        mem::equal_bytes(name, "u64") or
+        mem::equal_bytes(name, "f32") or
+        mem::equal_bytes(name, "f64") or
+        mem::equal_bytes(name, "bool") or
+        mem::equal_bytes(name, "void") or
+        mem::equal_bytes(name, "usize") or
+        mem::equal_bytes(name, "isize") or
+        typ::is_vector(name);
+}
+
+fn type_has_region_or_allocator(table: typ::Table, value: typ::Type) -> bool {
+    match typ::root_node(table, value) {
+        Name(n) => {
+            if n.path.len() > 0 {
+                if n.path.at(n.path.len() - 1) |last| {
+                    let b = last.as_bytes();
+                    if mem::equal_bytes(b, "Region") or
+                        mem::equal_bytes(b, "BoundedRegion") or
+                        mem::equal_bytes(b, "Allocator") {
+                        return true;
+                    }
+                }
+            }
+            var i = 0;
+            while n.args.get(i) |arg| {
+                i = i + 1;
+                if type_has_region_or_allocator(table, typ::child_type(value, arg)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        Slice(s) => return type_has_region_or_allocator(table, typ::child_type(value, s.elem)),
+        Buffer(b) => return type_has_region_or_allocator(table, typ::child_type(value, b.elem)),
+        Borrow(b) => return type_has_region_or_allocator(table, typ::child_type(value, b.elem)),
+        Optional(o) => return type_has_region_or_allocator(table, typ::child_type(value, o.elem)),
+        Const(c) => return type_has_region_or_allocator(table, typ::child_type(value, c.elem)),
+        ErrorUnion(e) => return type_has_region_or_allocator(table, typ::child_type(value, e.ok)),
+        Func(_) => return false,
+    }
+}
+
+fn is_plain_scalar_or_view_type(table: typ::Table, value: typ::Type) -> bool {
+    match typ::root_node(table, value) {
+        Name(n) => {
+            if n.args.len() != 0 or n.path.len() != 1 {
+                return false;
+            }
+            if n.path.at(0) |first| {
+                return is_plain_primitive_name(first.as_bytes());
+            }
+            return false;
+        },
+        Slice(s) => return is_plain_scalar_or_view_type(table, typ::child_type(value, s.elem)),
+        Buffer(b) => return is_plain_scalar_or_view_type(table, typ::child_type(value, b.elem)),
+        Const(c) => return is_plain_scalar_or_view_type(table, typ::child_type(value, c.elem)),
+        Optional(o) => return is_plain_scalar_or_view_type(table, typ::child_type(value, o.elem)),
+        Borrow(_) => return true,
+        ErrorUnion(e) => return is_plain_scalar_or_view_type(table, typ::child_type(value, e.ok)),
+        Func(_) => return true,
+    }
+}
+
+fn needs_alloc_summary_body(tree: ast::Ast, signature: ast::FunctionSignature) -> bool {
+    if tree.texts.at(signature.return_region.node).len() > 0 {
+        return true;
+    }
+    var pi = 0;
+    while signature.params.at(pi) |param| {
+        pi = pi + 1;
+        if tree.texts.at(param.region.node).len() > 0 {
+            return true;
+        }
+        if type_has_region_or_allocator(tree.types, param.type_name) {
+            return true;
+        }
+        if (param.mut_borrow or param.mode == ast::ParamMode::Move) and
+            !is_plain_scalar_or_view_type(tree.types, param.type_name) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn (var self: Parser) skip_block_stmt(var r: mem::Region) -> void {

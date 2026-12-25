@@ -676,6 +676,15 @@ fn is_constant_time_failure(failed: diagnostic::Diagnostic) -> bool {
     return mem::equal_bytes(category, "constant-time error");
 }
 
+fn write_check_trace(io: Io, tag: []u8) -> void {
+    if process::env("KIZU_CHECK_TRACE_FILE") |trace_path| {
+        if mem::len(trace_path) > 0 {
+            if fs::write_file(io, trace_path, tag) {} else |_| {}
+        }
+    }
+    return;
+}
+
 fn check_target(
     io: Io,
     var r: mem::Region,
@@ -695,15 +704,31 @@ fn check_target(
         resolve_compiler_digest_best_effort(io, var r, var compiler);
     }
     let compiler_bytes = compiler.as_bytes();
-    if session.has_hints() {
+    let had_hints = session.has_hints();
+    if had_hints {
         region attempt_r(r) {
-            let warm = try check_attempt(io, var attempt_r, var pool, libraries, file, build_target, cpu, target_key, cpu_key, compiler_bytes, session, true);
+            var trace_mode = 0;
+            let warm = try check_attempt(io, var attempt_r, var pool, libraries, file, build_target, cpu, target_key, cpu_key, compiler_bytes, session, true, var trace_mode);
             if warm >= 0 {
+                if trace_mode == 1 {
+                    write_check_trace(io, "warm-noop\n");
+                } else if trace_mode == 2 {
+                    write_check_trace(io, "warm-closure\n");
+                } else {
+                    write_check_trace(io, "warm-global\n");
+                }
                 return warm;
             }
         }
     }
-    return check_attempt(io, var r, var pool, libraries, file, build_target, cpu, target_key, cpu_key, compiler_bytes, session, false);
+    var cold_mode = 0;
+    let cold = try check_attempt(io, var r, var pool, libraries, file, build_target, cpu, target_key, cpu_key, compiler_bytes, session, false, var cold_mode);
+    if had_hints {
+        write_check_trace(io, "cold-fallback\n");
+    } else {
+        write_check_trace(io, "cold\n");
+    }
+    return cold;
 }
 
 fn resolve_compiler_digest_best_effort(io: Io, var r: mem::Region, var out: string::String) -> void {
@@ -764,12 +789,22 @@ fn open_check_session(
 
 fn record_ct_module_flags(var r: mem::Region, var loader: project::Loader, module: ir::Module) -> bool {
     var dirty_escaped = false;
+    let update_all = !loader.tracking.check_closure_only;
     if !module.has_ct_secrets {
+        if update_all {
+            var pi = 0;
+            while loader.tracking.plans.at_mut(pi) |plan| {
+                pi = pi + 1;
+                plan.has_ct_secrets = false;
+                plan.ct_escapes_secret = false;
+            }
+        }
         return false;
     }
     region scratch(r) {
         var secrets = map::new<[]u8, bool>(var scratch);
         var escaping = map::new<[]u8, bool>(var scratch);
+        var clean_esc = map::new<[]u8, bool>(var scratch);
         var i = 0;
         while module.ct_secret_modules.get(i) |mname| {
             i = i + 1;
@@ -782,16 +817,29 @@ fn record_ct_module_flags(var r: mem::Region, var loader: project::Loader, modul
             let text = module.names.copy_in(var scratch, mname);
             let _ = escaping.put(var scratch, text.as_bytes(), true);
         }
+        var ci = 0;
+        while loader.tracking.plans.at(ci) |plan| {
+            ci = ci + 1;
+            let pb = plan.path.as_bytes();
+            if !plan.stubbed {
+                if loader.tracking.hints.at(pb) |hint| {
+                    if hint.ct_escapes_secret and
+                        mem::equal_bytes(hint.source_digest.as_bytes(), plan.source_digest.as_bytes()) {
+                        let _ = clean_esc.put(var scratch, pb, true);
+                    }
+                }
+            }
+        }
         var pi = 0;
         while loader.tracking.plans.at_mut(pi) |plan| {
             pi = pi + 1;
             let pb = plan.path.as_bytes();
-            if !plan.stubbed {
+            if update_all or !plan.stubbed {
                 let is_sec = secrets.contains(pb);
                 let is_esc = escaping.contains(pb);
                 plan.has_ct_secrets = is_sec;
                 plan.ct_escapes_secret = is_esc;
-                if is_esc {
+                if is_esc and !plan.stubbed and !clean_esc.contains(pb) {
                     dirty_escaped = true;
                 }
             }
@@ -812,8 +860,10 @@ fn check_attempt(
     cpu_key: []u8,
     compiler: []u8,
     session: modcache::CheckSession,
-    use_hints: bool
+    use_hints: bool,
+    var trace_mode: i64
 ) -> CliError!i64 {
+    trace_mode = 0;
     var tree = ast::new(var r);
     var loader = project::loader_with_libraries(io, var r, libraries);
     session.install(var r, var loader);
@@ -824,11 +874,16 @@ fn check_attempt(
     }
     if use_hints {
         session.install_hints(var r, var loader);
-        loader.tracking.check_closure_only = true;
+        if std_cached {
+            loader.tracking.check_closure_only = true;
+        }
     }
     var package_name = string::new(var r);
     let loaded = try load_target_with_pool(io, var r, var loader, var tree, var pool, file, var package_name, false);
     let speculative = loader.stubbed_module_count() > 0 or (use_hints and std_cached);
+    if use_hints {
+        trace_mode = if loader.tracking.check_closure_only { 2 } else { 3 };
+    }
     match loaded {
         Error(failed) => {
             let exact_load_err = loader.tracking.check_closure_only and
@@ -863,6 +918,10 @@ fn check_attempt(
                         }
                     }
                     if speculative and loader.tracking.closure_noop {
+                        if loader.tracking.closure_needs_refresh {
+                            let _ = session.commit(io, var r, loader, speculative);
+                        }
+                        trace_mode = 1;
                         try io::write_stdout_line(io, "check: ok");
                         return 0;
                     }
@@ -876,7 +935,7 @@ fn check_attempt(
                     }
                     var checker = ownership::new_checker_for_target(var r, tree, program, build_target, cpu);
                     if checker.check_program(var r, var tree, program) |failed| {
-                        if !exact_err {
+                        if speculative {
                             return 0 - 1;
                         }
                         try report(io, var r, loader.sources, failed);
@@ -2500,6 +2559,7 @@ fn lower_target_frontend_attempt(
                             return TargetLowering::Retry;
                         }
                         if session.enabled {
+                            let _ = record_ct_module_flags(var frontend_r, var loader, lowerer.module);
                             if !use_hints {
                                 let _ = session.compute_global(var frontend_r, loader, var global_digest);
                             }
@@ -4205,6 +4265,7 @@ fn lower_native_warm_attempt(
                         return NativeLoweringAttempt::Retry;
                     }
                     if session.enabled {
+                        let _ = record_ct_module_flags(var ir_r, var loader, lowerer.module);
                         if !session.commit(io, var ir_r, loader, true) {
                             return NativeLoweringAttempt::Retry;
                         }
@@ -4329,6 +4390,7 @@ fn lower_native_attempt(
                             return NativeLoweringAttempt::Retry;
                         }
                         if session.enabled {
+                            let _ = record_ct_module_flags(var frontend_r, var loader, lowerer.module);
                             if !use_hints {
                                 let _ = session.compute_global(var frontend_r, loader, var global_digest);
                             }
