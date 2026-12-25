@@ -93,13 +93,18 @@ fn inline_calls_in_region(
         var recursive_cycle = map::new<i64, bool>(var inline_r);
         let order = callee_first_order(var inline_r, var r, module, !unlimited, var callers, var call_sites, var recursive_cycle, var recursive);
         var shapes = map::new<i64, CalleeShape>(var inline_r);
+        var chain_depths = map::new<i64, i64>(var inline_r);
         var type_sizes = map::new<i64, InlineTypeLayout>(var inline_r);
         index = 0;
         var field_helpers = false;
         while order.get(index) |function| {
             index = index + 1;
-            let caller_recursive = recursive_cycle.contains(name_id(module.function_name(function)));
-            inline_into(var r, var inline_r, var module, function, functions, shapes, var type_sizes, callers, call_sites, unlimited, level, field_helpers, caller_recursive);
+            let fn_id = name_id(module.function_name(function));
+            let caller_recursive = recursive_cycle.contains(fn_id);
+            let depth = inline_into(var r, var inline_r, var module, function, functions, shapes, recursive_cycle, chain_depths, var type_sizes, callers, call_sites, unlimited, level, field_helpers, caller_recursive);
+            if depth > 0 {
+                let _ = chain_depths.put(var inline_r, fn_id, depth);
+            }
             var shape = callee_shape(var inline_r, module, function, var type_sizes);
             if promote_fields and scalar_helper_budget(shape) and has_mutable_struct_parameter(module, function) {
                 shape.scalar_ref_write = has_scalar_ref_write(module, function);
@@ -109,7 +114,7 @@ fn inline_calls_in_region(
                 shape.size <= inline_limit() and inline_block_count(module, function) > 1 {
                 shape.wraps_scalar_ref_write = wraps_scalar_helper(module, function, shapes);
             }
-            let _ = shapes.put(var inline_r, name_id(module.function_name(function)), shape);
+            let _ = shapes.put(var inline_r, fn_id, shape);
         }
     }
     return;
@@ -235,20 +240,94 @@ fn callee_first_order(
                         }
                     }
                     let cyclic = scc.len() > 1 or self_loop.get_or_panic(v);
-                    var si = 0;
-                    while scc.get(si) |member| {
-                        si = si + 1;
-                        let member_fn = module.functions.get_or_panic(member);
-                        if cyclic {
-                            let _ = recursive_cycle.put(var r, name_id(module.function_name(member_fn)), true);
+                    if scc.len() > 1 {
+                        append_scc_leaf_first(var r, var scratch, module, scc, callers, var recursive_cycle, var order);
+                    } else {
+                        var si = 0;
+                        while scc.get(si) |member| {
+                            si = si + 1;
+                            let member_fn = module.functions.get_or_panic(member);
+                            if cyclic {
+                                let _ = recursive_cycle.put(var r, name_id(module.function_name(member_fn)), true);
+                            }
+                            order.push(var r, member_fn);
                         }
-                        order.push(var r, member_fn);
                     }
                 }
             }
         }
     }
     return move order;
+}
+
+fn append_scc_leaf_first(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    module: Module,
+    scc: array::Array<i64>,
+    callers: map::Map<i64, Name>,
+    var recursive_cycle: map::Map<i64, bool> in r,
+    var order: array::Array<Function> in r
+) -> void {
+    let k = scc.len();
+    region scc_r(scratch) {
+        var pos_by_id = map::new<i64, i64>(var scc_r);
+        for 0..k |i| {
+            let member_fn = module.functions.get_or_panic(scc.get_or_panic(i));
+            let fid = name_id(module.function_name(member_fn));
+            let _ = recursive_cycle.put(var r, fid, true);
+            let _ = pos_by_id.put(var scc_r, fid, i);
+        }
+        var parent = array::with_capacity<i64>(var scc_r, k);
+        var child_count = array::with_capacity<i64>(var scc_r, k);
+        var emitted = array::with_capacity<bool>(var scc_r, k);
+        for 0..k |_i| {
+            parent.push(var scc_r, 0 - 1);
+            child_count.push(var scc_r, 0);
+            emitted.push(var scc_r, false);
+        }
+        for 0..k |i| {
+            let member_fn = module.functions.get_or_panic(scc.get_or_panic(i));
+            let fid = name_id(module.function_name(member_fn));
+            if callers.get(fid) |caller_name| {
+                if !is_empty(caller_name) {
+                    if pos_by_id.get(name_id(caller_name)) |pi| {
+                        if pi != i {
+                            parent[i] = pi;
+                            child_count[pi] = child_count.get_or_panic(pi) + 1;
+                        }
+                    }
+                }
+            }
+        }
+        var queue = array::with_capacity<i64>(var scc_r, k);
+        for 0..k |i| {
+            if child_count.get_or_panic(i) == 0 {
+                queue.push(var scc_r, i);
+            }
+        }
+        var qpos = 0;
+        while qpos < queue.len() {
+            let i = queue.get_or_panic(qpos);
+            qpos = qpos + 1;
+            emitted[i] = true;
+            order.push(var r, module.functions.get_or_panic(scc.get_or_panic(i)));
+            let pi = parent.get_or_panic(i);
+            if pi >= 0 {
+                let rem = child_count.get_or_panic(pi) - 1;
+                child_count[pi] = rem;
+                if rem == 0 {
+                    queue.push(var scc_r, pi);
+                }
+            }
+        }
+        for 0..k |i| {
+            if !emitted.get_or_panic(i) {
+                order.push(var r, module.functions.get_or_panic(scc.get_or_panic(i)));
+            }
+        }
+    }
+    return;
 }
 
 fn return_tried_unions(var r: mem::Region, var module: Module, function: Function) -> void {
@@ -287,10 +366,17 @@ fn tried_return(module: Module, block: Block, return_type: Name) -> ?Value {
     }
     let tried = module.instrs.at(node.instrs.get_or_panic(count - 2).node);
     let succeeded = module.instrs.at(node.instrs.get_or_panic(count - 1).node);
-    if succeeded.op != Op::ErrorOk or succeeded.args.len() != 0 or
+    if succeeded.op != Op::ErrorOk or succeeded.cleanups.len() != 0 or
         !same_name(succeeded.result.name, terminator.value.name) or
-        tried.op != Op::ErrorTry or tried.args.len() != 1 or tried.cleanups.len() != 0 or
-        !module.names.is(tried.result.type_name, "void") {
+        !same_name(succeeded.result.type_name, return_type) or
+        same_name(tried.result.name, succeeded.result.name) or
+        tried.op != Op::ErrorTry or tried.args.len() != 1 or tried.cleanups.len() != 0 {
+        return null;
+    }
+    let void_ok = succeeded.args.len() == 0 and module.names.is(tried.result.type_name, "void");
+    let value_ok = succeeded.args.len() == 1 and
+        same_name(succeeded.args.get_or_panic(0).name, tried.result.name);
+    if !void_ok and !value_ok {
         return null;
     }
     let passed = tried.args.get_or_panic(0);
@@ -307,6 +393,8 @@ fn inline_into(
     function: Function,
     functions: map::Map<i64, Function>,
     shapes: map::Map<i64, CalleeShape>,
+    recursive_cycle: map::Map<i64, bool>,
+    chain_depths: map::Map<i64, i64>,
     var type_sizes: map::Map<i64, InlineTypeLayout> in inline_r,
     callers: map::Map<i64, Name>,
     call_sites: map::Map<i64, i64>,
@@ -314,11 +402,12 @@ fn inline_into(
     level: OptLevel,
     field_helpers: bool,
     caller_recursive: bool
-) -> void {
+) -> i64 {
     region fn_r(r) {
         var site = 0;
         var caller_size = 0 - 1;
         var inlined_stack = 0;
+        var caller_chain_depth = 0;
         var results = map::new<i64, Value>(var fn_r);
         var constants = InlineConstants { ready: false, values: map::new<i64, bool>(var fn_r) };
         var constant_sites = constant_leaf_sites();
@@ -346,10 +435,17 @@ fn inline_into(
                     instr_index = instr_index + 1;
                     continue;
                 }
-                if inline_callee(var fn_r, var inline_r, module, function, block, instr_index, call, functions, shapes, var type_sizes, callers, call_sites, var constants, results, constant_sites, unlimited, level, in_loop, caller_recursive, var caller_size, inlined_stack) |callee| {
+                if inline_callee(var fn_r, var inline_r, module, function, block, instr_index, call, functions, shapes, recursive_cycle, chain_depths, var type_sizes, callers, call_sites, var constants, results, constant_sites, unlimited, level, in_loop, caller_recursive, var caller_size, inlined_stack, caller_chain_depth) |callee| {
+                    let callee_id = name_id(module.function_name(callee));
                     let callee_info = known_shape(var inline_r, module, shapes, callee, var type_sizes);
                     let inlined_size = callee_info.size;
                     inlined_stack = clamp_stack_add(inlined_stack, callee_info.stack_bytes);
+                    if caller_recursive and recursive_cycle.contains(callee_id) {
+                        let next_depth = (chain_depths.get(callee_id) orelse 0) + 1;
+                        if next_depth > caller_chain_depth {
+                            caller_chain_depth = next_depth;
+                        }
+                    }
                     if caller_size >= 0 {
                         caller_size = caller_size + inlined_size;
                     }
@@ -400,8 +496,8 @@ fn inline_into(
                 let _ = module.cached_ir_digests.put(var r, fn_id, move empty_dig);
             }
         }
+        return caller_chain_depth;
     }
-    return;
 }
 
 fn inline_loop_sites(
@@ -795,16 +891,35 @@ fn function_instr_count(module: Module, function: Function) -> i64 {
 }
 
 fn call_immediately_tried(module: Module, function: Function, block: Block, instr_index: i64, call: Instr) -> bool {
-    let next = inline_instr_at(module, block, instr_index + 1) orelse return false;
-    let next_node = module.instrs.at(next.node);
-    if next_node.op != Op::ErrorTry or next_node.cleanups.len() != 0 or next_node.args.len() != 1 {
-        return false;
-    }
     let call_result = module.instrs.at(call.node).result;
-    if !same_name(next_node.args.get_or_panic(0).name, call_result.name) {
+    if !same_name(call_result.type_name, module.function_return(function)) {
         return false;
     }
-    return same_name(call_result.type_name, module.function_return(function));
+    if inline_instr_at(module, block, instr_index + 1) |next| {
+        let next_node = module.instrs.at(next.node);
+        if next_node.op != Op::ErrorTry or next_node.cleanups.len() != 0 or next_node.args.len() != 1 {
+            return false;
+        }
+        return same_name(next_node.args.get_or_panic(0).name, call_result.name);
+    }
+    let term = module.block_terminator(block);
+    return term.op == TermOp::Return and same_name(term.value.name, call_result.name);
+}
+
+fn function_directly_calls(module: Module, callee: Function, target: Name) -> bool {
+    var bi = 0;
+    while inline_block_at(module, callee, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while inline_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Call and is_empty(node.extern_abi) and same_name(node.operand, target) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 fn has_ref_param(module: Module, params: array::Array<Param>) -> bool {
@@ -828,6 +943,8 @@ fn inline_callee(
     call: Instr,
     functions: map::Map<i64, Function>,
     shapes: map::Map<i64, CalleeShape>,
+    recursive_cycle: map::Map<i64, bool>,
+    chain_depths: map::Map<i64, i64>,
     var type_sizes: map::Map<i64, InlineTypeLayout> in inline_r,
     callers: map::Map<i64, Name>,
     call_sites: map::Map<i64, i64>,
@@ -839,7 +956,8 @@ fn inline_callee(
     in_loop: bool,
     caller_recursive: bool,
     var caller_size: i64,
-    inlined_stack: i64
+    inlined_stack: i64,
+    caller_chain_depth: i64
 ) -> ?Function {
     let node = module.instrs.at(call.node);
     if !is_empty(node.extern_abi) {
@@ -952,6 +1070,27 @@ fn inline_callee(
         }
         if caller_size + shape.size <= 1200 {
             limit = 450;
+        }
+    }
+    let callee_id = name_id(node.operand);
+    if caller_recursive and shape.size > limit and !unlimited and
+        recursive_cycle.contains(callee_id) and
+        shapes.contains(callee_id) and
+        is_empty(callee_node.export_abi) and
+        shape.external_calls == 0 and !shape.has_buffer_or_io and
+        shape.stack_bytes <= recursive_inline_callee_stack_limit() and
+        same_name(callers.get(callee_id) orelse empty_name(), caller_name) and
+        has_small_inline_arguments(module, callee_node.params) and
+        !function_directly_calls(module, callee, caller_name) {
+        let callee_depth = chain_depths.get(callee_id) orelse 0;
+        let single_or_entry = sites == 1 or (sites == 2 and !block_in_cycle(var r, module, function, block));
+        if single_or_entry and callee_depth < 3 and caller_chain_depth < 3 and shape.size <= 110 {
+            if caller_size < 0 {
+                caller_size = function_instr_count(module, function);
+            }
+            if caller_size + shape.size <= 220 {
+                limit = 110;
+            }
         }
     }
     if unlimited {

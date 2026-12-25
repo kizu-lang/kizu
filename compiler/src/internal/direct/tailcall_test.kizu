@@ -1,3 +1,4 @@
+import std::array;
 import std::mem;
 import std::testing;
 
@@ -488,6 +489,134 @@ test "sibling_call on x86-64 checks Call.signed instead of _kz symbol prefix" {
             testing::expect(!sibling_call(func, blk, Arch::Amd64, false));
         } else {
             testing::expect(false);
+        }
+    }
+}
+
+fn switch_test_cmp_imm(rn: i64, imm: i64) -> MInst {
+    var inst = blank(MOp::CmpImm);
+    inst.rn = rn;
+    inst.imm = imm;
+    inst.width = 8;
+    return inst;
+}
+
+test "jump-table leaf arm peeling shrink-wraps leaves before deferred prologue on ARM64 and SysV x86-64 and stays disabled on Win64" {
+    region mem_r(mem::page_backing()) {
+        for 0..3 |ai| {
+            let arch = tail_test_arch(ai);
+            var syms = new_sym_table(var mem_r);
+            let self_sym = syms.intern(var mem_r, "_kz_eval_sw");
+            let helper_sym = syms.intern(var mem_r, "_kz_eval_helper");
+            var func = new_function(var mem_r);
+            func.calls = true;
+            func.ret_words = 1;
+
+            let b0 = func.add_block(var mem_r);
+            let b_c1 = func.add_block(var mem_r);
+            let b_c2 = func.add_block(var mem_r);
+            let b_c3 = func.add_block(var mem_r);
+            let b_c4 = func.add_block(var mem_r);
+            let b_c5 = func.add_block(var mem_r);
+            let b_c6 = func.add_block(var mem_r);
+            let b_c7 = func.add_block(var mem_r);
+            let b_def = func.add_block(var mem_r);
+
+            let b_a0 = func.add_block(var mem_r);
+            let b_a1 = func.add_block(var mem_r);
+            let b_leaf2 = func.add_block(var mem_r);
+            let b_a3 = func.add_block(var mem_r);
+            let b_a4 = func.add_block(var mem_r);
+            let b_leaf5 = func.add_block(var mem_r);
+            let b_a6 = func.add_block(var mem_r);
+            let b_a7 = func.add_block(var mem_r);
+
+            let v_tag = func.new_vreg();
+            let v_val = func.new_vreg();
+            func.emit(var mem_r, b0, tail_test_mov(v_tag, 0));
+            func.emit(var mem_r, b0, tail_test_mov(v_val, 1));
+            func.end(b0, Term::Zero, Cond::Eq, v_tag, b_a0, b_c1);
+
+            func.emit(var mem_r, b_c1, switch_test_cmp_imm(v_tag, 1));
+            func.end(b_c1, Term::Flags, Cond::Eq, reg_none(), b_a1, b_c2);
+            func.emit(var mem_r, b_c2, switch_test_cmp_imm(v_tag, 2));
+            func.end(b_c2, Term::Flags, Cond::Eq, reg_none(), b_leaf2, b_c3);
+            func.emit(var mem_r, b_c3, switch_test_cmp_imm(v_tag, 3));
+            func.end(b_c3, Term::Flags, Cond::Eq, reg_none(), b_a3, b_c4);
+            func.emit(var mem_r, b_c4, switch_test_cmp_imm(v_tag, 4));
+            func.end(b_c4, Term::Flags, Cond::Eq, reg_none(), b_a4, b_c5);
+            func.emit(var mem_r, b_c5, switch_test_cmp_imm(v_tag, 5));
+            func.end(b_c5, Term::Flags, Cond::Eq, reg_none(), b_leaf5, b_c6);
+            func.emit(var mem_r, b_c6, switch_test_cmp_imm(v_tag, 6));
+            func.end(b_c6, Term::Flags, Cond::Eq, reg_none(), b_a6, b_c7);
+            func.emit(var mem_r, b_c7, switch_test_cmp_imm(v_tag, 7));
+            func.end(b_c7, Term::Flags, Cond::Eq, reg_none(), b_a7, b_def);
+
+            let rec_arms = [7]i64{ b_a0, b_a1, b_a3, b_a4, b_a6, b_a7, b_def };
+            for 0..7 |ri| {
+                let arm = rec_arms[ri];
+                let v_res = func.new_vreg();
+                let v_sum = func.new_vreg();
+                func.emit(var mem_r, arm, tail_test_mov(0, v_val));
+                func.emit(var mem_r, arm, tail_test_mov_imm(1, ri + 1));
+                func.emit(var mem_r, arm, tail_test_call(helper_sym, 2));
+                func.emit(var mem_r, arm, tail_test_mov(v_res, 0));
+                func.emit(var mem_r, arm, tail_test_bin(MOp::Add, v_sum, v_res, v_val, 8));
+                func.emit(var mem_r, arm, tail_test_mov(0, v_sum));
+                func.end(arm, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            }
+
+            func.emit(var mem_r, b_leaf2, tail_test_mov(0, v_val));
+            func.end(b_leaf2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            let v_inc = func.new_vreg();
+            func.emit(var mem_r, b_leaf5, add_imm_inst(v_inc, v_val, 7));
+            func.emit(var mem_r, b_leaf5, tail_test_mov(0, v_inc));
+            func.end(b_leaf5, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            let use_bp = arch == Arch::Amd64;
+            let split_frame = arch == Arch::Arm64 or arch == Arch::Amd64;
+            var allocation = allocate_for_frame(var mem_r, var func, arch, self_sym, use_bp, split_frame, true, false);
+            if arch == Arch::Amd64Windows {
+                testing::expect_equal<i64>(-1, allocation.split_entry);
+                var parked = array::new<i64>(var mem_r);
+                testing::expect_equal<i64>(-1, split_frame_live_ranges(var mem_r, var func, var parked, arch));
+                if defer_split_frame(var mem_r, func, 1, allocation.order, allocation.saved, arch) |_| {
+                    testing::expect(false);
+                }
+            } else {
+                testing::expect(allocation.split_entry > 0);
+                if defer_split_frame(var mem_r, func, allocation.split_entry, allocation.order, allocation.saved, arch) |plan| {
+                    testing::expect(plan.entry >= 0);
+                    testing::expect(!plan.members.get_or_panic(b0));
+                    testing::expect(!plan.members.get_or_panic(b_leaf2));
+                    testing::expect(!plan.members.get_or_panic(b_leaf5));
+                    testing::expect(plan.members.get_or_panic(b_a0));
+                    testing::expect(plan.members.get_or_panic(b_a7));
+                    let tables = plan_jump_tables(var mem_r, func, allocation.order, true);
+                    testing::expect(tables.tables.len() > 0);
+                    allocation.deferred = move plan;
+                } else {
+                    testing::expect(false);
+                }
+            }
+            var format = Format::MachO;
+            if arch == Arch::Amd64 {
+                format = Format::Elf;
+            } else if arch == Arch::Amd64Windows {
+                format = Format::Coff;
+            }
+            var out = new_out(var mem_r, format);
+            out.obj.x86 = is_x86(arch);
+            out.obj.enter(var mem_r, var syms, SectionKind::Text);
+            begin_symbol(var mem_r, var out, func, self_sym, empty_sym(), syms);
+            if is_x86(arch) {
+                amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+            } else {
+                print_function(var mem_r, var out, var func, allocation, var syms);
+            }
+            out.obj.end_function(var mem_r);
+            testing::expect_equal<i64>(0, out.obj.failure.len());
         }
     }
 }

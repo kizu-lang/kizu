@@ -489,3 +489,237 @@ test "ir_allocates_aggregate and callee_stack_bytes_dedup account for all aggreg
         testing::expect_equal<i64>(64, stack_bytes);
     }
 }
+
+fn inline_test_count_op(module: Module, function: Function, target_op: Op) -> i64 {
+    var count = 0;
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            if module.instr_op(instr) == target_op {
+                count = count + 1;
+            }
+        }
+    }
+    return count;
+}
+
+test "return_tried_unions reduces non-void ErrorOk(ErrorTry) and preserves errdefer, defer, and type mismatches" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let entry_name = module.names.intern(var r, "entry");
+        let i64_ty = module.names.intern(var r, "i64");
+        let err1_ty = module.names.intern(var r, "E1!i64");
+        let err2_ty = module.names.intern(var r, "E2!i64");
+
+        let ok_fn = inline_test_fn(var r, var module, "nonvoid_ok", "E1!i64");
+        let p0 = inline_test_add_param(var r, var module, ok_fn, "%x", "E1!i64");
+        let b0 = module.add_block(var r, ok_fn, entry_name);
+        let t0 = Value { name: module.names.intern(var r, "%t0"), type_name: i64_ty };
+        let r0 = Value { name: module.names.intern(var r, "%r0"), type_name: err1_ty };
+        let _ = module.emit_instr1(var r, b0, t0, Op::ErrorTry, empty_name(), empty_name(), p0);
+        let _ = module.emit_instr1(var r, b0, r0, Op::ErrorOk, empty_name(), empty_name(), t0);
+        module.set_terminator(b0, return_terminator(r0));
+
+        let cleanup_fn = inline_test_fn(var r, var module, "cleanup_cb", "void");
+        let cb_entry = module.add_block(var r, cleanup_fn, entry_name);
+        module.set_terminator(cb_entry, return_terminator(empty_value()));
+
+        let errdefer_fn = inline_test_fn(var r, var module, "with_errdefer", "E1!i64");
+        let p1 = inline_test_add_param(var r, var module, errdefer_fn, "%x", "E1!i64");
+        let b1 = module.add_block(var r, errdefer_fn, entry_name);
+        let t1 = Value { name: module.names.intern(var r, "%t1"), type_name: i64_ty };
+        let r1 = Value { name: module.names.intern(var r, "%r1"), type_name: err1_ty };
+        var try_with_cleanup = blank_instr_in(var r, t1, Op::ErrorTry, empty_name(), empty_name());
+        try_with_cleanup.args.push(var r, p1);
+        try_with_cleanup.cleanups.push(var r, Cleanup {
+            op: Op::Call,
+            operand: module.function_name(cleanup_fn),
+            args_start: 0,
+            args_len: 0,
+            loads: 0,
+            extern_abi: empty_name(),
+            extern_name: empty_name(),
+            params_start: 0,
+            params_len: 0,
+            variadic_fixed: 0,
+            on_error: true,
+            receiver: null
+        });
+        let _ = module.add_instr(var r, b1, move try_with_cleanup);
+        let _ = module.emit_instr1(var r, b1, r1, Op::ErrorOk, empty_name(), empty_name(), t1);
+        module.set_terminator(b1, return_terminator(r1));
+
+        let mismatch_fn = inline_test_fn(var r, var module, "type_mismatch", "E2!i64");
+        let p2 = inline_test_add_param(var r, var module, mismatch_fn, "%x", "E1!i64");
+        let b2 = module.add_block(var r, mismatch_fn, entry_name);
+        let t2 = Value { name: module.names.intern(var r, "%t2"), type_name: i64_ty };
+        let r2 = Value { name: module.names.intern(var r, "%r2"), type_name: err2_ty };
+        let _ = module.emit_instr1(var r, b2, t2, Op::ErrorTry, empty_name(), empty_name(), p2);
+        let _ = module.emit_instr1(var r, b2, r2, Op::ErrorOk, empty_name(), empty_name(), t2);
+        module.set_terminator(b2, return_terminator(r2));
+
+        let defer_fn = inline_test_fn(var r, var module, "with_defer_between", "E1!i64");
+        let p3 = inline_test_add_param(var r, var module, defer_fn, "%x", "E1!i64");
+        let b3 = module.add_block(var r, defer_fn, entry_name);
+        let t3 = Value { name: module.names.intern(var r, "%t3"), type_name: i64_ty };
+        let r3 = Value { name: module.names.intern(var r, "%r3"), type_name: err1_ty };
+        let _ = module.emit_instr1(var r, b3, t3, Op::ErrorTry, empty_name(), empty_name(), p3);
+        let _ = module.emit_instr0(var r, b3, empty_value(), Op::Call, module.function_name(cleanup_fn), empty_name());
+        let _ = module.emit_instr1(var r, b3, r3, Op::ErrorOk, empty_name(), empty_name(), t3);
+        module.set_terminator(b3, return_terminator(r3));
+
+        return_tried_unions(var r, var module, ok_fn);
+        return_tried_unions(var r, var module, errdefer_fn);
+        return_tried_unions(var r, var module, mismatch_fn);
+        return_tried_unions(var r, var module, defer_fn);
+
+        testing::expect_equal<i64>(0, inline_test_count_op(module, ok_fn, Op::ErrorTry));
+        testing::expect_equal<i64>(0, inline_test_count_op(module, ok_fn, Op::ErrorOk));
+        testing::expect(same_name(module.block_terminator(b0).value.name, p0.name));
+
+        testing::expect_equal<i64>(1, inline_test_count_op(module, errdefer_fn, Op::ErrorTry));
+        testing::expect_equal<i64>(1, inline_test_count_op(module, errdefer_fn, Op::ErrorOk));
+
+        testing::expect_equal<i64>(1, inline_test_count_op(module, mismatch_fn, Op::ErrorTry));
+        testing::expect_equal<i64>(1, inline_test_count_op(module, mismatch_fn, Op::ErrorOk));
+
+        testing::expect_equal<i64>(1, inline_test_count_op(module, defer_fn, Op::ErrorTry));
+        testing::expect_equal<i64>(1, inline_test_count_op(module, defer_fn, Op::ErrorOk));
+    }
+}
+
+test "IR inliner contracts bounded single-caller SCC chains and rejects direct 2-cycles" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let entry_name = module.names.intern(var r, "entry");
+        let then_name = module.names.intern(var r, "then");
+        let else_name = module.names.intern(var r, "else");
+        let i64_ty = module.names.intern(var r, "i64");
+        let bool_ty = module.names.intern(var r, "bool");
+        let gt = module.names.intern(var r, ">");
+        let lit_zero = module.names.intern(var r, "0");
+
+        let f_root = inline_test_fn(var r, var module, "scc_root", "i64");
+        let f_entry = inline_test_fn(var r, var module, "scc_entry", "i64");
+        let f_mid = inline_test_fn(var r, var module, "scc_mid", "i64");
+        let f_leaf = inline_test_fn(var r, var module, "scc_leaf", "i64");
+        let pr = inline_test_add_param(var r, var module, f_root, "%n", "i64");
+        let pe = inline_test_add_param(var r, var module, f_entry, "%n", "i64");
+        let pm = inline_test_add_param(var r, var module, f_mid, "%n", "i64");
+        let pl = inline_test_add_param(var r, var module, f_leaf, "%n", "i64");
+
+        let re = module.add_block(var r, f_root, entry_name);
+        let rr = Value { name: module.names.intern(var r, "%rr"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, re, rr, Op::Call, module.function_name(f_entry), empty_name(), pr);
+        module.set_terminator(re, return_terminator(rr));
+
+        let ee = module.add_block(var r, f_entry, entry_name);
+        let et = module.add_block(var r, f_entry, then_name);
+        let el = module.add_block(var r, f_entry, else_name);
+        let epad = inline_test_emit_pad(var r, var module, ee, pe, 12, "%ep_");
+        let ez = Value { name: module.names.intern(var r, "%ez"), type_name: i64_ty };
+        let ec = Value { name: module.names.intern(var r, "%ec"), type_name: bool_ty };
+        let _ = module.emit_instr0(var r, ee, ez, Op::Const, empty_name(), lit_zero);
+        let _ = module.emit_instr2(var r, ee, ec, Op::Binary, gt, empty_name(), epad, ez);
+        module.set_terminator(ee, branch_terminator(ec, then_name, else_name));
+        let er = Value { name: module.names.intern(var r, "%er"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, et, er, Op::Call, module.function_name(f_mid), empty_name(), epad);
+        module.set_terminator(et, return_terminator(er));
+        module.set_terminator(el, return_terminator(epad));
+
+        let me = module.add_block(var r, f_mid, entry_name);
+        let mpad = inline_test_emit_pad(var r, var module, me, pm, 20, "%mp_");
+        let mr = Value { name: module.names.intern(var r, "%mr"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, me, mr, Op::Call, module.function_name(f_leaf), empty_name(), mpad);
+        module.set_terminator(me, return_terminator(mr));
+
+        let le = module.add_block(var r, f_leaf, entry_name);
+        let lpad = inline_test_emit_pad(var r, var module, le, pl, 20, "%lp_");
+        let lr = Value { name: module.names.intern(var r, "%lr"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, le, lr, Op::Call, module.function_name(f_entry), empty_name(), lpad);
+        module.set_terminator(le, return_terminator(lr));
+
+        let cyc_a = inline_test_fn(var r, var module, "cyc2_a", "i64");
+        let cyc_b = inline_test_fn(var r, var module, "cyc2_b", "i64");
+        let pa = inline_test_add_param(var r, var module, cyc_a, "%n", "i64");
+        let pb = inline_test_add_param(var r, var module, cyc_b, "%n", "i64");
+        let cae = module.add_block(var r, cyc_a, entry_name);
+        let capad = inline_test_emit_pad(var r, var module, cae, pa, 20, "%ca_");
+        let car = Value { name: module.names.intern(var r, "%car"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, cae, car, Op::Call, module.function_name(cyc_b), empty_name(), capad);
+        module.set_terminator(cae, return_terminator(car));
+        let cbe = module.add_block(var r, cyc_b, entry_name);
+        let cbpad = inline_test_emit_pad(var r, var module, cbe, pb, 20, "%cb_");
+        let cbr = Value { name: module.names.intern(var r, "%cbr"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, cbe, cbr, Op::Call, module.function_name(cyc_a), empty_name(), cbpad);
+        module.set_terminator(cbe, return_terminator(cbr));
+
+        var recursive = array::new<Function>(var r);
+        inline_calls_in_region(var r, var module, false, false, OptLevel::Speed, var recursive);
+
+        testing::expect_equal<i64>(0, inline_test_count_calls(module, f_mid, "scc_leaf"));
+        testing::expect_equal<i64>(1, inline_test_count_calls(module, f_mid, "scc_entry"));
+        testing::expect_equal<i64>(1, inline_test_count_calls(module, f_entry, "scc_mid"));
+        testing::expect_equal<i64>(1, inline_test_count_calls(module, cyc_a, "cyc2_b"));
+        testing::expect_equal<i64>(1, inline_test_count_calls(module, cyc_b, "cyc2_a"));
+    }
+}
+
+test "pack_recursive_parameters respects target argument register limits" {
+    region r(mem::page_backing()) {
+        let targets = [3]stdtarget::Target {
+            stdtarget::Target::NativeDarwinArm64,
+            stdtarget::Target::NativeLinux,
+            stdtarget::Target::NativeWindows
+        };
+        let expect_packed = [3]bool{ false, false, true };
+        for 0..3 |ti| {
+            var module = new_module(var r);
+            let f = inline_test_fn(var r, var module, "eval_five", "i64");
+            let p_nodes = inline_test_add_param(var r, var module, f, "%nodes", "[]i64");
+            let p_idx = inline_test_add_param(var r, var module, f, "%idx", "i64");
+            let p_vars = inline_test_add_param(var r, var module, f, "%vars", "[]i64");
+            let i64_ty = module.names.intern(var r, "i64");
+            let bool_ty = module.names.intern(var r, "bool");
+            let entry_name = module.names.intern(var r, "entry");
+            let base_name = module.names.intern(var r, "base");
+            let rec_name = module.names.intern(var r, "rec");
+            let entry = module.add_block(var r, f, entry_name);
+            let base = module.add_block(var r, f, base_name);
+            let rec = module.add_block(var r, f, rec_name);
+            let zero = Value { name: module.names.intern(var r, "%z"), type_name: i64_ty };
+            let one = Value { name: module.names.intern(var r, "%o"), type_name: i64_ty };
+            let cond = Value { name: module.names.intern(var r, "%c"), type_name: bool_ty };
+            let lit_zero = module.names.intern(var r, "0");
+            let lit_one = module.names.intern(var r, "1");
+            let le_op = module.names.intern(var r, "<=");
+            let sub_op = module.names.intern(var r, "-");
+            let _ = module.emit_instr0(var r, entry, zero, Op::Const, empty_name(), lit_zero);
+            let _ = module.emit_instr2(var r, entry, cond, Op::Binary, le_op, empty_name(), p_idx, zero);
+            module.set_terminator(entry, branch_terminator(cond, base_name, rec_name));
+            let v0 = Value { name: module.names.intern(var r, "%v0"), type_name: i64_ty };
+            let _ = module.emit_instr2(var r, base, v0, Op::SliceIndex, empty_name(), empty_name(), p_vars, p_idx);
+            module.set_terminator(base, return_terminator(v0));
+            let next = Value { name: module.names.intern(var r, "%next"), type_name: i64_ty };
+            let res = Value { name: module.names.intern(var r, "%res"), type_name: i64_ty };
+            let _ = module.emit_instr0(var r, rec, one, Op::Const, empty_name(), lit_one);
+            let _ = module.emit_instr2(var r, rec, next, Op::Binary, sub_op, empty_name(), p_idx, one);
+            var call = blank_instr_in(var r, res, Op::Call, module.function_name(f), empty_name());
+            call.args.push(var r, p_nodes);
+            call.args.push(var r, next);
+            call.args.push(var r, p_vars);
+            let _ = module.add_instr(var r, rec, move call);
+            module.set_terminator(rec, return_terminator(res));
+
+            var recursive = array::new<Function>(var r);
+            recursive.push(var r, f);
+            let limit = recursive_arg_reg_limit(targets[ti], ti == 0);
+            pack_recursive_parameters(var r, var module, recursive, limit);
+            let packed = module.functions.len() > 1;
+            testing::expect_equal<bool>(expect_packed[ti], packed);
+        }
+    }
+}

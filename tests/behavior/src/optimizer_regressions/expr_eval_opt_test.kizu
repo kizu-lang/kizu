@@ -1,0 +1,246 @@
+import std::mem;
+import std::testing;
+
+error OptEvalError {
+    BadTag,
+    Overflow,
+}
+
+error OuterError {
+    Wrapped,
+}
+
+struct TraceLog {
+    errdefer_hits: i64,
+    defer_hits: i64,
+}
+
+fn fallible_step(x: i64) -> OptEvalError!i64 {
+    if x < 0 {
+        return OptEvalError::BadTag;
+    }
+    if x > 10000 {
+        return OptEvalError::Overflow;
+    }
+    return x * 3 + 1;
+}
+
+fn tail_try_direct(x: i64) -> OptEvalError!i64 {
+    return try fallible_step(x);
+}
+
+fn record_errdefer(var log: TraceLog) -> void {
+    log.errdefer_hits = log.errdefer_hits + 1;
+    return;
+}
+
+fn record_defer(var log: TraceLog) -> void {
+    log.defer_hits = log.defer_hits + 1;
+    return;
+}
+
+fn tail_try_with_errdefer(x: i64, var log: TraceLog) -> OptEvalError!i64 {
+    errdefer record_errdefer(var log);
+    return try fallible_step(x);
+}
+
+fn tail_try_with_defer(x: i64, var log: TraceLog) -> OptEvalError!i64 {
+    defer record_defer(var log);
+    return try fallible_step(x);
+}
+
+fn tail_try_converted(x: i64) -> OuterError!i64 {
+    let v = fallible_step(x) catch return OuterError::Wrapped;
+    return v;
+}
+
+enum SwTag {
+    Rec0,
+    Rec1,
+    LeafA,
+    Rec2,
+    Rec3,
+    LeafB,
+    Rec4,
+    Rec5,
+}
+
+struct SwNode {
+    tag: SwTag,
+    val: i64,
+    left: i32,
+    right: i32,
+}
+
+fn eval_mid_leaf_switch(nodes: []SwNode, idx: i32, vars: []i64) -> OptEvalError!i64 {
+    let n = nodes[cast<i64>(idx)];
+    return match n.tag {
+        Rec0 => (try eval_mid_leaf_switch(nodes, n.left, vars)) + (try eval_mid_leaf_switch(nodes, n.right, vars)),
+        Rec1 => (try eval_mid_leaf_switch(nodes, n.left, vars)) - (try eval_mid_leaf_switch(nodes, n.right, vars)),
+        LeafA => n.val,
+        Rec2 => (try eval_mid_leaf_switch(nodes, n.left, vars)) * (try eval_mid_leaf_switch(nodes, n.right, vars)),
+        Rec3 => -(try eval_mid_leaf_switch(nodes, n.left, vars)),
+        LeafB => vars[n.val],
+        Rec4 => (try eval_mid_leaf_switch(nodes, n.left, vars)) + 10,
+        Rec5 => {
+            let v = try eval_mid_leaf_switch(nodes, n.left, vars);
+            if v == 0 {
+                return OptEvalError::BadTag;
+            }
+            v * 2
+        },
+    };
+}
+
+struct MiniParser {
+    pos: i64,
+}
+
+fn mini_parse_top(toks: []i64, var p: MiniParser) -> OptEvalError!i64 {
+    return try mini_parse_add(toks, var p);
+}
+
+fn mini_parse_add(toks: []i64, var p: MiniParser) -> OptEvalError!i64 {
+    var acc = try mini_parse_mul(toks, var p);
+    while p.pos < mem::count<i64>(toks) and toks[p.pos] == -1 {
+        p.pos = p.pos + 1;
+        let rhs = try mini_parse_mul(toks, var p);
+        acc = acc + rhs;
+    }
+    return acc;
+}
+
+fn mini_parse_mul(toks: []i64, var p: MiniParser) -> OptEvalError!i64 {
+    var acc = try mini_parse_atom(toks, var p);
+    while p.pos < mem::count<i64>(toks) and toks[p.pos] == -2 {
+        p.pos = p.pos + 1;
+        let rhs = try mini_parse_atom(toks, var p);
+        acc = acc * rhs;
+    }
+    return acc;
+}
+
+fn mini_parse_atom(toks: []i64, var p: MiniParser) -> OptEvalError!i64 {
+    if p.pos >= mem::count<i64>(toks) {
+        return OptEvalError::BadTag;
+    }
+    let t = toks[p.pos];
+    if t == -3 {
+        p.pos = p.pos + 1;
+        let inner = try mini_parse_top(toks, var p);
+        if p.pos >= mem::count<i64>(toks) or toks[p.pos] != -4 {
+            return OptEvalError::BadTag;
+        }
+        p.pos = p.pos + 1;
+        return inner;
+    }
+    if t < 0 {
+        return OptEvalError::BadTag;
+    }
+    p.pos = p.pos + 1;
+    return t;
+}
+
+test "non-void tail try propagation preserves errdefer and defer semantics" {
+    if tail_try_direct(10) |v| {
+        testing::expect_equal<i64>(31, v);
+    } else |_| {
+        testing::expect(false);
+    }
+    if tail_try_direct(-5) |_| {
+        testing::expect(false);
+    } else |e| {
+        testing::expect(e == OptEvalError::BadTag);
+    }
+
+    var log = TraceLog { errdefer_hits: 0, defer_hits: 0 };
+    if tail_try_with_errdefer(4, var log) |v| {
+        testing::expect_equal<i64>(13, v);
+    } else |_| {
+        testing::expect(false);
+    }
+    testing::expect_equal<i64>(0, log.errdefer_hits);
+
+    if tail_try_with_errdefer(-1, var log) |_| {
+        testing::expect(false);
+    } else |e| {
+        testing::expect(e == OptEvalError::BadTag);
+    }
+    testing::expect_equal<i64>(1, log.errdefer_hits);
+
+    if tail_try_with_defer(5, var log) |v| {
+        testing::expect_equal<i64>(16, v);
+    } else |_| {
+        testing::expect(false);
+    }
+    testing::expect_equal<i64>(1, log.defer_hits);
+
+    if tail_try_with_defer(20000, var log) |_| {
+        testing::expect(false);
+    } else |e| {
+        testing::expect(e == OptEvalError::Overflow);
+    }
+    testing::expect_equal<i64>(2, log.defer_hits);
+
+    if tail_try_converted(-2) |_| {
+        testing::expect(false);
+    } else |e| {
+        testing::expect(e == OuterError::Wrapped);
+    }
+}
+
+test "jump-table switch with mid-table leaf arms evaluates accurately across recursive and leaf paths" {
+    let nodes = [8]SwNode{
+        SwNode { tag: SwTag::LeafA, val: 7, left: 0, right: 0 },
+        SwNode { tag: SwTag::LeafB, val: 1, left: 0, right: 0 },
+        SwNode { tag: SwTag::Rec0, val: 0, left: 0, right: 1 },
+        SwNode { tag: SwTag::Rec2, val: 0, left: 2, right: 1 },
+        SwNode { tag: SwTag::Rec3, val: 0, left: 3, right: 0 },
+        SwNode { tag: SwTag::Rec4, val: 0, left: 4, right: 0 },
+        SwNode { tag: SwTag::LeafA, val: 0, left: 0, right: 0 },
+        SwNode { tag: SwTag::Rec5, val: 0, left: 6, right: 0 },
+    };
+    let vars = [2]i64{ 10, 5 };
+    let ns = nodes.as_slice();
+    let vs = vars.as_slice();
+
+    if eval_mid_leaf_switch(ns, 0, vs) |v| {
+        testing::expect_equal<i64>(7, v);
+    } else |_| {
+        testing::expect(false);
+    }
+    if eval_mid_leaf_switch(ns, 1, vs) |v| {
+        testing::expect_equal<i64>(5, v);
+    } else |_| {
+        testing::expect(false);
+    }
+    if eval_mid_leaf_switch(ns, 5, vs) |v| {
+        testing::expect_equal<i64>(-50, v);
+    } else |_| {
+        testing::expect(false);
+    }
+    if eval_mid_leaf_switch(ns, 7, vs) |_| {
+        testing::expect(false);
+    } else |e| {
+        testing::expect(e == OptEvalError::BadTag);
+    }
+}
+
+test "mutually recursive parser SCC chain returns exact values and errors" {
+    let ok_toks = [9]i64{ -3, 2, -1, 3, -4, -2, 4, -1, 5 };
+    var p1 = MiniParser { pos: 0 };
+    if mini_parse_top(ok_toks.as_slice(), var p1) |v| {
+        testing::expect_equal<i64>(25, v);
+        testing::expect_equal<i64>(9, p1.pos);
+    } else |_| {
+        testing::expect(false);
+    }
+
+    let bad_toks = [4]i64{ -3, 2, -1, 3 };
+    var p2 = MiniParser { pos: 0 };
+    if mini_parse_top(bad_toks.as_slice(), var p2) |_| {
+        testing::expect(false);
+    } else |e| {
+        testing::expect(e == OptEvalError::BadTag);
+    }
+}

@@ -259,8 +259,7 @@ fn defer_frame(var mem_r: mem::Region, var func: MFunction, allocation: Allocati
     if !early_exit {
         return null;
     }
-    let tables = plan_jump_tables(var mem_r, func, allocation.order, true);
-    if tables.tables.len() > 0 {
+    if !jump_tables_safe_for_deferred_frame(var mem_r, func, allocation.order, entry, members) {
         return null;
     }
     let plan = DeferredFrame { entry: entry, members: move members, volatile_saves: 0, float_zero: -1 };
@@ -388,8 +387,343 @@ fn has_call_free_return(var mem_r: mem::Region, func: MFunction) -> bool {
     return false;
 }
 
+struct SwitchArm {
+    block: i64,
+    value: i64,
+    hit: i64,
+    is_zero: bool,
+    cmp_inst: MInst,
+}
+
+fn switch_arm_width(block: MBlock) -> i64 {
+    if block.term == Term::Zero or block.term == Term::NonZero {
+        return 8;
+    }
+    if block.insts.len() == 0 {
+        return 0;
+    }
+    return block.insts.get_or_panic(block.insts.len() - 1).width;
+}
+
+fn is_leaf_switch_arm(
+    var mem_r: mem::Region, func: MFunction, place: array::Array<i64>, arm_hit: i64, switch_head: i64
+) -> bool {
+    if arm_hit <= 0 or arm_hit == switch_head {
+        return false;
+    }
+    var visited = array::new<bool>(var mem_r);
+    for 0..func.blocks.len() |_i| {
+        visited.push(var mem_r, false);
+    }
+    var work = array::new<i64>(var mem_r);
+    work.push(var mem_r, arm_hit);
+    visited[arm_hit] = true;
+    var pos = 0;
+    var inst_count = 0;
+    var saw_return = false;
+    while work.get(pos) |id| {
+        pos = pos + 1;
+        if pos > 16 or id == 0 or id == switch_head {
+            return false;
+        }
+        var is_stop = false;
+        var is_ret = false;
+        var ok = false;
+        if func.blocks.at(id) |block| {
+            ok = true;
+            if block.term == Term::Stop {
+                if frame_returning_call(block) {
+                    return false;
+                }
+                is_stop = true;
+            } else {
+                if block.term == Term::Open or block.term == Term::TailCall or
+                    frame_returning_call(block) or block_uses_stack(block, false) {
+                    return false;
+                }
+                var ii = 0;
+                while block.insts.get(ii) |inst| {
+                    ii = ii + 1;
+                    if is_vector(inst.op) or inst.op == MOp::FArg or inst.op == MOp::FRet {
+                        return false;
+                    }
+                }
+                inst_count = inst_count + block.insts.len();
+                if inst_count > 12 {
+                    return false;
+                }
+                if block.term == Term::Return {
+                    is_ret = true;
+                }
+            }
+        }
+        if !ok {
+            return false;
+        }
+        if is_stop {
+            continue;
+        }
+        if is_ret {
+            saw_return = true;
+            continue;
+        }
+        let id_place = place.get_or_panic(id);
+        for 0..2 |edge| {
+            let succ = func.successor(id, edge);
+            if succ < 0 {
+                continue;
+            }
+            if succ == 0 or succ == switch_head or place.get_or_panic(succ) <= id_place {
+                return false;
+            }
+            if !visited.get_or_panic(succ) {
+                visited[succ] = true;
+                work.push(var mem_r, succ);
+            }
+        }
+    }
+    return saw_return;
+}
+
+fn find_prefix_switch_head(func: MFunction, predecessors: array::Array<i64>) -> i64 {
+    var cur = 0;
+    var steps = 0;
+    while steps < 4 {
+        steps = steps + 1;
+        var found = false;
+        var next_cur = -1;
+        var term_kind = Term::Open;
+        var s0 = -1;
+        var s1 = -1;
+        if func.blocks.at(cur) |block| {
+            if frame_returning_call(block) or block_uses_stack(block, cur == 0) {
+                return -1;
+            }
+            if case_branch(block, true) |arm| {
+                if is_vreg(arm.reg) and arm.miss > 0 and predecessors.get_or_panic(arm.miss) == 1 {
+                    if func.blocks.at(arm.miss) |next_blk| {
+                        if case_branch(next_blk, false) |next_arm| {
+                            if next_arm.reg == arm.reg {
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+            term_kind = block.term;
+            s0 = block.succ0;
+            s1 = block.succ1;
+            if term_kind == Term::Jump {
+                next_cur = block.succ0;
+            }
+        } else {
+            return -1;
+        }
+        if found {
+            return cur;
+        }
+        if term_kind == Term::Jump {
+            if next_cur <= 0 or next_cur == cur or predecessors.get_or_panic(next_cur) != 1 {
+                return -1;
+            }
+            cur = next_cur;
+            continue;
+        }
+        if term_kind == Term::Flags or term_kind == Term::Zero or term_kind == Term::NonZero {
+            let stop0 = if s0 >= 0 {
+                if func.blocks.at(s0) |b0| { b0.term == Term::Stop and !frame_returning_call(b0) } else { false }
+            } else {
+                false
+            };
+            let stop1 = if s1 >= 0 {
+                if func.blocks.at(s1) |b1| { b1.term == Term::Stop and !frame_returning_call(b1) } else { false }
+            } else {
+                false
+            };
+            if stop0 and !stop1 and s1 > 0 and s1 != cur and predecessors.get_or_panic(s1) == 1 {
+                cur = s1;
+                continue;
+            }
+            if stop1 and !stop0 and s0 > 0 and s0 != cur and predecessors.get_or_panic(s0) == 1 {
+                cur = s0;
+                continue;
+            }
+        }
+        return -1;
+    }
+    return -1;
+}
+
+fn peel_leaf_switch_arms(
+    var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>, place: array::Array<i64>
+) -> bool {
+    var predecessors = array::new<i64>(var mem_r);
+    for 0..func.blocks.len() |_i| {
+        predecessors.push(var mem_r, 0);
+    }
+    for 0..order.len() |i| {
+        let b = order.get_or_panic(i);
+        for 0..2 |edge| {
+            let succ = func.successor(b, edge);
+            if succ >= 0 {
+                predecessors[succ] = predecessors.get_or_panic(succ) + 1;
+            }
+        }
+    }
+    let switch_head = find_prefix_switch_head(func, predecessors);
+    if switch_head < 0 {
+        return false;
+    }
+    var first = CaseBranch { reg: reg_none(), value: 0, hit: -1, miss: -1 };
+    var expected_width = 0;
+    if func.blocks.at(switch_head) |head_block| {
+        first = case_branch(head_block, true) orelse return false;
+        expected_width = switch_arm_width(head_block);
+    } else {
+        return false;
+    }
+    if !is_vreg(first.reg) or (expected_width != 4 and expected_width != 8) {
+        return false;
+    }
+    var arms = array::new<SwitchArm>(var mem_r);
+    var cur = switch_head;
+    var arm = first;
+    var default_miss = -1;
+    while arms.len() < 64 {
+        var blk_width = 0;
+        var is_zero = false;
+        var cmp_inst = blank(MOp::CmpImm);
+        if func.blocks.at(cur) |blk| {
+            blk_width = switch_arm_width(blk);
+            is_zero = blk.term == Term::Zero or blk.term == Term::NonZero;
+            if !is_zero {
+                cmp_inst = blk.insts.get_or_panic(blk.insts.len() - 1);
+            }
+        } else {
+            return false;
+        }
+        if blk_width != expected_width {
+            return false;
+        }
+        var dup = false;
+        for 0..arms.len() |ai| {
+            if arms.get_or_panic(ai).value == arm.value {
+                dup = true;
+                break;
+            }
+        }
+        if dup {
+            return false;
+        }
+        arms.push(var mem_r, SwitchArm {
+            block: cur, value: arm.value, hit: arm.hit, is_zero: is_zero, cmp_inst: cmp_inst
+        });
+        default_miss = arm.miss;
+        if arm.miss <= 0 or arm.miss == switch_head or predecessors.get_or_panic(arm.miss) != 1 {
+            break;
+        }
+        var has_next = false;
+        var next_arm = first;
+        if func.blocks.at(arm.miss) |next_blk| {
+            if case_branch(next_blk, false) |parsed| {
+                if parsed.reg == first.reg {
+                    next_arm = parsed;
+                    has_next = true;
+                }
+            }
+        }
+        if !has_next {
+            break;
+        }
+        cur = arm.miss;
+        arm = next_arm;
+    }
+    if arms.len() < 4 or default_miss < 0 {
+        return false;
+    }
+    var leaf_indices = array::new<i64>(var mem_r);
+    var nonleaf_indices = array::new<i64>(var mem_r);
+    var seen_nonleaf = false;
+    var needs_reorder = false;
+    for 0..arms.len() |i| {
+        let item = arms.get_or_panic(i);
+        if is_leaf_switch_arm(var mem_r, func, place, item.hit, switch_head) {
+            leaf_indices.push(var mem_r, i);
+            if seen_nonleaf {
+                needs_reorder = true;
+            }
+        } else {
+            nonleaf_indices.push(var mem_r, i);
+            seen_nonleaf = true;
+        }
+    }
+    if !needs_reorder or leaf_indices.len() == 0 or leaf_indices.len() > 3 or nonleaf_indices.len() == 0 {
+        return false;
+    }
+    var reordered = array::new<SwitchArm>(var mem_r);
+    for 0..leaf_indices.len() |i| {
+        reordered.push(var mem_r, arms.get_or_panic(leaf_indices.get_or_panic(i)));
+    }
+    for 0..nonleaf_indices.len() |i| {
+        reordered.push(var mem_r, arms.get_or_panic(nonleaf_indices.get_or_panic(i)));
+    }
+    let first_was_zero = arms.get_or_panic(0).is_zero;
+    let total = arms.len();
+    for 0..total |k| {
+        let target_blk = arms.get_or_panic(k).block;
+        let placed = reordered.get_or_panic(k);
+        let next_miss = if k + 1 < total { arms.get_or_panic(k + 1).block } else { default_miss };
+        if k == 0 {
+            if !first_was_zero {
+                if func.blocks.at_mut(target_blk) |blk| {
+                    let keep = blk.insts.len() - 1;
+                    if blk.insts.truncate(mem::page_allocator(), keep) {} else |_| {}
+                }
+            }
+        } else {
+            if func.blocks.at_mut(target_blk) |blk| {
+                if blk.insts.truncate(mem::page_allocator(), 0) {} else |_| {}
+            }
+        }
+        if placed.is_zero {
+            func.end(target_blk, Term::Zero, Cond::Eq, first.reg, placed.hit, next_miss);
+        } else {
+            func.emit(var mem_r, target_blk, placed.cmp_inst);
+            func.end(target_blk, Term::Flags, Cond::Eq, reg_none(), placed.hit, next_miss);
+        }
+    }
+    return true;
+}
+
+fn is_switch_chain_head(func: MFunction, id: i64) -> bool {
+    var first = CaseBranch { reg: reg_none(), value: 0, hit: -1, miss: -1 };
+    if func.blocks.at(id) |blk| {
+        first = case_branch(blk, true) orelse return false;
+    } else {
+        return false;
+    }
+    var cur = first.miss;
+    var count = 1;
+    while count < 4 and cur > 0 {
+        var next_miss = -1;
+        if func.blocks.at(cur) |next_blk| {
+            if case_branch(next_blk, false) |next_arm| {
+                if next_arm.reg == first.reg {
+                    next_miss = next_arm.miss;
+                }
+            }
+        }
+        if next_miss < 0 {
+            break;
+        }
+        count = count + 1;
+        cur = next_miss;
+    }
+    return count >= 4;
+}
+
 fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var parked: array::Array<i64>, arch: Arch) -> i64 {
-    if func.blocks.len() < 3 or !func.calls {
+    if arch == Arch::Amd64Windows or func.blocks.len() < 3 or !func.calls {
         return -1;
     }
     if func.blocks.at(0) |first| {
@@ -407,6 +741,19 @@ fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var park
     var looped = array::new<bool>(var mem_r);
     dominators(var mem_r, func, order, var place, var idom, var looped);
     var entry = deferred_call_entry(func, order, place, idom);
+    var peeled = false;
+    if entry <= 0 {
+        if peel_leaf_switch_arms(var mem_r, var func, order, place) {
+            peeled = true;
+            order = array::new<i64>(var mem_r);
+            reverse_postorder(var mem_r, func, var order);
+            place = array::new<i64>(var mem_r);
+            idom = array::new<i64>(var mem_r);
+            looped = array::new<bool>(var mem_r);
+            dominators(var mem_r, func, order, var place, var idom, var looped);
+            entry = deferred_call_entry(func, order, place, idom);
+        }
+    }
     if entry <= 0 {
         return -1;
     }
@@ -453,7 +800,8 @@ fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var park
             early_exit = early_exit or block.term == Term::Return;
         }
     }
-    if !early_exit or members.get_or_panic(0) or (branches < 2 and (arch != Arch::Amd64 or !func.extended_args)) {
+    let min_branches = if peeled or is_switch_chain_head(func, entry) { 1 } else { 2 };
+    if !early_exit or members.get_or_panic(0) or (branches < min_branches and (arch != Arch::Amd64 or !func.extended_args)) {
         return -1;
     }
     var setup = entry;
@@ -610,8 +958,37 @@ fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var park
     return setup;
 }
 
+fn jump_tables_safe_for_deferred_frame(
+    var mem_r: mem::Region, func: MFunction, order: array::Array<i64>, entry: i64, members: array::Array<bool>
+) -> bool {
+    let tables = plan_jump_tables(var mem_r, func, order, true);
+    if tables.tables.len() == 0 {
+        return true;
+    }
+    if entry < 0 or entry >= tables.omitted.len() or tables.omitted.get_or_panic(entry) {
+        return false;
+    }
+    for 0..order.len() |i| {
+        let head = order.get_or_panic(i);
+        let table = tables.at(head) orelse continue;
+        if !members.get_or_panic(head) {
+            return false;
+        }
+        if table.miss < 0 or !members.get_or_panic(table.miss) {
+            return false;
+        }
+        for table.start..table.start + table.count |ti| {
+            let target = tables.targets.get_or_panic(ti);
+            if target < 0 or !members.get_or_panic(target) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 fn defer_split_frame(var mem_r: mem::Region, func: MFunction, entry: i64, order: array::Array<i64>, saved: array::Array<i64>, arch: Arch) -> ?DeferredFrame {
-    if entry < 0 {
+    if entry < 0 or arch == Arch::Amd64Windows {
         return null;
     }
     var members = array::new<bool>(var mem_r);
@@ -671,8 +1048,7 @@ fn defer_split_frame(var mem_r: mem::Region, func: MFunction, entry: i64, order:
     if !found {
         return null;
     }
-    let tables = plan_jump_tables(var mem_r, func, order, true);
-    if tables.tables.len() != 0 {
+    if !jump_tables_safe_for_deferred_frame(var mem_r, func, order, entry, members) {
         return null;
     }
     if arch == Arch::Arm64 {
@@ -1057,8 +1433,7 @@ fn defer_call_frame(var mem_r: mem::Region, var func: MFunction, var allocation:
         replacements.push(var mem_r, transfer);
         spare_cursor = found + 1;
     }
-    let tables = plan_jump_tables(var mem_r, func, allocation.order, true);
-    if tables.tables.len() != 0 {
+    if !jump_tables_safe_for_deferred_frame(var mem_r, func, allocation.order, entry, members) {
         return null;
     }
     var setup = entry;
