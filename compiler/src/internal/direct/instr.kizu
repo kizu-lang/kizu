@@ -3183,6 +3183,9 @@ fn (self: Selector) instrs_cost(module: ir::Module, node: ir::BlockNode) -> i64 
     while node.instrs.get(index) |instr| {
         index = index + 1;
         let instr_node = module.instrs.at(instr.node);
+        if instr_node.cleanups.len() > 0 {
+            return 0 - 1;
+        }
         match instr_node.op {
             Const => {
                 if !module.names.starts_with(instr_node.result.type_name, "[]") {
@@ -3194,6 +3197,9 @@ fn (self: Selector) instrs_cost(module: ir::Module, node: ir::BlockNode) -> i64 
                 continue;
             },
             Cast => {
+                if !self.is_speculatable_cast(module, instr_node) {
+                    return 0 - 1;
+                }
                 cost = cost + 1;
             },
             Unary => {
@@ -3237,7 +3243,7 @@ fn (self: Selector) instrs_cost(module: ir::Module, node: ir::BlockNode) -> i64 
                 }
                 if module.names.is(instr_node.operand, "/") or module.names.is(instr_node.operand, "%") {
                     let right = instr_node.args.get(1) orelse return 0 - 1;
-                    if !self.defined_const(module, node, right) {
+                    if !self.defined_const_safe_divisor(module, node, right, shape.signed) {
                         return 0 - 1;
                     }
                     cost = cost + 2;
@@ -3251,21 +3257,63 @@ fn (self: Selector) instrs_cost(module: ir::Module, node: ir::BlockNode) -> i64 
     return cost;
 }
 
-fn (self: Selector) defined_const(module: ir::Module, node: ir::BlockNode, value: ir::Value) -> bool {
+fn safe_const_divisor(d: i64, signed: bool) -> bool {
+    if d == 0 {
+        return false;
+    }
+    if signed and (d == 0 - 1 or d == i64::MIN) {
+        return false;
+    }
+    return true;
+}
+
+fn (self: Selector) defined_const_safe_divisor(module: ir::Module, node: ir::BlockNode, value: ir::Value, signed: bool) -> bool {
     let held = self.val(value.name);
     if held.kind == ValKind::Const {
-        return held.imm != 0;
+        return safe_const_divisor(held.imm, signed);
     }
     var index = 0;
     while node.instrs.get(index) |instr| {
         index = index + 1;
         let instr_node = module.instrs.at(instr.node);
         if instr_node.op == ir::Op::Const and ir::same_name(instr_node.result.name, value.name) {
+            let shape = shape_of(module, instr_node.result.type_name);
+            if shape.class != Class::Scalar {
+                return false;
+            }
             let text = ir::name_text(module.names, instr_node.immediate);
             let bytes = text.as_bytes();
             let parsed = parse_integer(bytes) orelse return false;
-            return parsed != 0;
+            let normalized = normalize_imm(parsed, shape);
+            return safe_const_divisor(normalized, signed);
         }
+    }
+    return false;
+}
+
+fn (self: Selector) is_speculatable_cast(module: ir::Module, instr_node: ir::InstrNode) -> bool {
+    let source = instr_node.args.get(0) orelse return false;
+    let from = shape_of(module, source.type_name);
+    let to = shape_of(module, instr_node.result.type_name);
+    if module.has_constrained_types {
+        if !ir::same_name(module.scalar_type(instr_node.result.type_name), instr_node.result.type_name) {
+            return false;
+        }
+        if from.class != Class::Scalar or to.class != Class::Scalar {
+            return false;
+        }
+    }
+    if from.class == Class::Scalar and to.class == Class::Scalar {
+        return true;
+    }
+    if is_x86(self.arch) {
+        return false;
+    }
+    if from.class == Class::Float and to.class == Class::Float {
+        return (from.size == 4 or from.size == 8) and (to.size == 4 or to.size == 8);
+    }
+    if from.class == Class::Scalar and to.class == Class::Float {
+        return !module.names.is(source.type_name, "bool") and (to.size == 4 or to.size == 8);
     }
     return false;
 }
@@ -3487,7 +3535,9 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
     if join < 0 or join == taken and side_taken >= 0 or join == other and side_other >= 0 {
         return false;
     }
-    if module.optimized and self.is_load_address_recurrence(var mem_r, module, join, term.cond) {
+    if module.optimized and
+        !self.is_bisection_or_symmetric_select(var mem_r, module, block_name, term, join, side_taken, side_other, term.cond) and
+        self.is_load_address_recurrence(var mem_r, module, join, term.cond) {
         return false;
     }
     let join_block = self.ir_blocks.get(join) orelse return false;
@@ -3694,11 +3744,27 @@ fn is_ir_mem_load(op: ir::Op) -> bool {
         ArrayGetOrPanic => true,
         ArrayGet => true,
         RefLoad => true,
+        FieldRef => true,
         VolatileLoad => true,
         TableGet => true,
         UnionLoad => true,
         _ => false,
     };
+}
+
+fn is_pointer_or_ref_type(module: ir::Module, type_name: ir::Name) -> bool {
+    let base = module.scalar_type(type_name);
+    let text = ir::name_text(module.names, base);
+    let bytes = text.as_bytes();
+    return mem::starts_with(bytes, "&") or mem::starts_with(bytes, "ptr<") or
+        mem::starts_with(bytes, "?ptr<") or mem::starts_with(bytes, "std::mem::Box<");
+}
+
+fn is_bisection_index_type(module: ir::Module, type_name: ir::Name) -> bool {
+    let base = module.scalar_type(type_name);
+    return module.names.is(base, "i64") or module.names.is(base, "u64") or
+        module.names.is(base, "usize") or module.names.is(base, "isize") or
+        module.names.is(base, "i32") or module.names.is(base, "u32");
 }
 
 fn names_contain(list: array::Array<ir::Name>, target: ir::Name) -> bool {
@@ -3710,6 +3776,171 @@ fn names_contain(list: array::Array<ir::Name>, target: ir::Name) -> bool {
         }
     }
     return false;
+}
+
+fn (self: Selector) is_equality_cond(module: ir::Module, cond_value: ir::Value) -> bool {
+    let def = self.def_of(cond_value.name) orelse return false;
+    let dnode = module.instrs.at(def.node);
+    if dnode.op == ir::Op::Unary and module.names.is(dnode.operand, "!") {
+        if dnode.args.get(0) |inner| {
+            return self.is_equality_cond(module, inner);
+        }
+        return false;
+    }
+    if dnode.op == ir::Op::Binary {
+        return module.names.is(dnode.operand, "==") or module.names.is(dnode.operand, "!=");
+    }
+    return dnode.op == ir::Op::PtrHas or dnode.op == ir::Op::OptHas or dnode.op == ir::Op::ErrorHas;
+}
+
+fn (self: Selector) value_from_mem_load(var mem_r: mem::Region, module: ir::Module, start: ir::Name) -> bool {
+    var queue = array::new<ir::Name>(var mem_r);
+    queue.push(var mem_r, start);
+    var head = 0;
+    while head < 16 {
+        let cur = queue.get(head) orelse return false;
+        head = head + 1;
+        let def = self.def_of(cur) orelse continue;
+        let dnode = module.instrs.at(def.node);
+        if dnode.op == ir::Op::Phi {
+            continue;
+        }
+        if is_ir_mem_load(dnode.op) {
+            return true;
+        }
+        var ai = 0;
+        while dnode.args.get(ai) |arg| {
+            ai = ai + 1;
+            if !ir::is_empty(arg.name) and !names_contain(queue, arg.name) {
+                queue.push(var mem_r, arg.name);
+            }
+        }
+    }
+    return false;
+}
+
+fn (self: Selector) find_loop_header_for_join(module: ir::Module, join: i64) -> i64 {
+    var cur = join;
+    var hops = 0;
+    while hops < 3 {
+        let blk = self.ir_blocks.get(cur) orelse return 0 - 1;
+        let bnode = module.blocks.at(blk.node);
+        if bnode.terminator.op != ir::TermOp::Jump {
+            return 0 - 1;
+        }
+        let next = self.block(bnode.terminator.target);
+        if next < 0 or next == join {
+            return 0 - 1;
+        }
+        let nblk = self.ir_blocks.get(next) orelse return 0 - 1;
+        let nnode = module.blocks.at(nblk.node);
+        if nnode.instrs.get(0) |first| {
+            if module.instrs.at(first.node).op == ir::Op::Phi {
+                return next;
+            }
+        }
+        cur = next;
+        hops = hops + 1;
+    }
+    return 0 - 1;
+}
+
+fn (self: Selector) header_phi_for_join(module: ir::Module, header_node: ir::BlockNode, join_phi_name: ir::Name) -> ir::Name {
+    var ii = 0;
+    while header_node.instrs.get(ii) |instr| {
+        ii = ii + 1;
+        let phi = module.instrs.at(instr.node);
+        if phi.op != ir::Op::Phi {
+            break;
+        }
+        var inc_i = 0;
+        while phi.incoming.get(inc_i) |inc| {
+            inc_i = inc_i + 1;
+            if ir::same_name(inc.value.name, join_phi_name) {
+                return phi.result.name;
+            }
+        }
+    }
+    return ir::empty_name();
+}
+
+fn (self: Selector) is_bisection_or_symmetric_select(
+    var mem_r: mem::Region,
+    module: ir::Module,
+    block_name: ir::Name,
+    term: ir::Terminator,
+    join: i64,
+    side_taken: i64,
+    side_other: i64,
+    cond_value: ir::Value
+) -> bool {
+    if self.is_equality_cond(module, cond_value) {
+        return false;
+    }
+    var total_cost = 0;
+    if side_taken >= 0 {
+        let c = self.speculation_cost(module, side_taken);
+        if c < 0 {
+            return false;
+        }
+        total_cost = total_cost + c;
+    }
+    if side_other >= 0 {
+        let c = self.speculation_cost(module, side_other);
+        if c < 0 {
+            return false;
+        }
+        total_cost = total_cost + c;
+    }
+    if total_cost > 2 {
+        return false;
+    }
+    let join_block = self.ir_blocks.get(join) orelse return false;
+    let join_node = module.blocks.at(join_block.node);
+    let i0 = join_node.instrs.get(0) orelse return false;
+    let i1 = join_node.instrs.get(1) orelse return false;
+    let phi0 = module.instrs.at(i0.node);
+    let phi1 = module.instrs.at(i1.node);
+    if phi0.op != ir::Op::Phi or phi1.op != ir::Op::Phi {
+        return false;
+    }
+    if join_node.instrs.get(2) |i2| {
+        if module.instrs.at(i2.node).op == ir::Op::Phi {
+            return false;
+        }
+    }
+    if !is_bisection_index_type(module, phi0.result.type_name) or
+        !is_bisection_index_type(module, phi1.result.type_name) {
+        return false;
+    }
+    let header = self.find_loop_header_for_join(module, join);
+    if header < 0 {
+        return false;
+    }
+    let hblk = self.ir_blocks.get(header) orelse return false;
+    let hnode = module.blocks.at(hblk.node);
+    let hphi0 = self.header_phi_for_join(module, hnode, phi0.result.name);
+    let hphi1 = self.header_phi_for_join(module, hnode, phi1.result.name);
+    if ir::is_empty(hphi0) or ir::is_empty(hphi1) or ir::same_name(hphi0, hphi1) {
+        return false;
+    }
+    let taken_from = if side_taken >= 0 { term.target } else { block_name };
+    let other_from = if side_other >= 0 { term.else_target } else { block_name };
+    let a0 = find_incoming(phi0, taken_from) orelse return false;
+    let b0 = find_incoming(phi0, other_from) orelse return false;
+    let a1 = find_incoming(phi1, taken_from) orelse return false;
+    let b1 = find_incoming(phi1, other_from) orelse return false;
+    if self.value_from_mem_load(var mem_r, module, a0.name) or
+        self.value_from_mem_load(var mem_r, module, b0.name) or
+        self.value_from_mem_load(var mem_r, module, a1.name) or
+        self.value_from_mem_load(var mem_r, module, b1.name) {
+        return false;
+    }
+    let p0_taken = !ir::same_name(a0.name, hphi0) and ir::same_name(b0.name, hphi0);
+    let p0_other = ir::same_name(a0.name, hphi0) and !ir::same_name(b0.name, hphi0);
+    let p1_taken = !ir::same_name(a1.name, hphi1) and ir::same_name(b1.name, hphi1);
+    let p1_other = ir::same_name(a1.name, hphi1) and !ir::same_name(b1.name, hphi1);
+    return (p0_taken and p1_other) or (p0_other and p1_taken);
 }
 
 fn (self: Selector) value_reaches_any(var mem_r: mem::Region, module: ir::Module, start: ir::Name, targets: array::Array<ir::Name>) -> bool {
@@ -3742,6 +3973,8 @@ fn (self: Selector) is_load_address_recurrence(var mem_r: mem::Region, module: i
     let join_block = self.ir_blocks.get(join) orelse return false;
     let join_node = module.blocks.at(join_block.node);
     var join_phis = array::new<ir::Name>(var mem_r);
+    var has_ptr_phi = false;
+    var has_load_driven_phi = false;
     var ii = 0;
     while join_node.instrs.get(ii) |instr| {
         ii = ii + 1;
@@ -3750,34 +3983,21 @@ fn (self: Selector) is_load_address_recurrence(var mem_r: mem::Region, module: i
             break;
         }
         join_phis.push(var mem_r, phi.result.name);
+        if is_pointer_or_ref_type(module, phi.result.type_name) {
+            has_ptr_phi = true;
+        }
+        var inc_i = 0;
+        while phi.incoming.get(inc_i) |inc| {
+            inc_i = inc_i + 1;
+            if self.value_from_mem_load(var mem_r, module, inc.value.name) {
+                has_load_driven_phi = true;
+            }
+        }
     }
     if join_phis.len() == 0 {
         return false;
     }
-    var cur = join;
-    var hops = 0;
-    var header = 0 - 1;
-    while hops < 3 {
-        let blk = self.ir_blocks.get(cur) orelse break;
-        let bnode = module.blocks.at(blk.node);
-        if bnode.terminator.op != ir::TermOp::Jump {
-            break;
-        }
-        let next = self.block(bnode.terminator.target);
-        if next < 0 or next == join {
-            break;
-        }
-        let nblk = self.ir_blocks.get(next) orelse break;
-        let nnode = module.blocks.at(nblk.node);
-        if nnode.instrs.get(0) |first| {
-            if module.instrs.at(first.node).op == ir::Op::Phi {
-                header = next;
-                break;
-            }
-        }
-        cur = next;
-        hops = hops + 1;
-    }
+    let header = self.find_loop_header_for_join(module, join);
     if header < 0 {
         return false;
     }
@@ -3803,11 +4023,12 @@ fn (self: Selector) is_load_address_recurrence(var mem_r: mem::Region, module: i
     if loop_phis.len() == 0 {
         return false;
     }
+    var has_load_addr_dep = false;
     var queue = array::new<ir::Name>(var mem_r);
     queue.push(var mem_r, cond_value.name);
     var head = 0;
     while head < 32 {
-        let name = queue.get(head) orelse return false;
+        let name = queue.get(head) orelse break;
         head = head + 1;
         let def = self.def_of(name) orelse continue;
         let dnode = module.instrs.at(def.node);
@@ -3819,8 +4040,12 @@ fn (self: Selector) is_load_address_recurrence(var mem_r: mem::Region, module: i
             while dnode.args.get(ai) |arg| {
                 ai = ai + 1;
                 if !ir::is_empty(arg.name) and self.value_reaches_any(var mem_r, module, arg.name, loop_phis) {
-                    return true;
+                    has_load_addr_dep = true;
+                    break;
                 }
+            }
+            if has_load_addr_dep {
+                break;
             }
             continue;
         }
@@ -3832,7 +4057,10 @@ fn (self: Selector) is_load_address_recurrence(var mem_r: mem::Region, module: i
             }
         }
     }
-    return false;
+    if !has_load_addr_dep {
+        return false;
+    }
+    return has_ptr_phi or has_load_driven_phi or self.is_equality_cond(module, cond_value);
 }
 
 fn (self: Selector) block_has_phi(module: ir::Module, mir: i64) -> bool {
