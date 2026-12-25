@@ -259,14 +259,23 @@ fn (var self: Emitter) write_vector_compare(var r: mem::Region, module: ir::Modu
     if typ::is_wide_vector(bytes) {
         let lhs_ptr = self.arg_expr(var r, module, node, 0);
         let rhs_ptr = self.arg_expr(var r, module, node, 1);
-        var op_buf = wasm_template(var r, "(i8x16.");
+        var op_buf = wasm_template(var r, "(");
+        op_buf.template(var r, shape);
+        op_buf.punctuate(var r, '.');
         op_buf.template(var r, predicate);
-        if ordered {
+        if ordered and mem::starts_with(shape, "i") {
             op_buf.template(var r, if unsigned { "_u " } else { "_s " });
         } else {
             op_buf.punctuate(var r, ' ');
         }
         let op_prefix = self.names.intern_fragment(var r, move op_buf);
+        if typ::vector_bytes(bytes) == 64 {
+            let q0 = self.wide_half_bin(var r, op_prefix, lhs_ptr, rhs_ptr, 0);
+            let q1 = self.wide_half_bin(var r, op_prefix, lhs_ptr, rhs_ptr, 16);
+            let q2 = self.wide_half_bin(var r, op_prefix, lhs_ptr, rhs_ptr, 32);
+            let q3 = self.wide_half_bin(var r, op_prefix, lhs_ptr, rhs_ptr, 48);
+            return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
+        }
         let lo = self.wide_half_bin(var r, op_prefix, lhs_ptr, rhs_ptr, 0);
         let hi = self.wide_half_bin(var r, op_prefix, lhs_ptr, rhs_ptr, 16);
         return self.write_wide_pair(var r, module, node.result, lo, hi);
@@ -295,18 +304,56 @@ fn (var self: Emitter) write_vector_compare(var r: mem::Region, module: ir::Modu
     return self.write_scalar_result(var r, module, node.result, expr);
 }
 
+fn (var self: Emitter) bitselect_128_expr(
+    var r: mem::Region,
+    mask: Sym,
+    on_true: Sym,
+    on_false: Sym,
+    raw_mask: bool,
+    mask_shape: []u8
+) -> Sym {
+    var expression = wasm_template(var r, "(v128.bitselect ");
+    expression.reference(var r, on_true);
+    expression.punctuate(var r, ' ');
+    expression.reference(var r, on_false);
+    if raw_mask {
+        expression.punctuate(var r, ' ');
+        expression.reference(var r, mask);
+        expression.punctuate(var r, ')');
+        return self.names.intern_fragment(var r, move expression);
+    }
+    expression.template(var r, " (");
+    expression.template(var r, mask_shape);
+    expression.template(var r, ".ne ");
+    expression.reference(var r, mask);
+    expression.template(var r, " (");
+    expression.template(var r, mask_shape);
+    expression.template(var r, if mem::equal_bytes(mask_shape, "i64x2") {
+        ".splat (i64.const 0))))"
+    } else {
+        ".splat (i32.const 0))))"
+    });
+    return self.names.intern_fragment(var r, move expression);
+}
+
 fn (var self: Emitter) write_vector_select(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let result_text = ir::name_text(module.names, node.result.type_name);
+    let result_bytes = result_text.as_bytes();
     if !ir::is_empty(node.operand) {
         let on_true = self.arg_expr(var r, module, node, 0);
         let on_false = self.arg_expr(var r, module, node, 1);
-        let result_text = ir::name_text(module.names, node.result.type_name);
-        let result_bytes = result_text.as_bytes();
         let shape = vector_shape(result_bytes);
+        let needs_sign = !module.names.is(node.operand, "pmax") and
+            !module.names.is(node.operand, "pmin") and
+            mem::starts_with(shape, "i");
         if typ::is_wide_vector(result_bytes) {
             var op_buf = wasm_template(var r, "(");
             op_buf.template(var r, shape);
             op_buf.punctuate(var r, '.');
             op_buf.append_word_string(var r, ir::name_text(module.names, node.operand));
+            if needs_sign {
+                op_buf.template(var r, if mem::starts_with(result_bytes, "u") { "_u" } else { "_s" });
+            }
             op_buf.punctuate(var r, ' ');
             let op_prefix = self.names.intern_fragment(var r, move op_buf);
             if typ::vector_bytes(result_bytes) == 64 {
@@ -323,10 +370,8 @@ fn (var self: Emitter) write_vector_select(var r: mem::Region, module: ir::Modul
         var expression = wasm_template(var r, "(");
         expression.template(var r, shape);
         expression.punctuate(var r, '.');
-        if module.names.is(node.operand, "pmax") or module.names.is(node.operand, "pmin") {
-            expression.append_word_string(var r, ir::name_text(module.names, node.operand));
-        } else {
-            expression.append_word_string(var r, ir::name_text(module.names, node.operand));
+        expression.append_word_string(var r, ir::name_text(module.names, node.operand));
+        if needs_sign {
             expression.template(var r, if mem::starts_with(result_bytes, "u") { "_u" } else { "_s" });
         }
         expression.punctuate(var r, ' ');
@@ -340,33 +385,62 @@ fn (var self: Emitter) write_vector_select(var r: mem::Region, module: ir::Modul
     let mask = self.arg_expr(var r, module, node, 0);
     let on_true = self.arg_expr(var r, module, node, 1);
     let on_false = self.arg_expr(var r, module, node, 2);
-    var expression = wasm_template(var r, "(v128.bitselect ");
-    expression.reference(var r, on_true);
-    expression.punctuate(var r, ' ');
-    expression.reference(var r, on_false);
-    if module.names.is(node.immediate, "mask") {
-        expression.punctuate(var r, ' ');
-        expression.reference(var r, mask);
-        expression.punctuate(var r, ')');
-        let expr = self.names.intern_fragment(var r, move expression);
-        return self.write_scalar_result(var r, module, node.result, expr);
-    }
+    let raw_mask = module.names.is(node.immediate, "mask");
     let mask_text = ir::name_text(module.names, node.args.get_or_panic(0).type_name);
     let mask_bytes = mask_text.as_bytes();
-    let shape = vector_integer_shape(vector_shape(mask_bytes));
-    expression.template(var r, " (");
-    expression.template(var r, shape);
-    expression.template(var r, ".ne ");
-    expression.reference(var r, mask);
-    expression.template(var r, " (");
-    expression.template(var r, shape);
-    expression.template(var r, if mem::equal_bytes(shape, "i64x2") {
-        ".splat (i64.const 0))))"
-    } else {
-        ".splat (i32.const 0))))"
-    });
-    let expr = self.names.intern_fragment(var r, move expression);
+    let mask_shape = vector_integer_shape(vector_shape(mask_bytes));
+    if typ::is_wide_vector(result_bytes) {
+        let m0 = self.mem_load_expr(var r, "v128.load", mask, 0);
+        let t0 = self.mem_load_expr(var r, "v128.load", on_true, 0);
+        let f0 = self.mem_load_expr(var r, "v128.load", on_false, 0);
+        let m1 = self.mem_load_expr(var r, "v128.load", mask, 16);
+        let t1 = self.mem_load_expr(var r, "v128.load", on_true, 16);
+        let f1 = self.mem_load_expr(var r, "v128.load", on_false, 16);
+        let q0 = self.bitselect_128_expr(var r, m0, t0, f0, raw_mask, mask_shape);
+        let q1 = self.bitselect_128_expr(var r, m1, t1, f1, raw_mask, mask_shape);
+        if typ::vector_bytes(result_bytes) == 64 {
+            let m2 = self.mem_load_expr(var r, "v128.load", mask, 32);
+            let t2 = self.mem_load_expr(var r, "v128.load", on_true, 32);
+            let f2 = self.mem_load_expr(var r, "v128.load", on_false, 32);
+            let m3 = self.mem_load_expr(var r, "v128.load", mask, 48);
+            let t3 = self.mem_load_expr(var r, "v128.load", on_true, 48);
+            let f3 = self.mem_load_expr(var r, "v128.load", on_false, 48);
+            let q2 = self.bitselect_128_expr(var r, m2, t2, f2, raw_mask, mask_shape);
+            let q3 = self.bitselect_128_expr(var r, m3, t3, f3, raw_mask, mask_shape);
+            return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
+        }
+        return self.write_wide_pair(var r, module, node.result, q0, q1);
+    }
+    let expr = self.bitselect_128_expr(var r, mask, on_true, on_false, raw_mask, mask_shape);
     return self.write_scalar_result(var r, module, node.result, expr);
+}
+
+fn (var self: Emitter) bitmask_chunk_expr(
+    var r: mem::Region,
+    shape: []u8,
+    chunk_val: Sym,
+    shift: i64,
+    wide: bool
+) -> Sym {
+    var part = wasm_fragment(var r);
+    if shift > 0 {
+        part.template(var r, if wide { "(i64.shl " } else { "(i32.shl " });
+    }
+    if wide {
+        part.template(var r, "(i64.extend_i32_u (");
+    } else {
+        part.punctuate(var r, '(');
+    }
+    part.template(var r, shape);
+    part.template(var r, ".bitmask ");
+    part.reference(var r, chunk_val);
+    part.template(var r, if wide { "))" } else { ")" });
+    if shift > 0 {
+        part.template(var r, if wide { " (i64.const " } else { " (i32.const " });
+        part.integer(var r, shift);
+        part.template(var r, "))");
+    }
+    return self.names.intern_fragment(var r, move part);
 }
 
 fn (var self: Emitter) write_vector_bitmask(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
@@ -380,33 +454,83 @@ fn (var self: Emitter) write_vector_bitmask(var r: mem::Region, module: ir::Modu
     let mask = self.arg_expr(var r, module, node, 0);
     let wide = mem::equal_bytes(wasm_type(module, node.result.type_name), "i64");
     if typ::is_wide_vector(source_bytes) {
-        let lo_v = self.mem_load_expr(var r, "v128.load", mask, 0);
-        let hi_v = self.mem_load_expr(var r, "v128.load", mask, 16);
-        var expression = wasm_template(var r, if wide { "(i64.extend_i32_u (i32.or (i8x16.bitmask " } else { "(i32.or (i8x16.bitmask " });
-        expression.reference(var r, lo_v);
-        expression.template(var r, ") (i32.shl (i8x16.bitmask ");
-        expression.reference(var r, hi_v);
-        expression.template(var r, if wide { ") (i32.const 16))))" } else { ") (i32.const 16)))" });
-        let expr = self.names.intern_fragment(var r, move expression);
-        return self.write_scalar_result(var r, module, node.result, expr);
+        let chunks = typ::vector_bytes(source_bytes) / 16;
+        let chunk_lanes = typ::vector_lanes(shape);
+        let or_op = if wide { "(i64.or " } else { "(i32.or " };
+        let v0 = self.mem_load_expr(var r, "v128.load", mask, 0);
+        var acc = self.bitmask_chunk_expr(var r, shape, v0, 0, wide);
+        var c = 1;
+        while c < chunks {
+            let vc = self.mem_load_expr(var r, "v128.load", mask, c * 16);
+            let shifted = self.bitmask_chunk_expr(var r, shape, vc, c * chunk_lanes, wide);
+            var combined = wasm_template(var r, or_op);
+            combined.reference(var r, acc);
+            combined.punctuate(var r, ' ');
+            combined.reference(var r, shifted);
+            combined.punctuate(var r, ')');
+            acc = self.names.intern_fragment(var r, move combined);
+            c = c + 1;
+        }
+        return self.write_scalar_result(var r, module, node.result, acc);
     }
-    var expression = wasm_template(var r, if wide { "(i64.extend_i32_u (" } else { "(" });
-    expression.template(var r, shape);
-    expression.template(var r, ".bitmask ");
-    expression.reference(var r, mask);
-    expression.template(var r, if wide { "))" } else { ")" });
-    let expr = self.names.intern_fragment(var r, move expression);
+    let expr = self.bitmask_chunk_expr(var r, shape, mask, 0, wide);
     return self.write_scalar_result(var r, module, node.result, expr);
 }
 
 fn (var self: Emitter) write_vector_mask_reduce(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let mask = self.arg_expr(var r, module, node, 0);
+    let mask_text = ir::name_text(module.names, node.args.get_or_panic(0).type_name);
+    let mask_bytes = mask_text.as_bytes();
+    let int_shape = vector_integer_shape(vector_shape(mask_bytes));
+    if typ::is_wide_vector(mask_bytes) {
+        let chunks = typ::vector_bytes(mask_bytes) / 16;
+        if node.op == ir::Op::VectorAll {
+            var acc = empty_sym();
+            var c = 0;
+            while c < chunks {
+                let vc = self.mem_load_expr(var r, "v128.load", mask, c * 16);
+                var one = wasm_template(var r, "(");
+                one.template(var r, int_shape);
+                one.template(var r, ".all_true ");
+                one.reference(var r, vc);
+                one.punctuate(var r, ')');
+                let one_sym = self.names.intern_fragment(var r, move one);
+                if c == 0 {
+                    acc = one_sym;
+                } else {
+                    var combined = wasm_template(var r, "(i32.and ");
+                    combined.reference(var r, acc);
+                    combined.punctuate(var r, ' ');
+                    combined.reference(var r, one_sym);
+                    combined.punctuate(var r, ')');
+                    acc = self.names.intern_fragment(var r, move combined);
+                }
+                c = c + 1;
+            }
+            return self.write_scalar_result(var r, module, node.result, acc);
+        }
+        var or_acc = self.mem_load_expr(var r, "v128.load", mask, 0);
+        var c = 1;
+        while c < chunks {
+            let vc = self.mem_load_expr(var r, "v128.load", mask, c * 16);
+            var combined = wasm_template(var r, "(v128.or ");
+            combined.reference(var r, or_acc);
+            combined.punctuate(var r, ' ');
+            combined.reference(var r, vc);
+            combined.punctuate(var r, ')');
+            or_acc = self.names.intern_fragment(var r, move combined);
+            c = c + 1;
+        }
+        var expression = wasm_template(var r, "(v128.any_true ");
+        expression.reference(var r, or_acc);
+        expression.punctuate(var r, ')');
+        let expr = self.names.intern_fragment(var r, move expression);
+        return self.write_scalar_result(var r, module, node.result, expr);
+    }
     var expression = wasm_template(var r, "(v128.any_true ");
     if node.op == ir::Op::VectorAll {
-        let mask_text = ir::name_text(module.names, node.args.get_or_panic(0).type_name);
         expression = wasm_template(var r, "(");
-        let mask_bytes = mask_text.as_bytes();
-        expression.template(var r, vector_integer_shape(vector_shape(mask_bytes)));
+        expression.template(var r, int_shape);
         expression.template(var r, ".all_true ");
     }
     expression.reference(var r, mask);
@@ -955,16 +1079,54 @@ fn (var self: Emitter) reduce_add_i8x16_expr(var r: mem::Region, v: Sym, signed:
     return self.names.intern_fragment(var r, move out);
 }
 
+fn (var self: Emitter) reduce_add_i16x8_expr(var r: mem::Region, v: Sym, signed: bool) -> Sym {
+    var sum = wasm_fragment(var r);
+    for 0..7 |_i| {
+        sum.template(var r, "(i32.add ");
+    }
+    for 0..8 |lane| {
+        if lane > 0 {
+            sum.punctuate(var r, ' ');
+        }
+        sum.template(var r, "(i16x8.extract_lane_u ");
+        sum.integer(var r, lane);
+        sum.punctuate(var r, ' ');
+        sum.reference(var r, v);
+        sum.punctuate(var r, ')');
+        if lane > 0 {
+            sum.punctuate(var r, ')');
+        }
+    }
+    let raw = self.names.intern_fragment(var r, move sum);
+    var out = wasm_fragment(var r);
+    if signed {
+        out.template(var r, "(i32.extend16_s ");
+        out.reference(var r, raw);
+        out.punctuate(var r, ')');
+    } else {
+        out.template(var r, "(i32.and ");
+        out.reference(var r, raw);
+        out.template(var r, " (i32.const 65535))");
+    }
+    return self.names.intern_fragment(var r, move out);
+}
+
 fn (var self: Emitter) write_vector_reduce_add(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let source = node.args.get_or_panic(0);
     let src_text = ir::name_text(module.names, source.type_name);
     let src_bytes = src_text.as_bytes();
+    let src_size = typ::vector_bytes(src_bytes);
     let v = self.arg_expr(var r, module, node, 0);
-    if module.names.is(node.result.type_name, "i32") {
+    if module.names.is_scalar(node.result.type_name, "i32") or
+        module.names.is_scalar(node.result.type_name, "u32") {
+        if src_size == 16 {
+            let interned = self.reduce_add_i32x4_expr(var r, v);
+            return self.write_scalar_result(var r, module, node.result, interned);
+        }
         let v0 = self.mem_load_expr(var r, "v128.load", v, 0);
         let v1 = self.mem_load_expr(var r, "v128.load", v, 16);
         var acc_v = self.vector_add_i32x4_expr(var r, v0, v1);
-        if typ::vector_bytes(src_bytes) == 64 {
+        if src_size == 64 {
             let v2 = self.mem_load_expr(var r, "v128.load", v, 32);
             let v3 = self.mem_load_expr(var r, "v128.load", v, 48);
             let hi_v = self.vector_add_i32x4_expr(var r, v2, v3);
@@ -973,33 +1135,60 @@ fn (var self: Emitter) write_vector_reduce_add(var r: mem::Region, module: ir::M
         let interned = self.reduce_add_i32x4_expr(var r, acc_v);
         return self.write_scalar_result(var r, module, node.result, interned);
     }
-    if module.names.is(node.result.type_name, "u8") or module.names.is(node.result.type_name, "i8") {
-        let signed = module.names.is(node.result.type_name, "i8");
+    if module.names.is_scalar(node.result.type_name, "u8") or
+        module.names.is_scalar(node.result.type_name, "i8") {
+        let signed = module.names.is_scalar(node.result.type_name, "i8");
+        if src_size == 16 {
+            let interned = self.reduce_add_i8x16_expr(var r, v, signed);
+            return self.write_scalar_result(var r, module, node.result, interned);
+        }
         let v0 = self.mem_load_expr(var r, "v128.load", v, 0);
         let v1 = self.mem_load_expr(var r, "v128.load", v, 16);
-        let v2 = self.mem_load_expr(var r, "v128.load", v, 32);
-        let v3 = self.mem_load_expr(var r, "v128.load", v, 48);
-        var sum_v = wasm_template(var r, "(i8x16.add (i8x16.add ");
-        sum_v.reference(var r, v0);
-        sum_v.punctuate(var r, ' ');
-        sum_v.reference(var r, v1);
-        sum_v.template(var r, ") (i8x16.add ");
-        sum_v.reference(var r, v2);
-        sum_v.punctuate(var r, ' ');
-        sum_v.reference(var r, v3);
-        sum_v.template(var r, "))");
-        let combined = self.names.intern_fragment(var r, move sum_v);
+        var lo_sum = wasm_template(var r, "(i8x16.add ");
+        lo_sum.reference(var r, v0);
+        lo_sum.punctuate(var r, ' ');
+        lo_sum.reference(var r, v1);
+        lo_sum.punctuate(var r, ')');
+        var combined = self.names.intern_fragment(var r, move lo_sum);
+        if src_size == 64 {
+            let v2 = self.mem_load_expr(var r, "v128.load", v, 32);
+            let v3 = self.mem_load_expr(var r, "v128.load", v, 48);
+            var sum_v = wasm_template(var r, "(i8x16.add ");
+            sum_v.reference(var r, combined);
+            sum_v.template(var r, " (i8x16.add ");
+            sum_v.reference(var r, v2);
+            sum_v.punctuate(var r, ' ');
+            sum_v.reference(var r, v3);
+            sum_v.template(var r, "))");
+            combined = self.names.intern_fragment(var r, move sum_v);
+        }
         let interned = self.reduce_add_i8x16_expr(var r, combined, signed);
         return self.write_scalar_result(var r, module, node.result, interned);
     }
-    let is_f32 = module.names.is(node.result.type_name, "f32");
+    if module.names.is_scalar(node.result.type_name, "u16") or
+        module.names.is_scalar(node.result.type_name, "i16") {
+        let signed = module.names.is_scalar(node.result.type_name, "i16");
+        let interned = self.reduce_add_i16x8_expr(var r, v, signed);
+        return self.write_scalar_result(var r, module, node.result, interned);
+    }
+    if module.names.is_scalar(node.result.type_name, "i64") or
+        module.names.is_scalar(node.result.type_name, "u64") {
+        var expr = wasm_template(var r, "(i64.add (i64x2.extract_lane 0 ");
+        expr.reference(var r, v);
+        expr.template(var r, ") (i64x2.extract_lane 1 ");
+        expr.reference(var r, v);
+        expr.template(var r, "))");
+        let interned = self.names.intern_fragment(var r, move expr);
+        return self.write_scalar_result(var r, module, node.result, interned);
+    }
+    let is_f32 = module.names.is_scalar(node.result.type_name, "f32");
     if typ::is_wide_vector(src_bytes) {
         let v0 = self.mem_load_expr(var r, "v128.load", v, 0);
         let v1 = self.mem_load_expr(var r, "v128.load", v, 16);
         let s0 = self.reduce_add_128_expr(var r, is_f32, v0);
         let s1 = self.reduce_add_128_expr(var r, is_f32, v1);
         let add_op = if is_f32 { "(f32.add " } else { "(f64.add " };
-        if typ::vector_bytes(src_bytes) == 64 {
+        if src_size == 64 {
             let v2 = self.mem_load_expr(var r, "v128.load", v, 32);
             let v3 = self.mem_load_expr(var r, "v128.load", v, 48);
             let s2 = self.reduce_add_128_expr(var r, is_f32, v2);
@@ -1030,6 +1219,21 @@ fn (var self: Emitter) write_vector_reduce_add(var r: mem::Region, module: ir::M
     return self.write_scalar_result(var r, module, node.result, interned);
 }
 
+fn (var self: Emitter) vector_shift_128_expr(
+    var r: mem::Region,
+    op_prefix: Sym,
+    value: Sym,
+    shift_expr: Sym
+) -> Sym {
+    var expression = wasm_fragment(var r);
+    expression.reference(var r, op_prefix);
+    expression.reference(var r, value);
+    expression.punctuate(var r, ' ');
+    expression.reference(var r, shift_expr);
+    expression.punctuate(var r, ')');
+    return self.names.intern_fragment(var r, move expression);
+}
+
 fn (var self: Emitter) write_vector_shift(
     var r: mem::Region, module: ir::Module, node: ir::InstrNode, left: Sym, right: Sym
 ) -> ?diagnostic::Diagnostic {
@@ -1037,28 +1241,38 @@ fn (var self: Emitter) write_vector_shift(
     let result_bytes = result_text.as_bytes();
     let shape = vector_shape(result_bytes);
     let unsigned = mem::starts_with(result_bytes, "u");
-    var expression = wasm_template(var r, "(");
-    expression.template(var r, shape);
+    var op_buf = wasm_template(var r, "(");
+    op_buf.template(var r, shape);
     if module.names.is(node.operand, "<<") {
-        expression.template(var r, ".shl ");
+        op_buf.template(var r, ".shl ");
     } else if unsigned {
-        expression.template(var r, ".shr_u ");
+        op_buf.template(var r, ".shr_u ");
     } else {
-        expression.template(var r, ".shr_s ");
+        op_buf.template(var r, ".shr_s ");
     }
-    expression.reference(var r, left);
+    let op_prefix = self.names.intern_fragment(var r, move op_buf);
     let shift = node.args.get_or_panic(1);
     let wide_shift = mem::equal_bytes(wasm_type(module, shift.type_name), "i64");
-    if wide_shift {
-        expression.template(var r, " (i32.wrap_i64 ");
-        expression.reference(var r, right);
-        expression.template(var r, "))");
+    let shift_expr = if wide_shift {
+        self.names.wrapped(var r, "(i32.wrap_i64 ", right, ")")
     } else {
-        expression.punctuate(var r, ' ');
-        expression.reference(var r, right);
-        expression.punctuate(var r, ')');
+        right
+    };
+    if typ::is_wide_vector(result_bytes) {
+        let v0 = self.mem_load_expr(var r, "v128.load", left, 0);
+        let v1 = self.mem_load_expr(var r, "v128.load", left, 16);
+        let q0 = self.vector_shift_128_expr(var r, op_prefix, v0, shift_expr);
+        let q1 = self.vector_shift_128_expr(var r, op_prefix, v1, shift_expr);
+        if typ::vector_bytes(result_bytes) == 64 {
+            let v2 = self.mem_load_expr(var r, "v128.load", left, 32);
+            let v3 = self.mem_load_expr(var r, "v128.load", left, 48);
+            let q2 = self.vector_shift_128_expr(var r, op_prefix, v2, shift_expr);
+            let q3 = self.vector_shift_128_expr(var r, op_prefix, v3, shift_expr);
+            return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
+        }
+        return self.write_wide_pair(var r, module, node.result, q0, q1);
     }
-    let expr = self.names.intern_fragment(var r, move expression);
+    let expr = self.vector_shift_128_expr(var r, op_prefix, left, shift_expr);
     return self.write_scalar_result(var r, module, node.result, expr);
 }
 
@@ -1280,17 +1494,34 @@ fn (var self: Emitter) write_vector_lookup_nibble(
     let tbl = self.arg_expr(var r, module, node, 0);
     let idx = self.arg_expr(var r, module, node, 1);
     let rt = ir::name_text(module.names, node.result.type_name);
-    if typ::is_wide_vector(rt.as_bytes()) {
+    let rt_bytes = rt.as_bytes();
+    if typ::is_wide_vector(rt_bytes) {
         let t0 = self.mem_load_expr(var r, "v128.load", tbl, 0);
         let i0 = self.mem_load_expr(var r, "v128.load", idx, 0);
         let t1 = self.mem_load_expr(var r, "v128.load", tbl, 16);
         let i1 = self.mem_load_expr(var r, "v128.load", idx, 16);
-        let lo = self.vector_lookup_nibble_16_expr(var r, t0, i0);
-        let hi = self.vector_lookup_nibble_16_expr(var r, t1, i1);
-        return self.write_wide_pair(var r, module, node.result, lo, hi);
+        let q0 = self.vector_lookup_nibble_16_expr(var r, t0, i0);
+        let q1 = self.vector_lookup_nibble_16_expr(var r, t1, i1);
+        if typ::vector_bytes(rt_bytes) == 64 {
+            let t2 = self.mem_load_expr(var r, "v128.load", tbl, 32);
+            let i2 = self.mem_load_expr(var r, "v128.load", idx, 32);
+            let t3 = self.mem_load_expr(var r, "v128.load", tbl, 48);
+            let i3 = self.mem_load_expr(var r, "v128.load", idx, 48);
+            let q2 = self.vector_lookup_nibble_16_expr(var r, t2, i2);
+            let q3 = self.vector_lookup_nibble_16_expr(var r, t3, i3);
+            return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
+        }
+        return self.write_wide_pair(var r, module, node.result, q0, q1);
     }
     let expr = self.vector_lookup_nibble_16_expr(var r, tbl, idx);
     return self.write_scalar_result(var r, module, node.result, expr);
+}
+
+fn (var self: Emitter) vector_shr4_16_expr(var r: mem::Region, value: Sym) -> Sym {
+    var buf = wasm_template(var r, "(i8x16.shr_u ");
+    buf.reference(var r, value);
+    buf.template(var r, " (i32.const 4))");
+    return self.names.intern_fragment(var r, move buf);
 }
 
 fn (var self: Emitter) write_vector_shr4(
@@ -1298,22 +1529,21 @@ fn (var self: Emitter) write_vector_shr4(
 ) -> ?diagnostic::Diagnostic {
     let src = self.arg_expr(var r, module, node, 0);
     let rt = ir::name_text(module.names, node.result.type_name);
-    if typ::is_wide_vector(rt.as_bytes()) {
+    let rt_bytes = rt.as_bytes();
+    if typ::is_wide_vector(rt_bytes) {
         let v0 = self.mem_load_expr(var r, "v128.load", src, 0);
         let v1 = self.mem_load_expr(var r, "v128.load", src, 16);
-        var lo_buf = wasm_template(var r, "(i8x16.shr_u ");
-        lo_buf.reference(var r, v0);
-        lo_buf.template(var r, " (i32.const 4))");
-        let lo = self.names.intern_fragment(var r, move lo_buf);
-        var hi_buf = wasm_template(var r, "(i8x16.shr_u ");
-        hi_buf.reference(var r, v1);
-        hi_buf.template(var r, " (i32.const 4))");
-        let hi = self.names.intern_fragment(var r, move hi_buf);
-        return self.write_wide_pair(var r, module, node.result, lo, hi);
+        let q0 = self.vector_shr4_16_expr(var r, v0);
+        let q1 = self.vector_shr4_16_expr(var r, v1);
+        if typ::vector_bytes(rt_bytes) == 64 {
+            let v2 = self.mem_load_expr(var r, "v128.load", src, 32);
+            let v3 = self.mem_load_expr(var r, "v128.load", src, 48);
+            let q2 = self.vector_shr4_16_expr(var r, v2);
+            let q3 = self.vector_shr4_16_expr(var r, v3);
+            return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
+        }
+        return self.write_wide_pair(var r, module, node.result, q0, q1);
     }
-    var expression = wasm_template(var r, "(i8x16.shr_u ");
-    expression.reference(var r, src);
-    expression.template(var r, " (i32.const 4))");
-    let expr = self.names.intern_fragment(var r, move expression);
+    let expr = self.vector_shr4_16_expr(var r, src);
     return self.write_scalar_result(var r, module, node.result, expr);
 }
