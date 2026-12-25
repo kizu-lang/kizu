@@ -84,6 +84,9 @@ fn (self: Selector) fp_struct_param_info(
 
 fn terminal_struct_result(module: ir::Module, callee: ir::Function) -> bool {
     let function = module.function_nodes.at(callee.node);
+    if function.blocks.len() == 0 {
+        return false;
+    }
     var index = 0;
     while function.blocks.get(index) |block| {
         index = index + 1;
@@ -292,6 +295,9 @@ fn is_closed_sret_op(module: ir::Module, node: ir::InstrNode, local_addrs: array
 
 fn is_scalar_only_sret_callee(module: ir::Module, callee: ir::Function) -> bool {
     let function = module.function_nodes.at(callee.node);
+    if function.blocks.len() == 0 {
+        return false;
+    }
     if module.unsafe_functions.contains(ir::name_id(function.name)) {
         return false;
     }
@@ -312,7 +318,7 @@ fn is_scalar_only_sret_callee(module: ir::Module, callee: ir::Function) -> bool 
             while bnode.instrs.get(ii) |instr| {
                 ii = ii + 1;
                 let node = module.instrs.at(instr.node);
-                if node.op == ir::Op::LocalSlot and !ir::is_empty(node.result.name) {
+                if node.op == ir::Op::LocalSlot and !ir::is_debug_slot(node) and !ir::is_empty(node.result.name) {
                     let _ = nrvo_push_unique(var check_r, var local_addrs, node.result.name);
                 }
             }
@@ -362,38 +368,89 @@ fn is_scalar_only_sret_callee(module: ir::Module, callee: ir::Function) -> bool 
     return true;
 }
 
-fn (self: Selector) call_does_not_escape_arg(module: ir::Module, node: ir::InstrNode, arg_index: i64) -> bool {
-    if node.op != ir::Op::Call or !ir::is_empty(node.extern_abi) or hostabi::is_builtin(module, node.operand) {
+fn direct_op_allows_addr_arg0(module: ir::Module, in_node: ir::InstrNode, addrs: array::Array<i64>) -> bool {
+    return in_node.op == ir::Op::RefLoad or in_node.op == ir::Op::RefStore or
+        in_node.op == ir::Op::FieldRef or in_node.op == ir::Op::FieldRefSet or
+        in_node.op == ir::Op::FieldAddr or in_node.op == ir::Op::BufferAddr or
+        in_node.op == ir::Op::BufferAsBytes or in_node.op == ir::Op::SlicePtr or
+        in_node.op == ir::Op::SliceSlice or in_node.op == ir::Op::PtrOffset or
+        in_node.op == ir::Op::PtrValue or in_node.op == ir::Op::UnionPayloadRef or
+        in_node.op == ir::Op::Id or in_node.op == ir::Op::CtSecret or
+        in_node.op == ir::Op::CtDeclassify or in_node.op == ir::Op::SliceLen or
+        in_node.op == ir::Op::PtrHas or in_node.op == ir::Op::SliceIndex or
+        in_node.op == ir::Op::SliceStore or in_node.op == ir::Op::SliceFill or
+        in_node.op == ir::Op::SliceCompare or in_node.op == ir::Op::VectorLoad or
+        in_node.op == ir::Op::VectorStore or in_node.op == ir::Op::UnionLoad or
+        (in_node.op == ir::Op::Cast and direct_addr_cast_allowed(module, in_node, addrs));
+}
+
+fn direct_closed_op_uses_addrs_safely(module: ir::Module, in_node: ir::InstrNode, addrs: array::Array<i64>) -> bool {
+    var ai = 0;
+    while in_node.args.get(ai) |arg| {
+        if nrvo_in_list(addrs, arg.name) {
+            let ok = (ai == 0 and direct_op_allows_addr_arg0(module, in_node, addrs)) or
+                (ai == 1 and in_node.op == ir::Op::SliceCompare);
+            if !ok {
+                return false;
+            }
+        }
+        ai = ai + 1;
+    }
+    var fi = 0;
+    while in_node.fields.get(fi) |field| {
+        fi = fi + 1;
+        if nrvo_in_list(addrs, field.value.name) {
+            return false;
+        }
+    }
+    var inc_i = 0;
+    while in_node.incoming.get(inc_i) |inc| {
+        inc_i = inc_i + 1;
+        if nrvo_in_list(addrs, inc.value.name) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn (self: Selector) compute_closed_non_escaping_callee_rec(
+    var vr: mem::Region, module: ir::Module, callee: ir::Function, var visited: array::Array<i64> in vr, depth: i64
+) -> bool {
+    if depth <= 0 {
         return false;
     }
-    let callee = self.callee(module, node.operand) orelse return false;
     let fnode = module.function_nodes.at(callee.node);
+    if fnode.blocks.len() == 0 {
+        return false;
+    }
     if module.unsafe_functions.contains(ir::name_id(fnode.name)) {
+        return false;
+    }
+    if nrvo_in_list(visited, fnode.name) {
         return false;
     }
     if !ir::is_pure_non_alias_scalar(module, fnode.return_type) {
         return false;
     }
-    let count = fnode.params.len();
-    if arg_index < 0 or arg_index >= count {
-        return false;
-    }
     var pi = 0;
-    while pi < count {
-        let param = fnode.params.get(pi) orelse return false;
-        if pi == arg_index {
-            if !module.names.is_reference_type(param.type_name) {
-                return false;
-            }
-        } else if !ir::is_pure_non_alias_scalar(module, param.type_name) {
+    while fnode.params.get(pi) |param| {
+        pi = pi + 1;
+        if !module.names.is_reference_type(param.type_name) and
+            !ir::is_pure_non_alias_scalar(module, param.type_name) {
             return false;
         }
-        pi = pi + 1;
     }
+    visited.push(var vr, ir::name_id(fnode.name));
+    var ok = true;
     region check_r(mem::page_backing()) {
         var allowed_addrs = array::new<i64>(var check_r);
-        let self_param = fnode.params.get_or_panic(arg_index);
-        let _ = nrvo_push_unique(var check_r, var allowed_addrs, self_param.name);
+        pi = 0;
+        while fnode.params.get(pi) |param| {
+            pi = pi + 1;
+            if module.names.is_reference_type(param.type_name) {
+                let _ = nrvo_push_unique(var check_r, var allowed_addrs, param.name);
+            }
+        }
         var bi = 0;
         while fnode.blocks.get(bi) |block| {
             bi = bi + 1;
@@ -402,7 +459,8 @@ fn (self: Selector) call_does_not_escape_arg(module: ir::Module, node: ir::Instr
             while bnode.instrs.get(ii) |ins| {
                 ii = ii + 1;
                 let in_node = module.instrs.at(ins.node);
-                if in_node.op == ir::Op::LocalSlot and !ir::is_empty(in_node.result.name) {
+                if in_node.op == ir::Op::LocalSlot and !ir::is_debug_slot(in_node) and
+                    !ir::is_empty(in_node.result.name) {
                     let _ = nrvo_push_unique(var check_r, var allowed_addrs, in_node.result.name);
                 }
             }
@@ -433,23 +491,116 @@ fn (self: Selector) call_does_not_escape_arg(module: ir::Module, node: ir::Instr
             }
         }
         if grew {
-            return false;
+            ok = false;
         }
-        bi = 0;
-        while fnode.blocks.get(bi) |block| {
-            bi = bi + 1;
-            let bnode = module.blocks.at(block.node);
-            var ii = 0;
-            while bnode.instrs.get(ii) |ins| {
-                ii = ii + 1;
-                let in_node = module.instrs.at(ins.node);
-                if in_node.cleanups.len() > 0 or !is_closed_sret_op(module, in_node, allowed_addrs) {
-                    return false;
+        if ok {
+            bi = 0;
+            while fnode.blocks.get(bi) |block| {
+                bi = bi + 1;
+                let bnode = module.blocks.at(block.node);
+                var ii = 0;
+                while bnode.instrs.get(ii) |ins| {
+                    ii = ii + 1;
+                    let in_node = module.instrs.at(ins.node);
+                    if in_node.cleanups.len() > 0 {
+                        ok = false;
+                        break;
+                    }
+                    if in_node.op == ir::Op::Call {
+                        if !ir::is_empty(in_node.extern_abi) or hostabi::is_builtin(module, in_node.operand) {
+                            ok = false;
+                            break;
+                        }
+                        if self.callee(module, in_node.operand) |sub| {
+                            let sub_node = module.function_nodes.at(sub.node);
+                            if in_node.args.len() != sub_node.params.len() {
+                                ok = false;
+                                break;
+                            }
+                            var sai = 0;
+                            while in_node.args.get(sai) |sarg| {
+                                if sub_node.params.get(sai) |sparam| {
+                                    if module.names.is_reference_type(sparam.type_name) {
+                                        if !nrvo_in_list(allowed_addrs, sarg.name) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    } else if !ir::is_pure_non_alias_scalar(module, sparam.type_name) or
+                                        nrvo_in_list(allowed_addrs, sarg.name) {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                                sai = sai + 1;
+                            }
+                            if !ok or !self.compute_closed_non_escaping_callee_rec(var vr, module, sub, var visited, depth - 1) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else if !is_closed_sret_op(module, in_node, allowed_addrs) or
+                        !direct_closed_op_uses_addrs_safely(module, in_node, allowed_addrs) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                if nrvo_in_list(allowed_addrs, bnode.terminator.value.name) or
+                    nrvo_in_list(allowed_addrs, bnode.terminator.cond.name) {
+                    ok = false;
+                    break;
                 }
             }
         }
     }
-    return true;
+    let _ = visited.pop();
+    return ok;
+}
+
+fn (self: Selector) compute_closed_non_escaping_callee(module: ir::Module, callee: ir::Function) -> bool {
+    region vr(mem::page_backing()) {
+        var visited = array::new<i64>(var vr);
+        return self.compute_closed_non_escaping_callee_rec(var vr, module, callee, var visited, 8);
+    }
+}
+
+fn (self: Selector) call_does_not_escape_arg(module: ir::Module, node: ir::InstrNode, arg_index: i64) -> bool {
+    if node.op != ir::Op::Call or !ir::is_empty(node.extern_abi) or hostabi::is_builtin(module, node.operand) {
+        return false;
+    }
+    let callee = self.callee(module, node.operand) orelse return false;
+    let fnode = module.function_nodes.at(callee.node);
+    if module.unsafe_functions.contains(ir::name_id(fnode.name)) {
+        return false;
+    }
+    if !ir::is_pure_non_alias_scalar(module, fnode.return_type) {
+        return false;
+    }
+    let count = fnode.params.len();
+    if arg_index < 0 or arg_index >= count {
+        return false;
+    }
+    var pi = 0;
+    while pi < count {
+        let param = fnode.params.get(pi) orelse return false;
+        if pi == arg_index {
+            if !module.names.is_reference_type(param.type_name) {
+                return false;
+            }
+        } else if !ir::is_pure_non_alias_scalar(module, param.type_name) {
+            return false;
+        }
+        pi = pi + 1;
+    }
+    return self.is_closed_non_escaping_callee(module, node.operand, callee);
 }
 
 fn (self: Selector) non_aliasing_local_slot_dest(
@@ -611,7 +762,7 @@ fn (var self: Selector) forwarding_callee(
         return null;
     }
     let pointer = store.args.get(0) orelse return null;
-    if is_scalar_only_sret_callee(module, callee) or
+    if self.is_scalar_only_sret(module, call.operand, callee) or
         self.non_aliasing_local_slot_dest(module, caller, call, pointer.name) {
         return callee;
     }

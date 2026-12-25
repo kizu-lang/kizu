@@ -298,14 +298,20 @@ fn (var self: Emitter) can_write_place_early(
 }
 
 fn wasm_addr_cast_allowed(module: ir::Module, node: ir::InstrNode, addrs: array::Array<i64>) -> bool {
-    if !ir::cast_produces_address(module, node) {
+    if node.op != ir::Op::Cast {
         return true;
     }
-    if node.args.get(0) |a0| {
-        if wasm_nrvo_in_list(addrs, a0.name) and
-            (module.names.is_reference_type(a0.type_name) or module.names.starts_with(a0.type_name, "ptr<")) {
-            return true;
-        }
+    let a0 = node.args.get(0) orelse return false;
+    if ir::is_pure_non_alias_scalar(module, a0.type_name) and
+        ir::is_pure_non_alias_scalar(module, node.result.type_name) {
+        return true;
+    }
+    let a0_addr = module.names.is_reference_type(a0.type_name) or
+        module.names.starts_with(a0.type_name, "ptr<");
+    let res_addr = module.names.is_reference_type(node.result.type_name) or
+        module.names.starts_with(node.result.type_name, "ptr<");
+    if a0_addr and res_addr and wasm_nrvo_in_list(addrs, a0.name) {
+        return true;
     }
     return false;
 }
@@ -453,6 +459,9 @@ fn (self: Emitter) is_closed_constructor(var r: mem::Region, module: ir::Module,
     }
     let callee = self.functions_by_name.get(ir::name_id(call.operand)) orelse return false;
     let function = module.function_nodes.at(callee.node);
+    if function.blocks.len() == 0 {
+        return false;
+    }
     if module.unsafe_functions.contains(ir::name_id(function.name)) {
         return false;
     }
@@ -473,7 +482,7 @@ fn (self: Emitter) is_closed_constructor(var r: mem::Region, module: ir::Module,
             while body.instrs.get(p) |instr| {
                 p = p + 1;
                 let node = module.instrs.at(instr.node);
-                if node.op == ir::Op::LocalSlot and !ir::is_empty(node.result.name) {
+                if node.op == ir::Op::LocalSlot and !ir::is_debug_slot(node) and !ir::is_empty(node.result.name) {
                     let _ = wasm_nrvo_push_unique(var check_r, var local_addrs, node.result.name);
                 }
             }
@@ -521,6 +530,210 @@ fn (self: Emitter) is_closed_constructor(var r: mem::Region, module: ir::Module,
         }
     }
     return true;
+}
+
+fn wasm_op_allows_addr_arg0(module: ir::Module, in_node: ir::InstrNode, addrs: array::Array<i64>) -> bool {
+    return in_node.op == ir::Op::RefLoad or in_node.op == ir::Op::RefStore or
+        in_node.op == ir::Op::FieldRef or in_node.op == ir::Op::FieldRefSet or
+        in_node.op == ir::Op::FieldAddr or in_node.op == ir::Op::BufferAddr or
+        in_node.op == ir::Op::BufferAsBytes or in_node.op == ir::Op::SlicePtr or
+        in_node.op == ir::Op::SliceSlice or in_node.op == ir::Op::PtrOffset or
+        in_node.op == ir::Op::PtrValue or in_node.op == ir::Op::UnionPayloadRef or
+        in_node.op == ir::Op::Id or in_node.op == ir::Op::CtSecret or
+        in_node.op == ir::Op::CtDeclassify or in_node.op == ir::Op::SliceLen or
+        in_node.op == ir::Op::PtrHas or in_node.op == ir::Op::SliceIndex or
+        in_node.op == ir::Op::SliceStore or in_node.op == ir::Op::SliceFill or
+        in_node.op == ir::Op::SliceCompare or in_node.op == ir::Op::VectorLoad or
+        in_node.op == ir::Op::VectorStore or in_node.op == ir::Op::UnionLoad or
+        (in_node.op == ir::Op::Cast and wasm_addr_cast_allowed(module, in_node, addrs));
+}
+
+fn wasm_closed_op_uses_addrs_safely(module: ir::Module, in_node: ir::InstrNode, addrs: array::Array<i64>) -> bool {
+    var ai = 0;
+    while in_node.args.get(ai) |arg| {
+        if wasm_nrvo_in_list(addrs, arg.name) {
+            let ok = (ai == 0 and wasm_op_allows_addr_arg0(module, in_node, addrs)) or
+                (ai == 1 and in_node.op == ir::Op::SliceCompare);
+            if !ok {
+                return false;
+            }
+        }
+        ai = ai + 1;
+    }
+    var fi = 0;
+    while in_node.fields.get(fi) |field| {
+        fi = fi + 1;
+        if wasm_nrvo_in_list(addrs, field.value.name) {
+            return false;
+        }
+    }
+    var inc_i = 0;
+    while in_node.incoming.get(inc_i) |inc| {
+        inc_i = inc_i + 1;
+        if wasm_nrvo_in_list(addrs, inc.value.name) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn (self: Emitter) wasm_callee_is_closed_non_escaping_rec(
+    var r: mem::Region, module: ir::Module, callee: ir::Function, var visited: array::Array<i64> in r, depth: i64
+) -> bool {
+    if depth <= 0 {
+        return false;
+    }
+    let fnode = module.function_nodes.at(callee.node);
+    if fnode.blocks.len() == 0 {
+        return false;
+    }
+    if module.unsafe_functions.contains(ir::name_id(fnode.name)) {
+        return false;
+    }
+    if wasm_nrvo_in_list(visited, fnode.name) {
+        return false;
+    }
+    if !ir::is_pure_non_alias_scalar(module, fnode.return_type) {
+        return false;
+    }
+    var pi = 0;
+    while fnode.params.get(pi) |param| {
+        pi = pi + 1;
+        if !module.names.is_reference_type(param.type_name) and
+            !ir::is_pure_non_alias_scalar(module, param.type_name) {
+            return false;
+        }
+    }
+    visited.push(var r, ir::name_id(fnode.name));
+    var ok = true;
+    region check_r(r) {
+        var allowed_addrs = array::new<i64>(var check_r);
+        pi = 0;
+        while fnode.params.get(pi) |param| {
+            pi = pi + 1;
+            if module.names.is_reference_type(param.type_name) {
+                let _ = wasm_nrvo_push_unique(var check_r, var allowed_addrs, param.name);
+            }
+        }
+        var bi = 0;
+        while fnode.blocks.get(bi) |block| {
+            bi = bi + 1;
+            let body = module.blocks.at(block.node);
+            var p = 0;
+            while body.instrs.get(p) |ins| {
+                p = p + 1;
+                let in_node = module.instrs.at(ins.node);
+                if in_node.op == ir::Op::LocalSlot and !ir::is_debug_slot(in_node) and
+                    !ir::is_empty(in_node.result.name) {
+                    let _ = wasm_nrvo_push_unique(var check_r, var allowed_addrs, in_node.result.name);
+                }
+            }
+        }
+        var grew = true;
+        var rounds = 0;
+        while grew and rounds < 16 {
+            grew = false;
+            rounds = rounds + 1;
+            bi = 0;
+            while fnode.blocks.get(bi) |block| {
+                bi = bi + 1;
+                let body = module.blocks.at(block.node);
+                var p = 0;
+                while body.instrs.get(p) |ins| {
+                    p = p + 1;
+                    let in_node = module.instrs.at(ins.node);
+                    if ir::is_derived_pointer_op(in_node.op) {
+                        if in_node.args.get(0) |a0| {
+                            if wasm_nrvo_in_list(allowed_addrs, a0.name) and !ir::is_empty(in_node.result.name) {
+                                if wasm_nrvo_push_unique(var check_r, var allowed_addrs, in_node.result.name) {
+                                    grew = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if grew {
+            ok = false;
+        }
+        if ok {
+            bi = 0;
+            while fnode.blocks.get(bi) |block| {
+                bi = bi + 1;
+                let body = module.blocks.at(block.node);
+                var p = 0;
+                while body.instrs.get(p) |ins| {
+                    p = p + 1;
+                    let in_node = module.instrs.at(ins.node);
+                    if in_node.cleanups.len() > 0 {
+                        ok = false;
+                        break;
+                    }
+                    if in_node.op == ir::Op::Call {
+                        if !ir::is_empty(in_node.extern_abi) {
+                            ok = false;
+                            break;
+                        }
+                        if self.functions_by_name.get(ir::name_id(in_node.operand)) |sub| {
+                            let sub_node = module.function_nodes.at(sub.node);
+                            if in_node.args.len() != sub_node.params.len() {
+                                ok = false;
+                                break;
+                            }
+                            var sai = 0;
+                            while in_node.args.get(sai) |sarg| {
+                                if sub_node.params.get(sai) |sparam| {
+                                    if module.names.is_reference_type(sparam.type_name) {
+                                        if !wasm_nrvo_in_list(allowed_addrs, sarg.name) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    } else if !ir::is_pure_non_alias_scalar(module, sparam.type_name) or
+                                        wasm_nrvo_in_list(allowed_addrs, sarg.name) {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                                sai = sai + 1;
+                            }
+                            if !ok or !self.wasm_callee_is_closed_non_escaping_rec(var r, module, sub, var visited, depth - 1) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else if !wasm_is_closed_constructor_op(module, in_node, allowed_addrs) or
+                        !wasm_closed_op_uses_addrs_safely(module, in_node, allowed_addrs) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                if wasm_nrvo_in_list(allowed_addrs, body.terminator.value.name) or
+                    wasm_nrvo_in_list(allowed_addrs, body.terminator.cond.name) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    let _ = visited.pop();
+    return ok;
+}
+
+fn (self: Emitter) wasm_callee_is_closed_non_escaping(var r: mem::Region, module: ir::Module, callee: ir::Function) -> bool {
+    region vr(r) {
+        var visited = array::new<i64>(var vr);
+        return self.wasm_callee_is_closed_non_escaping_rec(var vr, module, callee, var visited, 8);
+    }
 }
 
 fn wasm_ref_load_return_clean(module: ir::Module, body: ir::BlockNode, start: i64, end: i64) -> bool {
@@ -864,8 +1077,7 @@ fn (var self: Emitter) plan_nrvo_destination(
                                 allowed = true;
                             } else if in_node.op == ir::Op::Call and ir::is_empty(in_node.extern_abi) {
                                 if self.functions_by_name.get(ir::name_id(in_node.operand)) |callee| {
-                                    let cnode = module.function_nodes.at(callee.node);
-                                    if !module.unsafe_functions.contains(ir::name_id(cnode.name)) {
+                                    if self.wasm_callee_is_closed_non_escaping(var check_r, module, callee) {
                                         if module.function_param(callee, ai) |cparam| {
                                             if module.names.is_reference_type(cparam.type_name) {
                                                 allowed = true;
@@ -951,10 +1163,42 @@ fn (var self: Emitter) plan_nrvo_destination(
                                         safe = false;
                                         break;
                                     }
-                                    if ir::same_name(in_node.result.name, init.name) and
-                                        !self.is_closed_constructor(var check_r, module, in_node) {
-                                        safe = false;
-                                        break;
+                                    if ir::same_name(in_node.result.name, init.name) {
+                                        if !self.is_closed_constructor(var check_r, module, in_node) {
+                                            safe = false;
+                                            break;
+                                        }
+                                    } else {
+                                        if !self.wasm_callee_is_closed_non_escaping(var check_r, module, callee) {
+                                            safe = false;
+                                            break;
+                                        }
+                                        if in_node.args.len() != cnode.params.len() {
+                                            safe = false;
+                                            break;
+                                        }
+                                        var cai = 0;
+                                        while in_node.args.get(cai) |carg| {
+                                            if cnode.params.get(cai) |cparam| {
+                                                if module.names.is_reference_type(cparam.type_name) {
+                                                    if !wasm_nrvo_in_list(local_addrs, carg.name) {
+                                                        safe = false;
+                                                        break;
+                                                    }
+                                                } else if !ir::is_pure_non_alias_scalar(module, cparam.type_name) or
+                                                    wasm_nrvo_in_list(local_addrs, carg.name) {
+                                                    safe = false;
+                                                    break;
+                                                }
+                                            } else {
+                                                safe = false;
+                                                break;
+                                            }
+                                            cai = cai + 1;
+                                        }
+                                        if !safe {
+                                            break;
+                                        }
                                     }
                                 } else {
                                     safe = false;
