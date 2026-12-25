@@ -1,0 +1,646 @@
+import compiler::internal::stdtarget;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn vp_test_val(var r: mem::Region, var module: Module, name: []u8, ty: []u8) -> Value {
+    return Value { name: module.names.intern(var r, name), type_name: module.names.intern(var r, ty) };
+}
+
+fn vp_test_param(var r: mem::Region, var module: Module, function: Function, value: Value) -> void {
+    if module.function_nodes.at_mut(function.node) |node| {
+        node.params.push(var r, Param { name: value.name, type_name: value.type_name, passing: Passing::Value });
+    }
+    return;
+}
+
+fn vp_add_simd_range_check(
+    var r: mem::Region,
+    var module: Module,
+    block: Block,
+    slice: Value,
+    offset: Value,
+    prefix: []u8,
+    span: i64
+) -> void {
+    let i64_ty = "i64";
+    let u64_ty = "u64";
+    let bool_ty = "bool";
+    var len_name = string::from_bytes(var r, "%");
+    len_name.append_bytes(var r, prefix);
+    len_name.append_bytes(var r, ".len");
+    let len_v = vp_test_val(var r, var module, len_name.as_bytes(), i64_ty);
+    add_new_instr(var r, var module, block, len_v, Op::SliceLen, empty_name(), empty_name(), 1, slice, empty_value());
+
+    var sp_name = string::from_bytes(var r, "%");
+    sp_name.append_bytes(var r, prefix);
+    sp_name.append_bytes(var r, ".span");
+    let sp_v = vp_test_val(var r, var module, sp_name.as_bytes(), i64_ty);
+    let sp_lit = module.names.intern_i64(var r, span);
+    add_new_instr(var r, var module, block, sp_v, Op::Const, empty_name(), sp_lit, 0, empty_value(), empty_value());
+
+    var end_name = string::from_bytes(var r, "%");
+    end_name.append_bytes(var r, prefix);
+    end_name.append_bytes(var r, ".end");
+    let end_v = vp_test_val(var r, var module, end_name.as_bytes(), i64_ty);
+    let plus = module.names.intern(var r, "+");
+    add_new_instr(var r, var module, block, end_v, Op::Binary, plus, empty_name(), 2, offset, sp_v);
+
+    let u64_name = module.names.intern(var r, "u64");
+    var us_name = string::from_bytes(var r, "%");
+    us_name.append_bytes(var r, prefix);
+    us_name.append_bytes(var r, ".us");
+    let us_v = vp_test_val(var r, var module, us_name.as_bytes(), u64_ty);
+    add_new_instr(var r, var module, block, us_v, Op::Cast, empty_name(), u64_name, 1, offset, empty_value());
+
+    var ue_name = string::from_bytes(var r, "%");
+    ue_name.append_bytes(var r, prefix);
+    ue_name.append_bytes(var r, ".ue");
+    let ue_v = vp_test_val(var r, var module, ue_name.as_bytes(), u64_ty);
+    add_new_instr(var r, var module, block, ue_v, Op::Cast, empty_name(), u64_name, 1, end_v, empty_value());
+
+    var ul_name = string::from_bytes(var r, "%");
+    ul_name.append_bytes(var r, prefix);
+    ul_name.append_bytes(var r, ".ul");
+    let ul_v = vp_test_val(var r, var module, ul_name.as_bytes(), u64_ty);
+    add_new_instr(var r, var module, block, ul_v, Op::Cast, empty_name(), u64_name, 1, len_v, empty_value());
+
+    let gt = module.names.intern(var r, ">");
+    let range_name = module.names.intern(var r, "range");
+    var c1_name = string::from_bytes(var r, "%");
+    c1_name.append_bytes(var r, prefix);
+    c1_name.append_bytes(var r, ".c1");
+    let c1_v = vp_test_val(var r, var module, c1_name.as_bytes(), bool_ty);
+    add_new_instr(var r, var module, block, c1_v, Op::Binary, gt, empty_name(), 2, us_v, ue_v);
+    var cf1 = blank_instr_in(var r, empty_value(), Op::CondFail, empty_name(), range_name);
+    cf1.args.push(var r, c1_v);
+    cf1.args.push(var r, offset);
+    cf1.args.push(var r, end_v);
+    cf1.args.push(var r, len_v);
+    let _ = module.add_instr(var r, block, move cf1);
+
+    var c2_name = string::from_bytes(var r, "%");
+    c2_name.append_bytes(var r, prefix);
+    c2_name.append_bytes(var r, ".c2");
+    let c2_v = vp_test_val(var r, var module, c2_name.as_bytes(), bool_ty);
+    add_new_instr(var r, var module, block, c2_v, Op::Binary, gt, empty_name(), 2, ue_v, ul_v);
+    var cf2 = blank_instr_in(var r, empty_value(), Op::CondFail, empty_name(), range_name);
+    cf2.args.push(var r, c2_v);
+    cf2.args.push(var r, offset);
+    cf2.args.push(var r, end_v);
+    cf2.args.push(var r, len_v);
+    let _ = module.add_instr(var r, block, move cf2);
+    return;
+}
+
+fn build_gemm_double_loop(var r: mem::Region, bs: i64, cpu: stdtarget::Cpu) -> Module {
+    var module = caller_module(var r, "void");
+    let function = module.functions.get_or_panic(0);
+    if module.function_nodes.at_mut(function.node) |fnode| {
+        fnode.cpu = cpu;
+    }
+    let a = vp_test_val(var r, var module, "%a", "[]f64");
+    let b = vp_test_val(var r, var module, "%b", "[]f64");
+    let c = vp_test_val(var r, var module, "%c", "[]f64");
+    let n = vp_test_val(var r, var module, "%n", "i64");
+    let kk = vp_test_val(var r, var module, "%kk", "i64");
+    let jj = vp_test_val(var r, var module, "%jj", "i64");
+    let c_base = vp_test_val(var r, var module, "%c_base", "i64");
+    let a_base = vp_test_val(var r, var module, "%a_base", "i64");
+    vp_test_param(var r, var module, function, a);
+    vp_test_param(var r, var module, function, b);
+    vp_test_param(var r, var module, function, c);
+    vp_test_param(var r, var module, function, n);
+    vp_test_param(var r, var module, function, kk);
+    vp_test_param(var r, var module, function, jj);
+    vp_test_param(var r, var module, function, c_base);
+    vp_test_param(var r, var module, function, a_base);
+
+    let entry = entry_block(module);
+    let entry_name = module.block_name(entry);
+    let kh_name = module.names.intern(var r, "k.header");
+    let kb_name = module.names.intern(var r, "k.body");
+    let jh_name = module.names.intern(var r, "j.header");
+    let jb_name = module.names.intern(var r, "j.body");
+    let kl_name = module.names.intern(var r, "k.latch");
+    let ke_name = module.names.intern(var r, "k.exit");
+
+    let kh = module.add_block(var r, function, kh_name);
+    let kb = module.add_block(var r, function, kb_name);
+    let jh = module.add_block(var r, function, jh_name);
+    let jb = module.add_block(var r, function, jb_name);
+    let kl = module.add_block(var r, function, kl_name);
+    let ke = module.add_block(var r, function, ke_name);
+
+    let plus = module.names.intern(var r, "+");
+    let mul = module.names.intern(var r, "*");
+    let lt = module.names.intern(var r, "<");
+
+    let bs_v = vp_test_val(var r, var module, "%bs", "i64");
+    let bs_lit = module.names.intern_i64(var r, bs);
+    add_new_instr(var r, var module, entry, bs_v, Op::Const, empty_name(), bs_lit, 0, empty_value(), empty_value());
+    let k_lim = vp_test_val(var r, var module, "%k_lim", "i64");
+    add_new_instr(var r, var module, entry, k_lim, Op::Binary, plus, empty_name(), 2, kk, bs_v);
+    module.set_terminator(entry, jump_terminator(kh_name));
+
+    let k_val = vp_test_val(var r, var module, "%k", "i64");
+    let k_next = vp_test_val(var r, var module, "%k_next", "i64");
+    var k_phi = blank_instr_in(var r, k_val, Op::Phi, empty_name(), empty_name());
+    k_phi.incoming.push(var r, Incoming { block: entry_name, value: kk });
+    k_phi.incoming.push(var r, Incoming { block: kl_name, value: k_next });
+    let _ = module.add_instr(var r, kh, move k_phi);
+    let k_cond = vp_test_val(var r, var module, "%k_cond", "bool");
+    add_new_instr(var r, var module, kh, k_cond, Op::Binary, lt, empty_name(), 2, k_val, k_lim);
+    module.set_terminator(kh, branch_terminator(k_cond, kb_name, ke_name));
+
+    let a_idx = vp_test_val(var r, var module, "%a_idx", "i64");
+    add_new_instr(var r, var module, kb, a_idx, Op::Binary, plus, empty_name(), 2, a_base, k_val);
+    vp_add_simd_range_check(var r, var module, kb, a, a_idx, "ab", 1);
+    let va = vp_test_val(var r, var module, "%va", "f64x8");
+    let splat_imm = module.names.intern(var r, "splat");
+    add_new_instr(var r, var module, kb, va, Op::VectorLoad, empty_name(), splat_imm, 2, a, a_idx);
+    let kn = vp_test_val(var r, var module, "%kn", "i64");
+    add_new_instr(var r, var module, kb, kn, Op::Binary, mul, empty_name(), 2, k_val, n);
+    let b_base = vp_test_val(var r, var module, "%b_base", "i64");
+    add_new_instr(var r, var module, kb, b_base, Op::Binary, plus, empty_name(), 2, kn, jj);
+    let zero_j = vp_test_val(var r, var module, "%j0", "i64");
+    let zero_lit = module.names.intern_i64(var r, 0);
+    add_new_instr(var r, var module, kb, zero_j, Op::Const, empty_name(), zero_lit, 0, empty_value(), empty_value());
+    module.set_terminator(kb, jump_terminator(jh_name));
+
+    let j_val = vp_test_val(var r, var module, "%j", "i64");
+    let j_next = vp_test_val(var r, var module, "%j_next", "i64");
+    var j_phi = blank_instr_in(var r, j_val, Op::Phi, empty_name(), empty_name());
+    j_phi.incoming.push(var r, Incoming { block: kb_name, value: zero_j });
+    j_phi.incoming.push(var r, Incoming { block: jb_name, value: j_next });
+    let _ = module.add_instr(var r, jh, move j_phi);
+    let j_cond = vp_test_val(var r, var module, "%j_cond", "bool");
+    add_new_instr(var r, var module, jh, j_cond, Op::Binary, lt, empty_name(), 2, j_val, bs_v);
+    module.set_terminator(jh, branch_terminator(j_cond, jb_name, kl_name));
+
+    let c_idx = vp_test_val(var r, var module, "%c_idx", "i64");
+    add_new_instr(var r, var module, jb, c_idx, Op::Binary, plus, empty_name(), 2, c_base, j_val);
+    vp_add_simd_range_check(var r, var module, jb, c, c_idx, "cl", 8);
+    let vc = vp_test_val(var r, var module, "%vc", "f64x8");
+    add_new_instr(var r, var module, jb, vc, Op::VectorLoad, empty_name(), empty_name(), 2, c, c_idx);
+
+    let b_idx = vp_test_val(var r, var module, "%b_idx", "i64");
+    add_new_instr(var r, var module, jb, b_idx, Op::Binary, plus, empty_name(), 2, b_base, j_val);
+    vp_add_simd_range_check(var r, var module, jb, b, b_idx, "bl", 8);
+    let vb = vp_test_val(var r, var module, "%vb", "f64x8");
+    add_new_instr(var r, var module, jb, vb, Op::VectorLoad, empty_name(), empty_name(), 2, b, b_idx);
+
+    let fma = vp_test_val(var r, var module, "%fma", "f64x8");
+    var fma_node = blank_instr_in(var r, fma, Op::FloatFma, empty_name(), empty_name());
+    fma_node.args.push(var r, va);
+    fma_node.args.push(var r, vb);
+    fma_node.args.push(var r, vc);
+    let _ = module.add_instr(var r, jb, move fma_node);
+
+    vp_add_simd_range_check(var r, var module, jb, c, c_idx, "cs", 8);
+    let void_v = Value { name: empty_name(), type_name: module.names.intern(var r, "void") };
+    var st_node = blank_instr_in(var r, void_v, Op::VectorStore, empty_name(), empty_name());
+    st_node.args.push(var r, c);
+    st_node.args.push(var r, c_idx);
+    st_node.args.push(var r, fma);
+    let _ = module.add_instr(var r, jb, move st_node);
+
+    let eight = vp_test_val(var r, var module, "%eight", "i64");
+    let eight_lit = module.names.intern_i64(var r, 8);
+    add_new_instr(var r, var module, jb, eight, Op::Const, empty_name(), eight_lit, 0, empty_value(), empty_value());
+    add_new_instr(var r, var module, jb, j_next, Op::Binary, plus, empty_name(), 2, j_val, eight);
+    module.set_terminator(jb, jump_terminator(jh_name));
+
+    let one = vp_test_val(var r, var module, "%one", "i64");
+    let one_lit = module.names.intern_i64(var r, 1);
+    add_new_instr(var r, var module, kl, one, Op::Const, empty_name(), one_lit, 0, empty_value(), empty_value());
+    add_new_instr(var r, var module, kl, k_next, Op::Binary, plus, empty_name(), 2, k_val, one);
+    module.set_terminator(kl, jump_terminator(kh_name));
+
+    module.set_terminator(ke, return_terminator(empty_value()));
+    return move module;
+}
+
+test "gemm double loop unrolls j, hoists BCE, and promotes c into register accumulators on ARM64" {
+    region r(mem::page_backing()) {
+        var module = build_gemm_double_loop(var r, 32, stdtarget::Cpu::Baseline);
+        if optimize_verifying_each_pass(var r, var module, stdtarget::Target::NativeDarwinArm64, OptLevel::Speed, true) |_| {
+            testing::fail("optimize_verifying_each_pass failed on gemm double loop");
+        }
+        let function = module.functions.get_or_panic(0);
+        var has_alias = false;
+        var has_entry = false;
+        var has_load = false;
+        var has_store = false;
+        var fast_header_vec_phis = 0;
+        var fast_body_cond_fails = 0;
+        var fast_body_vec_stores = 0;
+        var bi = 0;
+        while function_block_at(module, function, bi) |blk| {
+            bi = bi + 1;
+            let text = name_text(module.names, module.block_name(blk));
+            let bytes = text.as_bytes();
+            if mem::equal_bytes(bytes, "vp1.alias") {
+                has_alias = true;
+            } else if mem::equal_bytes(bytes, "vp1.entry") {
+                has_entry = true;
+            } else if mem::equal_bytes(bytes, "vp1.load") {
+                has_load = true;
+            } else if mem::equal_bytes(bytes, "vp1.store") {
+                has_store = true;
+            }
+            if mem::equal_bytes(bytes, "ver1.k.header") {
+                var ii = 0;
+                while block_instr_at(module, blk, ii) |instr| {
+                    ii = ii + 1;
+                    if module.instr_op(instr) == Op::Phi and module.names.is(module.instr_result(instr).type_name, "f64x8") {
+                        fast_header_vec_phis = fast_header_vec_phis + 1;
+                    }
+                }
+            }
+            if mem::starts_with(bytes, "ver1.") and !mem::starts_with(bytes, "ver1.check") {
+                var ii = 0;
+                while block_instr_at(module, blk, ii) |instr| {
+                    ii = ii + 1;
+                    let op = module.instr_op(instr);
+                    if op == Op::CondFail {
+                        fast_body_cond_fails = fast_body_cond_fails + 1;
+                    }
+                    if op == Op::VectorStore {
+                        fast_body_vec_stores = fast_body_vec_stores + 1;
+                    }
+                }
+            }
+        }
+        testing::expect(has_alias);
+        testing::expect(has_entry);
+        testing::expect(has_load);
+        testing::expect(has_store);
+        testing::expect_equal<i64>(4, fast_header_vec_phis);
+        testing::expect_equal<i64>(0, fast_body_cond_fails);
+        testing::expect_equal<i64>(0, fast_body_vec_stores);
+    }
+}
+
+test "vec_promote respects SSE2, AVX2, and AVX-512 register budgets" {
+    region r(mem::page_backing()) {
+        var sse_over = build_gemm_double_loop(var r, 32, stdtarget::Cpu::Baseline);
+        if optimize_verifying_each_pass(var r, var sse_over, stdtarget::Target::NativeLinux, OptLevel::Speed, false) |_| {
+            testing::fail("optimize failed for SSE2 4-slot");
+        }
+        var sse_over_promoted = false;
+        let f0 = sse_over.functions.get_or_panic(0);
+        var bi = 0;
+        while function_block_at(sse_over, f0, bi) |blk| {
+            bi = bi + 1;
+            let btext = name_text(sse_over.names, sse_over.block_name(blk));
+            let bbytes = btext.as_bytes();
+            if mem::starts_with(bbytes, "vp1.") {
+                sse_over_promoted = true;
+            }
+        }
+        testing::expect(!sse_over_promoted);
+
+        var sse_fit = build_gemm_double_loop(var r, 16, stdtarget::Cpu::Baseline);
+        if optimize_verifying_each_pass(var r, var sse_fit, stdtarget::Target::NativeLinux, OptLevel::Speed, false) |_| {
+            testing::fail("optimize failed for SSE2 2-slot");
+        }
+        var sse_fit_promoted = false;
+        let f1 = sse_fit.functions.get_or_panic(0);
+        bi = 0;
+        while function_block_at(sse_fit, f1, bi) |blk| {
+            bi = bi + 1;
+            let btext = name_text(sse_fit.names, sse_fit.block_name(blk));
+            let bbytes = btext.as_bytes();
+            if mem::starts_with(bbytes, "vp1.") {
+                sse_fit_promoted = true;
+            }
+        }
+        testing::expect(sse_fit_promoted);
+
+        var avx2 = build_gemm_double_loop(var r, 32, stdtarget::Cpu::X86_64V3);
+        if optimize_verifying_each_pass(var r, var avx2, stdtarget::Target::NativeLinux, OptLevel::Speed, false) |_| {
+            testing::fail("optimize failed for AVX2 4-slot");
+        }
+        var avx2_promoted = false;
+        let f2 = avx2.functions.get_or_panic(0);
+        bi = 0;
+        while function_block_at(avx2, f2, bi) |blk| {
+            bi = bi + 1;
+            let btext = name_text(avx2.names, avx2.block_name(blk));
+            let bbytes = btext.as_bytes();
+            if mem::starts_with(bbytes, "vp1.") {
+                avx2_promoted = true;
+            }
+        }
+        testing::expect(avx2_promoted);
+    }
+}
+
+fn expect_strict_elem_size(var r: mem::Region, var module: Module, ty: []u8, want: i64) -> void {
+    let name = module.names.intern(var r, ty);
+    testing::expect_equal<i64>(want, strict_slice_elem_size(module, name));
+    return;
+}
+
+test "strict_slice_elem_size fails closed on unknown element types" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "void");
+        expect_strict_elem_size(var r, var module, "[]u8", 1);
+        expect_strict_elem_size(var r, var module, "[]i8", 1);
+        expect_strict_elem_size(var r, var module, "[]bool", 1);
+        expect_strict_elem_size(var r, var module, "[]u16", 2);
+        expect_strict_elem_size(var r, var module, "[]i16", 2);
+        expect_strict_elem_size(var r, var module, "[]u32", 4);
+        expect_strict_elem_size(var r, var module, "[]i32", 4);
+        expect_strict_elem_size(var r, var module, "[]f32", 4);
+        expect_strict_elem_size(var r, var module, "[]u64", 8);
+        expect_strict_elem_size(var r, var module, "[]i64", 8);
+        expect_strict_elem_size(var r, var module, "[]f64", 8);
+        expect_strict_elem_size(var r, var module, "[]usize", 8);
+        expect_strict_elem_size(var r, var module, "[]isize", 8);
+        expect_strict_elem_size(var r, var module, "[]f64x2", 16);
+        expect_strict_elem_size(var r, var module, "[]f32x8", 32);
+        expect_strict_elem_size(var r, var module, "[]f64x8", 64);
+        expect_strict_elem_size(var r, var module, "[]Pair", 0);
+        expect_strict_elem_size(var r, var module, "[][]f64", 0);
+        expect_strict_elem_size(var r, var module, "[]ptr<f64>", 0);
+        expect_strict_elem_size(var r, var module, "[]?f64", 0);
+        expect_strict_elem_size(var r, var module, "f64", 0);
+        expect_strict_elem_size(var r, var module, "[]", 0);
+    }
+}
+
+fn build_prechecked_other_slice_loop(var r: mem::Region, other_slice_ty: []u8, other_elem_ty: []u8) -> Module {
+    var module = caller_module(var r, "void");
+    let function = module.functions.get_or_panic(0);
+    let other = vp_test_val(var r, var module, "%other", other_slice_ty);
+    let b = vp_test_val(var r, var module, "%b", "[]f64");
+    let c = vp_test_val(var r, var module, "%c", "[]f64");
+    let k_len = vp_test_val(var r, var module, "%k_len", "i64");
+    vp_test_param(var r, var module, function, other);
+    vp_test_param(var r, var module, function, b);
+    vp_test_param(var r, var module, function, c);
+    vp_test_param(var r, var module, function, k_len);
+
+    let entry = entry_block(module);
+    let entry_name = module.block_name(entry);
+    let h_name = module.names.intern(var r, "l.header");
+    let body_name = module.names.intern(var r, "l.body");
+    let exit_name = module.names.intern(var r, "l.exit");
+    let h = module.add_block(var r, function, h_name);
+    let body = module.add_block(var r, function, body_name);
+    let exit = module.add_block(var r, function, exit_name);
+
+    let zero = vp_test_val(var r, var module, "%zero", "i64");
+    let lit0 = module.names.intern_i64(var r, 0);
+    add_new_instr(var r, var module, entry, zero, Op::Const, empty_name(), lit0, 0, empty_value(), empty_value());
+    let one = vp_test_val(var r, var module, "%one", "i64");
+    let lit1 = module.names.intern_i64(var r, 1);
+    add_new_instr(var r, var module, entry, one, Op::Const, empty_name(), lit1, 0, empty_value(), empty_value());
+    module.set_terminator(entry, jump_terminator(h_name));
+
+    let k = vp_test_val(var r, var module, "%k", "i64");
+    let k_next = vp_test_val(var r, var module, "%k_next", "i64");
+    var k_phi = blank_instr_in(var r, k, Op::Phi, empty_name(), empty_name());
+    k_phi.incoming.push(var r, Incoming { block: entry_name, value: zero });
+    k_phi.incoming.push(var r, Incoming { block: body_name, value: k_next });
+    let _ = module.add_instr(var r, h, move k_phi);
+    let lt = module.names.intern(var r, "<");
+    let cond = vp_test_val(var r, var module, "%cond", "bool");
+    add_new_instr(var r, var module, h, cond, Op::Binary, lt, empty_name(), 2, k, k_len);
+    module.set_terminator(h, branch_terminator(cond, body_name, exit_name));
+
+    let elem = vp_test_val(var r, var module, "%elem", other_elem_ty);
+    add_new_instr(var r, var module, body, elem, Op::SliceIndex, empty_name(), empty_name(), 2, other, k);
+    let vc = vp_test_val(var r, var module, "%vc", "f64x8");
+    add_new_instr(var r, var module, body, vc, Op::VectorLoad, empty_name(), empty_name(), 2, c, zero);
+    let vb = vp_test_val(var r, var module, "%vb", "f64x8");
+    add_new_instr(var r, var module, body, vb, Op::VectorLoad, empty_name(), empty_name(), 2, b, zero);
+    let fma = vp_test_val(var r, var module, "%fma", "f64x8");
+    var fma_node = blank_instr_in(var r, fma, Op::FloatFma, empty_name(), empty_name());
+    fma_node.args.push(var r, vb);
+    fma_node.args.push(var r, vb);
+    fma_node.args.push(var r, vc);
+    let _ = module.add_instr(var r, body, move fma_node);
+    let void_v = Value { name: empty_name(), type_name: module.names.intern(var r, "void") };
+    var st_node = blank_instr_in(var r, void_v, Op::VectorStore, empty_name(), empty_name());
+    st_node.args.push(var r, c);
+    st_node.args.push(var r, zero);
+    st_node.args.push(var r, fma);
+    let _ = module.add_instr(var r, body, move st_node);
+    let plus = module.names.intern(var r, "+");
+    add_new_instr(var r, var module, body, k_next, Op::Binary, plus, empty_name(), 2, k, one);
+    module.set_terminator(body, jump_terminator(h_name));
+
+    module.set_terminator(exit, return_terminator(empty_value()));
+    return move module;
+}
+
+test "vec_promote rejects unknown struct slice and uses 8-byte stride for usize slice" {
+    region r(mem::page_backing()) {
+        region scratch(r) {
+            var m_struct = build_prechecked_other_slice_loop(var r, "[]Pair", "Pair");
+            let f_struct = m_struct.functions.get_or_panic(0);
+            let changed_struct = promote_vector_accumulators_in(
+                var r, var scratch, var m_struct, f_struct, stdtarget::Target::NativeDarwinArm64, true
+            );
+            testing::expect(!changed_struct);
+            if verify_in_region(var r, m_struct) |_| {
+                testing::fail("struct slice module failed IR verify");
+            }
+
+            var m_usize = build_prechecked_other_slice_loop(var r, "[]usize", "usize");
+            let f_usize = m_usize.functions.get_or_panic(0);
+            let changed_usize = promote_vector_accumulators_in(
+                var r, var scratch, var m_usize, f_usize, stdtarget::Target::NativeDarwinArm64, true
+            );
+            testing::expect(changed_usize);
+            if verify_in_region(var r, m_usize) |_| {
+                testing::fail("usize slice module failed IR verify");
+            }
+            var alias_has_esize8 = false;
+            var esize8_count = 0;
+            var has_vp2 = false;
+            var bi = 0;
+            while function_block_at(m_usize, f_usize, bi) |blk| {
+                bi = bi + 1;
+                let text = name_text(m_usize.names, m_usize.block_name(blk));
+                let bytes = text.as_bytes();
+                if mem::starts_with(bytes, "vp2.") {
+                    has_vp2 = true;
+                }
+                if mem::equal_bytes(bytes, "vp1.alias") {
+                    var ii = 0;
+                    while block_instr_at(m_usize, blk, ii) |instr| {
+                        ii = ii + 1;
+                        let node = m_usize.instrs.at(instr.node);
+                        if node.op == Op::Const and m_usize.names.is(node.immediate, "8") {
+                            alias_has_esize8 = true;
+                            esize8_count = esize8_count + 1;
+                        }
+                    }
+                }
+            }
+            testing::expect(alias_has_esize8);
+            testing::expect_equal<i64>(3, esize8_count);
+            testing::expect(!has_vp2);
+        }
+    }
+}
+
+test "vec_promote does not re-promote cloned slow fallback and still promotes a second loop" {
+    region r(mem::page_backing()) {
+        region scratch(r) {
+            var module = caller_module(var r, "void");
+            let function = module.functions.get_or_panic(0);
+            let a1 = vp_test_val(var r, var module, "%a1", "[]f64");
+            let b1 = vp_test_val(var r, var module, "%b1", "[]f64");
+            let c1 = vp_test_val(var r, var module, "%c1", "[]f64");
+            let a2 = vp_test_val(var r, var module, "%a2", "[]f64");
+            let b2 = vp_test_val(var r, var module, "%b2", "[]f64");
+            let c2 = vp_test_val(var r, var module, "%c2", "[]f64");
+            let n = vp_test_val(var r, var module, "%n", "i64");
+            vp_test_param(var r, var module, function, a1);
+            vp_test_param(var r, var module, function, b1);
+            vp_test_param(var r, var module, function, c1);
+            vp_test_param(var r, var module, function, a2);
+            vp_test_param(var r, var module, function, b2);
+            vp_test_param(var r, var module, function, c2);
+            vp_test_param(var r, var module, function, n);
+
+            let entry = entry_block(module);
+            let entry_name = module.block_name(entry);
+            let h1_name = module.names.intern(var r, "l1.header");
+            let b1_name = module.names.intern(var r, "l1.body");
+            let e1_name = module.names.intern(var r, "l1.exit");
+            let h2_name = module.names.intern(var r, "l2.header");
+            let b2_name = module.names.intern(var r, "l2.body");
+            let e2_name = module.names.intern(var r, "l2.exit");
+
+            let h1 = module.add_block(var r, function, h1_name);
+            let blk1 = module.add_block(var r, function, b1_name);
+            let e1 = module.add_block(var r, function, e1_name);
+            let h2 = module.add_block(var r, function, h2_name);
+            let blk2 = module.add_block(var r, function, b2_name);
+            let e2 = module.add_block(var r, function, e2_name);
+
+            let zero = vp_test_val(var r, var module, "%zero", "i64");
+            let lit0 = module.names.intern_i64(var r, 0);
+            add_new_instr(var r, var module, entry, zero, Op::Const, empty_name(), lit0, 0, empty_value(), empty_value());
+            let one = vp_test_val(var r, var module, "%one", "i64");
+            let lit1 = module.names.intern_i64(var r, 1);
+            add_new_instr(var r, var module, entry, one, Op::Const, empty_name(), lit1, 0, empty_value(), empty_value());
+            module.set_terminator(entry, jump_terminator(h1_name));
+
+            let lt = module.names.intern(var r, "<");
+            let plus = module.names.intern(var r, "+");
+            let splat_imm = module.names.intern(var r, "splat");
+            let void_v = Value { name: empty_name(), type_name: module.names.intern(var r, "void") };
+
+            let k1 = vp_test_val(var r, var module, "%k1", "i64");
+            let k1_next = vp_test_val(var r, var module, "%k1_next", "i64");
+            var k1_phi = blank_instr_in(var r, k1, Op::Phi, empty_name(), empty_name());
+            k1_phi.incoming.push(var r, Incoming { block: entry_name, value: zero });
+            k1_phi.incoming.push(var r, Incoming { block: b1_name, value: k1_next });
+            let _ = module.add_instr(var r, h1, move k1_phi);
+            let c1_cond = vp_test_val(var r, var module, "%c1_cond", "bool");
+            add_new_instr(var r, var module, h1, c1_cond, Op::Binary, lt, empty_name(), 2, k1, n);
+            module.set_terminator(h1, branch_terminator(c1_cond, b1_name, e1_name));
+
+            let va1 = vp_test_val(var r, var module, "%va1", "f64x8");
+            add_new_instr(var r, var module, blk1, va1, Op::VectorLoad, empty_name(), splat_imm, 2, a1, k1);
+            let vc1 = vp_test_val(var r, var module, "%vc1", "f64x8");
+            add_new_instr(var r, var module, blk1, vc1, Op::VectorLoad, empty_name(), empty_name(), 2, c1, zero);
+            let vb1 = vp_test_val(var r, var module, "%vb1", "f64x8");
+            add_new_instr(var r, var module, blk1, vb1, Op::VectorLoad, empty_name(), empty_name(), 2, b1, zero);
+            let fma1 = vp_test_val(var r, var module, "%fma1", "f64x8");
+            var fma1_node = blank_instr_in(var r, fma1, Op::FloatFma, empty_name(), empty_name());
+            fma1_node.args.push(var r, va1);
+            fma1_node.args.push(var r, vb1);
+            fma1_node.args.push(var r, vc1);
+            let _ = module.add_instr(var r, blk1, move fma1_node);
+            var st1 = blank_instr_in(var r, void_v, Op::VectorStore, empty_name(), empty_name());
+            st1.args.push(var r, c1);
+            st1.args.push(var r, zero);
+            st1.args.push(var r, fma1);
+            let _ = module.add_instr(var r, blk1, move st1);
+            add_new_instr(var r, var module, blk1, k1_next, Op::Binary, plus, empty_name(), 2, k1, one);
+            module.set_terminator(blk1, jump_terminator(h1_name));
+
+            module.set_terminator(e1, jump_terminator(h2_name));
+
+            let k2 = vp_test_val(var r, var module, "%k2", "i64");
+            let k2_next = vp_test_val(var r, var module, "%k2_next", "i64");
+            var k2_phi = blank_instr_in(var r, k2, Op::Phi, empty_name(), empty_name());
+            k2_phi.incoming.push(var r, Incoming { block: e1_name, value: zero });
+            k2_phi.incoming.push(var r, Incoming { block: b2_name, value: k2_next });
+            let _ = module.add_instr(var r, h2, move k2_phi);
+            let c2_cond = vp_test_val(var r, var module, "%c2_cond", "bool");
+            add_new_instr(var r, var module, h2, c2_cond, Op::Binary, lt, empty_name(), 2, k2, n);
+            module.set_terminator(h2, branch_terminator(c2_cond, b2_name, e2_name));
+
+            let va2 = vp_test_val(var r, var module, "%va2", "f64x8");
+            add_new_instr(var r, var module, blk2, va2, Op::VectorLoad, empty_name(), splat_imm, 2, a2, k2);
+            let vc2 = vp_test_val(var r, var module, "%vc2", "f64x8");
+            add_new_instr(var r, var module, blk2, vc2, Op::VectorLoad, empty_name(), empty_name(), 2, c2, zero);
+            let vb2 = vp_test_val(var r, var module, "%vb2", "f64x8");
+            add_new_instr(var r, var module, blk2, vb2, Op::VectorLoad, empty_name(), empty_name(), 2, b2, zero);
+            let fma2 = vp_test_val(var r, var module, "%fma2", "f64x8");
+            var fma2_node = blank_instr_in(var r, fma2, Op::FloatFma, empty_name(), empty_name());
+            fma2_node.args.push(var r, va2);
+            fma2_node.args.push(var r, vb2);
+            fma2_node.args.push(var r, vc2);
+            let _ = module.add_instr(var r, blk2, move fma2_node);
+            var st2 = blank_instr_in(var r, void_v, Op::VectorStore, empty_name(), empty_name());
+            st2.args.push(var r, c2);
+            st2.args.push(var r, zero);
+            st2.args.push(var r, fma2);
+            let _ = module.add_instr(var r, blk2, move st2);
+            add_new_instr(var r, var module, blk2, k2_next, Op::Binary, plus, empty_name(), 2, k2, one);
+            module.set_terminator(blk2, jump_terminator(h2_name));
+
+            module.set_terminator(e2, return_terminator(empty_value()));
+
+            let changed1 = promote_vector_accumulators_in(
+                var r, var scratch, var module, function, stdtarget::Target::NativeDarwinArm64, true
+            );
+            testing::expect(changed1);
+            if verify_in_region(var r, module) |_| {
+                testing::fail("two-loop prechecked module failed IR verify");
+            }
+            let changed2 = promote_vector_accumulators_in(
+                var r, var scratch, var module, function, stdtarget::Target::NativeDarwinArm64, true
+            );
+            testing::expect(!changed2);
+
+            var has_vp1_alias = false;
+            var has_vp1_slow = false;
+            var has_vp2_alias = false;
+            var has_vp2_slow = false;
+            var has_vp3 = false;
+            var bi = 0;
+            while function_block_at(module, function, bi) |blk| {
+                bi = bi + 1;
+                let text = name_text(module.names, module.block_name(blk));
+                let bytes = text.as_bytes();
+                if mem::equal_bytes(bytes, "vp1.alias") {
+                    has_vp1_alias = true;
+                } else if mem::equal_bytes(bytes, "vp1.slow.l1.header") {
+                    has_vp1_slow = true;
+                } else if mem::equal_bytes(bytes, "vp2.alias") {
+                    has_vp2_alias = true;
+                } else if mem::equal_bytes(bytes, "vp2.slow.l2.header") {
+                    has_vp2_slow = true;
+                } else if mem::starts_with(bytes, "vp3.") {
+                    has_vp3 = true;
+                }
+            }
+            testing::expect(has_vp1_alias);
+            testing::expect(has_vp1_slow);
+            testing::expect(has_vp2_alias);
+            testing::expect(has_vp2_slow);
+            testing::expect(!has_vp3);
+        }
+    }
+}

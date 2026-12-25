@@ -1543,7 +1543,7 @@ fn print_function_with_frame(var mem_r: mem::Region, var out: Out, func: MFuncti
                     if inst_index != paired_memory {
                         if block.insts.at(inst_index) |second| {
                             let offset = memory_pair_offset(func, inst, second, fp_offset);
-                            if offset >= -512 {
+                            if offset >= -1024 {
                                 let place = resolve_base(func, inst);
                                 print_memory_pair(var mem_r, var out, inst, second, place, offset, fp_offset);
                                 inst_index = inst_index + 1;
@@ -1797,7 +1797,7 @@ fn print_paired_frame_updates(var mem_r: mem::Region, var out: Out, func: MFunct
     var load = first;
     load.rd = scratch;
     let offset = memory_pair_offset(func, load, second, fp_offset);
-    if offset < -512 {
+    if offset < -1024 {
         return false;
     }
     let place = resolve_base(func, load);
@@ -1870,14 +1870,36 @@ fn print_load_pair_through_copy(var mem_r: mem::Region, var out: Out, func: MFun
     var renamed = first;
     renamed.rd = copy.rd;
     let offset = memory_pair_offset(func, renamed, second, fp_offset);
-    if offset < -512 {
+    if offset < -1024 {
         return false;
     }
     print_memory_pair(var mem_r, var out, renamed, second, place, offset, fp_offset);
     return true;
 }
 
+fn is_packed_pair_op(op: MOp) -> bool {
+    return op == MOp::PackedLoad or op == MOp::PackedStore;
+}
+
+fn enc_quad_pair(load: bool, a: i64, b: i64, base: i64, offset: i64) -> i64 {
+    var word = 0xAD000000;
+    if load {
+        word = 0xAD400000;
+    }
+    return word | (((offset / 16) & 127) << 15) | (field(b) << 10) | (field(base) << 5) | field(a);
+}
+
 fn print_memory_pair(var mem_r: mem::Region, var out: Out, first: MInst, second: MInst, place: MemoryAddress, offset: i64, fp_offset: i64) -> void {
+    if is_packed_pair_op(first.op) {
+        let base = if offset > 1008 { 29 } else { place.base };
+        let disp = if offset > 1008 { offset - fp_offset } else { offset };
+        let load = first.op == MOp::PackedLoad;
+        let label = if load { "ldp q" } else { "stp q" };
+        if offset == place.offset {
+            return out.word(var mem_r, enc_quad_pair(load, first.rd, second.rd, base, disp), label);
+        }
+        return out.word(var mem_r, enc_quad_pair(load, second.rd, first.rd, base, disp), label);
+    }
     let base = if offset > 504 { 29 } else { place.base };
     let disp = if offset > 504 { offset - fp_offset } else { offset };
     if offset == place.offset {
@@ -1886,21 +1908,32 @@ fn print_memory_pair(var mem_r: mem::Region, var out: Out, first: MInst, second:
     return out.word(var mem_r, enc_pair(first.op == MOp::Load, second.rd, first.rd, base, disp), "ldp/stp");
 }
 
-fn pair_offset_fits(base: i64, offset: i64, fp_offset: i64) -> bool {
-    if offset % 8 != 0 or offset < -512 {
+fn pair_offset_fits_width(base: i64, offset: i64, fp_offset: i64, width: i64) -> bool {
+    let min_off = 0 - 64 * width;
+    let max_off = 63 * width;
+    if offset % width != 0 or offset < min_off {
         return false;
     }
-    return offset <= 504 or (base == reg_sp() and fp_offset >= 0 and offset - fp_offset >= -512 and offset - fp_offset <= 504);
+    return offset <= max_off or
+        (base == reg_sp() and fp_offset >= 0 and (offset - fp_offset) % width == 0 and
+        offset - fp_offset >= min_off and offset - fp_offset <= max_off);
+}
+
+fn pair_offset_fits(base: i64, offset: i64, fp_offset: i64) -> bool {
+    return pair_offset_fits_width(base, offset, fp_offset, 8);
 }
 
 fn find_memory_pair(func: MFunction, block: MBlock, start: i64, first: MInst, fp_offset: i64) -> i64 {
+    let packed = is_packed_pair_op(first.op);
+    let width = if packed { 16 } else { 8 };
     let place = resolve_base(func, first);
-    if (!pair_offset_fits(place.base, place.offset, fp_offset) and
-        !pair_offset_fits(place.base, place.offset - 8, fp_offset)) or
-        (first.op == MOp::Load and first.rd == place.base) {
+    if (!pair_offset_fits_width(place.base, place.offset, fp_offset, width) and
+        !pair_offset_fits_width(place.base, place.offset - width, fp_offset, width)) or
+        ((first.op == MOp::Load or first.op == MOp::PackedLoad) and first.rd == place.base) {
         return -1;
     }
-    let load = first.op == MOp::Load;
+    let load = first.op == MOp::Load or first.op == MOp::PackedLoad;
+    let max_direct = 63 * width;
     var occupied = 0;
     var index = start;
     while index < start + 5 and index + 1 < block.insts.len() {
@@ -1909,19 +1942,20 @@ fn find_memory_pair(func: MFunction, block: MBlock, start: i64, first: MInst, fp
             break;
         }
         let dest = reg_bit(inst.rd);
-        if (dest & occupied) == 0 and memory_pair_offset(func, first, inst, fp_offset) >= -512 {
+        if (dest & occupied) == 0 and memory_pair_offset(func, first, inst, fp_offset) >= -1024 {
             return index;
         }
-        if inst.op == MOp::Load or inst.op == MOp::Store {
+        if inst.op == MOp::Load or inst.op == MOp::Store or is_packed_pair_op(inst.op) {
             let next = resolve_base(func, inst);
-            if inst.op == MOp::Store or !load {
-                if next.base != place.base or (next.offset < place.offset + 16 and
-                    next.offset + inst.width > place.offset - 8) {
+            let next_width = if is_packed_pair_op(inst.op) { 16 } else { inst.width };
+            if inst.op == MOp::Store or inst.op == MOp::PackedStore or !load {
+                if next.base != place.base or (next.offset < place.offset + 2 * width and
+                    next.offset + next_width > place.offset - width) {
                     break;
                 }
             }
             if (next.offset < -256 or next.offset >= 256) and
-                (next.offset < 0 or next.offset % inst.width != 0 or next.offset / inst.width >= 4096) {
+                (next.offset < 0 or next.offset % next_width != 0 or next.offset / next_width >= 4096) {
                 break;
             }
             if load {
@@ -1936,11 +1970,25 @@ fn find_memory_pair(func: MFunction, block: MBlock, start: i64, first: MInst, fp
             if load {
                 occupied = occupied | reg_bit(inst.rn) | reg_bit(inst.rm);
             }
+        } else if (inst.op == MOp::PackedFMAdd or inst.op == MOp::PackedFBin or inst.op == MOp::PackedIBin) and
+            is_float_reg(inst.rd) and is_float_reg(inst.rn) and is_float_reg(inst.rm) and
+            (inst.op != MOp::PackedFMAdd or is_float_reg(inst.ra)) {
+            if load {
+                occupied = occupied | reg_bit(inst.rn) | reg_bit(inst.rm);
+                if inst.op == MOp::PackedFMAdd {
+                    occupied = occupied | reg_bit(inst.ra);
+                }
+            }
+            if (inst.op == MOp::PackedFMAdd and inst.rd != inst.ra and (inst.rd == inst.rn or inst.rd == inst.rm)) or
+                (inst.op == MOp::PackedFBin and (inst.imm == float_pmin() or inst.imm == float_pmax()) and
+                (inst.rd == inst.rn or inst.rd == inst.rm)) {
+                occupied = occupied | reg_bit(first_arg_float_reg() + 17);
+            }
         } else {
             break;
         }
         if writes_rd(inst.op) {
-            if inst.rd == place.base or (place.base == reg_sp() and place.offset > 504 and inst.rd == 29) {
+            if inst.rd == place.base or (place.base == reg_sp() and place.offset > max_direct and inst.rd == 29) {
                 break;
             }
             occupied = occupied | dest;
@@ -1955,32 +2003,64 @@ fn mov_imm_without_scratch(inst: MInst) -> bool {
 }
 
 fn paired_memory_candidate(inst: MInst) -> bool {
-    return !inst.volatile and inst.width == 8 and (inst.op == MOp::Load or inst.op == MOp::Store);
+    if inst.volatile {
+        return false;
+    }
+    if inst.width == 8 and (inst.op == MOp::Load or inst.op == MOp::Store) {
+        return true;
+    }
+    return inst.width == 16 and is_packed_pair_op(inst.op) and inst.rm == reg_none() and is_float_reg(inst.rd);
 }
 
 fn memory_pair_offset(func: MFunction, first: MInst, second: MInst, fp_offset: i64) -> i64 {
-    if first.volatile or second.volatile or first.op != second.op or second.width != 8 {
-        return -513;
+    if first.volatile or second.volatile or first.op != second.op {
+        return -1025;
+    }
+    if is_packed_pair_op(first.op) {
+        if first.width != 16 or second.width != 16 or
+            !is_float_reg(first.rd) or !is_float_reg(second.rd) or
+            first.rm != reg_none() or second.rm != reg_none() {
+            return -1025;
+        }
+        let load = first.op == MOp::PackedLoad;
+        let a = resolve_base(func, first);
+        let b = resolve_base(func, second);
+        if a.base != b.base or (load and first.rd == second.rd) {
+            return -1025;
+        }
+        var offset = a.offset;
+        if b.offset == a.offset - 16 {
+            offset = b.offset;
+        } else if b.offset != a.offset + 16 {
+            return -1025;
+        }
+        if !pair_offset_fits_width(a.base, offset, fp_offset, 16) {
+            return -1025;
+        }
+        return offset;
+    }
+    if second.width != 8 {
+        return -1025;
     }
     let load = first.op == MOp::Load;
     let float = is_float_reg(first.rd);
     if float != is_float_reg(second.rd) or
         (!float and (!pair_register(first.rd, load) or !pair_register(second.rd, load))) {
-        return -513;
+        return -1025;
     }
     let a = resolve_base(func, first);
     let b = resolve_base(func, second);
     if a.base != b.base or (load and (first.rd == second.rd or first.rd == a.base)) {
-        return -513;
+        return -1025;
     }
     var offset = a.offset;
     if b.offset == a.offset - 8 {
         offset = b.offset;
     } else if b.offset != a.offset + 8 {
-        return -513;
+        return -1025;
     }
     if !pair_offset_fits(a.base, offset, fp_offset) {
-        return -513;
+        return -1025;
     }
     return offset;
 }
