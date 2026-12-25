@@ -5058,8 +5058,14 @@ test "Atomic CAS tracks physical reg 3 in argument_marks and mark_live_physical_
             index_marks.push(var mem_r, 0);
         }
         if func.blocks.at(b) |blk| {
-            mark_live_physical_args(func, b, blk, 0, Arch::Arm64, 0, var index_marks);
-            testing::expect((index_marks.get_or_panic(1) & (3 << (2 * (1 + 3)))) != 0);
+            for 0..3 |ai| {
+                let arch = if ai == 0 { Arch::Arm64 } else if ai == 1 { Arch::Amd64 } else { Arch::Amd64Windows };
+                for 0..3 |k| {
+                    index_marks[k] = 0;
+                }
+                mark_live_physical_args(func, b, blk, 0, arch, 0, var index_marks);
+                testing::expect((index_marks.get_or_panic(1) & (3 << (2 * (1 + 3)))) != 0);
+            }
         } else {
             testing::expect(false);
         }
@@ -5095,5 +5101,173 @@ test "Atomic CAS tracks physical reg 3 in argument_marks and mark_live_physical_
                 testing::expect(false);
             }
         }
+    }
+}
+
+test "x86-64 rewrite_inst keeps accumulating PackedUDot safe across 2-spill and rn == rm spill" {
+    region mem_r(mem::page_backing()) {
+        let s0 = vector_scratch(Arch::Amd64, 0);
+        let s1 = vector_scratch(Arch::Amd64, 1);
+        let zmm0 = first_arg_float_reg();
+
+        var f1 = new_function(var mem_r);
+        let f1_sa = f1.add_slot(var mem_r, 64, 16);
+        let f1_sacc = f1.add_slot(var mem_r, 64, 16);
+        let f1_sdst = f1.add_slot(var mem_r, 64, 16);
+        let f1_a = f1.new_zmm(var mem_r);
+        let f1_acc = f1.new_zmm(var mem_r);
+        let f1_dst = f1.new_zmm(var mem_r);
+        var f1_phys = array::new<i64>(var mem_r);
+        var f1_spill = array::new<i64>(var mem_r);
+        var f1_remat = array::new<MInst>(var mem_r);
+        var f1_float = array::new<bool>(var mem_r);
+        for 0..f1.vregs |_i| {
+            f1_phys.push(var mem_r, -1);
+            f1_spill.push(var mem_r, -1);
+            f1_remat.push(var mem_r, blank(MOp::Trap));
+            f1_float.push(var mem_r, true);
+        }
+        f1_spill[f1_a - first_vreg()] = f1_sa;
+        f1_spill[f1_acc - first_vreg()] = f1_sacc;
+        f1_spill[f1_dst - first_vreg()] = f1_sdst;
+        let f1_locs = AssignedLocations {
+            phys: move f1_phys,
+            spill: move f1_spill,
+            remat: move f1_remat,
+            arch: Arch::Amd64,
+            wide_floor: f1_a,
+            has_spills: true
+        };
+        var u1 = blank(MOp::PackedUDot);
+        u1.rd = f1_dst;
+        u1.rn = f1_a;
+        u1.rm = f1_a;
+        u1.ra = f1_acc;
+        u1.width = 64;
+        var out1 = array::new<MInst>(var mem_r);
+        rewrite_inst(var mem_r, u1, f1.wide_regs, f1_locs, f1_float, var f1.slots, var out1);
+        var saw1 = false;
+        for 0..out1.len() |i| {
+            let inst = out1.get_or_panic(i);
+            if inst.op == MOp::PackedUDot {
+                saw1 = true;
+                testing::expect_equal<i64>(s0, inst.rn);
+                testing::expect_equal<i64>(s0, inst.rm);
+                testing::expect_equal<i64>(s1, inst.ra);
+                testing::expect_equal<i64>(s1, inst.rd);
+            }
+        }
+        testing::expect(saw1);
+
+        for 0..3 |mode| {
+            var f2 = new_function(var mem_r);
+            let s_rn = f2.add_slot(var mem_r, 64, 16);
+            let s_rm = f2.add_slot(var mem_r, 64, 16);
+            let s_ra = f2.add_slot(var mem_r, 64, 16);
+            let s_rd = f2.add_slot(var mem_r, 64, 16);
+            let v_rn = f2.new_zmm(var mem_r);
+            let v_rm = f2.new_zmm(var mem_r);
+            let v_ra = f2.new_zmm(var mem_r);
+            let v_rd = f2.new_zmm(var mem_r);
+            var phys = array::new<i64>(var mem_r);
+            var spill = array::new<i64>(var mem_r);
+            var remat = array::new<MInst>(var mem_r);
+            var flt = array::new<bool>(var mem_r);
+            for 0..f2.vregs |_i| {
+                phys.push(var mem_r, -1);
+                spill.push(var mem_r, -1);
+                remat.push(var mem_r, blank(MOp::Trap));
+                flt.push(var mem_r, true);
+            }
+            if mode == 0 {
+                phys[v_rn - first_vreg()] = zmm0;
+                spill[v_rm - first_vreg()] = s_rm;
+                spill[v_ra - first_vreg()] = s_ra;
+                spill[v_rd - first_vreg()] = s_rd;
+            } else if mode == 1 {
+                phys[v_rn - first_vreg()] = zmm0;
+                spill[v_rm - first_vreg()] = s_rm;
+                spill[v_ra - first_vreg()] = s_ra;
+                phys[v_rd - first_vreg()] = zmm0;
+            } else {
+                spill[v_rn - first_vreg()] = s_rn;
+                spill[v_rm - first_vreg()] = s_rm;
+                phys[v_ra - first_vreg()] = zmm0;
+                spill[v_rd - first_vreg()] = s_rd;
+            }
+            let locs = AssignedLocations {
+                phys: move phys,
+                spill: move spill,
+                remat: move remat,
+                arch: Arch::Amd64,
+                wide_floor: v_rn,
+                has_spills: true
+            };
+            var u2 = blank(MOp::PackedUDot);
+            u2.rd = v_rd;
+            u2.rn = v_rn;
+            u2.rm = v_rm;
+            u2.ra = v_ra;
+            u2.width = 64;
+            var out2 = array::new<MInst>(var mem_r);
+            rewrite_inst(var mem_r, u2, f2.wide_regs, locs, flt, var f2.slots, var out2);
+            var saw2 = false;
+            for 0..out2.len() |i| {
+                let inst = out2.get_or_panic(i);
+                if inst.op == MOp::PackedUDot {
+                    saw2 = true;
+                    testing::expect_equal<i64>(reg_frame(), inst.rm);
+                    testing::expect_equal<i64>(s_rm, inst.slot);
+                    if mode == 0 {
+                        testing::expect_equal<i64>(zmm0, inst.rn);
+                        testing::expect_equal<i64>(s0, inst.ra);
+                        testing::expect_equal<i64>(s0, inst.rd);
+                    } else if mode == 1 {
+                        testing::expect_equal<i64>(zmm0, inst.rn);
+                        testing::expect_equal<i64>(s0, inst.ra);
+                        testing::expect_equal<i64>(zmm0, inst.rd);
+                    } else {
+                        testing::expect_equal<i64>(s0, inst.rn);
+                        testing::expect_equal<i64>(zmm0, inst.ra);
+                        testing::expect_equal<i64>(s1, inst.rd);
+                    }
+                }
+            }
+            testing::expect(saw2);
+        }
+    }
+}
+
+test "x86-64 scratch_preserving_inst rejects non-zero float MovImm" {
+    region mem_r(mem::page_backing()) {
+        var fmov_one = blank(MOp::MovImm);
+        fmov_one.rd = vector_scratch(Arch::Amd64, 0);
+        fmov_one.imm = 0x3FF0000000000000;
+        fmov_one.width = 8;
+        testing::expect(!scratch_preserving_inst(Arch::Amd64, fmov_one, scratch0()));
+        testing::expect(!scratch_preserving_inst(Arch::Amd64Windows, fmov_one, scratch0()));
+        testing::expect(scratch_preserving_inst(Arch::Arm64, fmov_one, scratch0()));
+
+        var fmov_zero = fmov_one;
+        fmov_zero.imm = 0;
+        testing::expect(scratch_preserving_inst(Arch::Amd64, fmov_zero, scratch0()));
+        testing::expect(scratch_preserving_inst(Arch::Amd64Windows, fmov_zero, scratch0()));
+
+        var imov = blank(MOp::MovImm);
+        imov.rd = 1;
+        imov.imm = 0x123456789ABCDEF;
+        testing::expect(scratch_preserving_inst(Arch::Amd64, imov, scratch0()));
+        imov.rd = scratch0();
+        testing::expect(!scratch_preserving_inst(Arch::Amd64, imov, scratch0()));
+
+        var out = array::new<MInst>(var mem_r);
+        out.push(var mem_r, spill_load(scratch0(), 0));
+        out.push(var mem_r, fmov_one);
+        testing::expect(!has_recent_spill_load(out, Arch::Amd64, scratch0(), 0));
+
+        var out_zero = array::new<MInst>(var mem_r);
+        out_zero.push(var mem_r, spill_load(scratch0(), 0));
+        out_zero.push(var mem_r, fmov_zero);
+        testing::expect(has_recent_spill_load(out_zero, Arch::Amd64, scratch0(), 0));
     }
 }
