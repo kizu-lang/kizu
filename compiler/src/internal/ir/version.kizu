@@ -1024,6 +1024,27 @@ fn block_last_definition(module: Module, block: Block, name: Name) -> ?Instr {
     return null;
 }
 
+fn is_version_check_block(module: Module, name: Name) -> bool {
+    let text = name_text(module.names, name);
+    let bytes = text.as_bytes();
+    let length = mem::len(bytes);
+    var i = 0;
+    while i + 10 <= length {
+        if (i == 0 or bytes[i - 1] == '.') and bytes[i] == 'v' and bytes[i + 1] == 'e' and bytes[i + 2] == 'r' {
+            var pos = i + 3;
+            while pos < length and bytes[pos] >= '0' and bytes[pos] <= '9' {
+                pos = pos + 1;
+            }
+            if pos > i + 3 and pos < length and bytes[pos] == '.' and
+                mem::starts_with(bytes[pos + 1..length], "check") {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 fn (var self: VersionedLoop) split_entries(
     module: Module,
     blocks: BlockIndex,
@@ -1031,17 +1052,26 @@ fn (var self: VersionedLoop) split_entries(
     tree: DominatorTree,
     term: Terminator
 ) -> ?i64 {
+    let header_name = blocks.name_at(self.header);
     if preds.at(self.header) |into| {
         var index = 0;
         while into.get(index) |pred| {
             index = index + 1;
             let pred_term = module.block_terminator(blocks.block_at(pred));
-            if pred_term.op != TermOp::Jump {
-                return null;
-            }
             if tree.dominates(self.header, pred) {
+                if pred_term.op != TermOp::Jump {
+                    return null;
+                }
                 self.latch = pred;
             } else {
+                if pred_term.op == TermOp::Branch {
+                    if is_version_check_block(module, blocks.name_at(pred)) or
+                        (same_name(pred_term.target, header_name) and same_name(pred_term.else_target, header_name)) {
+                        return null;
+                    }
+                } else if pred_term.op != TermOp::Jump {
+                    return null;
+                }
                 self.pre = pred;
             }
         }
@@ -1059,6 +1089,18 @@ fn (var self: VersionedLoop) split_entries(
     return null;
 }
 
+fn block_has_vector_mem(module: Module, block: Block) -> bool {
+    var ii = 0;
+    while block_instr_at(module, block, ii) |instr| {
+        ii = ii + 1;
+        let op = module.instr_op(instr);
+        if op == Op::VectorLoad or op == Op::VectorStore {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn (var self: VersionedLoop) collect_blocks(
     var r: mem::Region,
     module: Module,
@@ -1069,16 +1111,21 @@ fn (var self: VersionedLoop) collect_blocks(
     let header = blocks.block_at(self.header);
     let _ = self.inside.put(var r, name_id(module.block_name(header)), true);
     var count = block_instr_count(module, header);
+    var has_vec = block_has_vector_mem(module, header);
     var index = 0;
     while index < blocks.len() {
         if tree.dominates(body, index) {
             let block = blocks.block_at(index);
             let _ = self.inside.put(var r, name_id(module.block_name(block)), true);
             count = count + block_instr_count(module, block);
+            if !has_vec and block_has_vector_mem(module, block) {
+                has_vec = true;
+            }
         }
         index = index + 1;
     }
-    return count <= version_limit();
+    let limit = if has_vec { 640 } else { version_limit() };
+    return count <= limit;
 }
 
 fn block_instr_count(module: Module, block: Block) -> i64 {
@@ -2143,7 +2190,12 @@ fn (self: VersionedLoop) version(
         w.write_checks(var r, var module, self, header_name, copy_header, var checks);
     }
     var pre_term = module.block_terminator(pre);
-    pre_term.target = module.block_name(checks.get_or_panic(0));
+    let first_check = module.block_name(checks.get_or_panic(0));
+    if pre_term.op == TermOp::Branch and same_name(pre_term.else_target, header_name) {
+        pre_term.else_target = first_check;
+    } else {
+        pre_term.target = first_check;
+    }
     module.set_terminator(pre, pre_term);
     var copies = array::new<Block>(var r);
     var entry = module.block_name(checks.get_or_panic(checks.len() - 1));
@@ -2881,6 +2933,29 @@ fn (var self: VersionWriter) write_checks(
                     let u_one = self.emit_const_u64(var r, var module, current, "uone", 1);
                     u_lim_m1 = self.fresh(var r, var module, "ulimm", "u64");
                     add_new_instr(var r, var module, current, u_lim_m1, Op::Binary, minus, empty_name(), 2, u_limit, u_one);
+                    if loop.step > 1 {
+                        let lt_op = module.names.intern(var r, "<");
+                        let start_val = self.hoist(var r, var module, loop, current, loop.start);
+                        let has_trip = self.fresh(var r, var module, "trip", "bool");
+                        add_new_instr(var r, var module, current, has_trip, Op::Binary, lt_op, empty_name(), 2, start_val, limit);
+                        self.and_ok(var r, var module, current, var ok, has_trip);
+                        let u_start = self.emit_cast_u64(var r, var module, current, "ustart", start_val);
+                        let u_diff = self.fresh(var r, var module, "udiff", "u64");
+                        add_new_instr(var r, var module, current, u_diff, Op::Binary, minus, empty_name(), 2, u_lim_m1, u_start);
+                        let u_rem_step = self.fresh(var r, var module, "urem", "u64");
+                        if (loop.step & (loop.step - 1)) == 0 {
+                            let u_mask = self.emit_const_u64(var r, var module, current, "umask", loop.step - 1);
+                            let bit_and = module.names.intern(var r, "&");
+                            add_new_instr(var r, var module, current, u_rem_step, Op::Binary, bit_and, empty_name(), 2, u_diff, u_mask);
+                        } else {
+                            let u_step = self.emit_const_u64(var r, var module, current, "ustep", loop.step);
+                            let rem_op = module.names.intern(var r, "%");
+                            add_new_instr(var r, var module, current, u_rem_step, Op::Binary, rem_op, empty_name(), 2, u_diff, u_step);
+                        }
+                        let u_last = self.fresh(var r, var module, "ulast", "u64");
+                        add_new_instr(var r, var module, current, u_last, Op::Binary, minus, empty_name(), 2, u_lim_m1, u_rem_step);
+                        u_lim_m1 = u_last;
+                    }
                 }
                 u_max_iter = u_lim_m1;
             }

@@ -1,4 +1,5 @@
 import compiler::internal::stdtarget;
+import compiler::internal::typ;
 import std::array;
 import std::map;
 import std::mem;
@@ -10,40 +11,58 @@ struct ShortLoop {
     header: i64,
     preheader: i64,
     latch: i64,
+    exit: i64,
     trips: i64,
+    has_vec_mem: bool,
+    needs_guard: bool,
+    start_val: Value,
+    max_safe_start: i64,
 }
 
-fn unroll_short_loops(var r: mem::Region, var module: Module, target: stdtarget::Target, is_gpu: bool) -> void {
-    let ptr_bits = stdtarget::pointer_width(target);
+fn unroll_short_loops(var r: mem::Region, var module: Module, target: stdtarget::Target, arm64: bool, is_gpu: bool) -> void {
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        unroll_short_loops_in(var r, var module, function, ptr_bits, is_gpu);
+        unroll_short_loops_in(var r, var module, function, target, arm64, is_gpu);
     }
     return;
 }
 
-fn unroll_short_loops_in(var r: mem::Region, var module: Module, function: Function, ptr_bits: i64, is_gpu: bool) -> void {
+fn unroll_short_loops_in(
+    var r: mem::Region, var module: Module, function: Function, target: stdtarget::Target, arm64: bool, is_gpu: bool
+) -> void {
+    let ptr_bits = stdtarget::pointer_width(target);
+    let budget = vec_promote_budget(module, function, target, arm64);
     var round = 0;
-    let max_rounds = if is_gpu { 8 } else { 1 };
+    let max_rounds = 8;
+    var scalar_unrolled = false;
     while round < max_rounds {
         round = round + 1;
-        var changed = false;
+        var status = 0;
         region scratch(r) {
-            changed = unroll_short_loop_in(var r, var scratch, var module, function, ptr_bits, is_gpu);
+            status = unroll_short_loop_in(var r, var scratch, var module, function, ptr_bits, budget, is_gpu, scalar_unrolled);
         }
-        if !changed {
+        if status == 0 {
             break;
+        }
+        if status == 1 {
+            scalar_unrolled = true;
+            if !is_gpu {
+                continue;
+            }
+        }
+        if status == 3 and !is_gpu {
+            unswitch_invariant_loops_in(var r, var module, function);
         }
     }
     return;
 }
 
 fn unroll_short_loop_in(
-    var r: mem::Region, var scratch: mem::Region, var module: Module in r, function: Function, ptr_bits: i64, is_gpu: bool
-) -> bool {
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, function: Function, ptr_bits: i64, budget: VecBudget, is_gpu: bool, skip_scalar: bool
+) -> i64 {
     if function_block_count(module, function) < 4 {
-        return false;
+        return 0;
     }
     let blocks = block_index(var scratch, module, function);
     let preds = block_predecessors(var scratch, module, function, blocks);
@@ -56,13 +75,41 @@ fn unroll_short_loop_in(
             continue;
         }
         region candidate(scratch) {
-            if short_loop(var candidate, module, function, blocks, preds, header, term, is_gpu) |loop| {
-                expand_short_loop(var r, var candidate, var module, function, blocks, loop);
+            if short_loop(var candidate, module, function, blocks, preds, header, term, budget, is_gpu, skip_scalar) |loop| {
+                let guarded = loop.needs_guard;
+                let vec_mem = loop.has_vec_mem;
+                if guarded {
+                    expand_short_loop_guarded(var r, var candidate, var module, function, blocks, loop);
+                } else {
+                    expand_short_loop(var r, var candidate, var module, function, blocks, loop);
+                }
                 let types = constant_types_with_ptr_bits(module, ptr_bits);
                 propagate_constants_in(var r, var module, function, types);
-                return true;
+                if guarded {
+                    return 3;
+                }
+                if vec_mem or is_gpu {
+                    return 2;
+                }
+                return 1;
             }
         }
+    }
+    return 0;
+}
+
+fn bytes_contain(haystack: []u8, needle: []u8) -> bool {
+    let hlen = mem::len(haystack);
+    let nlen = mem::len(needle);
+    if nlen == 0 or hlen < nlen {
+        return false;
+    }
+    var i = 0;
+    while i + nlen <= hlen {
+        if mem::equal_bytes(haystack[i..i + nlen], needle) {
+            return true;
+        }
+        i = i + 1;
     }
     return false;
 }
@@ -74,7 +121,7 @@ fn has_phi(module: Module, block: Block) -> bool {
 
 fn short_loop(
     var r: mem::Region, module: Module, function: Function, blocks: BlockIndex,
-    preds: array::Array<array::Array<i64>>, header: i64, term: Terminator, is_gpu: bool
+    preds: array::Array<array::Array<i64>>, header: i64, term: Terminator, budget: VecBudget, is_gpu: bool, skip_scalar: bool
 ) -> ?ShortLoop {
     var first_pred = -1;
     var second_pred = -1;
@@ -105,7 +152,8 @@ fn short_loop(
     }
     var loop = ShortLoop {
         body: array::new<i64>(var r), inside: map::new<i64, bool>(var r),
-        header: header, preheader: -1, latch: -1, trips: 0
+        header: header, preheader: -1, latch: -1, exit: exit, trips: 0,
+        has_vec_mem: false, needs_guard: false, start_val: empty_value(), max_safe_start: 0
     };
     let _ = loop.inside.put(var r, header, true);
     var stack = array::new<i64>(var r);
@@ -156,6 +204,10 @@ fn short_loop(
     if loop.latch < 0 or loop.preheader < 0 or module.block_terminator(blocks.block_at(loop.latch)).op != TermOp::Jump {
         return null;
     }
+    let pre_text = name_text(module.names, blocks.name_at(loop.preheader));
+    if bytes_contain(pre_text.as_bytes(), "unroll.guard.") {
+        return null;
+    }
     var index = 0;
     while loop.body.get(index) |position| {
         index = index + 1;
@@ -175,6 +227,26 @@ fn short_loop(
     let defs = instr_definitions(var r, module, function);
     let counter = short_loop_counter(module, defs, term.cond, blocks, loop, is_gpu) orelse return null;
     loop.trips = counter.trips;
+    loop.needs_guard = counter.needs_guard;
+    loop.start_val = counter.start_val;
+    loop.max_safe_start = counter.max_safe_start;
+    if loop.needs_guard {
+        let pre_term = module.block_terminator(blocks.block_at(loop.preheader));
+        let header_name = blocks.name_at(loop.header);
+        if pre_term.op != TermOp::Jump and pre_term.op != TermOp::Branch {
+            return null;
+        }
+        if pre_term.op == TermOp::Branch and same_name(pre_term.target, header_name) and same_name(pre_term.else_target, header_name) {
+            return null;
+        }
+        var exit_single_pred = false;
+        if preds.at(loop.exit) |epreds| {
+            exit_single_pred = epreds.len() == 1;
+        }
+        if !exit_single_pred and header_has_non_exit_phi_use(var r, module, blocks, loop) {
+            return null;
+        }
+    }
     if is_gpu and has_local_buffer_addr(module, blocks, loop, defs) {
         if loop.trips * size > 2048 {
             return null;
@@ -182,6 +254,17 @@ fn short_loop(
         return move loop;
     }
     let has_vec_mem = has_vector_memory_op(module, blocks, loop);
+    loop.has_vec_mem = has_vec_mem;
+    if !is_gpu and has_vec_mem {
+        let vec_regs = vector_mem_regs_per_iter(module, blocks, loop, budget);
+        if vec_regs <= 0 or loop.trips > 8 or loop.trips * vec_regs > budget.max_regs or loop.trips * size > 1536 {
+            return null;
+        }
+        return move loop;
+    }
+    if !is_gpu and skip_scalar {
+        return null;
+    }
     if loop.trips > 4 or loop.trips * size > 768 {
         return null;
     }
@@ -192,6 +275,101 @@ fn short_loop(
         return null;
     }
     return move loop;
+}
+
+fn header_has_non_exit_phi_use(
+    var r: mem::Region, module: Module, blocks: BlockIndex, loop: ShortLoop
+) -> bool {
+    var header_defs = map::new<i64, bool>(var r);
+    let header_block = blocks.block_at(loop.header);
+    let header_name = blocks.name_at(loop.header);
+    var hi = 0;
+    while block_instr_at(module, header_block, hi) |instr| {
+        hi = hi + 1;
+        let res = module.instr_result(instr);
+        if !is_empty(res.name) {
+            let _ = header_defs.put(var r, name_id(res.name), true);
+        }
+    }
+    var pos = 0;
+    while pos < blocks.len() {
+        let cur = pos;
+        pos = pos + 1;
+        if loop.inside.contains(cur) {
+            continue;
+        }
+        let blk = blocks.block_at(cur);
+        var ii = 0;
+        while block_instr_at(module, blk, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Phi {
+                var inc_i = 0;
+                while node.incoming.get(inc_i) |inc| {
+                    inc_i = inc_i + 1;
+                    if cur == loop.exit and same_name(inc.block, header_name) {
+                        continue;
+                    }
+                    if !is_empty(inc.value.name) and header_defs.contains(name_id(inc.value.name)) {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            var ai = 0;
+            while instr_read_at(module, instr, ai) |arg| {
+                ai = ai + 1;
+                if !is_empty(arg.name) and header_defs.contains(name_id(arg.name)) {
+                    return true;
+                }
+            }
+        }
+        let term = module.block_terminator(blk);
+        if (!is_empty(term.cond.name) and header_defs.contains(name_id(term.cond.name))) or
+            (!is_empty(term.value.name) and header_defs.contains(name_id(term.value.name))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn vector_mem_regs_per_iter(module: Module, blocks: BlockIndex, loop: ShortLoop, budget: VecBudget) -> i64 {
+    var store_regs = 0;
+    var load_regs = 0;
+    var index = 0;
+    while loop.body.get(index) |position| {
+        index = index + 1;
+        var ii = 0;
+        while block_instr_at(module, blocks.block_at(position), ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::VectorStore and node.args.len() >= 3 {
+                let text = name_text(module.names, node.args.get_or_panic(2).type_name);
+                let bytes = typ::vector_bytes(text.as_bytes());
+                if bytes > 0 {
+                    var regs = (bytes + budget.reg_bytes - 1) / budget.reg_bytes;
+                    if regs < 1 {
+                        regs = 1;
+                    }
+                    store_regs = store_regs + regs;
+                }
+            } else if node.op == Op::VectorLoad {
+                let text = name_text(module.names, node.result.type_name);
+                let bytes = typ::vector_bytes(text.as_bytes());
+                if bytes > 0 {
+                    var regs = (bytes + budget.reg_bytes - 1) / budget.reg_bytes;
+                    if regs < 1 {
+                        regs = 1;
+                    }
+                    load_regs = load_regs + regs;
+                }
+            }
+        }
+    }
+    if store_regs > 0 {
+        return store_regs;
+    }
+    return load_regs;
 }
 
 fn has_vector_memory_op(module: Module, blocks: BlockIndex, loop: ShortLoop) -> bool {
@@ -240,6 +418,57 @@ struct ShortLoopCounter {
     value: Value,
     trips: i64,
     stride: i64,
+    needs_guard: bool,
+    start_val: Value,
+    max_safe_start: i64,
+}
+
+struct BaseOffset {
+    base: Value,
+    offset: i64,
+}
+
+fn split_base_offset(module: Module, defs: map::Map<i64, Instr>, value: Value, depth: i64) -> BaseOffset {
+    if depth > 8 or is_empty(value.name) {
+        return BaseOffset { base: value, offset: 0 };
+    }
+    if constant_value(module, value, defs) |c| {
+        if c >= -1048576 and c <= 1048576 {
+            return BaseOffset { base: empty_value(), offset: c };
+        }
+        return BaseOffset { base: value, offset: 0 };
+    }
+    let instr = defs.get(name_id(value.name)) orelse return BaseOffset { base: value, offset: 0 };
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Id and node.args.len() == 1 {
+        return split_base_offset(module, defs, node.args.get_or_panic(0), depth + 1);
+    }
+    if node.op == Op::Binary and node.args.len() == 2 {
+        let lhs = node.args.get_or_panic(0);
+        let rhs = node.args.get_or_panic(1);
+        if module.names.is(node.operand, "+") {
+            if constant_value(module, rhs, defs) |c| {
+                if c >= -1048576 and c <= 1048576 {
+                    let inner = split_base_offset(module, defs, lhs, depth + 1);
+                    return BaseOffset { base: inner.base, offset: inner.offset + c };
+                }
+            }
+            if constant_value(module, lhs, defs) |c| {
+                if c >= -1048576 and c <= 1048576 {
+                    let inner = split_base_offset(module, defs, rhs, depth + 1);
+                    return BaseOffset { base: inner.base, offset: inner.offset + c };
+                }
+            }
+        } else if module.names.is(node.operand, "-") {
+            if constant_value(module, rhs, defs) |c| {
+                if c >= -1048576 and c <= 1048576 {
+                    let inner = split_base_offset(module, defs, lhs, depth + 1);
+                    return BaseOffset { base: inner.base, offset: inner.offset - c };
+                }
+            }
+        }
+    }
+    return BaseOffset { base: value, offset: 0 };
 }
 
 fn short_loop_counter(
@@ -271,14 +500,7 @@ fn short_loop_counter(
     }
     let initial = loop_phi_input(module, phi, blocks.name_at(loop.preheader)) orelse return null;
     let next = loop_phi_input(module, phi, blocks.name_at(loop.latch)) orelse return null;
-    let start = constant_value(module, initial, defs) orelse return null;
-    let end = constant_value(module, cmp.args.get_or_panic(1), defs) orelse return null;
-    if is_lt and end <= start {
-        return null;
-    }
-    if is_le and end < start {
-        return null;
-    }
+    let limit = cmp.args.get_or_panic(1);
     let add = defs.get(name_id(next.name)) orelse return null;
     let step = module.instrs.at(add.node);
     if step.op != Op::Binary or !module.names.is(step.operand, "+") or step.args.len() != 2 {
@@ -294,23 +516,57 @@ fn short_loop_counter(
     if amount <= 0 {
         return null;
     }
-    if !is_gpu and amount != 1 and (start < 0 or end < start) {
+    let max_trips: u64 = if is_gpu { 16 } else { 8 };
+    let ustep = cast<u64>(amount);
+    let max_i64: i64 = 9223372036854775807;
+    if constant_value(module, initial, defs) |start| {
+        let end = constant_value(module, limit, defs) orelse return null;
+        if is_lt and end <= start {
+            return null;
+        }
+        if is_le and end < start {
+            return null;
+        }
+        if !is_gpu and amount != 1 and (start < 0 or end < start) {
+            return null;
+        }
+        let diff = cast<u64>(end) - cast<u64>(start);
+        let q = if is_le { diff / ustep } else { (diff - 1) / ustep };
+        if q >= max_trips {
+            return null;
+        }
+        let trips = q + 1;
+        let headroom = cast<u64>(max_i64) - cast<u64>(start);
+        if ustep > headroom / trips {
+            return null;
+        }
+        return ShortLoopCounter {
+            value: counter, trips: cast<i64>(trips), stride: amount,
+            needs_guard: false, start_val: initial, max_safe_start: 0
+        };
+    }
+    if is_gpu or !is_lt or amount > 1048576 {
         return null;
     }
-    let diff = cast<u64>(end) - cast<u64>(start);
-    let ustep = cast<u64>(amount);
-    let max_trips: u64 = if is_gpu { 16 } else { 4 };
-    let q = if is_le { diff / ustep } else { (diff - 1) / ustep };
+    let s_parts = split_base_offset(module, defs, initial, 0);
+    let e_parts = split_base_offset(module, defs, limit, 0);
+    if is_empty(s_parts.base.name) or !same_name(s_parts.base.name, e_parts.base.name) {
+        return null;
+    }
+    let diff_i64 = e_parts.offset - s_parts.offset;
+    if diff_i64 <= 0 or diff_i64 > 1048576 {
+        return null;
+    }
+    let q = cast<u64>(diff_i64 - 1) / ustep;
     if q >= max_trips {
         return null;
     }
-    let trips = q + 1;
-    let max_i64: i64 = 9223372036854775807;
-    let headroom = cast<u64>(max_i64) - cast<u64>(start);
-    if ustep > headroom / trips {
-        return null;
-    }
-    return ShortLoopCounter { value: counter, trips: cast<i64>(trips), stride: amount };
+    let trips = cast<i64>(q + 1);
+    let span = trips * amount;
+    return ShortLoopCounter {
+        value: counter, trips: trips, stride: amount,
+        needs_guard: true, start_val: initial, max_safe_start: max_i64 - span
+    };
 }
 
 fn loop_phi_input(module: Module, phi: Instr, block: Name) -> ?Value {
@@ -485,6 +741,387 @@ fn expand_short_loop(
         } else if !loop.inside.contains(position) {
             updated.push(var scratch, blocks.block_at(position));
         }
+        position = position + 1;
+    }
+    set_function_blocks(var r, var module, function, updated);
+    return;
+}
+
+fn replace_block_uses_except(
+    var module: Module,
+    block: Block,
+    replacements: map::Map<i64, Value>,
+    skip_phi_count: i64,
+    skip_edge_a: Name,
+    skip_edge_b: Name
+) -> void {
+    var ii = 0;
+    while block_instr_at(module, block, ii) |instr| {
+        let cur_idx = ii;
+        ii = ii + 1;
+        if cur_idx < skip_phi_count {
+            continue;
+        }
+        if module.instrs.at_mut(instr.node) |node| {
+            if node.op == Op::Phi {
+                var inc_i = 0;
+                while inc_i < node.incoming.len() {
+                    var inc = node.incoming.get_or_panic(inc_i);
+                    if !same_name(inc.block, skip_edge_a) and !same_name(inc.block, skip_edge_b) {
+                        if replacements.get(name_id(inc.value.name)) |rep| {
+                            inc.value = rep;
+                            node.incoming[inc_i] = inc;
+                        }
+                    }
+                    inc_i = inc_i + 1;
+                }
+                continue;
+            }
+            var ai = 0;
+            while ai < node.args.len() {
+                let arg = node.args.get_or_panic(ai);
+                if replacements.get(name_id(arg.name)) |rep| {
+                    node.args[ai] = rep;
+                }
+                ai = ai + 1;
+            }
+            var fi = 0;
+            while fi < node.fields.len() {
+                var field = node.fields.get_or_panic(fi);
+                if replacements.get(name_id(field.value.name)) |rep| {
+                    field.value = rep;
+                    node.fields[fi] = field;
+                }
+                fi = fi + 1;
+            }
+            var ci = 0;
+            while node.cleanups.get(ci) |cleanup| {
+                ci = ci + 1;
+                var cai = 0;
+                while cai < cleanup.args_len {
+                    if module.cleanup_args.get(cleanup.args_start + cai) |carg| {
+                        if replacements.get(name_id(carg.name)) |rep| {
+                            module.cleanup_args[cleanup.args_start + cai] = rep;
+                        }
+                    }
+                    cai = cai + 1;
+                }
+            }
+        }
+    }
+    var term = module.block_terminator(block);
+    var term_changed = false;
+    if !is_empty(term.cond.name) {
+        if replacements.get(name_id(term.cond.name)) |rep| {
+            term.cond = rep;
+            term_changed = true;
+        }
+    }
+    if !is_empty(term.value.name) {
+        if replacements.get(name_id(term.value.name)) |rep| {
+            term.value = rep;
+            term_changed = true;
+        }
+    }
+    if term_changed {
+        module.set_terminator(block, term);
+    }
+    return;
+}
+
+fn expand_short_loop_guarded(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r,
+    function: Function, blocks: BlockIndex, loop: ShortLoop
+) -> void {
+    let header = blocks.block_at(loop.header);
+    let original = module.block_terminator(header);
+    let header_name = module.block_name(header);
+    let preheader = blocks.block_at(loop.preheader);
+    let preheader_name = blocks.name_at(loop.preheader);
+    let exit_block = blocks.block_at(loop.exit);
+
+    let guard_prefix = module.names.intern(var r, "unroll.guard.");
+    let guard_name = module.names.joined(var r, guard_prefix, "", header_name);
+    let guard_block = new_detached_block(var r, var module, guard_name);
+
+    let mut_prefix = module.names.intern(var r, "unroll.");
+    let base = module.names.joined(var r, mut_prefix, ".", header_name);
+    var defined = map::new<i64, bool>(var scratch);
+    var position = 0;
+    while position < blocks.len() {
+        if loop.inside.contains(position) {
+            var index = 0;
+            while block_instr_at(module, blocks.block_at(position), index) |instr| {
+                index = index + 1;
+                let result = module.instr_result(instr);
+                let _ = defined.put(var scratch, name_id(result.name), true);
+            }
+        }
+        position = position + 1;
+    }
+
+    var clones = array::new<Block>(var scratch);
+    var params = map::new<i64, Value>(var scratch);
+    var index = 0;
+    while block_instr_at(module, header, index) |instr| {
+        index = index + 1;
+        if loop_phi_input(module, instr, preheader_name) |input| {
+            let _ = params.put(var scratch, name_id(module.instr_result(instr).name), input);
+        }
+    }
+
+    var fast_first_name = empty_name();
+    var fast_exit_name = empty_name();
+    var fast_exit_values = map::new<i64, Value>(var scratch);
+    var previous_latch = header;
+    var iteration = 0;
+    while iteration <= loop.trips {
+        var digits = string::new(var scratch);
+        append_i64(var scratch, var digits, iteration);
+        digits.append_byte(var scratch, '.');
+        let digit_bytes = digits.as_bytes();
+        let suffix = module.names.intern(var r, digit_bytes);
+        let prefix = module.names.joined(var r, base, ".", suffix);
+        let copier = BodyCopier {
+            prefix: prefix, percent_prefix: module.names.prefixed(var r, "%", prefix),
+            params: move params, defined: move defined
+        };
+        let cloned_name = copier.block(var r, var module, header_name);
+        let cloned_header = new_detached_block(var r, var module, cloned_name);
+        if iteration == 0 {
+            fast_first_name = cloned_name;
+        } else {
+            module.set_terminator(previous_latch, jump_terminator(cloned_name));
+        }
+        var instrs = array::new<Instr>(var scratch);
+        var instr_index = 0;
+        while block_instr_at(module, header, instr_index) |instr| {
+            instr_index = instr_index + 1;
+            if module.instr_op(instr) != Op::Phi {
+                let copy = copier.copy_instr(var r, var module, instr);
+                instrs.push(var scratch, copy);
+            }
+        }
+        set_block_instrs(var r, var module, cloned_header, instrs);
+        clones.push(var scratch, cloned_header);
+        if iteration == loop.trips {
+            module.set_terminator(cloned_header, jump_terminator(original.else_target));
+            fast_exit_name = cloned_name;
+            instr_index = 0;
+            while block_instr_at(module, header, instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let result = module.instr_result(instr);
+                if !is_empty(result.name) {
+                    let value = copier.value(var r, var module, result);
+                    let _ = fast_exit_values.put(var scratch, name_id(result.name), value);
+                }
+            }
+            break;
+        }
+        let body_name = copier.block(var r, var module, original.target);
+        module.set_terminator(cloned_header, jump_terminator(body_name));
+        position = 0;
+        while position < blocks.len() {
+            if position != loop.header and loop.inside.contains(position) {
+                let source = blocks.block_at(position);
+                let source_name = module.block_name(source);
+                let name = copier.block(var r, var module, source_name);
+                let block = new_detached_block(var r, var module, name);
+                var copied = array::new<Instr>(var scratch);
+                copier.copy_instrs(var r, var scratch, var module, source, var copied);
+                set_block_instrs(var r, var module, block, copied);
+                let source_term = module.block_terminator(source);
+                let term = copier.terminator(var r, var module, source_term);
+                module.set_terminator(block, term);
+                if position == loop.latch {
+                    previous_latch = block;
+                }
+                clones.push(var scratch, block);
+            }
+            position = position + 1;
+        }
+        var next = map::new<i64, Value>(var scratch);
+        instr_index = 0;
+        while block_instr_at(module, header, instr_index) |instr| {
+            instr_index = instr_index + 1;
+            if loop_phi_input(module, instr, blocks.name_at(loop.latch)) |input| {
+                let value = copier.value(var r, var module, input);
+                let _ = next.put(var scratch, name_id(module.instr_result(instr).name), value);
+            }
+        }
+        defined = move copier.defined;
+        params = move next;
+        iteration = iteration + 1;
+    }
+
+    let i64_ty = module.names.intern(var r, "i64");
+    let bool_ty = module.names.intern(var r, "bool");
+    let max_suffix = module.names.intern(var r, "max");
+    let max_joined = module.names.joined(var r, guard_name, ".", max_suffix);
+    let max_name = module.names.prefixed(var r, "%", max_joined);
+    let max_val = Value { name: max_name, type_name: i64_ty };
+    let max_lit = module.names.intern_i64(var r, loop.max_safe_start);
+    add_new_instr(var r, var module, guard_block, max_val, Op::Const, empty_name(), max_lit, 0, empty_value(), empty_value());
+    let ok_suffix = module.names.intern(var r, "ok");
+    let ok_joined = module.names.joined(var r, guard_name, ".", ok_suffix);
+    let ok_name = module.names.prefixed(var r, "%", ok_joined);
+    let ok_val = Value { name: ok_name, type_name: bool_ty };
+    let le_op = module.names.intern(var r, "<=");
+    add_new_instr(var r, var module, guard_block, ok_val, Op::Binary, le_op, empty_name(), 2, loop.start_val, max_val);
+    module.set_terminator(guard_block, branch_terminator(ok_val, fast_first_name, header_name));
+
+    var pre_term = module.block_terminator(preheader);
+    if pre_term.op == TermOp::Jump {
+        pre_term.target = guard_name;
+    } else if pre_term.op == TermOp::Branch {
+        if same_name(pre_term.target, header_name) {
+            pre_term.target = guard_name;
+        } else if same_name(pre_term.else_target, header_name) {
+            pre_term.else_target = guard_name;
+        }
+    }
+    module.set_terminator(preheader, pre_term);
+
+    var hi = 0;
+    while block_instr_at(module, header, hi) |instr| {
+        hi = hi + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        if module.instrs.at_mut(instr.node) |pnode| {
+            var inc_i = 0;
+            while inc_i < pnode.incoming.len() {
+                var inc = pnode.incoming.get_or_panic(inc_i);
+                if same_name(inc.block, preheader_name) {
+                    inc.block = guard_name;
+                    pnode.incoming[inc_i] = inc;
+                }
+                inc_i = inc_i + 1;
+            }
+        }
+    }
+
+    var ei = 0;
+    while block_instr_at(module, exit_block, ei) |instr| {
+        ei = ei + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        if module.instrs.at_mut(instr.node) |pnode| {
+            var inc_i = 0;
+            while inc_i < pnode.incoming.len() {
+                let inc = pnode.incoming.get_or_panic(inc_i);
+                inc_i = inc_i + 1;
+                if same_name(inc.block, header_name) {
+                    let fast_v = fast_exit_values.get(name_id(inc.value.name)) orelse inc.value;
+                    pnode.incoming.push(var r, Incoming { block: fast_exit_name, value: fast_v });
+                    break;
+                }
+            }
+        }
+    }
+
+    var need_merge = map::new<i64, bool>(var scratch);
+    position = 0;
+    while position < blocks.len() {
+        let cur = position;
+        position = position + 1;
+        if loop.inside.contains(cur) {
+            continue;
+        }
+        let blk = blocks.block_at(cur);
+        var ii = 0;
+        while block_instr_at(module, blk, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Phi {
+                var inc_i = 0;
+                while node.incoming.get(inc_i) |inc| {
+                    inc_i = inc_i + 1;
+                    if cur == loop.exit and (same_name(inc.block, header_name) or same_name(inc.block, fast_exit_name)) {
+                        continue;
+                    }
+                    if !is_empty(inc.value.name) and fast_exit_values.contains(name_id(inc.value.name)) {
+                        let _ = need_merge.put(var scratch, name_id(inc.value.name), true);
+                    }
+                }
+                continue;
+            }
+            var ai = 0;
+            while instr_read_at(module, instr, ai) |arg| {
+                ai = ai + 1;
+                if !is_empty(arg.name) and fast_exit_values.contains(name_id(arg.name)) {
+                    let _ = need_merge.put(var scratch, name_id(arg.name), true);
+                }
+            }
+        }
+        let term = module.block_terminator(blk);
+        if !is_empty(term.cond.name) and fast_exit_values.contains(name_id(term.cond.name)) {
+            let _ = need_merge.put(var scratch, name_id(term.cond.name), true);
+        }
+        if !is_empty(term.value.name) and fast_exit_values.contains(name_id(term.value.name)) {
+            let _ = need_merge.put(var scratch, name_id(term.value.name), true);
+        }
+    }
+
+    if need_merge.len() > 0 {
+        var new_exit_instrs = array::new<Instr>(var scratch);
+        var replacements = map::new<i64, Value>(var scratch);
+        var merge_count = 0;
+        hi = 0;
+        while block_instr_at(module, header, hi) |instr| {
+            hi = hi + 1;
+            let res = module.instr_result(instr);
+            if is_empty(res.name) or !need_merge.contains(name_id(res.name)) {
+                continue;
+            }
+            let fast_v = fast_exit_values.get(name_id(res.name)) orelse continue;
+            var mstr = string::from_bytes(var scratch, "m");
+            append_i64(var scratch, var mstr, merge_count);
+            let mtag = module.names.intern(var r, mstr.as_bytes());
+            let mjoined = module.names.joined(var r, guard_name, ".", mtag);
+            let mname = module.names.prefixed(var r, "%", mjoined);
+            let mval = Value { name: mname, type_name: res.type_name };
+            var pnode = blank_instr_in(var r, mval, Op::Phi, empty_name(), empty_name());
+            pnode.incoming.push(var r, Incoming { block: header_name, value: res });
+            pnode.incoming.push(var r, Incoming { block: fast_exit_name, value: fast_v });
+            let handle = module.instrs.add(var r, move pnode);
+            new_exit_instrs.push(var scratch, Instr { node: handle });
+            let _ = replacements.put(var scratch, name_id(res.name), mval);
+            merge_count = merge_count + 1;
+        }
+        ei = 0;
+        while block_instr_at(module, exit_block, ei) |instr| {
+            ei = ei + 1;
+            new_exit_instrs.push(var scratch, instr);
+        }
+        set_block_instrs(var r, var module, exit_block, new_exit_instrs);
+        position = 0;
+        while position < blocks.len() {
+            let cur = position;
+            position = position + 1;
+            if loop.inside.contains(cur) {
+                continue;
+            }
+            let skip = if cur == loop.exit { merge_count } else { 0 };
+            let skip_a = if cur == loop.exit { header_name } else { empty_name() };
+            let skip_b = if cur == loop.exit { fast_exit_name } else { empty_name() };
+            replace_block_uses_except(var module, blocks.block_at(cur), replacements, skip, skip_a, skip_b);
+        }
+    }
+
+    var updated = array::new<Block>(var scratch);
+    position = 0;
+    while position < blocks.len() {
+        if position == loop.header {
+            updated.push(var scratch, guard_block);
+            var clone_index = 0;
+            while clones.get(clone_index) |block| {
+                clone_index = clone_index + 1;
+                updated.push(var scratch, block);
+            }
+        }
+        updated.push(var scratch, blocks.block_at(position));
         position = position + 1;
     }
     set_function_blocks(var r, var module, function, updated);
