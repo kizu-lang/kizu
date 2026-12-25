@@ -186,21 +186,20 @@ fn (var self: Lowerer) lower_if_stmt(var r: mem::Region, var tree: ast::Ast, sta
     self.terminate_branch(cond, then_block, else_block);
     let then_base = self.branch_deltas.len();
     let mark_then = self.envs.begin_checkpoint();
-    var saved = ScopedBinding { name: empty_name(), value: empty_value(), bound: false };
+    let then_saved_base = self.saved_bindings.len();
     if has_capture {
         let capture = self.text_name(var r, tree, statement.capture);
-        saved = self.saved_binding(capture);
+        self.push_saved_binding(var r, capture);
         self.bind_capture_mode(var r, capture, payload, statement.capture_mutable);
     }
     self.block = then_block;
     var ignored = empty_value();
     if self.lower_block_body(var r, var tree, statement.consequence, false, var ignored) {
+        self.restore_block_bindings(var r, then_saved_base);
         self.envs.undo_checkpoint(var r, mark_then);
         return true;
     }
-    if has_capture {
-        self.restore_loop_var(var r, saved);
-    }
+    self.restore_block_bindings(var r, then_saved_base);
     let then_end = self.block_label();
     let then_reachable = !self.terminated();
     if then_reachable {
@@ -213,21 +212,20 @@ fn (var self: Lowerer) lower_if_stmt(var r: mem::Region, var tree: ast::Ast, sta
     var else_reachable = false;
     if statement.alternative |alt| {
         let mark_else = self.envs.begin_checkpoint();
-        var saved_err = ScopedBinding { name: empty_name(), value: empty_value(), bound: false };
+        let else_saved_base = self.saved_bindings.len();
         if has_err_capture {
             let err_capture = self.text_name(var r, tree, statement.err_capture);
-            saved_err = self.saved_binding(err_capture);
+            self.push_saved_binding(var r, err_capture);
             self.envs.bind(var r, self.env, err_capture, err_payload);
         }
         self.block = else_block;
         if self.lower_block_body(var r, var tree, alt, false, var ignored) {
+            self.restore_block_bindings(var r, else_saved_base);
             self.envs.undo_checkpoint(var r, mark_else);
             self.truncate_branch_deltas(then_base);
             return true;
         }
-        if has_err_capture {
-            self.restore_loop_var(var r, saved_err);
-        }
+        self.restore_block_bindings(var r, else_saved_base);
         else_end = self.block_label();
         else_reachable = !self.terminated();
         if else_reachable {
@@ -266,16 +264,9 @@ fn (self: Lowerer) saved_binding(name: Name) -> ScopedBinding {
     return ScopedBinding { name: name, value: empty_value(), bound: false };
 }
 
-fn (var self: Lowerer) restore_branch_var(var r: mem::Region, branch_env: EnvHandle, saved: ScopedBinding) -> void {
-    if saved.bound {
-        return self.envs.bind(var r, branch_env, saved.name, saved.value);
-    }
-    return self.envs.unbind(var r, branch_env, saved.name);
-}
-
-fn (var self: Lowerer) restore_loop_var(var r: mem::Region, saved: ScopedBinding) -> void {
-    let env = self.env;
-    return self.restore_branch_var(var r, env, saved);
+fn (var self: Lowerer) push_saved_binding(var r: mem::Region, name: Name) -> void {
+    self.saved_bindings.push(var r, self.saved_binding(name));
+    return;
 }
 
 fn (var self: Lowerer) terminate_branch(cond: Value, target: Block, else_block: Block) -> void {
@@ -305,17 +296,32 @@ fn (var self: Lowerer) lower_orelse_expr(var r: mem::Region, var tree: ast::Ast,
     let value = self.emit1(var r, open.value_op, elem, opt);
     let some_end = self.block_label();
     self.terminate(jump_terminator(merge_name));
+    let else_base = self.branch_deltas.len();
+    let mark_else = self.envs.begin_checkpoint();
     self.block = else_block;
     var fallback = empty_value();
     if self.lower_contextual_expr(var r, var tree, binary.right, elem, var fallback) {
+        self.envs.undo_checkpoint(var r, mark_else);
+        self.truncate_branch_deltas(else_base);
         return true;
     }
     let else_end = self.block_label();
-    if !self.terminated() {
+    let else_reachable = !self.terminated();
+    if else_reachable {
         self.terminate(jump_terminator(merge_name));
+        self.envs.extract_delta(var r, self.env, mark_else, var self.branch_deltas);
     }
+    self.envs.undo_checkpoint(var r, mark_else);
+    let else_end_idx = self.branch_deltas.len();
     self.block = merge_block;
-    out = self.add_phi2(var r, merge_block, elem, some_end, value, else_end, fallback);
+    if else_reachable {
+        self.merge_branch_deltas(var r, merge_block, some_end, else_end, else_base, else_base, else_end_idx);
+        self.truncate_branch_deltas(else_base);
+        out = self.add_phi2(var r, merge_block, elem, some_end, value, else_end, fallback);
+        return false;
+    }
+    self.truncate_branch_deltas(else_base);
+    out = value;
     return false;
 }
 
@@ -332,10 +338,13 @@ fn (var self: Lowerer) lower_orelse_guard_expr(var r: mem::Region, var tree: ast
     let some_block = self.new_block_kind(var r, 21, "guard.some");
     let exit_block = self.new_block_kind(var r, 22, "guard.exit");
     self.terminate_branch(has, some_block, exit_block);
+    let mark_exit = self.envs.begin_checkpoint();
     self.block = exit_block;
     if self.lower_guard_exit(var r, var tree, guard.exit) {
+        self.envs.undo_checkpoint(var r, mark_exit);
         return true;
     }
+    self.envs.undo_checkpoint(var r, mark_exit);
     self.block = some_block;
     out = self.emit1(var r, open.value_op, open.elem, opt);
     return false;
@@ -364,21 +373,37 @@ fn (var self: Lowerer) lower_catch_expr(var r: mem::Region, var tree: ast::Ast, 
     }
     let ok_end = self.block_label();
     self.terminate(jump_terminator(merge_name));
+    let else_base = self.branch_deltas.len();
+    let mark_else = self.envs.begin_checkpoint();
     self.block = else_block;
     var fallback = empty_value();
     if self.lower_contextual_expr(var r, var tree, binary.right, parts.success, var fallback) {
+        self.envs.undo_checkpoint(var r, mark_else);
+        self.truncate_branch_deltas(else_base);
         return true;
     }
     let else_end = self.block_label();
-    if !self.terminated() {
+    let else_reachable = !self.terminated();
+    if else_reachable {
         self.terminate(jump_terminator(merge_name));
+        self.envs.extract_delta(var r, self.env, mark_else, var self.branch_deltas);
     }
+    self.envs.undo_checkpoint(var r, mark_else);
+    let else_end_idx = self.branch_deltas.len();
     self.block = merge_block;
+    if else_reachable {
+        self.merge_branch_deltas(var r, merge_block, ok_end, else_end, else_base, else_base, else_end_idx);
+    }
+    self.truncate_branch_deltas(else_base);
     if void_success {
         out = Value { name: empty_name(), type_name: parts.success };
         return false;
     }
-    out = self.add_phi2(var r, merge_block, parts.success, ok_end, value, else_end, fallback);
+    if else_reachable {
+        out = self.add_phi2(var r, merge_block, parts.success, ok_end, value, else_end, fallback);
+        return false;
+    }
+    out = value;
     return false;
 }
 
@@ -395,10 +420,13 @@ fn (var self: Lowerer) lower_catch_guard_expr(var r: mem::Region, var tree: ast:
     let ok_block = self.new_block_kind(var r, 23, "catch.ok");
     let exit_block = self.new_block_kind(var r, 26, "catch.exit");
     self.terminate_branch(has, ok_block, exit_block);
+    let mark_exit = self.envs.begin_checkpoint();
     self.block = exit_block;
     if self.lower_guard_exit(var r, var tree, guard.exit) {
+        self.envs.undo_checkpoint(var r, mark_exit);
         return true;
     }
+    self.envs.undo_checkpoint(var r, mark_exit);
     self.block = ok_block;
     if self.module.names.is_void_type(parts.success) {
         out = Value { name: empty_name(), type_name: parts.success };
@@ -438,16 +466,35 @@ fn (var self: Lowerer) lower_logical_expr(var r: mem::Region, var tree: ast::Ast
     } else {
         self.terminate_branch(left, const_block, right_block);
     }
+    let right_base = self.branch_deltas.len();
+    let mark_right = self.envs.begin_checkpoint();
     var right_value = empty_value();
     var right_end = empty_name();
-    if self.lower_logical_branch(var r, var tree, right_block, binary.right, merge_name, var right_value, var right_end) {
+    var right_reachable = false;
+    if self.lower_logical_branch(
+        var r, var tree, right_block, binary.right, merge_name, var right_value, var right_end, var right_reachable
+    ) {
+        self.envs.undo_checkpoint(var r, mark_right);
+        self.truncate_branch_deltas(right_base);
         return true;
     }
+    if right_reachable {
+        self.envs.extract_delta(var r, self.env, mark_right, var self.branch_deltas);
+    }
+    self.envs.undo_checkpoint(var r, mark_right);
+    let right_end_idx = self.branch_deltas.len();
     var const_end = empty_name();
     let const_value = self.lower_logical_const(var r, const_block, is_and, merge_name, var const_end);
     self.block = merge_block;
-    let common_bool_type_arg_5 = self.common.bool_type;
-    out = self.add_phi2(var r, merge_block, common_bool_type_arg_5, right_end, right_value, const_end, const_value);
+    if right_reachable {
+        self.merge_branch_deltas(var r, merge_block, right_end, const_end, right_base, right_end_idx, right_end_idx);
+        self.truncate_branch_deltas(right_base);
+        let common_bool_type_arg_5 = self.common.bool_type;
+        out = self.add_phi2(var r, merge_block, common_bool_type_arg_5, right_end, right_value, const_end, const_value);
+        return false;
+    }
+    self.truncate_branch_deltas(right_base);
+    out = const_value;
     return false;
 }
 
@@ -457,17 +504,21 @@ fn (var self: Lowerer) lower_logical_branch(
     expression: ast::Expression,
     target: Name,
     var out: Value,
-    var end: Name
+    var end: Name,
+    var reachable: bool
 ) -> bool {
     self.block = block;
     var value = empty_value();
     if self.lower_expr(var r, var tree, expression, var value) {
         return true;
     }
-    value = self.deref_if_reference(var r, value);
-    end = self.block_label();
-    if !self.terminated() {
+    reachable = !self.terminated();
+    if reachable {
+        value = self.deref_if_reference(var r, value);
+        end = self.block_label();
         self.terminate(jump_terminator(target));
+    } else {
+        end = self.block_label();
     }
     out = value;
     return false;
@@ -560,21 +611,20 @@ fn (var self: Lowerer) lower_if_expr_contextual(
     let else_is_lit = block_tail_is_scalar_literal(tree, alternative);
     let then_base = self.branch_deltas.len();
     let mark_then = self.envs.begin_checkpoint();
-    var saved = ScopedBinding { name: empty_name(), value: empty_value(), bound: false };
+    let then_saved_base = self.saved_bindings.len();
     if has_capture {
         let capture = self.text_name(var r, tree, statement.capture);
-        saved = self.saved_binding(capture);
+        self.push_saved_binding(var r, capture);
         self.bind_capture_mode(var r, capture, head.payload, statement.capture_mutable);
     }
     self.block = then_block;
     var then_value = empty_value();
     if self.lower_block_body_contextual(var r, var tree, statement.consequence, true, want, var then_value) {
+        self.restore_block_bindings(var r, then_saved_base);
         self.envs.undo_checkpoint(var r, mark_then);
         return true;
     }
-    if has_capture {
-        self.restore_loop_var(var r, saved);
-    }
+    self.restore_block_bindings(var r, then_saved_base);
     let then_end_block = self.block;
     let then_end = self.block_label();
     let then_reachable = !self.terminated();
@@ -590,22 +640,21 @@ fn (var self: Lowerer) lower_if_expr_contextual(
         else_want = then_value.type_name;
     }
     let mark_else = self.envs.begin_checkpoint();
-    var saved_err = ScopedBinding { name: empty_name(), value: empty_value(), bound: false };
+    let else_saved_base = self.saved_bindings.len();
     if has_err_capture {
         let err_capture = self.text_name(var r, tree, statement.err_capture);
-        saved_err = self.saved_binding(err_capture);
+        self.push_saved_binding(var r, err_capture);
         self.envs.bind(var r, self.env, err_capture, head.err_payload);
     }
     self.block = else_block;
     var else_value = empty_value();
     if self.lower_block_body_contextual(var r, var tree, alternative, true, else_want, var else_value) {
+        self.restore_block_bindings(var r, else_saved_base);
         self.envs.undo_checkpoint(var r, mark_else);
         self.truncate_branch_deltas(then_base);
         return true;
     }
-    if has_err_capture {
-        self.restore_loop_var(var r, saved_err);
-    }
+    self.restore_block_bindings(var r, else_saved_base);
     let else_end_block = self.block;
     let else_end = self.block_label();
     let else_reachable = !self.terminated();
@@ -706,7 +755,15 @@ fn loop_has_advance(form: LoopForm) -> bool {
 
 union LoopTest {
     Plain(Value),
+    Captured(CapturedTest),
     Indexed(IndexedTest),
+}
+
+struct CapturedTest {
+    cond: Value,
+    capture: Name,
+    payload: Value,
+    capture_mutable: bool,
 }
 
 struct IndexedTest {
@@ -717,6 +774,7 @@ struct IndexedTest {
 fn loop_test_cond(test: LoopTest) -> Value {
     match test {
         Plain(cond) => return cond,
+        Captured(captured) => return captured.cond,
         Indexed(indexed) => return indexed.cond,
     }
 }
@@ -785,6 +843,17 @@ fn (var self: Lowerer) truncate_loop_edges_buf(base: i64) -> void {
 
 fn (var self: Lowerer) lower_loop(var r: mem::Region, var tree: ast::Ast, shape: LoopShape) -> bool {
     let assigned_base = self.assigned_buf.len();
+    match shape.form {
+        While(loop) => {
+            if self.fn_has_stmt_expr {
+                if self.collect_assigned_expr_into(var r, tree, loop.condition, assigned_base) {
+                    self.truncate_assigned_buf(assigned_base);
+                    return true;
+                }
+            }
+        },
+        For(_) => {},
+    }
     if self.assigned_names_range(var r, tree, shape.body, assigned_base) {
         self.truncate_assigned_buf(assigned_base);
         return true;
@@ -811,6 +880,14 @@ fn (var self: Lowerer) lower_loop(var r: mem::Region, var tree: ast::Ast, shape:
         self.truncate_loop_phis_buf(phis_base);
         return true;
     }
+    var exit_pos = phis_base;
+    while exit_pos < phis_end {
+        if self.loop_phis_buf.at_mut(exit_pos) |entry| {
+            let result = self.module.instr_result(entry.phi);
+            entry.exit_val = self.envs.get(self.env, entry.name) orelse result;
+        }
+        exit_pos = exit_pos + 1;
+    }
     let test = self.block;
     self.terminate_branch(loop_test_cond(tested), body, exit);
     var back = header;
@@ -820,12 +897,23 @@ fn (var self: Lowerer) lower_loop(var r: mem::Region, var tree: ast::Ast, shape:
     let back_name = self.module.block_name(back);
     let exit_name = self.module.block_name(exit);
     self.block = body;
+    let body_saved_base = self.saved_bindings.len();
     let label = self.text_name(var r, tree, shape.label);
-    self.push_loop(var r, label, exit_name, back_name);
+    self.push_loop(var r, label, exit_name, back_name, body_saved_base);
+    match tested {
+        Captured(captured) => {
+            self.push_saved_binding(var r, captured.capture);
+            self.bind_capture_mode(var r, captured.capture, captured.payload, captured.capture_mutable);
+        },
+        _ => {},
+    }
     if self.lower_block(var r, var tree, shape.body) {
+        self.restore_block_bindings(var r, body_saved_base);
+        let _ = self.loops.pop();
         self.truncate_loop_phis_buf(phis_base);
         return true;
     }
+    self.restore_block_bindings(var r, body_saved_base);
     let loop = self.loops.pop_or_panic();
     let fallthrough_open = !self.terminated();
     if loop.continue_edges.len() == 0 {
@@ -842,7 +930,7 @@ fn (var self: Lowerer) lower_loop(var r: mem::Region, var tree: ast::Ast, shape:
                     let result = self.module.instr_result(entry.phi);
                     let val = self.envs.get(self.env, entry.name) orelse result;
                     self.module.add_incoming(var r, entry.phi, latch_name, val);
-                    self.envs.bind(var r, self.env, entry.name, result);
+                    self.envs.bind(var r, self.env, entry.name, entry.exit_val);
                 }
             } else {
                 var pos = phis_base;
@@ -852,8 +940,7 @@ fn (var self: Lowerer) lower_loop(var r: mem::Region, var tree: ast::Ast, shape:
                     if self.envs.get(self.env, entry.name) |val| {
                         self.module.add_incoming(var r, entry.phi, fallthrough_block, val);
                     }
-                    let result = self.module.instr_result(entry.phi);
-                    self.envs.bind(var r, self.env, entry.name, result);
+                    self.envs.bind(var r, self.env, entry.name, entry.exit_val);
                 }
             }
         } else {
@@ -866,15 +953,14 @@ fn (var self: Lowerer) lower_loop(var r: mem::Region, var tree: ast::Ast, shape:
                     pos = pos + 1;
                     let result = self.module.instr_result(entry.phi);
                     self.module.add_incoming(var r, entry.phi, latch_name, result);
-                    self.envs.bind(var r, self.env, entry.name, result);
+                    self.envs.bind(var r, self.env, entry.name, entry.exit_val);
                 }
             } else {
                 var pos = phis_base;
                 while pos < phis_end {
                     let entry = self.loop_phis_buf.get_or_panic(pos);
                     pos = pos + 1;
-                    let result = self.module.instr_result(entry.phi);
-                    self.envs.bind(var r, self.env, entry.name, result);
+                    self.envs.bind(var r, self.env, entry.name, entry.exit_val);
                 }
             }
         }
@@ -931,9 +1017,14 @@ fn (var self: Lowerer) lower_loop_header(
             );
             let capture = self.text_name(var r, tree, loop.capture);
             let payload = self.emit1(var r, open.value_op, open.elem, cond);
-            self.bind_capture_mode(var r, capture, payload, loop.capture_mutable);
             let common_bool_type_arg_12 = self.common.bool_type;
-            out = LoopTest::Plain(self.emit1(var r, open.has_op, common_bool_type_arg_12, cond));
+            let has = self.emit1(var r, open.has_op, common_bool_type_arg_12, cond);
+            out = LoopTest::Captured(CapturedTest {
+                cond: has,
+                capture: capture,
+                payload: payload,
+                capture_mutable: loop.capture_mutable
+            });
             return false;
         },
         For(loop) => {
@@ -955,6 +1046,7 @@ fn (var self: Lowerer) lower_loop_header(
 fn (var self: Lowerer) lower_loop_advance(var r: mem::Region, latch: Block, test: LoopTest) -> void {
     match test {
         Plain(_) => return,
+        Captured(_) => return,
         Indexed(indexed) => {
             let common_i64_type_arg_15 = self.common.i64_type;
             let common_one_text_arg_16 = self.common.one_text;
@@ -981,14 +1073,7 @@ fn (var self: Lowerer) lower_while_stmt(var r: mem::Region, var tree: ast::Ast, 
         label: statement.label,
         body: statement.body
     };
-    if text_empty(tree, statement.capture) {
-        return self.lower_loop(var r, var tree, shape);
-    }
-    let capture = self.text_name(var r, tree, statement.capture);
-    let saved = self.saved_binding(capture);
-    let failed = self.lower_loop(var r, var tree, shape);
-    self.restore_loop_var(var r, saved);
-    return failed;
+    return self.lower_loop(var r, var tree, shape);
 }
 
 fn (var self: Lowerer) lower_for_stmt(var r: mem::Region, var tree: ast::Ast, statement: ast::ForStmt) -> bool {
@@ -1000,15 +1085,17 @@ fn (var self: Lowerer) lower_for_stmt(var r: mem::Region, var tree: ast::Ast, st
     if self.lower_expr(var r, var tree, statement.end, var end) {
         return true;
     }
+    let saved_base = self.saved_bindings.len();
     let name = self.text_name(var r, tree, statement.name);
-    let saved = self.saved_binding(name);
+    self.push_saved_binding(var r, name);
+    self.envs.unbind(var r, self.env, name);
     let shape = LoopShape {
         form: LoopForm::For(ForShape { name: statement.name, start: start, end: end }),
         label: statement.label,
         body: statement.body
     };
     let failed = self.lower_loop(var r, var tree, shape);
-    self.restore_loop_var(var r, saved);
+    self.restore_block_bindings(var r, saved_base);
     return failed;
 }
 
@@ -1021,18 +1108,28 @@ fn (var self: Lowerer) lower_loop_branch(var r: mem::Region, var tree: ast::Ast,
     let index = self.find_loop(tree, label) orelse return self.fail1(var r,
         tree, "ir error: unknown loop label `%s`", Arg::Text(label)
     );
-    let edge = LoopEdge { block: self.block_label(), env: self.envs.clone_env(var r, self.env) };
     var target = empty_name();
     var defer_depth = 0;
-    if self.loops.at_mut(index) |loop| {
+    var saved_depth = self.saved_bindings.len();
+    if self.loops.at(index) |loop| {
         if is_continue {
             target = loop.continue_to;
-            loop.continue_edges.push(var r, edge);
         } else {
             target = loop.break_to;
-            loop.break_edges.push(var r, edge);
         }
         defer_depth = loop.defer_depth;
+        saved_depth = loop.saved_bindings_depth;
+    }
+    let edge = LoopEdge {
+        block: self.block_label(),
+        env: self.envs.clone_env_restoring(var r, self.env, self.saved_bindings, saved_depth)
+    };
+    if self.loops.at_mut(index) |loop| {
+        if is_continue {
+            loop.continue_edges.push(var r, edge);
+        } else {
+            loop.break_edges.push(var r, edge);
+        }
     }
     if self.defer_cleanups.len() > 0 {
         region tmp_r(r) {
@@ -1045,7 +1142,9 @@ fn (var self: Lowerer) lower_loop_branch(var r: mem::Region, var tree: ast::Ast,
     return false;
 }
 
-fn (var self: Lowerer) push_loop(var r: mem::Region, label: Name, break_to: Name, continue_to: Name) -> void {
+fn (var self: Lowerer) push_loop(
+    var r: mem::Region, label: Name, break_to: Name, continue_to: Name, saved_bindings_depth: i64
+) -> void {
     let break_edges = array::new<LoopEdge>(var r);
     let continue_edges = array::new<LoopEdge>(var r);
     let ctx = LoopContext {
@@ -1053,6 +1152,7 @@ fn (var self: Lowerer) push_loop(var r: mem::Region, label: Name, break_to: Name
         break_to: break_to,
         continue_to: continue_to,
         defer_depth: self.defer_frame_starts.len(),
+        saved_bindings_depth: saved_bindings_depth,
         break_edges: move break_edges,
         continue_edges: move continue_edges
     };
@@ -1093,7 +1193,7 @@ fn (var self: Lowerer) create_loop_phis_range(
         let phi = self.add_open_phi(var r, block, value.type_name, current, value);
         let result = self.module.instr_result(phi);
         self.envs.bind(var r, self.env, name, result);
-        self.loop_phis_buf.push(var r, LoopPhi { name: name, phi: phi });
+        self.loop_phis_buf.push(var r, LoopPhi { name: name, phi: phi, exit_val: result });
     }
     return;
 }
@@ -1135,8 +1235,7 @@ fn (var self: Lowerer) close_loop_phis_range(
         while self.incoming_buf.len() > inc_base {
             let _ = self.incoming_buf.pop();
         }
-        let result = self.module.instr_result(entry.phi);
-        self.envs.bind(var r, self.env, entry.name, result);
+        self.envs.bind(var r, self.env, entry.name, entry.exit_val);
     }
     return;
 }
@@ -1173,7 +1272,7 @@ fn (var self: Lowerer) finish_loop_exit_phis_range(
         index = index + 1;
         let result = self.module.instr_result(entry.phi);
         let inc_base = self.incoming_buf.len();
-        self.incoming_buf.push(var r, Incoming { block: test, value: result });
+        self.incoming_buf.push(var r, Incoming { block: test, value: entry.exit_val });
         var edge_idx = 0;
         while break_edges.get(edge_idx) |edge| {
             edge_idx = edge_idx + 1;

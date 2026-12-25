@@ -137,3 +137,219 @@ test "vectorize_loops_in_region rejects true loop-carried dependence a[i] = a[i 
         testing::expect(!module_has_op(module, function, Op::VectorStore));
     }
 }
+
+fn module_has_convert(module: Module, function: Function, src_type: []u8, dst_type: []u8) -> bool {
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::VectorConvert and node.args.len() >= 1 and
+                module.names.is(node.args.get_or_panic(0).type_name, src_type) and
+                module.names.is(node.result.type_name, dst_type) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn module_has_op_operand(module: Module, function: Function, target: Op, operand: []u8) -> bool {
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == target and module.names.is(node.operand, operand) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+test "vectorize_loops_in_region normalizes bool masks on load and store" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "void");
+        let function = module.functions.get_or_panic(0);
+        let entry = entry_block(module);
+        let header_name = module.names.intern(var r, "header");
+        let body_name = module.names.intern(var r, "body");
+        let exit_name = module.names.intern(var r, "exit");
+        let header = module.add_block(var r, function, header_name);
+        let body = module.add_block(var r, function, body_name);
+        let exit = module.add_block(var r, function, exit_name);
+
+        let src_slice = field_test_value(var r, var module, "%src", "[]bool");
+        let dst_slice = field_test_value(var r, var module, "%dst", "[]bool");
+        let n = field_test_value(var r, var module, "%n", "i64");
+        field_test_param(var r, var module, function, src_slice);
+        field_test_param(var r, var module, function, dst_slice);
+        field_test_param(var r, var module, function, n);
+
+        let zero = field_test_value(var r, var module, "%z", "i64");
+        let lit0 = module.names.intern(var r, "0");
+        let _ = module.emit_instr0(var r, entry, zero, Op::Const, empty_name(), lit0);
+        module.set_terminator(entry, jump_terminator(header_name));
+
+        let iv = field_test_value(var r, var module, "%i", "i64");
+        let iv_next = field_test_value(var r, var module, "%i_next", "i64");
+        let phi = module.emit_instr0(var r, header, iv, Op::Phi, empty_name(), empty_name());
+        module.add_incoming(var r, phi, module.block_name(entry), zero);
+        module.add_incoming(var r, phi, body_name, iv_next);
+        let cond = field_test_value(var r, var module, "%cond", "bool");
+        let lt_op = module.names.intern(var r, "<");
+        let _ = module.emit_instr2(var r, header, cond, Op::Binary, lt_op, empty_name(), iv, n);
+        module.set_terminator(header, branch_terminator(cond, body_name, exit_name));
+
+        let bv = field_test_value(var r, var module, "%bv", "bool");
+        let _ = module.emit_instr2(var r, body, bv, Op::SliceIndex, empty_name(), empty_name(), src_slice, iv);
+        let inv = field_test_value(var r, var module, "%inv", "bool");
+        let not_op = module.names.intern(var r, "!");
+        let _ = module.emit_instr1(var r, body, inv, Op::Unary, not_op, empty_name(), bv);
+        let void_t = module.names.intern(var r, "void");
+        let void_v = Value { name: empty_name(), type_name: void_t };
+        let _ = module.emit_instr3(var r, body, void_v, Op::SliceStore, empty_name(), empty_name(), dst_slice, iv, inv);
+        let one = field_test_value(var r, var module, "%one", "i64");
+        let lit1 = module.names.intern(var r, "1");
+        let _ = module.emit_instr0(var r, body, one, Op::Const, empty_name(), lit1);
+        let add_op = module.names.intern(var r, "+");
+        let _ = module.emit_instr2(var r, body, iv_next, Op::Binary, add_op, empty_name(), iv, one);
+        module.set_terminator(body, jump_terminator(header_name));
+        module.set_terminator(exit, return_terminator(void_v));
+
+        vectorize_loops_in_region(var r, var module);
+        if verify_in_region(var r, module) |_| {
+            testing::fail("bool invert vectorization produced invalid SSA");
+        }
+        testing::expect(module_has_op(module, function, Op::VectorLoad));
+        testing::expect(module_has_op_operand(module, function, Op::VectorCompare, "!="));
+        testing::expect(module_has_op_operand(module, function, Op::Unary, "~"));
+        testing::expect(module_has_op_operand(module, function, Op::Binary, "&"));
+        testing::expect(module_has_op(module, function, Op::VectorStore));
+    }
+}
+
+test "vectorize_loops_in_region preserves u32 signedness on narrow integer casts" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "void");
+        let function = module.functions.get_or_panic(0);
+        let entry = entry_block(module);
+        let header_name = module.names.intern(var r, "header");
+        let body_name = module.names.intern(var r, "body");
+        let exit_name = module.names.intern(var r, "exit");
+        let header = module.add_block(var r, function, header_name);
+        let body = module.add_block(var r, function, body_name);
+        let exit = module.add_block(var r, function, exit_name);
+
+        let src_slice = field_test_value(var r, var module, "%src", "[]i8");
+        let dst_slice = field_test_value(var r, var module, "%dst", "[]f32");
+        let n = field_test_value(var r, var module, "%n", "i64");
+        field_test_param(var r, var module, function, src_slice);
+        field_test_param(var r, var module, function, dst_slice);
+        field_test_param(var r, var module, function, n);
+
+        let zero = field_test_value(var r, var module, "%z", "i64");
+        let lit0 = module.names.intern(var r, "0");
+        let _ = module.emit_instr0(var r, entry, zero, Op::Const, empty_name(), lit0);
+        module.set_terminator(entry, jump_terminator(header_name));
+
+        let iv = field_test_value(var r, var module, "%i", "i64");
+        let iv_next = field_test_value(var r, var module, "%i_next", "i64");
+        let phi = module.emit_instr0(var r, header, iv, Op::Phi, empty_name(), empty_name());
+        module.add_incoming(var r, phi, module.block_name(entry), zero);
+        module.add_incoming(var r, phi, body_name, iv_next);
+        let cond = field_test_value(var r, var module, "%cond", "bool");
+        let lt_op = module.names.intern(var r, "<");
+        let _ = module.emit_instr2(var r, header, cond, Op::Binary, lt_op, empty_name(), iv, n);
+        module.set_terminator(header, branch_terminator(cond, body_name, exit_name));
+
+        let raw = field_test_value(var r, var module, "%raw", "i8");
+        let _ = module.emit_instr2(var r, body, raw, Op::SliceIndex, empty_name(), empty_name(), src_slice, iv);
+        let as_u32 = field_test_value(var r, var module, "%u", "u32");
+        let _ = module.emit_instr1(var r, body, as_u32, Op::Cast, empty_name(), empty_name(), raw);
+        let as_f32 = field_test_value(var r, var module, "%f", "f32");
+        let _ = module.emit_instr1(var r, body, as_f32, Op::Cast, empty_name(), empty_name(), as_u32);
+        let void_t = module.names.intern(var r, "void");
+        let void_v = Value { name: empty_name(), type_name: void_t };
+        let _ = module.emit_instr3(var r, body, void_v, Op::SliceStore, empty_name(), empty_name(), dst_slice, iv, as_f32);
+        let one = field_test_value(var r, var module, "%one", "i64");
+        let lit1 = module.names.intern(var r, "1");
+        let _ = module.emit_instr0(var r, body, one, Op::Const, empty_name(), lit1);
+        let add_op = module.names.intern(var r, "+");
+        let _ = module.emit_instr2(var r, body, iv_next, Op::Binary, add_op, empty_name(), iv, one);
+        module.set_terminator(body, jump_terminator(header_name));
+        module.set_terminator(exit, return_terminator(void_v));
+
+        vectorize_loops_in_region(var r, var module);
+        if verify_in_region(var r, module) |_| {
+            testing::fail("i8->u32->f32 vectorization produced invalid SSA");
+        }
+        testing::expect(module_has_convert(module, function, "i32x4", "u32x4"));
+        testing::expect(module_has_convert(module, function, "u32x4", "f32x4"));
+    }
+}
+
+test "vectorize_loops_in_region rejects i32->u8->i32 roundtrip truncation cast" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "void");
+        let function = module.functions.get_or_panic(0);
+        let entry = entry_block(module);
+        let header_name = module.names.intern(var r, "header");
+        let body_name = module.names.intern(var r, "body");
+        let exit_name = module.names.intern(var r, "exit");
+        let header = module.add_block(var r, function, header_name);
+        let body = module.add_block(var r, function, body_name);
+        let exit = module.add_block(var r, function, exit_name);
+
+        let src_slice = field_test_value(var r, var module, "%src", "[]i32");
+        let dst_slice = field_test_value(var r, var module, "%dst", "[]i32");
+        let n = field_test_value(var r, var module, "%n", "i64");
+        field_test_param(var r, var module, function, src_slice);
+        field_test_param(var r, var module, function, dst_slice);
+        field_test_param(var r, var module, function, n);
+
+        let zero = field_test_value(var r, var module, "%z", "i64");
+        let lit0 = module.names.intern(var r, "0");
+        let _ = module.emit_instr0(var r, entry, zero, Op::Const, empty_name(), lit0);
+        module.set_terminator(entry, jump_terminator(header_name));
+
+        let iv = field_test_value(var r, var module, "%i", "i64");
+        let iv_next = field_test_value(var r, var module, "%i_next", "i64");
+        let phi = module.emit_instr0(var r, header, iv, Op::Phi, empty_name(), empty_name());
+        module.add_incoming(var r, phi, module.block_name(entry), zero);
+        module.add_incoming(var r, phi, body_name, iv_next);
+        let cond = field_test_value(var r, var module, "%cond", "bool");
+        let lt_op = module.names.intern(var r, "<");
+        let _ = module.emit_instr2(var r, header, cond, Op::Binary, lt_op, empty_name(), iv, n);
+        module.set_terminator(header, branch_terminator(cond, body_name, exit_name));
+
+        let raw = field_test_value(var r, var module, "%raw", "i32");
+        let _ = module.emit_instr2(var r, body, raw, Op::SliceIndex, empty_name(), empty_name(), src_slice, iv);
+        let trunc = field_test_value(var r, var module, "%b", "u8");
+        let _ = module.emit_instr1(var r, body, trunc, Op::Cast, empty_name(), empty_name(), raw);
+        let wide = field_test_value(var r, var module, "%w", "i32");
+        let _ = module.emit_instr1(var r, body, wide, Op::Cast, empty_name(), empty_name(), trunc);
+        let void_t = module.names.intern(var r, "void");
+        let void_v = Value { name: empty_name(), type_name: void_t };
+        let _ = module.emit_instr3(var r, body, void_v, Op::SliceStore, empty_name(), empty_name(), dst_slice, iv, wide);
+        let one = field_test_value(var r, var module, "%one", "i64");
+        let lit1 = module.names.intern(var r, "1");
+        let _ = module.emit_instr0(var r, body, one, Op::Const, empty_name(), lit1);
+        let add_op = module.names.intern(var r, "+");
+        let _ = module.emit_instr2(var r, body, iv_next, Op::Binary, add_op, empty_name(), iv, one);
+        module.set_terminator(body, jump_terminator(header_name));
+        module.set_terminator(exit, return_terminator(void_v));
+
+        vectorize_loops_in_region(var r, var module);
+        if verify_in_region(var r, module) |_| {
+            testing::fail("i32->u8->i32 check produced invalid SSA");
+        }
+        testing::expect(!module_has_op(module, function, Op::VectorLoad));
+        testing::expect(!module_has_op(module, function, Op::VectorStore));
+    }
+}
