@@ -4800,3 +4800,300 @@ test "allocate_for_frame preserves live return word r0 across intervening vreg d
         }
     }
 }
+
+test "promote_slots rejects split word with subword store and 8-byte access" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let slot = func.add_slot(var mem_r, 8, 8);
+        let b = func.add_block(var mem_r);
+        let arg = func.new_vreg();
+        let hi_val = func.new_vreg();
+        let hi_next = func.new_vreg();
+        let low_byte = func.new_vreg();
+        let ret_word = func.new_vreg();
+        func.emit(var mem_r, b, mov_reg_inst(arg, 0));
+        var st8 = blank(MOp::Store);
+        st8.rd = arg;
+        st8.rn = reg_frame();
+        st8.slot = slot;
+        st8.imm = 0;
+        st8.width = 8;
+        func.emit(var mem_r, b, st8);
+        func.emit(var mem_r, b, mov_imm_inst(low_byte, 42));
+        var st1 = blank(MOp::Store);
+        st1.rd = low_byte;
+        st1.rn = reg_frame();
+        st1.slot = slot;
+        st1.imm = 0;
+        st1.width = 1;
+        func.emit(var mem_r, b, st1);
+        var ld4 = blank(MOp::Load);
+        ld4.rd = hi_val;
+        ld4.rn = reg_frame();
+        ld4.slot = slot;
+        ld4.imm = 4;
+        ld4.width = 4;
+        func.emit(var mem_r, b, ld4);
+        func.emit(var mem_r, b, add_imm_inst(hi_next, hi_val, 1));
+        var st4 = blank(MOp::Store);
+        st4.rd = hi_next;
+        st4.rn = reg_frame();
+        st4.slot = slot;
+        st4.imm = 4;
+        st4.width = 4;
+        func.emit(var mem_r, b, st4);
+        var ld8 = blank(MOp::Load);
+        ld8.rd = ret_word;
+        ld8.rn = reg_frame();
+        ld8.slot = slot;
+        ld8.imm = 0;
+        ld8.width = 8;
+        func.emit(var mem_r, b, ld8);
+        func.emit(var mem_r, b, mov_reg_inst(0, ret_word));
+        func.end(b, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        testing::expect(!promote_slots_with_limit(var mem_r, var func, max_promoted_slot_size(), true, Arch::Arm64));
+        testing::expect_equal<i64>(8, func.slots.get_or_panic(slot).size);
+    }
+}
+
+test "x86-64 rewrite_inst keeps 3-input vector and scalar FMAdd off GPR 8 under spill+remat mix" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let s_rn = func.add_slot(var mem_r, 16, 16);
+        let s_ra = func.add_slot(var mem_r, 16, 16);
+        let s_dst = func.add_slot(var mem_r, 16, 16);
+        let v_rn = func.new_vector(var mem_r);
+        let v_rm = func.new_vector(var mem_r);
+        let v_ra = func.new_vector(var mem_r);
+        let v_dst = func.new_vector(var mem_r);
+        var phys = array::new<i64>(var mem_r);
+        var spill = array::new<i64>(var mem_r);
+        var remat = array::new<MInst>(var mem_r);
+        var float_arr = array::new<bool>(var mem_r);
+        for 0..func.vregs |_i| {
+            phys.push(var mem_r, -1);
+            spill.push(var mem_r, -1);
+            remat.push(var mem_r, blank(MOp::Trap));
+            float_arr.push(var mem_r, true);
+        }
+        var lit = blank(MOp::FBinMem);
+        lit.rn = reg_none();
+        lit.width = 16;
+        lit.vec = 0x3FF0000000000000;
+        lit.disp = 0x3FF0000000000000;
+        spill[v_rn - first_vreg()] = s_rn;
+        spill[v_rm - first_vreg()] = 0 - 2;
+        remat[v_rm - first_vreg()] = lit;
+        spill[v_ra - first_vreg()] = s_ra;
+        spill[v_dst - first_vreg()] = s_dst;
+        let locations = AssignedLocations {
+            phys: move phys,
+            spill: move spill,
+            remat: move remat,
+            arch: Arch::Amd64,
+            wide_floor: v_rn,
+            has_spills: true
+        };
+        var sel = blank(MOp::PackedSelect);
+        sel.rd = v_dst;
+        sel.rn = v_rn;
+        sel.rm = v_rm;
+        sel.ra = v_ra;
+        sel.width = 1;
+        sel.vec = 16;
+        var out = array::new<MInst>(var mem_r);
+        rewrite_inst(var mem_r, sel, func.wide_regs, locations, float_arr, var func.slots, var out);
+        var saw_sel = false;
+        for 0..out.len() |i| {
+            let inst = out.get_or_panic(i);
+            if inst.op == MOp::PackedSelect {
+                saw_sel = true;
+                testing::expect(is_float_reg(inst.rd));
+                testing::expect(is_float_reg(inst.rn));
+                testing::expect(inst.rm == reg_frame() or is_float_reg(inst.rm));
+                testing::expect(is_float_reg(inst.ra));
+            }
+            if uses_fp_literal(inst) {
+                testing::expect(is_float_reg(inst.rd));
+            }
+        }
+        testing::expect(saw_sel);
+
+        var f_func = new_function(var mem_r);
+        let f_s0 = f_func.add_slot(var mem_r, 8, 8);
+        let f_s1 = f_func.add_slot(var mem_r, 8, 8);
+        let f_sd = f_func.add_slot(var mem_r, 8, 8);
+        let f_rn = f_func.new_vreg();
+        let f_rm = f_func.new_vreg();
+        let f_ra = f_func.new_vreg();
+        let f_rd = f_func.new_vreg();
+        var f_phys = array::new<i64>(var mem_r);
+        var f_spill = array::new<i64>(var mem_r);
+        var f_remat = array::new<MInst>(var mem_r);
+        var f_float = array::new<bool>(var mem_r);
+        for 0..f_func.vregs |_i| {
+            f_phys.push(var mem_r, -1);
+            f_spill.push(var mem_r, -1);
+            f_remat.push(var mem_r, blank(MOp::Trap));
+            f_float.push(var mem_r, true);
+        }
+        var flit = blank(MOp::FBinMem);
+        flit.rn = reg_none();
+        flit.width = 8;
+        flit.vec = 0x3FF0000000000000;
+        f_spill[f_rn - first_vreg()] = f_s0;
+        f_spill[f_rm - first_vreg()] = f_s1;
+        f_spill[f_ra - first_vreg()] = 0 - 2;
+        f_remat[f_ra - first_vreg()] = flit;
+        f_spill[f_rd - first_vreg()] = f_sd;
+        let f_locs = AssignedLocations {
+            phys: move f_phys,
+            spill: move f_spill,
+            remat: move f_remat,
+            arch: Arch::Amd64,
+            wide_floor: first_vreg() + f_func.vregs,
+            has_spills: true
+        };
+        var fma = blank(MOp::FMAdd);
+        fma.rd = f_rd;
+        fma.rn = f_rn;
+        fma.rm = f_rm;
+        fma.ra = f_ra;
+        fma.width = 8;
+        var fout = array::new<MInst>(var mem_r);
+        rewrite_inst(var mem_r, fma, f_func.wide_regs, f_locs, f_float, var f_func.slots, var fout);
+        var saw_fma = false;
+        for 0..fout.len() |i| {
+            let inst = fout.get_or_panic(i);
+            if uses_fp_literal(inst) {
+                testing::expect(is_float_reg(inst.rd));
+            }
+            if inst.op == MOp::FMAdd {
+                saw_fma = true;
+                testing::expect(inst.rd != 8);
+            }
+        }
+        testing::expect(saw_fma);
+    }
+}
+
+test "sink_switch_loads respects volatile loads and atomic barriers" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |mode| {
+            var func = new_function(var mem_r);
+            let head = func.add_block(var mem_r);
+            let c1 = func.add_block(var mem_r);
+            let c2 = func.add_block(var mem_r);
+            let c3 = func.add_block(var mem_r);
+            let a0 = func.add_block(var mem_r);
+            let a1 = func.add_block(var mem_r);
+            let a2 = func.add_block(var mem_r);
+            let a3 = func.add_block(var mem_r);
+            let def_b = func.add_block(var mem_r);
+            let tag = func.new_vreg();
+            let base = func.new_vreg();
+            let loaded = func.new_vreg();
+            func.emit(var mem_r, head, mov_reg_inst(tag, 0));
+            func.emit(var mem_r, head, mov_reg_inst(base, 1));
+            var ld = blank(MOp::Load);
+            ld.rd = loaded;
+            ld.rn = base;
+            ld.width = 8;
+            ld.volatile = mode == 0;
+            func.emit(var mem_r, head, ld);
+            if mode == 1 {
+                var at = blank(MOp::Atomic);
+                at.rd = func.new_vreg();
+                at.rn = base;
+                at.imm = atomic_kind_code(AtomicKind::Load);
+                at.width = 8;
+                func.emit(var mem_r, head, at);
+            }
+            func.emit(var mem_r, head, cmp_imm_inst(tag, 0));
+            func.end(head, Term::Flags, Cond::Eq, reg_none(), a0, c1);
+            func.emit(var mem_r, c1, cmp_imm_inst(tag, 1));
+            func.end(c1, Term::Flags, Cond::Eq, reg_none(), a1, c2);
+            func.emit(var mem_r, c2, cmp_imm_inst(tag, 2));
+            func.end(c2, Term::Flags, Cond::Eq, reg_none(), a2, c3);
+            func.emit(var mem_r, c3, cmp_imm_inst(tag, 3));
+            func.end(c3, Term::Flags, Cond::Eq, reg_none(), a3, def_b);
+            func.emit(var mem_r, a0, mov_reg_inst(0, loaded));
+            func.end(a0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            func.emit(var mem_r, a1, mov_imm_inst(0, 1));
+            func.end(a1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            func.emit(var mem_r, a2, mov_imm_inst(0, 2));
+            func.end(a2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            func.emit(var mem_r, a3, mov_imm_inst(0, 3));
+            func.end(a3, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            func.emit(var mem_r, def_b, mov_imm_inst(0, 4));
+            func.end(def_b, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            testing::expect(!sink_switch_loads(var mem_r, var func));
+        }
+    }
+}
+
+test "Atomic CAS tracks physical reg 3 in argument_marks and mark_live_physical_args, and fold_increments stops at ParCopy and Call" {
+    region mem_r(mem::page_backing()) {
+        var cas = blank(MOp::Atomic);
+        cas.rd = 0;
+        cas.rn = 0;
+        cas.rm = 1;
+        cas.ra = 2;
+        cas.imm = atomic_kind_code(AtomicKind::Strong);
+        cas.width = 8;
+        let marks = argument_marks(cas);
+        testing::expect((marks & (1 << (2 * (1 + 3)))) != 0);
+
+        var func = new_function(var mem_r);
+        let b = func.add_block(var mem_r);
+        let tmp = func.new_vreg();
+        func.emit(var mem_r, b, mov_imm_inst(3, 99));
+        func.emit(var mem_r, b, mov_imm_inst(tmp, 7));
+        func.emit(var mem_r, b, cas);
+        func.end(b, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        var index_marks = array::new<i64>(var mem_r);
+        for 0..3 |_i| {
+            index_marks.push(var mem_r, 0);
+        }
+        if func.blocks.at(b) |blk| {
+            mark_live_physical_args(func, b, blk, 0, Arch::Arm64, 0, var index_marks);
+            testing::expect((index_marks.get_or_panic(1) & (3 << (2 * (1 + 3)))) != 0);
+        } else {
+            testing::expect(false);
+        }
+
+        for 0..2 |kind| {
+            var f = new_function(var mem_r);
+            let blk_id = f.add_block(var mem_r);
+            let inc = f.new_vreg();
+            let res = f.new_vreg();
+            f.emit(var mem_r, blk_id, add_imm_inst(inc, 0, 1));
+            if kind == 0 {
+                let cstart = f.copies.len();
+                f.copies.push(var mem_r, Copy { dst: 0, src: 1, imm: 0, src_imm: false });
+                var pc = blank(MOp::ParCopy);
+                pc.slot = cstart;
+                pc.imm = 1;
+                f.emit(var mem_r, blk_id, pc);
+            } else {
+                f.emit(var mem_r, blk_id, blank(MOp::Call));
+            }
+            var csel = blank(MOp::CSel);
+            csel.rd = res;
+            csel.rn = 2;
+            csel.rm = inc;
+            csel.cond = Cond::Eq;
+            f.emit(var mem_r, blk_id, csel);
+            f.emit(var mem_r, blk_id, mov_reg_inst(0, res));
+            f.end(blk_id, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            fold_increments(var mem_r, var f);
+            if f.blocks.at(blk_id) |blk| {
+                testing::expect(blk.insts.get_or_panic(2).op == MOp::CSel);
+            } else {
+                testing::expect(false);
+            }
+        }
+    }
+}

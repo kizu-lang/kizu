@@ -711,6 +711,9 @@ fn fold_increments(var mem_r: mem::Region, var func: MFunction) -> void {
                 while between < inst_index - 1 {
                     let middle = block.insts.get_or_panic(between);
                     between = between + 1;
+                    if middle.op == MOp::ParCopy or middle.op == MOp::Call or middle.op == MOp::CallReg or middle.op == MOp::Aarch64Call {
+                        clean = false;
+                    }
                     if writes_rd(middle.op) and middle.rd == earlier.rn {
                         clean = false;
                     }
@@ -3000,7 +3003,7 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
                 if inst.slot >= 0 and inst.slot < slots {
                     used[inst.slot] = true;
                     let slot_size = func.slots.get_or_panic(inst.slot).size;
-                    if inst.imm < 0 or inst.width <= 0 or inst.imm + inst.width > slot_size {
+                    if inst.volatile or inst.imm < 0 or inst.width <= 0 or inst.imm + inst.width > slot_size {
                         promotable[inst.slot] = false;
                     } else if inst.width == 8 and inst.imm % 8 == 0 {
                         if track_subword and slot_size <= max_promoted_slot_size() {
@@ -3101,6 +3104,10 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
                     if !has_both and (fl & 32) == 0 {
                         promotable[here] = false;
                     }
+                }
+                if is_split and (fl & 2) != 0 and word_low_w.get_or_panic(here * 8 + w) < 4 and
+                    ((fl & 32) != 0 or (fl & 64) != 0) {
+                    promotable[here] = false;
                 }
                 if !is_split and (fl & 64) != 0 and (fl & 2) != 0 and (fl & 32) != 0 {
                     promotable[here] = false;
@@ -6747,15 +6754,24 @@ fn fold_narrow_extends(var mem_r: mem::Region, var func: MFunction) -> bool {
     return changed;
 }
 
-fn is_mem_barrier(op: MOp) -> bool {
-    return match op {
+fn is_mem_barrier(inst: MInst) -> bool {
+    if inst.volatile {
+        return true;
+    }
+    return match inst.op {
         Store => true,
         StoreIdx => true,
         PackedStore => true,
         PackedStoreNarrow => true,
+        VStr => true,
         CopyToFrame => true,
+        Atomic => true,
         Call => true,
         CallReg => true,
+        Aarch64Call => true,
+        Aarch64Sys => true,
+        Aarch64Mrs => true,
+        Aarch64Msr => true,
         Trap => true,
         ParCopy => true,
         _ => false,
@@ -6938,7 +6954,7 @@ fn sink_switch_loads(var mem_r: mem::Region, var func: MFunction) -> bool {
         var last_barrier = 0 - 1;
         if func.blocks.at(head) |block| {
             for 0..block.insts.len() |i| {
-                if is_mem_barrier(block.insts.get_or_panic(i).op) {
+                if is_mem_barrier(block.insts.get_or_panic(i)) {
                     last_barrier = i;
                 }
             }
@@ -6951,7 +6967,7 @@ fn sink_switch_loads(var mem_r: mem::Region, var func: MFunction) -> bool {
         if func.blocks.at(head) |block| {
             for last_barrier + 1..block.insts.len() |i| {
                 let inst = block.insts.get_or_panic(i);
-                if inst.op != MOp::Load or !is_vreg(inst.rd) or !is_vreg(inst.rn) {
+                if inst.op != MOp::Load or inst.volatile or !is_vreg(inst.rd) or !is_vreg(inst.rn) {
                     continue;
                 }
                 let vid = inst.rd - first_vreg();
@@ -7127,7 +7143,7 @@ fn sink_switch_loads(var mem_r: mem::Region, var func: MFunction) -> bool {
                                     }
                                 }
                                 if limit == tb.insts.len() and
-                                    (is_mem_barrier(tinst.op) or (writes_rd(tinst.op) and tinst.rd == inst.rn)) {
+                                    (is_mem_barrier(tinst) or (writes_rd(tinst.op) and tinst.rd == inst.rn)) {
                                     limit = ti;
                                     has_barrier = true;
                                 }
@@ -7602,7 +7618,7 @@ fn valid_fold_base(reg: i64) -> bool {
 }
 
 fn load_foldable(load: MInst, width: i64, slot_count: i64) -> bool {
-    if load.width != width or load.signed {
+    if load.volatile or load.width != width or load.signed {
         return false;
     }
     if load.op == MOp::Load {
@@ -9538,6 +9554,9 @@ fn mark_live_physical_args(
             if stores and inst.rd >= 0 and inst.rd < n_args {
                 live_arg = live_arg | (1 << inst.rd);
             }
+            if inst.op == MOp::Atomic and is_atomic_cas(atomic_kind_from_code(inst.imm)) and 3 < n_args {
+                live_arg = live_arg | (1 << 3);
+            }
         }
         index_marks[k] = bits;
         i = i - 1;
@@ -9563,6 +9582,9 @@ fn argument_marks(inst: MInst) -> i64 {
         } else if writes_rd(inst.op) {
             bits = bits | (1 << (2 * (1 + inst.rd) + 1));
         }
+    }
+    if inst.op == MOp::Atomic and is_atomic_cas(atomic_kind_from_code(inst.imm)) {
+        bits = bits | (1 << (2 * (1 + 3)));
     }
     return bits;
 }
@@ -10070,7 +10092,7 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, arch: Arch, order: array
                             out.push(var mem_r, spill_store(reg, save_slots.get_or_panic(reg)));
                         }
                     }
-                    rewrite_inst(var mem_r, inst, func.wide_regs, locations, float, var out);
+                    rewrite_inst(var mem_r, inst, func.wide_regs, locations, float, var func.slots, var out);
                     for 0..physical_register_count() |reg| {
                         if (mask & (1 << reg)) != 0 {
                             append_spill_load(var mem_r, var out, arch, reg, save_slots.get_or_panic(reg));
@@ -10078,7 +10100,7 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, arch: Arch, order: array
                     }
                     continue;
                 }
-                rewrite_inst(var mem_r, inst, func.wide_regs, locations, float, var out);
+                rewrite_inst(var mem_r, inst, func.wide_regs, locations, float, var func.slots, var out);
             }
         }
         position = position + 1;
@@ -10384,7 +10406,34 @@ fn rewrite_fp_inst(
     return true;
 }
 
-fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64>, locations: AssignedLocations, float: array::Array<bool>, var out: array::Array<MInst>) -> void {
+fn loc_needs_scratch(loc: Loc) -> bool {
+    return loc.slot >= 0 or loc.remat;
+}
+
+fn loc_can_gpr_reload(loc: Loc) -> bool {
+    return loc.slot >= 0 or (loc.remat and !uses_fp_literal(loc.def));
+}
+
+fn emit_vec_or_fp_loc(var mem_r: mem::Region, loc: Loc, scratch: i64, wbytes: i64, var out: array::Array<MInst>) -> void {
+    if loc.remat {
+        var recipe = loc.def;
+        recipe.rd = scratch;
+        if recipe.op == MOp::MovImm and wbytes == 4 {
+            recipe.width = 4;
+        }
+        return out.push(var mem_r, recipe);
+    }
+    return vector_reload(var mem_r, var out, scratch, loc.slot, wbytes);
+}
+
+fn emit_gpr_loc(var mem_r: mem::Region, arch: Arch, loc: Loc, scratch: i64, var out: array::Array<MInst>) -> void {
+    if loc.remat {
+        return append_remat(var mem_r, var out, arch, scratch, loc.def);
+    }
+    return append_spill_load(var mem_r, var out, arch, scratch, loc.slot);
+}
+
+fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64>, locations: AssignedLocations, float: array::Array<bool>, var slots: array::Array<Slot>, var out: array::Array<MInst>) -> void {
     var fixed = inst;
     if inst.op == MOp::Mov {
         let dst = locations.at(inst.rd);
@@ -10440,24 +10489,160 @@ fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64
         let loc_rn = locations.at(inst.rn);
         let loc_rm = locations.at(inst.rm);
         let loc_ra = locations.at(inst.ra);
-        if loc_rn.slot >= 0 and loc_rm.slot >= 0 and loc_ra.slot >= 0 and
+        if loc_needs_scratch(loc_rn) and loc_needs_scratch(loc_rm) and loc_needs_scratch(loc_ra) and
             inst.rn != inst.rm and inst.rn != inst.ra and inst.rm != inst.ra {
             let s0 = vector_scratch(locations.arch, 0);
             let s1 = vector_scratch(locations.arch, 1);
             let wbytes = if inst.op == MOp::PackedFMAdd or inst.op == MOp::PackedUDot { inst.width } else if inst.vec >= 32 { inst.vec } else { 16 };
-            vector_reload(var mem_r, var out, s0, loc_rn.slot, wbytes);
-            vector_reload(var mem_r, var out, s1, loc_ra.slot, wbytes);
+            let dst = locations.at(inst.rd);
+            if loc_rm.slot >= 0 {
+                emit_vec_or_fp_loc(var mem_r, loc_rn, s0, wbytes, var out);
+                emit_vec_or_fp_loc(var mem_r, loc_ra, s1, wbytes, var out);
+                fixed.rn = s0;
+                fixed.rm = reg_frame();
+                fixed.slot = loc_rm.slot;
+                fixed.disp = 0;
+                fixed.ra = s1;
+                if dst.slot >= 0 {
+                    let dst_s = if inst.op == MOp::PackedUDot { s1 } else { s0 };
+                    fixed.rd = dst_s;
+                    out.push(var mem_r, fixed);
+                    return vector_spill(var mem_r, var out, dst_s, dst.slot, wbytes);
+                }
+                fixed.rd = dst.reg;
+                return out.push(var mem_r, fixed);
+            }
+            if inst.op == MOp::PackedFMAdd and loc_rn.slot >= 0 {
+                emit_vec_or_fp_loc(var mem_r, loc_rm, s0, wbytes, var out);
+                emit_vec_or_fp_loc(var mem_r, loc_ra, s1, wbytes, var out);
+                fixed.rn = s0;
+                fixed.rm = reg_frame();
+                fixed.slot = loc_rn.slot;
+                fixed.disp = 0;
+                fixed.ra = s1;
+                if dst.slot >= 0 {
+                    fixed.rd = s0;
+                    out.push(var mem_r, fixed);
+                    return vector_spill(var mem_r, var out, s0, dst.slot, wbytes);
+                }
+                fixed.rd = dst.reg;
+                return out.push(var mem_r, fixed);
+            }
+            if dst.slot < 0 and !dst.remat and is_float_reg(dst.reg) {
+                emit_vec_or_fp_loc(var mem_r, loc_ra, dst.reg, wbytes, var out);
+                emit_vec_or_fp_loc(var mem_r, loc_rn, s0, wbytes, var out);
+                emit_vec_or_fp_loc(var mem_r, loc_rm, s1, wbytes, var out);
+                fixed.rd = dst.reg;
+                fixed.rn = s0;
+                fixed.rm = s1;
+                fixed.ra = dst.reg;
+                return out.push(var mem_r, fixed);
+            }
+            var spill_slot = dst.slot;
+            if spill_slot < 0 or spill_slot == loc_rn.slot or spill_slot == loc_ra.slot {
+                let align = if wbytes > 16 { 16 } else { wbytes };
+                spill_slot = add_slot_to(var mem_r, var slots, wbytes, align);
+            }
+            emit_vec_or_fp_loc(var mem_r, loc_rm, s0, wbytes, var out);
+            vector_spill(var mem_r, var out, s0, spill_slot, wbytes);
+            emit_vec_or_fp_loc(var mem_r, loc_rn, s0, wbytes, var out);
+            emit_vec_or_fp_loc(var mem_r, loc_ra, s1, wbytes, var out);
             fixed.rn = s0;
             fixed.rm = reg_frame();
-            fixed.slot = loc_rm.slot;
+            fixed.slot = spill_slot;
             fixed.disp = 0;
             fixed.ra = s1;
-            let dst = locations.at(inst.rd);
             if dst.slot >= 0 {
                 let dst_s = if inst.op == MOp::PackedUDot { s1 } else { s0 };
                 fixed.rd = dst_s;
                 out.push(var mem_r, fixed);
                 return vector_spill(var mem_r, var out, dst_s, dst.slot, wbytes);
+            }
+            fixed.rd = dst.reg;
+            return out.push(var mem_r, fixed);
+        }
+    }
+    if inst.op == MOp::FMAdd and is_x86(locations.arch) and is_vreg(inst.rn) and is_vreg(inst.rm) and is_vreg(inst.ra) {
+        let loc_rn = locations.at(inst.rn);
+        let loc_rm = locations.at(inst.rm);
+        let loc_ra = locations.at(inst.ra);
+        if loc_needs_scratch(loc_rn) and loc_needs_scratch(loc_rm) and loc_needs_scratch(loc_ra) and
+            inst.rn != inst.rm and inst.rn != inst.ra and inst.rm != inst.ra {
+            let s0 = vector_scratch(locations.arch, 0);
+            let s1 = vector_scratch(locations.arch, 1);
+            let width = if inst.width == 4 { 4 } else { 8 };
+            let dst = locations.at(inst.rd);
+            if dst.slot < 0 and !dst.remat and is_float_reg(dst.reg) {
+                emit_vec_or_fp_loc(var mem_r, loc_ra, dst.reg, width, var out);
+                emit_vec_or_fp_loc(var mem_r, loc_rn, s0, width, var out);
+                emit_vec_or_fp_loc(var mem_r, loc_rm, s1, width, var out);
+                fixed.rd = dst.reg;
+                fixed.rn = s0;
+                fixed.rm = s1;
+                fixed.ra = dst.reg;
+                return out.push(var mem_r, fixed);
+            }
+            if loc_can_gpr_reload(loc_ra) {
+                emit_vec_or_fp_loc(var mem_r, loc_rn, s0, width, var out);
+                emit_vec_or_fp_loc(var mem_r, loc_rm, s1, width, var out);
+                emit_gpr_loc(var mem_r, locations.arch, loc_ra, scratch0(), var out);
+                fixed.rn = s0;
+                fixed.rm = s1;
+                fixed.ra = scratch0();
+                if dst.slot >= 0 {
+                    fixed.rd = s0;
+                    out.push(var mem_r, fixed);
+                    return vector_spill(var mem_r, var out, s0, dst.slot, 8);
+                }
+                fixed.rd = dst.reg;
+                return out.push(var mem_r, fixed);
+            }
+            if loc_can_gpr_reload(loc_rm) {
+                emit_vec_or_fp_loc(var mem_r, loc_rn, s0, width, var out);
+                emit_vec_or_fp_loc(var mem_r, loc_ra, s1, width, var out);
+                emit_gpr_loc(var mem_r, locations.arch, loc_rm, scratch0(), var out);
+                fixed.rn = s0;
+                fixed.rm = scratch0();
+                fixed.ra = s1;
+                if dst.slot >= 0 {
+                    fixed.rd = s1;
+                    out.push(var mem_r, fixed);
+                    return vector_spill(var mem_r, var out, s1, dst.slot, 8);
+                }
+                fixed.rd = dst.reg;
+                return out.push(var mem_r, fixed);
+            }
+            if loc_can_gpr_reload(loc_rn) {
+                emit_vec_or_fp_loc(var mem_r, loc_rm, s0, width, var out);
+                emit_vec_or_fp_loc(var mem_r, loc_ra, s1, width, var out);
+                emit_gpr_loc(var mem_r, locations.arch, loc_rn, scratch0(), var out);
+                fixed.rn = scratch0();
+                fixed.rm = s0;
+                fixed.ra = s1;
+                if dst.slot >= 0 {
+                    fixed.rd = s1;
+                    out.push(var mem_r, fixed);
+                    return vector_spill(var mem_r, var out, s1, dst.slot, 8);
+                }
+                fixed.rd = dst.reg;
+                return out.push(var mem_r, fixed);
+            }
+            var spill_slot = dst.slot;
+            if spill_slot < 0 {
+                spill_slot = add_slot_to(var mem_r, var slots, 8, 8);
+            }
+            emit_vec_or_fp_loc(var mem_r, loc_ra, s0, width, var out);
+            vector_spill(var mem_r, var out, s0, spill_slot, 8);
+            emit_vec_or_fp_loc(var mem_r, loc_rn, s0, width, var out);
+            emit_vec_or_fp_loc(var mem_r, loc_rm, s1, width, var out);
+            append_spill_load(var mem_r, var out, locations.arch, scratch0(), spill_slot);
+            fixed.rn = s0;
+            fixed.rm = s1;
+            fixed.ra = scratch0();
+            if dst.slot >= 0 {
+                fixed.rd = s0;
+                out.push(var mem_r, fixed);
+                return vector_spill(var mem_r, var out, s0, dst.slot, 8);
             }
             fixed.rd = dst.reg;
             return out.push(var mem_r, fixed);

@@ -148,3 +148,265 @@ test "analyze_ranges propagates CondFail facts to prove shift in bounds" {
         testing::expect(sel.ranges.shift_in_bounds(sh.name, 64));
     }
 }
+
+test "cast from non-integer float does not mark excludes_neg_one or elide signed division overflow guard" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        module.optimized = true;
+        let i64_ty = module.names.intern(var r, "i64");
+        let f64_ty = module.names.intern(var r, "f64");
+        let fn_name = module.names.intern(var r, "div_from_f64");
+        let fnode = ir::FunctionNode {
+            name: fn_name,
+            params: array::new<ir::Param>(var r),
+            return_type: i64_ty,
+            blocks: array::new<ir::Block>(var r),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            workgroup_x: 0,
+            workgroup_y: 0,
+            workgroup_z: 0,
+            var_params: 0,
+            module: ir::empty_name(),
+            instance: false,
+            cpu: stdtarget::Cpu::Baseline
+        };
+        let function = ir::Function { node: module.function_nodes.add(var r, move fnode) };
+        module.functions.push(var r, function);
+        let a_p = ir::Value { name: module.names.intern(var r, "%a"), type_name: i64_ty };
+        let f_p = ir::Value { name: module.names.intern(var r, "%f"), type_name: f64_ty };
+        if module.function_nodes.at_mut(function.node) |fn_mut| {
+            fn_mut.params.push(var r, ir::Param { name: a_p.name, type_name: a_p.type_name, passing: ir::Passing::Value });
+            fn_mut.params.push(var r, ir::Param { name: f_p.name, type_name: f_p.type_name, passing: ir::Passing::Value });
+        }
+        let entry_name = module.names.intern(var r, "entry");
+        let entry = module.add_block(var r, function, entry_name);
+        let casted = ir::Value { name: module.names.intern(var r, "%d"), type_name: i64_ty };
+        let quot = ir::Value { name: module.names.intern(var r, "%q"), type_name: i64_ty };
+        let op_div = module.names.intern(var r, "/");
+        let _ = module.emit_instr1(var r, entry, casted, ir::Op::Cast, ir::empty_name(), ir::empty_name(), f_p);
+        let _ = module.emit_instr2(var r, entry, quot, ir::Op::Binary, op_div, ir::empty_name(), a_p, casted);
+        module.set_terminator(entry, ir::return_terminator(quot));
+
+        var sel = new_selector(var r, Arch::Amd64);
+        if sel.select_function(var r, module, function) |_| {
+            testing::fail("select_function failed on div_from_f64");
+        }
+        testing::expect(!sel.ranges.division_cannot_overflow(quot.name));
+        var saw_sdiv = false;
+        for 0..sel.func.blocks.len() |bi| {
+            if sel.func.blocks.at(bi) |blk| {
+                for 0..blk.insts.len() |ii| {
+                    let inst = blk.insts.get_or_panic(ii);
+                    if inst.op == MOp::SDiv {
+                        saw_sdiv = true;
+                        testing::expect(!inst.division_no_overflow);
+                    }
+                }
+            }
+        }
+        testing::expect(saw_sdiv);
+    }
+}
+
+test "signed remainder by power of two does not fold == 1 into TstImm" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        module.optimized = true;
+        let i64_ty = module.names.intern(var r, "i64");
+        let bool_ty = module.names.intern(var r, "bool");
+        let fn_name = module.names.intern(var r, "signed_rem_eq_one");
+        let fnode = ir::FunctionNode {
+            name: fn_name,
+            params: array::new<ir::Param>(var r),
+            return_type: bool_ty,
+            blocks: array::new<ir::Block>(var r),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            workgroup_x: 0,
+            workgroup_y: 0,
+            workgroup_z: 0,
+            var_params: 0,
+            module: ir::empty_name(),
+            instance: false,
+            cpu: stdtarget::Cpu::Baseline
+        };
+        let function = ir::Function { node: module.function_nodes.add(var r, move fnode) };
+        module.functions.push(var r, function);
+        let x_p = ir::Value { name: module.names.intern(var r, "%x"), type_name: i64_ty };
+        if module.function_nodes.at_mut(function.node) |fn_mut| {
+            fn_mut.params.push(var r, ir::Param { name: x_p.name, type_name: x_p.type_name, passing: ir::Passing::Value });
+        }
+        let entry_name = module.names.intern(var r, "entry");
+        let entry = module.add_block(var r, function, entry_name);
+        let two = ir::Value { name: module.names.intern(var r, "%two"), type_name: i64_ty };
+        let one = ir::Value { name: module.names.intern(var r, "%one"), type_name: i64_ty };
+        let rem = ir::Value { name: module.names.intern(var r, "%rem"), type_name: i64_ty };
+        let eq = ir::Value { name: module.names.intern(var r, "%eq"), type_name: bool_ty };
+        let lit_two = module.names.intern(var r, "2");
+        let lit_one = module.names.intern(var r, "1");
+        let op_rem = module.names.intern(var r, "%");
+        let op_eq = module.names.intern(var r, "==");
+        let _ = module.emit_instr0(var r, entry, two, ir::Op::Const, ir::empty_name(), lit_two);
+        let _ = module.emit_instr0(var r, entry, one, ir::Op::Const, ir::empty_name(), lit_one);
+        let _ = module.emit_instr2(var r, entry, rem, ir::Op::Binary, op_rem, ir::empty_name(), x_p, two);
+        let _ = module.emit_instr2(var r, entry, eq, ir::Op::Binary, op_eq, ir::empty_name(), rem, one);
+        module.set_terminator(entry, ir::return_terminator(eq));
+
+        for 0..2 |ai| {
+            let arch = if ai == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            var sel = new_selector(var r, arch);
+            if sel.select_function(var r, module, function) |_| {
+                testing::fail("select_function failed on signed_rem_eq_one");
+            }
+            for 0..sel.func.blocks.len() |bi| {
+                if sel.func.blocks.at(bi) |blk| {
+                    for 0..blk.insts.len() |ii| {
+                        testing::expect(blk.insts.get_or_panic(ii).op != MOp::TstImm);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "arm64 select_vector_compare lowers f64 > and 32B/64B u8 != via PackedFCmp and chunked PackedIBin" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        module.optimized = true;
+        let f64x2_ty = module.names.intern(var r, "f64x2");
+        let u64x2_ty = module.names.intern(var r, "u64x2");
+        let u8x32_ty = module.names.intern(var r, "u8x32");
+        let u8x64_ty = module.names.intern(var r, "u8x64");
+        let bool_ty = module.names.intern(var r, "bool");
+        let fn_name = module.names.intern(var r, "arm64_mask_test");
+        let fnode = ir::FunctionNode {
+            name: fn_name,
+            params: array::new<ir::Param>(var r),
+            return_type: bool_ty,
+            blocks: array::new<ir::Block>(var r),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            workgroup_x: 0,
+            workgroup_y: 0,
+            workgroup_z: 0,
+            var_params: 0,
+            module: ir::empty_name(),
+            instance: false,
+            cpu: stdtarget::Cpu::Baseline
+        };
+        let function = ir::Function { node: module.function_nodes.add(var r, move fnode) };
+        module.functions.push(var r, function);
+        let fa = ir::Value { name: module.names.intern(var r, "%fa"), type_name: f64x2_ty };
+        let fb = ir::Value { name: module.names.intern(var r, "%fb"), type_name: f64x2_ty };
+        let ba = ir::Value { name: module.names.intern(var r, "%ba"), type_name: u8x32_ty };
+        let bb = ir::Value { name: module.names.intern(var r, "%bb"), type_name: u8x32_ty };
+        let qa = ir::Value { name: module.names.intern(var r, "%qa"), type_name: u8x64_ty };
+        let qb = ir::Value { name: module.names.intern(var r, "%qb"), type_name: u8x64_ty };
+        if module.function_nodes.at_mut(function.node) |fn_mut| {
+            fn_mut.params.push(var r, ir::Param { name: fa.name, type_name: fa.type_name, passing: ir::Passing::Value });
+            fn_mut.params.push(var r, ir::Param { name: fb.name, type_name: fb.type_name, passing: ir::Passing::Value });
+            fn_mut.params.push(var r, ir::Param { name: ba.name, type_name: ba.type_name, passing: ir::Passing::Value });
+            fn_mut.params.push(var r, ir::Param { name: bb.name, type_name: bb.type_name, passing: ir::Passing::Value });
+            fn_mut.params.push(var r, ir::Param { name: qa.name, type_name: qa.type_name, passing: ir::Passing::Value });
+            fn_mut.params.push(var r, ir::Param { name: qb.name, type_name: qb.type_name, passing: ir::Passing::Value });
+        }
+        let entry_name = module.names.intern(var r, "entry");
+        let entry = module.add_block(var r, function, entry_name);
+        let fcmp = ir::Value { name: module.names.intern(var r, "%fcmp"), type_name: u64x2_ty };
+        let fany = ir::Value { name: module.names.intern(var r, "%fany"), type_name: bool_ty };
+        let bcmp = ir::Value { name: module.names.intern(var r, "%bcmp"), type_name: u8x32_ty };
+        let ball = ir::Value { name: module.names.intern(var r, "%ball"), type_name: bool_ty };
+        let qcmp = ir::Value { name: module.names.intern(var r, "%qcmp"), type_name: u8x64_ty };
+        let qsel = ir::Value { name: module.names.intern(var r, "%qsel"), type_name: u8x64_ty };
+        let qany = ir::Value { name: module.names.intern(var r, "%qany"), type_name: bool_ty };
+        let op_gt = module.names.intern(var r, ">");
+        let op_ne = module.names.intern(var r, "!=");
+        let mask_imm = module.names.intern(var r, "mask");
+        let _ = module.emit_instr2(var r, entry, fcmp, ir::Op::VectorCompare, op_gt, ir::empty_name(), fa, fb);
+        let _ = module.emit_instr1(var r, entry, fany, ir::Op::VectorAny, ir::empty_name(), ir::empty_name(), fcmp);
+        let _ = module.emit_instr2(var r, entry, bcmp, ir::Op::VectorCompare, op_ne, ir::empty_name(), ba, bb);
+        let _ = module.emit_instr1(var r, entry, ball, ir::Op::VectorAll, ir::empty_name(), ir::empty_name(), bcmp);
+        let _ = module.emit_instr2(var r, entry, qcmp, ir::Op::VectorCompare, op_gt, ir::empty_name(), qa, qb);
+        let _ = module.emit_instr3(var r, entry, qsel, ir::Op::VectorSelect, ir::empty_name(), mask_imm, qcmp, qa, qb);
+        let _ = module.emit_instr1(var r, entry, qany, ir::Op::VectorAny, ir::empty_name(), ir::empty_name(), qsel);
+        module.set_terminator(entry, ir::return_terminator(qany));
+
+        var sel = new_selector(var r, Arch::Arm64);
+        if sel.select_function(var r, module, function) |_| {
+            testing::fail("select_function failed on arm64_mask_test");
+        }
+        var fcmp_count = 0;
+        var select_count = 0;
+        for 0..sel.func.blocks.len() |bi| {
+            if sel.func.blocks.at(bi) |blk| {
+                for 0..blk.insts.len() |ii| {
+                    let inst = blk.insts.get_or_panic(ii);
+                    if inst.op == MOp::PackedFCmp {
+                        fcmp_count = fcmp_count + 1;
+                        testing::expect_equal<i64>(3, inst.imm);
+                        testing::expect_equal<i64>(8, inst.vec);
+                    }
+                    if inst.op == MOp::PackedSelect {
+                        select_count = select_count + 1;
+                    }
+                    testing::expect(inst.op != MOp::VFCmGe);
+                    testing::expect(inst.op != MOp::VCmHs);
+                }
+            }
+        }
+        testing::expect_equal<i64>(1, fcmp_count);
+        testing::expect_equal<i64>(4, select_count);
+    }
+}
+
+test "C calls whose symbol starts with kz mark Call.signed true on x86-64" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        module.optimized = true;
+        let i64_ty = module.names.intern(var r, "i64");
+        let fn_name = module.names.intern(var r, "call_kz_c");
+        let fnode = ir::FunctionNode {
+            name: fn_name,
+            params: array::new<ir::Param>(var r),
+            return_type: i64_ty,
+            blocks: array::new<ir::Block>(var r),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            workgroup_x: 0,
+            workgroup_y: 0,
+            workgroup_z: 0,
+            var_params: 0,
+            module: ir::empty_name(),
+            instance: false,
+            cpu: stdtarget::Cpu::Baseline
+        };
+        let function = ir::Function { node: module.function_nodes.add(var r, move fnode) };
+        module.functions.push(var r, function);
+        let entry_name = module.names.intern(var r, "entry");
+        let entry = module.add_block(var r, function, entry_name);
+        let res = ir::Value { name: module.names.intern(var r, "%res"), type_name: i64_ty };
+        let callee_name = module.names.intern(var r, "kz_value");
+        let _ = module.emit_instr0(var r, entry, res, ir::Op::Call, callee_name, ir::empty_name());
+        module.set_terminator(entry, ir::return_terminator(res));
+
+        var sel = new_selector(var r, Arch::Amd64);
+        if sel.select_function(var r, module, function) |_| {
+            testing::fail("select_function failed on call_kz_c");
+        }
+        var saw_call = false;
+        for 0..sel.func.blocks.len() |bi| {
+            if sel.func.blocks.at(bi) |blk| {
+                for 0..blk.insts.len() |ii| {
+                    let inst = blk.insts.get_or_panic(ii);
+                    if inst.op == MOp::Call {
+                        saw_call = true;
+                        testing::expect(inst.signed);
+                        testing::expect(mem::equal_bytes(sym_text(sel.syms, inst.sym), "_kz_value"));
+                    }
+                }
+            }
+        }
+        testing::expect(saw_call);
+    }
+}
