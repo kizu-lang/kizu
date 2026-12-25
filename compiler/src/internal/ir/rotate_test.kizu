@@ -104,3 +104,155 @@ test "rotation rotates a shared-exit loop and updates exit phis" {
         testing::expect_equal<i64>(3, exit_phi_node.incoming.len());
     }
 }
+
+test "can_hoist_before_tail_call rejects container constructors and cleanup-bearing ops" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "i64");
+        let function = module.functions.get_or_panic(0);
+        let entry = entry_block(module);
+        let alloc = field_test_value(var r, var module, "%alloc", "Allocator");
+        let x = field_test_value(var r, var module, "%x", "i64");
+        let y = field_test_value(var r, var module, "%y", "i64");
+        field_test_param(var r, var module, function, alloc);
+        field_test_param(var r, var module, function, x);
+        field_test_param(var r, var module, function, y);
+
+        let ar_val = field_test_value(var r, var module, "%ar", "Arena<i64>");
+        let arr_val = field_test_value(var r, var module, "%arr", "Array<i64>");
+        let map_val = field_test_value(var r, var module, "%mp", "Map<i64, i64>");
+        let sum_clean = field_test_value(var r, var module, "%s1", "i64");
+        let sum_pure = field_test_value(var r, var module, "%s2", "i64");
+        let add_op = module.names.intern(var r, "+");
+
+        let arena_instr = module.emit_instr1(var r, entry, ar_val, Op::ArenaNew, empty_name(), empty_name(), alloc);
+        let array_instr = module.emit_instr1(var r, entry, arr_val, Op::ArrayNew, empty_name(), empty_name(), alloc);
+        let map_instr = module.emit_instr1(var r, entry, map_val, Op::MapNew, empty_name(), empty_name(), alloc);
+        let clean_instr = module.emit_instr2(var r, entry, sum_clean, Op::Binary, add_op, empty_name(), x, y);
+        let drop_fn = module.names.intern(var r, "drop_fn");
+        if module.instrs.at_mut(clean_instr.node) |node| {
+            node.cleanups.push(var r, Cleanup {
+                op: Op::Call,
+                operand: drop_fn,
+                args_start: 0,
+                args_len: 0,
+                loads: 0,
+                extern_abi: empty_name(),
+                extern_name: empty_name(),
+                params_start: 0,
+                params_len: 0,
+                variadic_fixed: 0,
+                on_error: false,
+                receiver: null
+            });
+        }
+        let pure_instr = module.emit_instr2(var r, entry, sum_pure, Op::Binary, add_op, empty_name(), x, y);
+        module.set_terminator(entry, return_terminator(sum_pure));
+
+        testing::expect(!can_hoist_before_tail_call(module, arena_instr));
+        testing::expect(!can_hoist_before_tail_call(module, array_instr));
+        testing::expect(!can_hoist_before_tail_call(module, map_instr));
+        testing::expect(!can_hoist_before_tail_call(module, clean_instr));
+        testing::expect(can_hoist_before_tail_call(module, pure_instr));
+    }
+}
+
+fn tre_has_self_call(module: Module, function: Function) -> bool {
+    let fname = module.function_name(function);
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Call and same_name(node.operand, fname) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn run_tre_after_op_case(var r: mem::Region, kind: i64) -> bool {
+    var module = caller_module(var r, "i64");
+    let function = module.functions.get_or_panic(0);
+    let fname = module.function_name(function);
+    let entry = entry_block(module);
+    let base_name = module.names.intern(var r, "base");
+    let rec_name = module.names.intern(var r, "rec");
+    let base = module.add_block(var r, function, base_name);
+    let rec = module.add_block(var r, function, rec_name);
+
+    let n = field_test_value(var r, var module, "%n", "i64");
+    field_test_param(var r, var module, function, n);
+    let zero = field_test_value(var r, var module, "%zero", "i64");
+    let lit0 = module.names.intern(var r, "0");
+    let _ = module.emit_instr0(var r, entry, zero, Op::Const, empty_name(), lit0);
+    let cond = field_test_value(var r, var module, "%cond", "bool");
+    let eq_op = module.names.intern(var r, "==");
+    let _ = module.emit_instr2(var r, entry, cond, Op::Binary, eq_op, empty_name(), n, zero);
+    module.set_terminator(entry, branch_terminator(cond, base_name, rec_name));
+    module.set_terminator(base, return_terminator(zero));
+
+    let alloc = field_test_value(var r, var module, "%alloc", "Allocator");
+    let alloc_fn = module.names.intern(var r, "get_alloc");
+    let _ = module.emit_instr0(var r, rec, alloc, Op::Call, alloc_fn, empty_name());
+    let one = field_test_value(var r, var module, "%one", "i64");
+    let lit1 = module.names.intern(var r, "1");
+    let _ = module.emit_instr0(var r, rec, one, Op::Const, empty_name(), lit1);
+    let n1 = field_test_value(var r, var module, "%n1", "i64");
+    let sub_op = module.names.intern(var r, "-");
+    let _ = module.emit_instr2(var r, rec, n1, Op::Binary, sub_op, empty_name(), n, one);
+    let sub = field_test_value(var r, var module, "%sub", "i64");
+    let _ = module.emit_instr1(var r, rec, sub, Op::Call, fname, empty_name(), n1);
+    let add_op = module.names.intern(var r, "+");
+    if kind == 0 {
+        let ar = field_test_value(var r, var module, "%ar", "Arena<i64>");
+        let _ = module.emit_instr1(var r, rec, ar, Op::ArenaNew, empty_name(), empty_name(), alloc);
+    } else if kind == 1 {
+        let arr = field_test_value(var r, var module, "%arr", "Array<i64>");
+        let _ = module.emit_instr1(var r, rec, arr, Op::ArrayNew, empty_name(), empty_name(), alloc);
+    } else if kind == 2 {
+        let mp = field_test_value(var r, var module, "%mp", "Map<i64, i64>");
+        let _ = module.emit_instr1(var r, rec, mp, Op::MapNew, empty_name(), empty_name(), alloc);
+    } else if kind == 3 {
+        let extra = field_test_value(var r, var module, "%extra", "i64");
+        let ci = module.emit_instr2(var r, rec, extra, Op::Binary, add_op, empty_name(), n, one);
+        let drop_fn = module.names.intern(var r, "drop_fn");
+        if module.instrs.at_mut(ci.node) |node| {
+            node.cleanups.push(var r, Cleanup {
+                op: Op::Call,
+                operand: drop_fn,
+                args_start: 0,
+                args_len: 0,
+                loads: 0,
+                extern_abi: empty_name(),
+                extern_name: empty_name(),
+                params_start: 0,
+                params_len: 0,
+                variadic_fixed: 0,
+                on_error: false,
+                receiver: null
+            });
+        }
+    } else {
+        let pure = field_test_value(var r, var module, "%pure", "i64");
+        let _ = module.emit_instr2(var r, rec, pure, Op::Binary, add_op, empty_name(), n, one);
+    }
+    let out = field_test_value(var r, var module, "%out", "i64");
+    let _ = module.emit_instr2(var r, rec, out, Op::Binary, add_op, empty_name(), sub, one);
+    module.set_terminator(rec, return_terminator(out));
+
+    eliminate_tail_recursion_in_region(var r, var module);
+    return tre_has_self_call(module, function);
+}
+
+test "eliminate_tail_recursion_in_region does not hoist ArenaNew, ArrayNew, MapNew, or cleanup ops" {
+    region r(mem::page_backing()) {
+        testing::expect(run_tre_after_op_case(var r, 0));
+        testing::expect(run_tre_after_op_case(var r, 1));
+        testing::expect(run_tre_after_op_case(var r, 2));
+        testing::expect(run_tre_after_op_case(var r, 3));
+        testing::expect(!run_tre_after_op_case(var r, 4));
+    }
+}
