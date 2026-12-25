@@ -620,3 +620,212 @@ test "jump-table leaf arm peeling shrink-wraps leaves before deferred prologue o
         }
     }
 }
+
+test "bounds-checked switch with leading recursive arms shrink-wraps all leaves including default_miss" {
+    region mem_r(mem::page_backing()) {
+        for 0..3 |ai| {
+            let arch = tail_test_arch(ai);
+            var syms = new_sym_table(var mem_r);
+            let self_sym = syms.intern(var mem_r, "_kz_eval_rec1_sw");
+            let helper_sym = syms.intern(var mem_r, "_kz_eval_rec1_helper");
+            let trap_sym = syms.intern(var mem_r, "_kz_bounds_trap");
+            var func = new_function(var mem_r);
+            func.calls = true;
+            func.ret_words = 1;
+
+            let b0 = func.add_block(var mem_r);
+            let b_trap = func.add_block(var mem_r);
+            let b_sw = func.add_block(var mem_r);
+            let b_c1 = func.add_block(var mem_r);
+            let b_c2 = func.add_block(var mem_r);
+            let b_c3 = func.add_block(var mem_r);
+            let b_c4 = func.add_block(var mem_r);
+
+            let b_r0 = func.add_block(var mem_r);
+            let b_r1 = func.add_block(var mem_r);
+            let b_r2 = func.add_block(var mem_r);
+            let b_l3 = func.add_block(var mem_r);
+            let b_l4 = func.add_block(var mem_r);
+            let b_l5 = func.add_block(var mem_r);
+
+            let v_idx = func.new_vreg();
+            let v_len = func.new_vreg();
+            let v_tag = func.new_vreg();
+            let v_val = func.new_vreg();
+            func.emit(var mem_r, b0, tail_test_mov(v_idx, 0));
+            func.emit(var mem_r, b0, tail_test_mov(v_len, 1));
+            func.emit(var mem_r, b0, tail_test_mov(v_tag, 2));
+            func.emit(var mem_r, b0, tail_test_mov(v_val, 3));
+            var bchk = blank(MOp::Cmp);
+            bchk.rn = v_idx;
+            bchk.rm = v_len;
+            bchk.width = 8;
+            func.emit(var mem_r, b0, bchk);
+            func.end(b0, Term::Flags, Cond::Hs, reg_none(), b_trap, b_sw);
+
+            func.emit(var mem_r, b_trap, tail_test_call(trap_sym, 0));
+            func.emit(var mem_r, b_trap, blank(MOp::Trap));
+            if func.blocks.at_mut(b_trap) |blk| {
+                blk.cold = true;
+            }
+            func.end(b_trap, Term::Stop, Cond::Eq, reg_none(), -1, -1);
+
+            func.end(b_sw, Term::Zero, Cond::Eq, v_tag, b_r0, b_c1);
+            func.emit(var mem_r, b_c1, switch_test_cmp_imm(v_tag, 1));
+            func.end(b_c1, Term::Flags, Cond::Eq, reg_none(), b_r1, b_c2);
+            func.emit(var mem_r, b_c2, switch_test_cmp_imm(v_tag, 2));
+            func.end(b_c2, Term::Flags, Cond::Eq, reg_none(), b_r2, b_c3);
+            func.emit(var mem_r, b_c3, switch_test_cmp_imm(v_tag, 3));
+            func.end(b_c3, Term::Flags, Cond::Eq, reg_none(), b_l3, b_c4);
+            func.emit(var mem_r, b_c4, switch_test_cmp_imm(v_tag, 4));
+            func.end(b_c4, Term::Flags, Cond::Eq, reg_none(), b_l4, b_l5);
+
+            let rec_arms = [3]i64{ b_r0, b_r1, b_r2 };
+            for 0..3 |ri| {
+                let arm = rec_arms[ri];
+                let v_res = func.new_vreg();
+                let v_sum = func.new_vreg();
+                func.emit(var mem_r, arm, tail_test_mov(0, v_val));
+                func.emit(var mem_r, arm, tail_test_mov_imm(1, ri + 1));
+                func.emit(var mem_r, arm, tail_test_call(helper_sym, 2));
+                func.emit(var mem_r, arm, tail_test_mov(v_res, 0));
+                func.emit(var mem_r, arm, tail_test_bin(MOp::Add, v_sum, v_res, v_val, 8));
+                func.emit(var mem_r, arm, tail_test_mov(0, v_sum));
+                func.end(arm, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            }
+
+            func.emit(var mem_r, b_l3, tail_test_mov(0, v_val));
+            func.end(b_l3, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            let v_inc4 = func.new_vreg();
+            func.emit(var mem_r, b_l4, add_imm_inst(v_inc4, v_val, 7));
+            func.emit(var mem_r, b_l4, tail_test_mov(0, v_inc4));
+            func.end(b_l4, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            let v_inc5 = func.new_vreg();
+            func.emit(var mem_r, b_l5, add_imm_inst(v_inc5, v_val, 11));
+            func.emit(var mem_r, b_l5, tail_test_mov(0, v_inc5));
+            func.end(b_l5, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+            let use_bp = arch == Arch::Amd64;
+            let split_frame = arch == Arch::Arm64 or arch == Arch::Amd64;
+            var allocation = allocate_for_frame(var mem_r, var func, arch, self_sym, use_bp, split_frame, true, false);
+            if arch == Arch::Amd64Windows {
+                testing::expect_equal<i64>(-1, allocation.split_entry);
+            } else {
+                testing::expect(allocation.split_entry > 0);
+                if defer_split_frame(var mem_r, func, allocation.split_entry, allocation.order, allocation.saved, arch) |plan| {
+                    testing::expect(plan.entry >= 0);
+                    testing::expect(!plan.members.get_or_panic(b0));
+                    testing::expect(!plan.members.get_or_panic(b_sw));
+                    testing::expect(!plan.members.get_or_panic(b_l3));
+                    testing::expect(!plan.members.get_or_panic(b_l4));
+                    testing::expect(!plan.members.get_or_panic(b_l5));
+                    testing::expect(plan.members.get_or_panic(b_r0));
+                    testing::expect(plan.members.get_or_panic(b_r1));
+                    testing::expect(plan.members.get_or_panic(b_r2));
+                    allocation.deferred = move plan;
+                } else {
+                    testing::expect(false);
+                }
+            }
+            var format = Format::MachO;
+            if arch == Arch::Amd64 {
+                format = Format::Elf;
+            } else if arch == Arch::Amd64Windows {
+                format = Format::Coff;
+            }
+            var out = new_out(var mem_r, format);
+            out.obj.x86 = is_x86(arch);
+            out.obj.enter(var mem_r, var syms, SectionKind::Text);
+            begin_symbol(var mem_r, var out, func, self_sym, empty_sym(), syms);
+            if is_x86(arch) {
+                amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+            } else {
+                print_function(var mem_r, var out, var func, allocation, var syms);
+            }
+            out.obj.end_function(var mem_r);
+            testing::expect_equal<i64>(0, out.obj.failure.len());
+        }
+    }
+}
+
+test "switch with four explicit leaf arms after leading recursive arm peels and shrink-wraps all four leaves" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |ai| {
+            let arch = tail_test_arch(ai);
+            var syms = new_sym_table(var mem_r);
+            let self_sym = syms.intern(var mem_r, "_kz_eval_4leaf_sw");
+            let helper_sym = syms.intern(var mem_r, "_kz_eval_4leaf_helper");
+            var func = new_function(var mem_r);
+            func.calls = true;
+            func.ret_words = 1;
+
+            let b0 = func.add_block(var mem_r);
+            let b_c1 = func.add_block(var mem_r);
+            let b_c2 = func.add_block(var mem_r);
+            let b_c3 = func.add_block(var mem_r);
+            let b_c4 = func.add_block(var mem_r);
+
+            let b_r0 = func.add_block(var mem_r);
+            let b_l1 = func.add_block(var mem_r);
+            let b_l2 = func.add_block(var mem_r);
+            let b_l3 = func.add_block(var mem_r);
+            let b_l4 = func.add_block(var mem_r);
+            let b_rdef = func.add_block(var mem_r);
+
+            let v_tag = func.new_vreg();
+            let v_val = func.new_vreg();
+            func.emit(var mem_r, b0, tail_test_mov(v_tag, 0));
+            func.emit(var mem_r, b0, tail_test_mov(v_val, 1));
+            func.end(b0, Term::Zero, Cond::Eq, v_tag, b_r0, b_c1);
+            func.emit(var mem_r, b_c1, switch_test_cmp_imm(v_tag, 1));
+            func.end(b_c1, Term::Flags, Cond::Eq, reg_none(), b_l1, b_c2);
+            func.emit(var mem_r, b_c2, switch_test_cmp_imm(v_tag, 2));
+            func.end(b_c2, Term::Flags, Cond::Eq, reg_none(), b_l2, b_c3);
+            func.emit(var mem_r, b_c3, switch_test_cmp_imm(v_tag, 3));
+            func.end(b_c3, Term::Flags, Cond::Eq, reg_none(), b_l3, b_c4);
+            func.emit(var mem_r, b_c4, switch_test_cmp_imm(v_tag, 4));
+            func.end(b_c4, Term::Flags, Cond::Eq, reg_none(), b_l4, b_rdef);
+
+            let rec_arms = [2]i64{ b_r0, b_rdef };
+            for 0..2 |ri| {
+                let arm = rec_arms[ri];
+                let v_res = func.new_vreg();
+                let v_sum = func.new_vreg();
+                func.emit(var mem_r, arm, tail_test_mov(0, v_val));
+                func.emit(var mem_r, arm, tail_test_mov_imm(1, ri + 1));
+                func.emit(var mem_r, arm, tail_test_call(helper_sym, 2));
+                func.emit(var mem_r, arm, tail_test_mov(v_res, 0));
+                func.emit(var mem_r, arm, tail_test_bin(MOp::Add, v_sum, v_res, v_val, 8));
+                func.emit(var mem_r, arm, tail_test_mov(0, v_sum));
+                func.end(arm, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            }
+
+            let leaf_arms = [4]i64{ b_l1, b_l2, b_l3, b_l4 };
+            for 0..4 |li| {
+                let arm = leaf_arms[li];
+                let v_out = func.new_vreg();
+                func.emit(var mem_r, arm, add_imm_inst(v_out, v_val, li + 1));
+                func.emit(var mem_r, arm, tail_test_mov(0, v_out));
+                func.end(arm, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            }
+
+            let use_bp = arch == Arch::Amd64;
+            var allocation = allocate_for_frame(var mem_r, var func, arch, self_sym, use_bp, true, true, false);
+            testing::expect(allocation.split_entry > 0);
+            if defer_split_frame(var mem_r, func, allocation.split_entry, allocation.order, allocation.saved, arch) |plan| {
+                testing::expect(plan.entry >= 0);
+                testing::expect(!plan.members.get_or_panic(b0));
+                testing::expect(!plan.members.get_or_panic(b_l1));
+                testing::expect(!plan.members.get_or_panic(b_l2));
+                testing::expect(!plan.members.get_or_panic(b_l3));
+                testing::expect(!plan.members.get_or_panic(b_l4));
+                testing::expect(plan.members.get_or_panic(b_r0));
+                testing::expect(plan.members.get_or_panic(b_rdef));
+            } else {
+                testing::expect(false);
+            }
+        }
+    }
+}

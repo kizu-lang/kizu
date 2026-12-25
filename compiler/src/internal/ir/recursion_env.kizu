@@ -42,18 +42,160 @@ fn recursive_parameter_words(module: Module, param: Param) -> i64 {
     return 0;
 }
 
+fn recursive_word_field(module: Module, type_name: Name) -> bool {
+    return module.names.is_reference_type(type_name) or module.names.is_pointer_value(type_name) or
+        module.names.is(type_name, "i64") or module.names.is(type_name, "u64") or
+        module.names.is(type_name, "isize") or module.names.is(type_name, "usize") or
+        module.names.is(type_name, "f64");
+}
+
+fn recursive_small_struct_words(module: Module, bytes: []u8, max_words: i64) -> i64 {
+    if module.structs.at(bytes) |declared| {
+        let count = declared.fields.len();
+        if count < 1 or count > max_words {
+            return 0;
+        }
+        var floats = 0;
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            if !recursive_word_field(module, field.type_name) {
+                return 0;
+            }
+            if module.names.is(field.type_name, "f64") {
+                floats = floats + 1;
+            }
+        }
+        if count >= 2 and floats > 1 {
+            return 0;
+        }
+        return count;
+    }
+    return 0;
+}
+
+fn recursive_payload_allowed(module: Module, payload: []u8) -> bool {
+    if mem::equal_bytes(payload, "void") {
+        return true;
+    }
+    if mem::len(payload) >= 2 and payload[0] == '[' and payload[1] == ']' {
+        return true;
+    }
+    if module.names.lookup(payload) |payload_name| {
+        if is_loop_scalar(module, payload_name) or
+            module.names.is_reference_type(payload_name) or
+            module.names.is_pointer_value(payload_name) {
+            return true;
+        }
+    }
+    return recursive_small_struct_words(module, payload, 2) > 0;
+}
+
 fn recursive_return_allowed(module: Module, return_type: Name) -> bool {
-    if module.names.is_void_type(return_type) or is_loop_scalar(module, return_type) {
+    if module.names.is_void_type(return_type) or is_loop_scalar(module, return_type) or
+        module.names.is_reference_type(return_type) or module.names.is_pointer_value(return_type) or
+        module.names.is_slice_type(return_type) {
         return true;
     }
     let text = name_text(module.names, return_type);
     let text_bytes = text.as_bytes();
+    if recursive_small_struct_words(module, text_bytes, 3) > 0 {
+        return true;
+    }
     if typ::error_union_success(text_bytes) |success| {
-        if mem::equal_bytes(success, "void") {
+        return recursive_payload_allowed(module, success);
+    }
+    if typ::optional_elem(text_bytes) |elem| {
+        return recursive_payload_allowed(module, elem);
+    }
+    return false;
+}
+
+fn recursive_has_call_free_return(var scratch: mem::Region, module: Module, function: Function) -> bool {
+    let blocks = block_index(var scratch, module, function);
+    if blocks.len() == 0 {
+        return false;
+    }
+    var seen = flags(var scratch, blocks.len());
+    var pending = array::new<i64>(var scratch);
+    seen[0] = true;
+    pending.push(var scratch, 0);
+    while pending.pop() |pos| {
+        let block = blocks.block_at(pos);
+        var blocked = false;
+        var idx = 0;
+        while block_instr_at(module, block, idx) |instr| {
+            idx = idx + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::CallIndirect or node.op == Op::LocalSlot or
+                (node.op == Op::Call and !is_c_noreturn_call(module, node) and
+                !module.names.starts_with(node.operand, "std::internal::builtin::")) {
+                blocked = true;
+                break;
+            }
+        }
+        if blocked {
+            continue;
+        }
+        let term = module.block_terminator(block);
+        if term.op == TermOp::Return {
             return true;
         }
-        if module.names.lookup(success) |success_name| {
-            return is_loop_scalar(module, success_name);
+        if term.op == TermOp::Jump or term.op == TermOp::Branch {
+            if blocks.position_of(term.target) |next| {
+                if !seen.get_or_panic(next) {
+                    seen[next] = true;
+                    pending.push(var scratch, next);
+                }
+            }
+            if term.op == TermOp::Branch {
+                if blocks.position_of(term.else_target) |next| {
+                    if !seen.get_or_panic(next) {
+                        seen[next] = true;
+                        pending.push(var scratch, next);
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn recursive_forwards_invariant(
+    module: Module, function: Function, self_name: Name, invariant: array::Array<i64>, words: i64
+) -> bool {
+    var block_index = 0;
+    while function_block_at(module, function, block_index) |block| {
+        block_index = block_index + 1;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op != Op::Call or same_name(node.operand, self_name) or
+                is_c_noreturn_call(module, node) or
+                module.names.starts_with(node.operand, "std::internal::builtin::") {
+                continue;
+            }
+            var forwarded = 0;
+            var pos = 0;
+            while module.function_param(function, pos) |param| {
+                let w = invariant.get_or_panic(pos);
+                pos = pos + 1;
+                if w <= 0 {
+                    continue;
+                }
+                var ai = 0;
+                while node.args.get(ai) |arg| {
+                    ai = ai + 1;
+                    if same_value(arg, param.value()) {
+                        forwarded = forwarded + w;
+                        break;
+                    }
+                }
+            }
+            if forwarded * 2 >= words {
+                return true;
+            }
         }
     }
     return false;
@@ -117,7 +259,11 @@ fn pack_recursive_function(
     }
     let max_invariant = if arg_reg_limit >= 8 { 5 } else { 4 };
     if total_words <= arg_reg_limit - 1 and words <= max_invariant {
-        return;
+        if calls.len() <= 1 or
+            recursive_has_call_free_return(var scratch, module, function) or
+            recursive_forwards_invariant(module, function, name, invariant, words) {
+            return;
+        }
     }
     if calls.len() > 0 and retain_profitable_recursive_parameters(var scratch, module, function, calls.len(), arg_reg_limit, var invariant) {
         build_recursive_worker(var r, var scratch, var module, function, invariant, calls);
