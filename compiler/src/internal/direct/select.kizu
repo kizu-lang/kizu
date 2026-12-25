@@ -254,6 +254,7 @@ pub struct Selector {
     ret: Shape,
     fp_ret: FpStructInfo,
     sret: i64,
+    nrvo_slot: ir::Name,
     is_main: bool,
     pub invokes: bool,
     pub state_invokes: bool,
@@ -272,7 +273,10 @@ pub struct Selector {
     internal_calls: array::Array<bool>,
     terminal_struct: array::Array<bool>,
     projects_agg: array::Array<bool>,
+    scalar_only_sret: array::Array<bool>,
+    closed_callee: array::Array<bool>,
     has_callee_facts: bool,
+    has_sret_facts: bool,
     shapes: Shapes,
     pub arch: Arch,
     bit_val_reg: i64,
@@ -332,6 +336,7 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         ret: Shape { class: Class::Void, size: 0, align: 1, signed: false },
         fp_ret: no_fp_struct(),
         sret: reg_none(),
+        nrvo_slot: ir::empty_name(),
         is_main: false,
         invokes: false,
         state_invokes: false,
@@ -350,7 +355,10 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         internal_calls: array::new<bool>(var mem_r),
         terminal_struct: array::new<bool>(var mem_r),
         projects_agg: array::new<bool>(var mem_r),
+        scalar_only_sret: array::new<bool>(var mem_r),
+        closed_callee: array::new<bool>(var mem_r),
         has_callee_facts: false,
+        has_sret_facts: false,
         shapes: new_shapes(var mem_r),
         arch: arch,
         bit_val_reg: reg_none(),
@@ -369,7 +377,10 @@ pub fn (var self: Selector) index_functions(var mem_r: mem::Region, module: ir::
     self.internal_calls.clear(mem::page_allocator());
     self.terminal_struct.clear(mem::page_allocator());
     self.projects_agg.clear(mem::page_allocator());
+    self.scalar_only_sret.clear(mem::page_allocator());
+    self.closed_callee.clear(mem::page_allocator());
     self.has_callee_facts = module.optimized;
+    self.has_sret_facts = true;
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
@@ -423,6 +434,17 @@ pub fn (var self: Selector) index_functions(var mem_r: mem::Region, module: ir::
             }
         }
     }
+    var sret_index = 0;
+    while module.functions.get(sret_index) |function| {
+        sret_index = sret_index + 1;
+        let id = ir::name_id(module.function_name(function));
+        while self.scalar_only_sret.len() <= id {
+            self.scalar_only_sret.push(var mem_r, false);
+            self.closed_callee.push(var mem_r, false);
+        }
+        self.scalar_only_sret[id] = is_scalar_only_sret_callee(module, function);
+        self.closed_callee[id] = self.compute_closed_non_escaping_callee(module, function);
+    }
     return;
 }
 
@@ -446,6 +468,20 @@ fn (self: Selector) projects_agg_callee(module: ir::Module, node: ir::FunctionNo
         return self.projects_agg.get(ir::name_id(node.name)) orelse false;
     }
     return projects_aggregate_param(module, node);
+}
+
+fn (self: Selector) is_scalar_only_sret(module: ir::Module, name: ir::Name, callee: ir::Function) -> bool {
+    if self.has_sret_facts {
+        return self.scalar_only_sret.get(ir::name_id(name)) orelse false;
+    }
+    return is_scalar_only_sret_callee(module, callee);
+}
+
+fn (self: Selector) is_closed_non_escaping_callee(module: ir::Module, name: ir::Name, callee: ir::Function) -> bool {
+    if self.has_sret_facts {
+        return self.closed_callee.get(ir::name_id(name)) orelse false;
+    }
+    return self.compute_closed_non_escaping_callee(module, callee);
 }
 
 pub fn (self: Selector) callee_index(name: ir::Name) -> i64 {
@@ -1265,6 +1301,7 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
     self.entry_after_params = 0;
     self.fp_ret = no_fp_struct();
     self.sret = reg_none();
+    self.nrvo_slot = ir::empty_name();
     self.deferred_alloc_name = ir::empty_name();
     self.ranges.gen = self.ranges.gen + 1;
     self.divides = false;
@@ -1441,13 +1478,28 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
                         continue;
                     }
                 }
+                if instr_node.op == ir::Op::RefLoad and self.ref_load_returns_directly(module, block_node, instr_index, instr_node) {
+                    let pointer = instr_node.args.get(0) orelse return self.fail_op(var mem_r, module, instr_node);
+                    let base = self.reg_nz(var mem_r, module, pointer) orelse return self.fail_op(var mem_r, module, instr_node);
+                    self.set_val(var mem_r, instr_node.result.name, agg_val(base));
+                    continue;
+                }
                 var next = ir::empty_value();
                 var next_op = ir::Op::Id;
                 if block_node.instrs.get(instr_index) |following| {
                     let following_node = module.instrs.at(following.node);
                     next = following_node.result;
                     next_op = following_node.op;
-                    if self.forwarding_callee(module, instr_node, following_node) |callee| {
+                    if self.nrvo_call_callee(module, instr_node, following_node) |callee| {
+                        let dest = self.sret;
+                        if self.select_internal_call_to(var mem_r, module, instr_node, callee, dest) |failed| {
+                            return move failed;
+                        }
+                        self.set_val(var mem_r, following_node.result.name, reg_val(dest));
+                        instr_index = instr_index + 1;
+                        continue;
+                    }
+                    if self.forwarding_callee(module, node, instr_node, following_node) |callee| {
                         let pointer = following_node.args.get_or_panic(0);
                         let dest = self.reg_nz(var mem_r, module, pointer) orelse return self.fail_op(var mem_r, module, following_node);
                         if self.select_internal_call_to(var mem_r, module, instr_node, callee, dest) |failed| {

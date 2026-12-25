@@ -1,5 +1,10 @@
+import compiler::internal::ast;
+import compiler::internal::constrained;
+import compiler::internal::ownership;
+import compiler::internal::project;
 import compiler::internal::stdtarget;
 import std::array;
+import std::io;
 import std::map;
 import std::mem;
 import std::string;
@@ -801,5 +806,137 @@ test "pack_recursive_parameters packs binary recursion without call-free return 
         let err_val_ty = mod_struct.names.intern(var r, "EvalErr!SmallVal");
         testing::expect(recursive_return_allowed(mod_struct, val_name));
         testing::expect(recursive_return_allowed(mod_struct, err_val_ty));
+    }
+}
+
+test "R2-C1 and R2-M2 callee_body_no_external_write rejects zero-block stubs, inline propagates unsafe_functions, and ir_type_bytes_contains unwraps constrained u8" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let stub = inline_test_fn(var r, var module, "empty_stub", "i64");
+        let _ = inline_test_add_param(var r, var module, stub, "%x", "i64");
+        testing::expect(!callee_body_no_external_write(module, stub, "MedStruct", 4));
+
+        let unsafe_leaf = inline_test_fn(var r, var module, "unsafe_leaf", "i64");
+        let ul_x = inline_test_add_param(var r, var module, unsafe_leaf, "%x", "i64");
+        let entry_name = module.names.intern(var r, "entry");
+        let ul_entry = module.add_block(var r, unsafe_leaf, entry_name);
+        module.set_terminator(ul_entry, return_terminator(ul_x));
+        let _ = module.unsafe_functions.put(var r, name_id(module.function_name(unsafe_leaf)), true);
+
+        let wrapper = inline_test_fn(var r, var module, "safe_wrapper", "i64");
+        let w_x = inline_test_add_param(var r, var module, wrapper, "%x", "i64");
+        let w_entry = module.add_block(var r, wrapper, entry_name);
+        let i64_ty = module.names.intern(var r, "i64");
+        let w_res = Value { name: module.names.intern(var r, "%wr"), type_name: i64_ty };
+        let ul_name = module.function_name(unsafe_leaf);
+        let _ = module.emit_instr1(var r, w_entry, w_res, Op::Call, ul_name, empty_name(), w_x);
+        module.set_terminator(w_entry, return_terminator(w_res));
+
+        testing::expect(!module.unsafe_functions.contains(name_id(module.function_name(wrapper))));
+        var recursive = array::new<Function>(var r);
+        inline_calls_in_region(var r, var module, false, true, OptLevel::Speed, var recursive);
+        testing::expect_equal<i64>(0, inline_test_count_calls(module, wrapper, "unsafe_leaf"));
+        testing::expect(module.unsafe_functions.contains(name_id(module.function_name(wrapper))));
+
+        let med_name = module.names.intern(var r, "MedStruct");
+        let x_field = module.names.intern(var r, "x");
+        var mfields = array::new<Field>(var r);
+        mfields.push(var r, Field { name: x_field, type_name: i64_ty });
+        let _ = module.structs.put(var r, "MedStruct", Struct { name: med_name, fields: move mfields });
+
+        let u8_name = module.names.intern(var r, "u8");
+        let byte_name = module.names.intern(var r, "ConstrainedByte");
+        let domain = constrained::primitive_domain("u8", 64) orelse return testing::fail("missing u8 domain");
+        var intervals = constrained::empty_set();
+        let _ = intervals.insert(constrained::Interval { lower: 0, upper: 255 });
+        module.register_constraint(var r, ConstrainedType {
+            name: byte_name,
+            direct_base: u8_name,
+            scalar_base: u8_name,
+            domain: domain,
+            intervals: intervals,
+            has_where: true,
+            admits_nan: false,
+            predicate: empty_name(),
+            has_interval: true,
+            has_zero_niche: false
+        });
+        testing::expect(ir_type_bytes_contains(module, "ConstrainedByte", "MedStruct", 8));
+        testing::expect(ir_type_bytes_contains(module, "MedStruct", "ConstrainedByte", 8));
+    }
+}
+
+test "R2-M1 borrow and readonly-with checks reject Function static parameter shadowing" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let src =
+            \\fn pure_fn(x: i64) -> i64 {
+            \\    return x + 1;
+            \\}
+            \\fn caller(x: i64) -> i64 {
+            \\    return pure_fn(x);
+            \\}
+        ;
+        let cached = project::load_std_cache(io, var r, "lib/kizu") catch return testing::fail("std cache load failed");
+        match cached {
+            Error(_) => testing::fail("could not load std cache"),
+            Cache(std_cache) => {
+                var tree = ast::new(var r);
+                var loader = project::new_loader(io, var r, "lib/kizu");
+                let loaded = loader.load_source_cached(var r, var tree, "", src, std_cache) catch return testing::fail("load failed");
+                match loaded {
+                    Error(_) => testing::fail("source load failed"),
+                    Program(program) => {
+                        var checker = ownership::new_checker(var r, tree, program);
+                        if checker.check_program(var r, var tree, program) |_| {
+                            return testing::fail("ownership check failed");
+                        }
+                        var lowerer = new_lowerer(var r, tree, program, checker);
+                        if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                            return testing::fail("lower failed");
+                        }
+                        let pure_name = lowerer.module.names.intern(var r, "pure_fn");
+                        let pure_sig = lowerer.signature_named(pure_name) orelse return testing::fail("missing pure_fn sig");
+                        let pure_str = string::from_bytes(var r, "pure_fn");
+                        let pure_text = ast::Text {
+                            node: tree.texts.add(var r, move pure_str),
+                            location: null
+                        };
+                        let ident_expr = ast::Expression {
+                            node: tree.expressions.add(var r, ast::ExpressionNode::Ident(ast::IdentExpr {
+                                span: ast::zero_span(),
+                                name: pure_text
+                            })),
+                            location: null
+                        };
+                        let binding = lowerer.module.names.intern(var r, "m");
+                        region sc_r(r) {
+                            var empty_ids = array::new<i64>(var sc_r);
+                            testing::expect(lowerer.readonly_with_call_callee_safe(var r, tree, ident_expr, binding, empty_ids));
+                            testing::expect(lowerer.ast_call_callee_is_safe_for_borrow(var r, var sc_r, tree, pure_sig, ident_expr, false, 4, var empty_ids));
+                            let fn_ty = lowerer.module.names.intern(var r, "Function");
+                            let evil_name = lowerer.module.names.intern(var r, "evil_mutator");
+                            let handle = lowerer.static_bindings.add(var r, StaticBinding {
+                                parent: lowerer.static_current,
+                                value: StaticValue { name: pure_name, typ: fn_ty, text: evil_name }
+                            });
+                            lowerer.set_static_current(handle);
+                            testing::expect(!lowerer.readonly_with_call_callee_safe(var r, tree, ident_expr, binding, empty_ids));
+                            testing::expect(!lowerer.ast_call_callee_is_safe_for_borrow(var r, var sc_r, tree, pure_sig, ident_expr, false, 4, var empty_ids));
+                            testing::expect(lowerer.readonly_with_call_return_type(var r, tree, ident_expr, empty_ids) == null);
+                            let sig_node = lowerer.signature_nodes.at(pure_sig.node);
+                            if lowerer.decl_facts.at_mut(sig_node.decl.node) |decl| {
+                                decl.static_params.push(var r, StaticParamFacts {
+                                    name: pure_name,
+                                    is_type: false,
+                                    type_name: fn_ty
+                                });
+                            }
+                            testing::expect(lowerer.safe_borrow_callee_body(pure_sig) == null);
+                        }
+                    },
+                }
+            },
+        }
     }
 }

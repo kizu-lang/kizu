@@ -1,6 +1,7 @@
 import compiler::internal::ast;
 import compiler::internal::ownership;
 import compiler::internal::stdprim;
+import compiler::internal::typ;
 import std::array;
 import std::mem;
 
@@ -11,6 +12,7 @@ fn (var self: Lowerer) mutably_borrowed_locals(var r: mem::Region, var tree: ast
     self.index_read.clear(mem::page_allocator());
     self.read_storage.clear(mem::page_allocator());
     self.place_slots.clear(mem::page_allocator());
+    self.local_slot_values.clear(mem::page_allocator());
     self.lent_places.clear(mem::page_allocator());
     self.for_indexes.clear(mem::page_allocator());
     self.has_any_storage = false;
@@ -203,6 +205,17 @@ fn (self: Lowerer) is_for_index(value: Name) -> bool {
 fn (self: Lowerer) is_place_slot(value: Name) -> bool {
     var index = 0;
     while self.place_slots.get(index) |slot| {
+        index = index + 1;
+        if same_name(slot, value) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (self: Lowerer) is_local_slot_value(value: Name) -> bool {
+    var index = 0;
+    while self.local_slot_values.get(index) |slot| {
         index = index + 1;
         if same_name(slot, value) {
             return true;
@@ -945,6 +958,7 @@ fn (var self: Lowerer) bind_local(var r: mem::Region, name: Name, value: Value) 
         let place_type = self.module.names.prefixed(var r, "&var ", value.type_name);
         let place = self.emit1(var r, Op::LocalSlot, place_type, value);
         self.place_slots.push(var r, place.name);
+        self.local_slot_values.push(var r, place.name);
         self.has_any_storage = true;
         return self.envs.bind(var r, self.env, name, place);
     }
@@ -962,6 +976,7 @@ fn (var self: Lowerer) bind_local(var r: mem::Region, name: Name, value: Value) 
     }
     let slot_type = self.module.names.prefixed(var r, "&var ", value.type_name);
     let slot = self.emit1(var r, Op::LocalSlot, slot_type, value);
+    self.local_slot_values.push(var r, slot.name);
     return self.envs.bind(var r, self.env, name, slot);
 }
 
@@ -975,6 +990,7 @@ fn (var self: Lowerer) bind_capture(var r: mem::Region, name: Name, value: Value
     }
     let slot_type = self.module.names.prefixed(var r, "&var ", value.type_name);
     let slot = self.emit1(var r, Op::LocalSlot, slot_type, value);
+    self.local_slot_values.push(var r, slot.name);
     return self.envs.bind(var r, self.env, name, slot);
 }
 
@@ -1355,12 +1371,21 @@ fn (var self: Lowerer) lower_call_args_as_buf(var r: mem::Region, var tree: ast:
     var index = 0;
     while ownership::arg_at(tree, args, index) |arg| {
         var want = empty_name();
+        var allow_direct = false;
         if self.view_param(params, index) |param| {
             want = param.type_name;
+            var resolved_want = want;
+            if self.has_type_bindings or self.module.names.has_any_meta {
+                resolved_want = self.resolve_bound_type(var r, want);
+            }
+            if param.passing == Passing::CopyAddress and
+                self.is_reference_type(resolved_want) and !self.is_mutable_reference_type(resolved_want) {
+                allow_direct = self.call_arg_allows_direct_shared_borrow(var r, tree, params, args, index, arg, resolved_want);
+            }
         }
         index = index + 1;
         var value = empty_value();
-        if self.lower_contextual_expr(var r, var tree, arg, want, var value) {
+        if self.lower_contextual_expr_mode(var r, var tree, arg, want, allow_direct, var value) {
             return true;
         }
         self.call_args_buf.push(var r, value);
@@ -1372,15 +1397,801 @@ fn (var self: Lowerer in tree_r) lower_call_args_as(var r: mem::Region, var tree
     var index = 0;
     while ownership::arg_at(tree, args, index) |arg| {
         var want = empty_name();
+        var allow_direct = false;
         if self.view_param(params, index) |param| {
             want = param.type_name;
+            var resolved_want = want;
+            if self.has_type_bindings or self.module.names.has_any_meta {
+                resolved_want = self.resolve_bound_type(var tree_r, want);
+            }
+            if param.passing == Passing::CopyAddress and
+                self.is_reference_type(resolved_want) and !self.is_mutable_reference_type(resolved_want) {
+                allow_direct = self.call_arg_allows_direct_shared_borrow(var tree_r, tree, params, args, index, arg, resolved_want);
+            }
         }
         index = index + 1;
         var value = empty_value();
-        if self.lower_contextual_expr(var tree_r, var tree, arg, want, var value) {
+        if self.lower_contextual_expr_mode(var tree_r, var tree, arg, want, allow_direct, var value) {
             return true;
         }
         out.push(var r, value);
     }
     return false;
+}
+
+fn (var self: Lowerer) call_arg_allows_direct_shared_borrow(
+    var r: mem::Region,
+    tree: ast::Ast,
+    params: ParamsView,
+    args: ast::ExpressionList,
+    index: i64,
+    arg: ast::Expression,
+    want: Name
+) -> bool {
+    var later = index + 1;
+    while ownership::arg_at(tree, args, later) |later_arg| {
+        later = later + 1;
+        if call_arg_expr_may_have_side_effect(tree, later_arg) {
+            return false;
+        }
+    }
+    let sig = params.signature orelse return false;
+    let elem_type = self.deref_type(var r, want);
+    if !is_pure_plain_data(self.module, elem_type) {
+        return false;
+    }
+    if !self.ast_callee_is_safe_for_borrow(var r, tree, sig, true, 4) {
+        return false;
+    }
+    let self_param_index = index + params.offset;
+    let count = self.signature_param_count(sig);
+    var p_idx = 0;
+    while p_idx < count {
+        if p_idx != self_param_index {
+            let raw_other = self.signature_param(sig, p_idx) orelse return false;
+            var other_type = raw_other.type_name;
+            if self.has_type_bindings or self.module.names.has_any_meta {
+                other_type = self.resolve_bound_type(var r, other_type);
+            }
+            let other = Param { name: raw_other.name, type_name: other_type, passing: raw_other.passing };
+            let alias = ir_param_alias_for_elem_name(self.module, other, elem_type);
+            if alias == ParamAlias::MayAlias {
+                return false;
+            }
+            if alias == ParamAlias::OverlapCallerStorage {
+                var distinct = false;
+                if p_idx >= params.offset {
+                    if ownership::arg_at(tree, args, p_idx - params.offset) |other_arg| {
+                        distinct = self.distinct_fresh_local_slots(var r, tree, other, arg, other_arg);
+                    }
+                }
+                if !distinct {
+                    return false;
+                }
+            }
+        }
+        p_idx = p_idx + 1;
+    }
+    return true;
+}
+
+fn (self: Lowerer) is_fresh_local_slot_value(value: Value) -> bool {
+    if !self.is_mutable_reference_type(value.type_name) {
+        return false;
+    }
+    if self.is_lent_place_value(value.name) {
+        return false;
+    }
+    return self.is_local_slot_value(value.name);
+}
+
+fn (var self: Lowerer) distinct_fresh_local_slots(
+    var r: mem::Region, tree: ast::Ast, other_param: Param, first: ast::Expression, second: ast::Expression
+) -> bool {
+    if other_param.passing != Passing::CallerStorage {
+        return false;
+    }
+    let a = borrow_target_expr(tree, first);
+    let b = borrow_target_expr(tree, second);
+    let id_a = ownership::ident_expr(tree, a) orelse return false;
+    let id_b = ownership::ident_expr(tree, b) orelse return false;
+    let name_a = self.text_name(var r, tree, id_a.name);
+    let name_b = self.text_name(var r, tree, id_b.name);
+    if same_name(name_a, name_b) {
+        return false;
+    }
+    let val_a = self.envs.get(self.env, name_a) orelse return false;
+    let val_b = self.envs.get(self.env, name_b) orelse return false;
+    if same_name(val_a.name, val_b.name) {
+        return false;
+    }
+    if !self.is_fresh_local_slot_value(val_a) or !self.is_fresh_local_slot_value(val_b) {
+        return false;
+    }
+    let elem_a = self.deref_type(var r, val_a.type_name);
+    let elem_b = self.deref_type(var r, val_b.type_name);
+    return is_pure_plain_data(self.module, elem_a) and is_pure_plain_data(self.module, elem_b);
+}
+
+fn borrow_name_in_list(list: array::Array<i64>, name: Name) -> bool {
+    let id = name_id(name);
+    var i = 0;
+    while list.get(i) |item| {
+        if item == id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn (self: Lowerer) safe_borrow_callee_body(sig: SignatureHandle) -> ?ast::Block {
+    let sig_node = self.signature_nodes.at(sig.node);
+    if !sig_node.has_decl or sig_node.c_abi or sig_node.requires_unsafe {
+        return null;
+    }
+    let decl = self.decl_facts.at(sig_node.decl.node);
+    if !is_empty(decl.extern_abi) or decl.requires_unsafe {
+        return null;
+    }
+    var si = 0;
+    while decl.static_params.get(si) |sp| {
+        si = si + 1;
+        if !sp.is_type and self.name_is(sp.type_name, "Function") {
+            return null;
+        }
+    }
+    return decl.body;
+}
+
+fn (self: Lowerer) sig_param_type_named(sig: SignatureHandle, name: Name) -> Name {
+    let sig_node = self.signature_nodes.at(sig.node);
+    if !sig_node.has_decl {
+        return empty_name();
+    }
+    let decl = self.decl_facts.at(sig_node.decl.node);
+    var pi = 0;
+    while decl.params.get(pi) |dparam| {
+        if same_name(dparam.name, name) {
+            if sig_node.params.get(pi) |sparam| {
+                return sparam.type_name;
+            }
+            return empty_name();
+        }
+        pi = pi + 1;
+    }
+    return empty_name();
+}
+
+fn (self: Lowerer) sig_has_param_named(sig: SignatureHandle, name: Name) -> bool {
+    let sig_node = self.signature_nodes.at(sig.node);
+    if !sig_node.has_decl {
+        return false;
+    }
+    let decl = self.decl_facts.at(sig_node.decl.node);
+    var pi = 0;
+    while decl.params.get(pi) |dparam| {
+        pi = pi + 1;
+        if same_name(dparam.name, name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (var self: Lowerer) ast_sig_expr_type(
+    var r: mem::Region,
+    tree: ast::Ast,
+    sig: SignatureHandle,
+    shadowed: array::Array<i64>,
+    expr: ast::Expression
+) -> Name {
+    match tree.expressions.at(expr.node) {
+        Ident(ident) => {
+            let name = self.text_name(var r, tree, ident.name);
+            if borrow_name_in_list(shadowed, name) {
+                return empty_name();
+            }
+            var ptype = self.sig_param_type_named(sig, name);
+            if is_empty(ptype) {
+                return empty_name();
+            }
+            if self.has_type_bindings or self.module.names.has_any_meta {
+                ptype = self.resolve_bound_type(var r, ptype);
+            }
+            return self.deref_type(var r, ptype);
+        },
+        Field(field) => {
+            if field.namespace {
+                return empty_name();
+            }
+            let recv = self.ast_sig_expr_type(var r, tree, sig, shadowed, field.receiver);
+            if is_empty(recv) {
+                return empty_name();
+            }
+            let fname = self.text_name(var r, tree, field.name);
+            return self.field_type(recv, fname);
+        },
+        Index(index) => {
+            if index.slice {
+                return empty_name();
+            }
+            let recv = self.ast_sig_expr_type(var r, tree, sig, shadowed, index.target);
+            if is_empty(recv) {
+                return empty_name();
+            }
+            if self.module.names.is_buffer_type(recv) {
+                return self.module.names.buffer_elem(var r, recv);
+            }
+            if self.module.names.is_slice_type(recv) {
+                return self.module.names.view_elem(var r, recv);
+            }
+            return empty_name();
+        },
+        Comptime(node) => return self.ast_sig_expr_type(var r, tree, sig, shadowed, node.expr),
+        Move(node) => return self.ast_sig_expr_type(var r, tree, sig, shadowed, node.value),
+        _ => return empty_name(),
+    }
+}
+
+fn (var self: Lowerer) ast_expr_is_known_buffer(
+    var r: mem::Region,
+    tree: ast::Ast,
+    sig: SignatureHandle,
+    shadowed: array::Array<i64>,
+    expr: ast::Expression
+) -> bool {
+    match tree.expressions.at(expr.node) {
+        BufferLiteral(_) => return true,
+        _ => {},
+    }
+    let ty = self.ast_sig_expr_type(var r, tree, sig, shadowed, expr);
+    return !is_empty(ty) and self.module.names.is_buffer_type(ty);
+}
+
+fn (var self: Lowerer) ast_callee_is_safe_for_borrow(
+    var r: mem::Region,
+    tree: ast::Ast,
+    sig: SignatureHandle,
+    allow_mut_params: bool,
+    depth: i64
+) -> bool {
+    if depth <= 0 {
+        return false;
+    }
+    let body = self.safe_borrow_callee_body(sig) orelse return false;
+    let count = self.signature_param_count(sig);
+    var pi = 0;
+    while pi < count {
+        let param = self.signature_param(sig, pi) orelse return false;
+        var ptype = param.type_name;
+        if self.has_type_bindings or self.module.names.has_any_meta {
+            ptype = self.resolve_bound_type(var r, ptype);
+        }
+        if param.passing == Passing::CallerStorage or self.is_mutable_reference_type(ptype) {
+            if !allow_mut_params {
+                return false;
+            }
+            let pointee = self.deref_type(var r, ptype);
+            if !is_pure_plain_data(self.module, pointee) {
+                return false;
+            }
+        } else if param.passing == Passing::CopyAddress or self.is_reference_type(ptype) {
+            let pointee = self.deref_type(var r, ptype);
+            if !is_pure_plain_data(self.module, pointee) {
+                return false;
+            }
+        } else if param.passing == Passing::Value {
+            if !is_pure_plain_data(self.module, ptype) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        pi = pi + 1;
+    }
+    region shadow_r(r) {
+        var shadowed = array::new<i64>(var shadow_r);
+        return self.ast_block_is_safe_for_borrow(var r, var shadow_r, tree, sig, body, allow_mut_params, depth, var shadowed);
+    }
+}
+
+fn (var self: Lowerer in r) ast_block_is_safe_for_borrow(
+    var r: mem::Region,
+    var shadow_r: mem::Region,
+    tree: ast::Ast,
+    sig: SignatureHandle,
+    block: ast::Block,
+    allow_mut_params: bool,
+    depth: i64,
+    var shadowed: array::Array<i64> in shadow_r
+) -> bool {
+    let saved = shadowed.len();
+    var index = 0;
+    while ownership::block_statement_at(tree, block, index) |stmt| {
+        index = index + 1;
+        if !self.ast_stmt_is_safe_for_borrow(var r, var shadow_r, tree, sig, stmt, allow_mut_params, depth, var shadowed) {
+            while shadowed.len() > saved {
+                let _ = shadowed.pop();
+            }
+            return false;
+        }
+    }
+    while shadowed.len() > saved {
+        let _ = shadowed.pop();
+    }
+    return true;
+}
+
+fn (var self: Lowerer) resolve_ast_type(var r: mem::Region, tree: ast::Ast, ty: typ::Type) -> Name {
+    let interned = self.intern_type(var r, tree, ty);
+    return self.resolve_bound_type(var r, interned);
+}
+
+fn (var self: Lowerer in r) ast_push_shadow(
+    var r: mem::Region,
+    var shadow_r: mem::Region,
+    tree: ast::Ast,
+    text: ast::Text,
+    var shadowed: array::Array<i64> in shadow_r
+) -> bool {
+    let bname = self.text_name(var r, tree, text);
+    if self.name_is(bname, "_") {
+        return true;
+    }
+    if self.has_signature(bname) {
+        return false;
+    }
+    shadowed.push(var shadow_r, name_id(bname));
+    return true;
+}
+
+fn (var self: Lowerer in r) ast_stmt_is_safe_for_borrow(
+    var r: mem::Region,
+    var shadow_r: mem::Region,
+    tree: ast::Ast,
+    sig: SignatureHandle,
+    stmt: ast::Statement,
+    allow_mut_params: bool,
+    depth: i64,
+    var shadowed: array::Array<i64> in shadow_r
+) -> bool {
+    match tree.statements.at(stmt.node) {
+        Block(node) => {
+            let saved = shadowed.len();
+            var index = 0;
+            while node.statements.get(index) |inner| {
+                index = index + 1;
+                if !self.ast_stmt_is_safe_for_borrow(var r, var shadow_r, tree, sig, inner, allow_mut_params, depth, var shadowed) {
+                    while shadowed.len() > saved {
+                        let _ = shadowed.pop();
+                    }
+                    return false;
+                }
+            }
+            while shadowed.len() > saved {
+                let _ = shadowed.pop();
+            }
+            return true;
+        },
+        Let(node) => {
+            if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.value, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            return self.ast_push_shadow(var r, var shadow_r, tree, node.name, var shadowed);
+        },
+        Assign(node) => {
+            return self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.target, allow_mut_params, depth, var shadowed) and
+                self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.value, allow_mut_params, depth, var shadowed);
+        },
+        Return(node) => {
+            if node.value |expr| {
+                return self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, expr, allow_mut_params, depth, var shadowed);
+            }
+            return true;
+        },
+        Expr(node) => {
+            return self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.expr, allow_mut_params, depth, var shadowed);
+        },
+        If(node) => {
+            if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.condition, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            let saved_c = shadowed.len();
+            if !text_empty(tree, node.capture) {
+                if !self.ast_push_shadow(var r, var shadow_r, tree, node.capture, var shadowed) {
+                    return false;
+                }
+            }
+            let c_ok = self.ast_block_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.consequence, allow_mut_params, depth, var shadowed);
+            while shadowed.len() > saved_c {
+                let _ = shadowed.pop();
+            }
+            if !c_ok {
+                return false;
+            }
+            if node.alternative |alt| {
+                let saved_a = shadowed.len();
+                if !text_empty(tree, node.err_capture) {
+                    if !self.ast_push_shadow(var r, var shadow_r, tree, node.err_capture, var shadowed) {
+                        return false;
+                    }
+                }
+                let a_ok = self.ast_block_is_safe_for_borrow(var r, var shadow_r, tree, sig, alt, allow_mut_params, depth, var shadowed);
+                while shadowed.len() > saved_a {
+                    let _ = shadowed.pop();
+                }
+                return a_ok;
+            }
+            return true;
+        },
+        While(node) => {
+            if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.condition, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            let saved = shadowed.len();
+            if !text_empty(tree, node.capture) {
+                if !self.ast_push_shadow(var r, var shadow_r, tree, node.capture, var shadowed) {
+                    return false;
+                }
+            }
+            let ok = self.ast_block_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.body, allow_mut_params, depth, var shadowed);
+            while shadowed.len() > saved {
+                let _ = shadowed.pop();
+            }
+            return ok;
+        },
+        For(node) => {
+            if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.start, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.end, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            let saved = shadowed.len();
+            if !self.ast_push_shadow(var r, var shadow_r, tree, node.name, var shadowed) {
+                return false;
+            }
+            let ok = self.ast_block_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.body, allow_mut_params, depth, var shadowed);
+            while shadowed.len() > saved {
+                let _ = shadowed.pop();
+            }
+            return ok;
+        },
+        With(node) => {
+            if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.target, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            let saved = shadowed.len();
+            if !self.ast_push_shadow(var r, var shadow_r, tree, node.binding, var shadowed) {
+                return false;
+            }
+            let ok = self.ast_block_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.body, allow_mut_params, depth, var shadowed);
+            while shadowed.len() > saved {
+                let _ = shadowed.pop();
+            }
+            return ok;
+        },
+        Match(node) => {
+            if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.value, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            var index = 0;
+            while node.arms.get(index) |arm| {
+                index = index + 1;
+                let saved = shadowed.len();
+                if !text_empty(tree, arm.binding) {
+                    if !self.ast_push_shadow(var r, var shadow_r, tree, arm.binding, var shadowed) {
+                        return false;
+                    }
+                }
+                let ok = self.ast_stmt_is_safe_for_borrow(var r, var shadow_r, tree, sig, arm.body, allow_mut_params, depth, var shadowed);
+                while shadowed.len() > saved {
+                    let _ = shadowed.pop();
+                }
+                if !ok {
+                    return false;
+                }
+            }
+            return true;
+        },
+        Break(_) => return true,
+        Continue(_) => return true,
+        _ => return false,
+    }
+}
+
+fn (var self: Lowerer in r) ast_call_callee_is_safe_for_borrow(
+    var r: mem::Region,
+    var shadow_r: mem::Region,
+    tree: ast::Ast,
+    sig: SignatureHandle,
+    callee: ast::Expression,
+    allow_mut_params: bool,
+    depth: i64,
+    var shadowed: array::Array<i64> in shadow_r
+) -> bool {
+    match tree.expressions.at(callee.node) {
+        Ident(ident) => {
+            let cname = self.text_name(var r, tree, ident.name);
+            if self.function_static_value(cname) |_| {
+                return false;
+            }
+            if borrow_name_in_list(shadowed, cname) or self.sig_has_param_named(sig, cname) {
+                return false;
+            }
+            let sub = self.signature_named(cname) orelse return false;
+            return self.ast_callee_is_safe_for_borrow(var r, tree, sub, allow_mut_params, depth - 1);
+        },
+        Field(field) => {
+            if field.namespace {
+                let qname = self.expression_name(var r, tree, callee);
+                if self.name_is(qname, "std::testing::expect") or
+                    self.name_is(qname, "std::testing::expect_equal") {
+                    return true;
+                }
+                let sub = self.signature_named(qname) orelse return false;
+                return self.ast_callee_is_safe_for_borrow(var r, tree, sub, allow_mut_params, depth - 1);
+            }
+            if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, field.receiver, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            let key = ownership::method_call_key(tree, callee);
+            if self.resolved_method_call(callee, key) {
+                var position = 0;
+                var matched = false;
+                while self.resolved_method_signature_at(callee, key, position) |sub| {
+                    position = position + 1;
+                    matched = true;
+                    if !self.ast_callee_is_safe_for_borrow(var r, tree, sub, allow_mut_params, depth - 1) {
+                        return false;
+                    }
+                }
+                return matched;
+            }
+            if text_is(tree, field.name, "as_slice") or text_is(tree, field.name, "as_bytes") or
+                (allow_mut_params and (text_is(tree, field.name, "as_mut_slice") or text_is(tree, field.name, "as_mut_bytes"))) {
+                return self.ast_expr_is_known_buffer(var r, tree, sig, shadowed, field.receiver);
+            }
+            return false;
+        },
+        TypeApply(ta) => {
+            let tname = self.expression_name(var r, tree, ta.callee);
+            return self.name_is(tname, "std::testing::expect_equal");
+        },
+        _ => return false,
+    }
+}
+
+fn (var self: Lowerer in r) ast_expr_is_safe_for_borrow(
+    var r: mem::Region,
+    var shadow_r: mem::Region,
+    tree: ast::Ast,
+    sig: SignatureHandle,
+    expr: ast::Expression,
+    allow_mut_params: bool,
+    depth: i64,
+    var shadowed: array::Array<i64> in shadow_r
+) -> bool {
+    match tree.expressions.at(expr.node) {
+        Int(_) => return true,
+        Float(_) => return true,
+        Bool(_) => return true,
+        String(_) => return true,
+        CString(_) => return true,
+        Null(_) => return true,
+        Type(_) => return true,
+        Ident(_) => return true,
+        Comptime(node) => return self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.expr, allow_mut_params, depth, var shadowed),
+        Move(node) => return self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.value, allow_mut_params, depth, var shadowed),
+        Prefix(node) => return self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.right, allow_mut_params, depth, var shadowed),
+        Binary(node) => {
+            return self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.left, allow_mut_params, depth, var shadowed) and
+                self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.right, allow_mut_params, depth, var shadowed);
+        },
+        Cast(node) => {
+            let target = self.resolve_ast_type(var r, tree, node.target_type);
+            if !is_pure_non_alias_scalar(self.module, target) {
+                return false;
+            }
+            return self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.value, allow_mut_params, depth, var shadowed);
+        },
+        Field(node) => return self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.receiver, allow_mut_params, depth, var shadowed),
+        Index(node) => {
+            if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.target, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            if node.index |idx| {
+                if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, idx, allow_mut_params, depth, var shadowed) {
+                    return false;
+                }
+            }
+            if node.start |start| {
+                if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, start, allow_mut_params, depth, var shadowed) {
+                    return false;
+                }
+            }
+            if node.end |end| {
+                if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, end, allow_mut_params, depth, var shadowed) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        StructLiteral(node) => {
+            var idx = 0;
+            while node.fields.get(idx) |field| {
+                idx = idx + 1;
+                if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, field.value, allow_mut_params, depth, var shadowed) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        BufferLiteral(node) => {
+            var idx = 0;
+            while node.elements.get(idx) |elem| {
+                idx = idx + 1;
+                if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, elem, allow_mut_params, depth, var shadowed) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        VectorLiteral(node) => {
+            var idx = 0;
+            while node.lanes.get(idx) |lane| {
+                idx = idx + 1;
+                if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, lane, allow_mut_params, depth, var shadowed) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        If(node) => {
+            if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.condition, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            let saved_c = shadowed.len();
+            if !text_empty(tree, node.capture) {
+                if !self.ast_push_shadow(var r, var shadow_r, tree, node.capture, var shadowed) {
+                    return false;
+                }
+            }
+            let c_ok = self.ast_block_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.consequence, allow_mut_params, depth, var shadowed);
+            while shadowed.len() > saved_c {
+                let _ = shadowed.pop();
+            }
+            if !c_ok {
+                return false;
+            }
+            if node.alternative |alt| {
+                let saved_a = shadowed.len();
+                if !text_empty(tree, node.err_capture) {
+                    if !self.ast_push_shadow(var r, var shadow_r, tree, node.err_capture, var shadowed) {
+                        return false;
+                    }
+                }
+                let a_ok = self.ast_block_is_safe_for_borrow(var r, var shadow_r, tree, sig, alt, allow_mut_params, depth, var shadowed);
+                while shadowed.len() > saved_a {
+                    let _ = shadowed.pop();
+                }
+                return a_ok;
+            }
+            return true;
+        },
+        Match(node) => {
+            if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.value, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            var index = 0;
+            while node.arms.get(index) |arm| {
+                index = index + 1;
+                let saved = shadowed.len();
+                if !text_empty(tree, arm.binding) {
+                    if !self.ast_push_shadow(var r, var shadow_r, tree, arm.binding, var shadowed) {
+                        return false;
+                    }
+                }
+                let ok = self.ast_stmt_is_safe_for_borrow(var r, var shadow_r, tree, sig, arm.body, allow_mut_params, depth, var shadowed);
+                while shadowed.len() > saved {
+                    let _ = shadowed.pop();
+                }
+                if !ok {
+                    return false;
+                }
+            }
+            return true;
+        },
+        Call(node) => {
+            if !self.ast_call_callee_is_safe_for_borrow(var r, var shadow_r, tree, sig, node.callee, allow_mut_params, depth, var shadowed) {
+                return false;
+            }
+            var index = 0;
+            while ownership::arg_at(tree, node.args, index) |arg| {
+                index = index + 1;
+                if !self.ast_expr_is_safe_for_borrow(var r, var shadow_r, tree, sig, arg, allow_mut_params, depth, var shadowed) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+fn call_arg_expr_may_have_side_effect(tree: ast::Ast, expr: ast::Expression) -> bool {
+    match tree.expressions.at(expr.node) {
+        Int(_) => return false,
+        Float(_) => return false,
+        Bool(_) => return false,
+        String(_) => return false,
+        CString(_) => return false,
+        Null(_) => return false,
+        Type(_) => return false,
+        Ident(_) => return false,
+        TypeApply(node) => return call_arg_expr_may_have_side_effect(tree, node.callee),
+        Comptime(node) => return call_arg_expr_may_have_side_effect(tree, node.expr),
+        Move(node) => return call_arg_expr_may_have_side_effect(tree, node.value),
+        Prefix(node) => return call_arg_expr_may_have_side_effect(tree, node.right),
+        Binary(node) => {
+            return call_arg_expr_may_have_side_effect(tree, node.left) or
+                call_arg_expr_may_have_side_effect(tree, node.right);
+        },
+        Cast(node) => return call_arg_expr_may_have_side_effect(tree, node.value),
+        Field(node) => return call_arg_expr_may_have_side_effect(tree, node.receiver),
+        Deref(node) => return call_arg_expr_may_have_side_effect(tree, node.receiver),
+        Index(node) => {
+            if call_arg_expr_may_have_side_effect(tree, node.target) {
+                return true;
+            }
+            if node.index |idx| {
+                if call_arg_expr_may_have_side_effect(tree, idx) {
+                    return true;
+                }
+            }
+            if node.start |start| {
+                if call_arg_expr_may_have_side_effect(tree, start) {
+                    return true;
+                }
+            }
+            if node.end |end| {
+                if call_arg_expr_may_have_side_effect(tree, end) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        StructLiteral(node) => {
+            var idx = 0;
+            while node.fields.get(idx) |field| {
+                idx = idx + 1;
+                if call_arg_expr_may_have_side_effect(tree, field.value) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        BufferLiteral(node) => {
+            var idx = 0;
+            while node.elements.get(idx) |elem| {
+                idx = idx + 1;
+                if call_arg_expr_may_have_side_effect(tree, elem) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        VectorLiteral(node) => {
+            var idx = 0;
+            while node.lanes.get(idx) |lane| {
+                idx = idx + 1;
+                if call_arg_expr_may_have_side_effect(tree, lane) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        _ => return true,
+    }
 }

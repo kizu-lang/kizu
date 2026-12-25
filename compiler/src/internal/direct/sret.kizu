@@ -1,5 +1,7 @@
 import compiler::internal::hostabi;
 import compiler::internal::ir;
+import std::array;
+import std::mem;
 
 struct FpStructInfo {
     count: i64,
@@ -82,6 +84,9 @@ fn (self: Selector) fp_struct_param_info(
 
 fn terminal_struct_result(module: ir::Module, callee: ir::Function) -> bool {
     let function = module.function_nodes.at(callee.node);
+    if function.blocks.len() == 0 {
+        return false;
+    }
     var index = 0;
     while function.blocks.get(index) |block| {
         index = index + 1;
@@ -127,23 +132,641 @@ fn word_struct_definition(module: ir::Module, function: ir::FunctionNode, result
     return false;
 }
 
-fn (var self: Selector) forwarding_callee(module: ir::Module, call: ir::InstrNode, store: ir::InstrNode) -> ?ir::Function {
-    if !module.optimized or call.op != ir::Op::Call or !ir::is_empty(call.extern_abi) or
-        store.op != ir::Op::RefStore or self.uses(call.result.name) != 1 or hostabi::is_builtin(module, call.operand) {
+fn (var self: Selector) nrvo_call_callee(module: ir::Module, call: ir::InstrNode, slot: ir::InstrNode) -> ?ir::Function {
+    if self.sret == reg_none() or ir::is_empty(self.nrvo_slot) or
+        slot.op != ir::Op::LocalSlot or ir::is_debug_slot(slot) or
+        !ir::same_name(slot.result.name, self.nrvo_slot) or
+        call.op != ir::Op::Call or !ir::is_empty(call.extern_abi) or
+        self.uses(call.result.name) != 1 or hostabi::is_builtin(module, call.operand) {
         return null;
     }
-    let value = store.args.get(1) orelse return null;
-    if !ir::same_name(value.name, call.result.name) or self.shapes.of(module, value.type_name).class != Class::Aggregate {
+    let init = slot.args.get(0) orelse return null;
+    if !ir::same_name(init.name, call.result.name) {
+        return null;
+    }
+    let shape = self.shapes.of(module, init.type_name);
+    if shape.class != Class::Aggregate or is_slice(module, init.type_name) or
+        aggregate_result_words(module, init.type_name, shape) > 0 {
         return null;
     }
     let callee = self.callee(module, call.operand) orelse return null;
     if self.fp_struct_return_info(module, module.function_nodes.at(callee.node)).count > 0 {
         return null;
     }
-    if !self.is_terminal_struct_callee(module, call.operand, callee) {
+    return callee;
+}
+
+fn is_closed_sret_op(module: ir::Module, node: ir::InstrNode, local_addrs: array::Array<i64>) -> bool {
+    match node.op {
+        Const => return true,
+        Phi => return true,
+        Id => return true,
+        Unary => return true,
+        Binary => return true,
+        CondFail => return true,
+        PanicFail => return true,
+        StructNew => return true,
+        BufferNew => return true,
+        LocalSlot => return true,
+        Field => return true,
+        FieldSet => return true,
+        OptNull => return true,
+        OptSome => return true,
+        OptHas => return true,
+        OptValue => return true,
+        ErrorOk => return true,
+        ErrorError => return true,
+        ErrorHas => return true,
+        ErrorValue => return true,
+        ErrorCode => return true,
+        UnionNew => return true,
+        UnionTag => return true,
+        UnionPayload => return true,
+        FloatBits => return true,
+        FloatFromBits => return true,
+        FloatSqrt => return true,
+        FloatAbs => return true,
+        FloatFloor => return true,
+        FloatCeil => return true,
+        FloatTrunc => return true,
+        FloatFma => return ir::is_empty(node.operand),
+        IntPopcount => return true,
+        IntCtz => return true,
+        IntClz => return true,
+        IntBswap => return true,
+        IntMulWide => return true,
+        IntAddCarry => return true,
+        IntSubBorrow => return true,
+        VectorNew => return true,
+        VectorLane => return true,
+        VectorPair => return true,
+        VectorTbl16 => return true,
+        VectorLookupNibble => return true,
+        VectorShr4 => return true,
+        VectorSdot => return true,
+        VectorCompare => return true,
+        VectorSelect => return true,
+        VectorAny => return true,
+        VectorAll => return true,
+        VectorConvert => return true,
+        VectorBitmask => return true,
+        VectorReduceAdd => return true,
+        CtSecret => return true,
+        CtDeclassify => return true,
+        SliceLen => return true,
+        PtrHas => return true,
+        Cast => return direct_addr_cast_allowed(module, node, local_addrs),
+        FieldAddr => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        BufferAddr => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        BufferAsBytes => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        SlicePtr => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        SliceSlice => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        PtrOffset => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        UnionPayloadRef => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        RefLoad => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        RefStore => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        FieldRef => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        FieldRefSet => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        SliceIndex => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        SliceStore => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        SliceFill => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        VectorLoad => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        VectorStore => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        UnionLoad => {
+            let a0 = node.args.get(0) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name);
+        },
+        SliceCompare => {
+            let a0 = node.args.get(0) orelse return false;
+            let a1 = node.args.get(1) orelse return false;
+            return nrvo_in_list(local_addrs, a0.name) and nrvo_in_list(local_addrs, a1.name);
+        },
+        _ => return false,
+    }
+}
+
+fn is_scalar_only_sret_callee(module: ir::Module, callee: ir::Function) -> bool {
+    let function = module.function_nodes.at(callee.node);
+    if function.blocks.len() == 0 {
+        return false;
+    }
+    if module.unsafe_functions.contains(ir::name_id(function.name)) {
+        return false;
+    }
+    var pi = 0;
+    while function.params.get(pi) |param| {
+        pi = pi + 1;
+        if !ir::is_pure_non_alias_scalar(module, param.type_name) {
+            return false;
+        }
+    }
+    region check_r(mem::page_backing()) {
+        var local_addrs = array::new<i64>(var check_r);
+        var bi = 0;
+        while function.blocks.get(bi) |block| {
+            bi = bi + 1;
+            let bnode = module.blocks.at(block.node);
+            var ii = 0;
+            while bnode.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                if node.op == ir::Op::LocalSlot and !ir::is_debug_slot(node) and !ir::is_empty(node.result.name) {
+                    let _ = nrvo_push_unique(var check_r, var local_addrs, node.result.name);
+                }
+            }
+        }
+        var grew = true;
+        var rounds = 0;
+        while grew and rounds < 16 {
+            grew = false;
+            rounds = rounds + 1;
+            bi = 0;
+            while function.blocks.get(bi) |block| {
+                bi = bi + 1;
+                let bnode = module.blocks.at(block.node);
+                var ii = 0;
+                while bnode.instrs.get(ii) |instr| {
+                    ii = ii + 1;
+                    let node = module.instrs.at(instr.node);
+                    if ir::is_derived_pointer_op(node.op) {
+                        if node.args.get(0) |a0| {
+                            if nrvo_in_list(local_addrs, a0.name) and !ir::is_empty(node.result.name) {
+                                if nrvo_push_unique(var check_r, var local_addrs, node.result.name) {
+                                    grew = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if grew {
+            return false;
+        }
+        bi = 0;
+        while function.blocks.get(bi) |block| {
+            bi = bi + 1;
+            let bnode = module.blocks.at(block.node);
+            var ii = 0;
+            while bnode.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                if node.cleanups.len() > 0 or !is_closed_sret_op(module, node, local_addrs) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn direct_op_allows_addr_arg0(module: ir::Module, in_node: ir::InstrNode, addrs: array::Array<i64>) -> bool {
+    return in_node.op == ir::Op::RefLoad or in_node.op == ir::Op::RefStore or
+        in_node.op == ir::Op::FieldRef or in_node.op == ir::Op::FieldRefSet or
+        in_node.op == ir::Op::FieldAddr or in_node.op == ir::Op::BufferAddr or
+        in_node.op == ir::Op::BufferAsBytes or in_node.op == ir::Op::SlicePtr or
+        in_node.op == ir::Op::SliceSlice or in_node.op == ir::Op::PtrOffset or
+        in_node.op == ir::Op::PtrValue or in_node.op == ir::Op::UnionPayloadRef or
+        in_node.op == ir::Op::Id or in_node.op == ir::Op::CtSecret or
+        in_node.op == ir::Op::CtDeclassify or in_node.op == ir::Op::SliceLen or
+        in_node.op == ir::Op::PtrHas or in_node.op == ir::Op::SliceIndex or
+        in_node.op == ir::Op::SliceStore or in_node.op == ir::Op::SliceFill or
+        in_node.op == ir::Op::SliceCompare or in_node.op == ir::Op::VectorLoad or
+        in_node.op == ir::Op::VectorStore or in_node.op == ir::Op::UnionLoad or
+        (in_node.op == ir::Op::Cast and direct_addr_cast_allowed(module, in_node, addrs));
+}
+
+fn direct_closed_op_uses_addrs_safely(module: ir::Module, in_node: ir::InstrNode, addrs: array::Array<i64>) -> bool {
+    var ai = 0;
+    while in_node.args.get(ai) |arg| {
+        if nrvo_in_list(addrs, arg.name) {
+            let ok = (ai == 0 and direct_op_allows_addr_arg0(module, in_node, addrs)) or
+                (ai == 1 and in_node.op == ir::Op::SliceCompare);
+            if !ok {
+                return false;
+            }
+        }
+        ai = ai + 1;
+    }
+    var fi = 0;
+    while in_node.fields.get(fi) |field| {
+        fi = fi + 1;
+        if nrvo_in_list(addrs, field.value.name) {
+            return false;
+        }
+    }
+    var inc_i = 0;
+    while in_node.incoming.get(inc_i) |inc| {
+        inc_i = inc_i + 1;
+        if nrvo_in_list(addrs, inc.value.name) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn (self: Selector) compute_closed_non_escaping_callee_rec(
+    var vr: mem::Region, module: ir::Module, callee: ir::Function, var visited: array::Array<i64> in vr, depth: i64
+) -> bool {
+    if depth <= 0 {
+        return false;
+    }
+    let fnode = module.function_nodes.at(callee.node);
+    if fnode.blocks.len() == 0 {
+        return false;
+    }
+    if module.unsafe_functions.contains(ir::name_id(fnode.name)) {
+        return false;
+    }
+    if nrvo_in_list(visited, fnode.name) {
+        return false;
+    }
+    if !ir::is_pure_non_alias_scalar(module, fnode.return_type) {
+        return false;
+    }
+    var pi = 0;
+    while fnode.params.get(pi) |param| {
+        pi = pi + 1;
+        if !module.names.is_reference_type(param.type_name) and
+            !ir::is_pure_non_alias_scalar(module, param.type_name) {
+            return false;
+        }
+    }
+    visited.push(var vr, ir::name_id(fnode.name));
+    var ok = true;
+    region check_r(mem::page_backing()) {
+        var allowed_addrs = array::new<i64>(var check_r);
+        pi = 0;
+        while fnode.params.get(pi) |param| {
+            pi = pi + 1;
+            if module.names.is_reference_type(param.type_name) {
+                let _ = nrvo_push_unique(var check_r, var allowed_addrs, param.name);
+            }
+        }
+        var bi = 0;
+        while fnode.blocks.get(bi) |block| {
+            bi = bi + 1;
+            let bnode = module.blocks.at(block.node);
+            var ii = 0;
+            while bnode.instrs.get(ii) |ins| {
+                ii = ii + 1;
+                let in_node = module.instrs.at(ins.node);
+                if in_node.op == ir::Op::LocalSlot and !ir::is_debug_slot(in_node) and
+                    !ir::is_empty(in_node.result.name) {
+                    let _ = nrvo_push_unique(var check_r, var allowed_addrs, in_node.result.name);
+                }
+            }
+        }
+        var grew = true;
+        var rounds = 0;
+        while grew and rounds < 16 {
+            grew = false;
+            rounds = rounds + 1;
+            bi = 0;
+            while fnode.blocks.get(bi) |block| {
+                bi = bi + 1;
+                let bnode = module.blocks.at(block.node);
+                var ii = 0;
+                while bnode.instrs.get(ii) |ins| {
+                    ii = ii + 1;
+                    let in_node = module.instrs.at(ins.node);
+                    if ir::is_derived_pointer_op(in_node.op) {
+                        if in_node.args.get(0) |a0| {
+                            if nrvo_in_list(allowed_addrs, a0.name) and !ir::is_empty(in_node.result.name) {
+                                if nrvo_push_unique(var check_r, var allowed_addrs, in_node.result.name) {
+                                    grew = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if grew {
+            ok = false;
+        }
+        if ok {
+            bi = 0;
+            while fnode.blocks.get(bi) |block| {
+                bi = bi + 1;
+                let bnode = module.blocks.at(block.node);
+                var ii = 0;
+                while bnode.instrs.get(ii) |ins| {
+                    ii = ii + 1;
+                    let in_node = module.instrs.at(ins.node);
+                    if in_node.cleanups.len() > 0 {
+                        ok = false;
+                        break;
+                    }
+                    if in_node.op == ir::Op::Call {
+                        if !ir::is_empty(in_node.extern_abi) or hostabi::is_builtin(module, in_node.operand) {
+                            ok = false;
+                            break;
+                        }
+                        if self.callee(module, in_node.operand) |sub| {
+                            let sub_node = module.function_nodes.at(sub.node);
+                            if in_node.args.len() != sub_node.params.len() {
+                                ok = false;
+                                break;
+                            }
+                            var sai = 0;
+                            while in_node.args.get(sai) |sarg| {
+                                if sub_node.params.get(sai) |sparam| {
+                                    if module.names.is_reference_type(sparam.type_name) {
+                                        if !nrvo_in_list(allowed_addrs, sarg.name) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    } else if !ir::is_pure_non_alias_scalar(module, sparam.type_name) or
+                                        nrvo_in_list(allowed_addrs, sarg.name) {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                                sai = sai + 1;
+                            }
+                            if !ok or !self.compute_closed_non_escaping_callee_rec(var vr, module, sub, var visited, depth - 1) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else if !is_closed_sret_op(module, in_node, allowed_addrs) or
+                        !direct_closed_op_uses_addrs_safely(module, in_node, allowed_addrs) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                if nrvo_in_list(allowed_addrs, bnode.terminator.value.name) or
+                    nrvo_in_list(allowed_addrs, bnode.terminator.cond.name) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    let _ = visited.pop();
+    return ok;
+}
+
+fn (self: Selector) compute_closed_non_escaping_callee(module: ir::Module, callee: ir::Function) -> bool {
+    region vr(mem::page_backing()) {
+        var visited = array::new<i64>(var vr);
+        return self.compute_closed_non_escaping_callee_rec(var vr, module, callee, var visited, 8);
+    }
+}
+
+fn (self: Selector) call_does_not_escape_arg(module: ir::Module, node: ir::InstrNode, arg_index: i64) -> bool {
+    if node.op != ir::Op::Call or !ir::is_empty(node.extern_abi) or hostabi::is_builtin(module, node.operand) {
+        return false;
+    }
+    let callee = self.callee(module, node.operand) orelse return false;
+    let fnode = module.function_nodes.at(callee.node);
+    if module.unsafe_functions.contains(ir::name_id(fnode.name)) {
+        return false;
+    }
+    if !ir::is_pure_non_alias_scalar(module, fnode.return_type) {
+        return false;
+    }
+    let count = fnode.params.len();
+    if arg_index < 0 or arg_index >= count {
+        return false;
+    }
+    var pi = 0;
+    while pi < count {
+        let param = fnode.params.get(pi) orelse return false;
+        if pi == arg_index {
+            if !module.names.is_reference_type(param.type_name) {
+                return false;
+            }
+        } else if !ir::is_pure_non_alias_scalar(module, param.type_name) {
+            return false;
+        }
+        pi = pi + 1;
+    }
+    return self.is_closed_non_escaping_callee(module, node.operand, callee);
+}
+
+fn (self: Selector) non_aliasing_local_slot_dest(
+    module: ir::Module, caller: ir::FunctionNode, call: ir::InstrNode, dest_name: ir::Name
+) -> bool {
+    var is_slot = false;
+    var dest_elem_type = ir::empty_name();
+    var bi = 0;
+    while caller.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let bnode = module.blocks.at(block.node);
+        var ii = 0;
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == ir::Op::LocalSlot and !ir::is_debug_slot(node) and ir::same_name(node.result.name, dest_name) {
+                if node.args.get(0) |init_val| {
+                    dest_elem_type = init_val.type_name;
+                    is_slot = true;
+                }
+                break;
+            }
+        }
+        if is_slot {
+            break;
+        }
+    }
+    if !is_slot or !ir::is_pure_plain_data(module, dest_elem_type) {
+        return false;
+    }
+    region alias_r(mem::page_backing()) {
+        var derived = array::new<i64>(var alias_r);
+        derived.push(var alias_r, ir::name_id(dest_name));
+        var grew = true;
+        var rounds = 0;
+        while grew and rounds < 16 {
+            grew = false;
+            rounds = rounds + 1;
+            bi = 0;
+            while caller.blocks.get(bi) |block| {
+                bi = bi + 1;
+                let bnode = module.blocks.at(block.node);
+                var ii = 0;
+                while bnode.instrs.get(ii) |instr| {
+                    ii = ii + 1;
+                    let node = module.instrs.at(instr.node);
+                    if ir::is_derived_pointer_op(node.op) {
+                        if node.args.get(0) |a0| {
+                            if nrvo_in_list(derived, a0.name) and !ir::is_empty(node.result.name) {
+                                if nrvo_push_unique(var alias_r, var derived, node.result.name) {
+                                    grew = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if grew {
+            return false;
+        }
+        var ai = 0;
+        while call.args.get(ai) |arg| {
+            ai = ai + 1;
+            if nrvo_in_list(derived, arg.name) {
+                return false;
+            }
+        }
+        bi = 0;
+        while caller.blocks.get(bi) |block| {
+            bi = bi + 1;
+            let bnode = module.blocks.at(block.node);
+            var ii = 0;
+            while bnode.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                var k = 0;
+                while node.args.get(k) |arg| {
+                    if nrvo_in_list(derived, arg.name) {
+                        var safe_use = false;
+                        if k == 0 and (node.op == ir::Op::RefLoad or node.op == ir::Op::RefStore or
+                            node.op == ir::Op::FieldRef or node.op == ir::Op::FieldRefSet or
+                            node.op == ir::Op::FieldAddr or node.op == ir::Op::BufferAddr or
+                            node.op == ir::Op::BufferAsBytes or node.op == ir::Op::SlicePtr or
+                            node.op == ir::Op::PtrOffset or node.op == ir::Op::PtrValue or
+                            node.op == ir::Op::UnionPayloadRef or node.op == ir::Op::Id or
+                            node.op == ir::Op::CtSecret or node.op == ir::Op::CtDeclassify or
+                            node.op == ir::Op::SliceLen or node.op == ir::Op::SliceIndex or
+                            node.op == ir::Op::SliceStore or node.op == ir::Op::SliceFill or
+                            node.op == ir::Op::SliceSlice or node.op == ir::Op::VectorLoad or
+                            node.op == ir::Op::VectorStore or
+                            (node.op == ir::Op::Cast and direct_addr_cast_allowed(module, node, derived))) {
+                            safe_use = true;
+                        } else if node.op == ir::Op::Call and self.call_does_not_escape_arg(module, node, k) {
+                            safe_use = true;
+                        }
+                        if !safe_use {
+                            return false;
+                        }
+                    }
+                    k = k + 1;
+                }
+                var fi = 0;
+                while node.fields.get(fi) |field| {
+                    fi = fi + 1;
+                    if nrvo_in_list(derived, field.value.name) {
+                        return false;
+                    }
+                }
+                var inc_i = 0;
+                while node.incoming.get(inc_i) |inc| {
+                    inc_i = inc_i + 1;
+                    if nrvo_in_list(derived, inc.value.name) {
+                        return false;
+                    }
+                }
+                var cl_i = 0;
+                while node.cleanups.get(cl_i) |cl| {
+                    cl_i = cl_i + 1;
+                    var cai = 0;
+                    while module.cleanup_arg(cl, cai) |carg| {
+                        cai = cai + 1;
+                        if nrvo_in_list(derived, carg.name) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if nrvo_in_list(derived, bnode.terminator.value.name) or
+                nrvo_in_list(derived, bnode.terminator.cond.name) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn (var self: Selector) forwarding_callee(
+    module: ir::Module, caller: ir::FunctionNode, call: ir::InstrNode, store: ir::InstrNode
+) -> ?ir::Function {
+    if call.op != ir::Op::Call or !ir::is_empty(call.extern_abi) or
+        store.op != ir::Op::RefStore or self.uses(call.result.name) != 1 or hostabi::is_builtin(module, call.operand) {
         return null;
     }
-    return callee;
+    let value = store.args.get(1) orelse return null;
+    let shape = self.shapes.of(module, value.type_name);
+    if !ir::same_name(value.name, call.result.name) or shape.class != Class::Aggregate or
+        is_slice(module, value.type_name) {
+        return null;
+    }
+    let callee = self.callee(module, call.operand) orelse return null;
+    if self.fp_struct_return_info(module, module.function_nodes.at(callee.node)).count > 0 {
+        return null;
+    }
+    if module.optimized and self.is_terminal_struct_callee(module, call.operand, callee) {
+        return callee;
+    }
+    if aggregate_result_words(module, value.type_name, shape) > 0 {
+        return null;
+    }
+    let pointer = store.args.get(0) orelse return null;
+    if self.is_scalar_only_sret(module, call.operand, callee) or
+        self.non_aliasing_local_slot_dest(module, caller, call, pointer.name) {
+        return callee;
+    }
+    return null;
 }
 
 fn (var self: Selector) returned_call(module: ir::Module, call: ir::InstrNode, term: ir::Terminator) -> ?ir::Function {
