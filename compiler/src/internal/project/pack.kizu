@@ -1,0 +1,595 @@
+import compiler::internal::buildcache;
+import compiler::internal::sha256;
+import std::array;
+import std::compress;
+import std::mem;
+import std::string;
+
+pub fn check_pack_magic() -> []u8 {
+    return "KZCPK001";
+}
+
+pub fn std_pack_magic() -> []u8 {
+    return "KZSPK001";
+}
+
+pub fn check_pack_chunk_size() -> i64 {
+    return 32;
+}
+
+pub fn std_pack_chunk_size() -> i64 {
+    return 16;
+}
+
+pub struct PackSlice {
+    pub start: i64,
+    pub end: i64,
+}
+
+pub struct PackChunkRef {
+    pub off: i64,
+    pub clen: i64,
+    pub ulen: i64,
+}
+
+pub struct PackHeader {
+    pub flags: i64,
+    pub manifest_off: i64,
+    pub manifest_clen: i64,
+    pub manifest_ulen: i64,
+    pub chunks: array::Array<PackChunkRef>,
+}
+
+pub struct StubEntry {
+    pub kept: array::Array<i64>,
+    pub priv_names: array::Array<string::String>,
+    pub pub_stub: string::String,
+    pub priv_decls: string::String,
+}
+
+pub struct DecodedStubChunk {
+    pub entries: array::Array<StubEntry>,
+}
+
+pub struct StdStubEntry {
+    pub kept: array::Array<i64>,
+    pub stripped: string::String,
+}
+
+pub struct DecodedStdChunk {
+    pub entries: array::Array<StdStubEntry>,
+}
+
+pub fn pack_put_u32_le(var r: mem::Region, var out: string::String, val: i64) -> void {
+    let v = cast<u64>(val);
+    out.append_byte(var r, cast<u8>(v & 255));
+    out.append_byte(var r, cast<u8>((v >> 8) & 255));
+    out.append_byte(var r, cast<u8>((v >> 16) & 255));
+    out.append_byte(var r, cast<u8>((v >> 24) & 255));
+    return;
+}
+
+pub fn pack_get_u32_le(bytes: []u8, var at: i64) -> ?i64 {
+    if at < 0 or at + 4 > mem::len(bytes) {
+        return null;
+    }
+    let b0 = cast<u64>(bytes[at]);
+    let b1 = cast<u64>(bytes[at + 1]);
+    let b2 = cast<u64>(bytes[at + 2]);
+    let b3 = cast<u64>(bytes[at + 3]);
+    at = at + 4;
+    return cast<i64>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
+pub fn pack_put_u64_le(var r: mem::Region, var out: string::String, val: i64) -> void {
+    let v = cast<u64>(val);
+    for 0..8 |i| {
+        out.append_byte(var r, cast<u8>((v >> cast<u64>(i * 8)) & 255));
+    }
+    return;
+}
+
+pub fn pack_get_u64_le(bytes: []u8, var at: i64) -> ?i64 {
+    if at < 0 or at + 8 > mem::len(bytes) {
+        return null;
+    }
+    var v: u64 = 0;
+    for 0..8 |i| {
+        v = v | (cast<u64>(bytes[at + i]) << cast<u64>(i * 8));
+    }
+    at = at + 8;
+    return cast<i64>(v);
+}
+
+pub fn pack_put_uvarint(var r: mem::Region, var out: string::String, val: i64) -> void {
+    var left = cast<u64>(val);
+    while true {
+        let low = left & 127;
+        left = left >> 7;
+        if left == 0 {
+            out.append_byte(var r, cast<u8>(low));
+            return;
+        }
+        out.append_byte(var r, cast<u8>(low | 128));
+    }
+    return;
+}
+
+pub fn pack_get_uvarint(bytes: []u8, var at: i64) -> ?i64 {
+    let total = mem::len(bytes);
+    var acc: u64 = 0;
+    var shift: u64 = 0;
+    var steps = 0;
+    while at < total and steps < 10 {
+        let byte = cast<u64>(bytes[at]);
+        at = at + 1;
+        steps = steps + 1;
+        if steps == 10 and (byte & 126) != 0 {
+            return null;
+        }
+        acc = acc | ((byte & 127) << shift);
+        if (byte & 128) == 0 {
+            let signed = cast<i64>(acc);
+            if signed < 0 {
+                return null;
+            }
+            return signed;
+        }
+        shift = shift + 7;
+    }
+    return null;
+}
+
+pub fn pack_put_svarint(var r: mem::Region, var out: string::String, val: i64) -> void {
+    var left = cast<u64>((val << 1) ^ (val >> 63));
+    while true {
+        let low = left & 127;
+        left = left >> 7;
+        if left == 0 {
+            out.append_byte(var r, cast<u8>(low));
+            return;
+        }
+        out.append_byte(var r, cast<u8>(low | 128));
+    }
+    return;
+}
+
+pub fn pack_get_svarint(bytes: []u8, var at: i64) -> ?i64 {
+    let total = mem::len(bytes);
+    var acc: u64 = 0;
+    var shift: u64 = 0;
+    var steps = 0;
+    while at < total and steps < 10 {
+        let byte = cast<u64>(bytes[at]);
+        at = at + 1;
+        steps = steps + 1;
+        if steps == 10 and (byte & 126) != 0 {
+            return null;
+        }
+        acc = acc | ((byte & 127) << shift);
+        if (byte & 128) == 0 {
+            let raw = cast<i64>(acc >> 1);
+            let neg = 0 - cast<i64>(acc & 1);
+            return raw ^ neg;
+        }
+        shift = shift + 7;
+    }
+    return null;
+}
+
+pub fn pack_put_bytes(var r: mem::Region, var out: string::String, data: []u8) -> void {
+    pack_put_uvarint(var r, var out, mem::len(data));
+    out.append_bytes(var r, data);
+    return;
+}
+
+pub fn pack_get_bytes(bytes: []u8, var at: i64) -> ?PackSlice {
+    let length = pack_get_uvarint(bytes, var at) orelse return null;
+    if length < 0 or at < 0 or at > mem::len(bytes) or length > mem::len(bytes) - at {
+        return null;
+    }
+    let start = at;
+    at = at + length;
+    return PackSlice { start: start, end: at };
+}
+
+pub fn pack_put_hex32(var r: mem::Region, var out: string::String, hex: []u8) -> bool {
+    var raw = [32]u8{};
+    if !sha256::parse_hex_32(hex, var raw) {
+        return false;
+    }
+    let view = raw.as_bytes();
+    out.append_bytes(var r, view);
+    return true;
+}
+
+pub fn pack_get_hex32(var r: mem::Region, bytes: []u8, var at: i64, var out: string::String) -> bool {
+    if at < 0 or at + 32 > mem::len(bytes) {
+        return false;
+    }
+    var raw = [32]u8{};
+    for 0..32 |i| {
+        raw[i] = bytes[at + i];
+    }
+    at = at + 32;
+    sha256::append_hex_from_bytes_32(var r, raw, var out);
+    return true;
+}
+
+pub fn pack_put_stamp(var r: mem::Region, var out: string::String, stamp: buildcache::FileStamp) -> void {
+    pack_put_svarint(var r, var out, stamp.dev);
+    pack_put_svarint(var r, var out, stamp.ino);
+    pack_put_svarint(var r, var out, stamp.mode);
+    pack_put_svarint(var r, var out, stamp.size);
+    pack_put_svarint(var r, var out, stamp.mtime_sec);
+    pack_put_svarint(var r, var out, stamp.mtime_nsec);
+    pack_put_svarint(var r, var out, stamp.ctime_sec);
+    pack_put_svarint(var r, var out, stamp.ctime_nsec);
+    return;
+}
+
+pub fn pack_get_stamp(bytes: []u8, var at: i64) -> ?buildcache::FileStamp {
+    let dev = pack_get_svarint(bytes, var at) orelse return null;
+    let ino = pack_get_svarint(bytes, var at) orelse return null;
+    let mode = pack_get_svarint(bytes, var at) orelse return null;
+    let size = pack_get_svarint(bytes, var at) orelse return null;
+    let mtime_sec = pack_get_svarint(bytes, var at) orelse return null;
+    let mtime_nsec = pack_get_svarint(bytes, var at) orelse return null;
+    let ctime_sec = pack_get_svarint(bytes, var at) orelse return null;
+    let ctime_nsec = pack_get_svarint(bytes, var at) orelse return null;
+    if ino == 0 or size < 0 or mtime_nsec < 0 or mtime_nsec >= 1000000000 or
+        ctime_nsec < 0 or ctime_nsec >= 1000000000 {
+        return null;
+    }
+    return buildcache::FileStamp {
+        dev: dev,
+        ino: ino,
+        mode: mode,
+        size: size,
+        mtime_sec: mtime_sec,
+        mtime_nsec: mtime_nsec,
+        ctime_sec: ctime_sec,
+        ctime_nsec: ctime_nsec
+    };
+}
+
+pub fn pack_verify_header(var r: mem::Region, bytes: []u8, magic: []u8) -> ?PackHeader {
+    let total = mem::len(bytes);
+    if total < 80 or mem::len(magic) != 8 {
+        return null;
+    }
+    if !mem::equal_bytes(bytes[0..8], magic) {
+        return null;
+    }
+    let body_end = total - 32;
+    let expected = sha256::blake3_bytes(bytes[0..body_end]);
+    let expected_view = expected.as_bytes();
+    if !mem::equal_bytes(expected_view, bytes[body_end..total]) {
+        return null;
+    }
+    var at = 8;
+    let flags = pack_get_u32_le(bytes, var at) orelse return null;
+    let chunk_count = pack_get_u32_le(bytes, var at) orelse return null;
+    let manifest_off = pack_get_u64_le(bytes, var at) orelse return null;
+    let manifest_clen = pack_get_u64_le(bytes, var at) orelse return null;
+    let manifest_ulen = pack_get_u64_le(bytes, var at) orelse return null;
+    let chunk_table_off = pack_get_u64_le(bytes, var at) orelse return null;
+    if flags < 0 or flags > 1 or chunk_count < 0 or chunk_count > 65536 {
+        return null;
+    }
+    if manifest_off < 48 or manifest_off > body_end or manifest_clen < 0 or manifest_clen > body_end - manifest_off {
+        return null;
+    }
+    if manifest_ulen < 0 or manifest_ulen > 67108864 {
+        return null;
+    }
+    let table_bytes = chunk_count * 24;
+    if chunk_table_off < manifest_off + manifest_clen or chunk_table_off > body_end or table_bytes > body_end - chunk_table_off {
+        return null;
+    }
+    let chunks_start = chunk_table_off + table_bytes;
+    var chunks = array::with_capacity<PackChunkRef>(var r, chunk_count);
+    var tcursor = chunk_table_off;
+    for 0..chunk_count |_| {
+        let off = pack_get_u64_le(bytes, var tcursor) orelse return null;
+        let clen = pack_get_u64_le(bytes, var tcursor) orelse return null;
+        let ulen = pack_get_u64_le(bytes, var tcursor) orelse return null;
+        if off < chunks_start or off > body_end or clen < 0 or clen > body_end - off or ulen < 0 or ulen > 16777216 {
+            return null;
+        }
+        chunks.push(var r, PackChunkRef { off: off, clen: clen, ulen: ulen });
+    }
+    return PackHeader {
+        flags: flags,
+        manifest_off: manifest_off,
+        manifest_clen: manifest_clen,
+        manifest_ulen: manifest_ulen,
+        chunks: move chunks
+    };
+}
+
+pub fn pack_decode_manifest(var r: mem::Region, bytes: []u8, header: PackHeader) -> ?string::String {
+    let slice = bytes[header.manifest_off..header.manifest_off + header.manifest_clen];
+    if (header.flags & 1) != 0 {
+        let decoded = compress::zstd_decompress(var r, slice, mem::Limit::Bytes(67108864)) catch return null;
+        if decoded.len() != header.manifest_ulen {
+            return null;
+        }
+        return move decoded;
+    }
+    if mem::len(slice) != header.manifest_ulen {
+        return null;
+    }
+    return string::from_bytes(var r, slice);
+}
+
+pub fn pack_build_container(
+    var r: mem::Region,
+    magic: []u8,
+    manifest_raw: []u8,
+    chunk_blobs: array::Array<string::String>,
+    chunk_ulens: array::Array<i64>,
+    var out: string::String
+) -> void {
+    region scratch(r) {
+        let manifest_ulen = mem::len(manifest_raw);
+        let compressed = compress::zstd_compress(var scratch, manifest_raw);
+        let manifest_comp = compressed.as_bytes();
+        let use_zstd = mem::len(manifest_comp) < manifest_ulen;
+        let manifest_payload = if use_zstd { manifest_comp } else { manifest_raw };
+        let manifest_clen = mem::len(manifest_payload);
+        let flags = if use_zstd { 1 } else { 0 };
+        let chunk_count = chunk_blobs.len();
+        let manifest_off = 48;
+        let chunk_table_off = manifest_off + manifest_clen;
+        let chunks_start = chunk_table_off + chunk_count * 24;
+        out.append_bytes(var r, magic);
+        pack_put_u32_le(var r, var out, flags);
+        pack_put_u32_le(var r, var out, chunk_count);
+        pack_put_u64_le(var r, var out, manifest_off);
+        pack_put_u64_le(var r, var out, manifest_clen);
+        pack_put_u64_le(var r, var out, manifest_ulen);
+        pack_put_u64_le(var r, var out, chunk_table_off);
+        out.append_bytes(var r, manifest_payload);
+        var cur_off = chunks_start;
+        for 0..chunk_count |ci| {
+            var clen = 0;
+            if chunk_blobs.at(ci) |blob| {
+                clen = blob.len();
+            }
+            let ulen = chunk_ulens.get(ci) orelse 0;
+            pack_put_u64_le(var r, var out, cur_off);
+            pack_put_u64_le(var r, var out, clen);
+            pack_put_u64_le(var r, var out, ulen);
+            cur_off = cur_off + clen;
+        }
+        for 0..chunk_count |ci| {
+            if chunk_blobs.at(ci) |blob| {
+                out.append_bytes(var r, blob.as_bytes());
+            }
+        }
+        var sum_buf = string::new(var scratch);
+        with out.as_bytes() |body_bytes| {
+            let checksum = sha256::blake3_bytes(body_bytes);
+            sum_buf.append_bytes(var scratch, checksum.as_bytes());
+        }
+        out.append_bytes(var r, sum_buf.as_bytes());
+    }
+    return;
+}
+
+pub fn pack_encode_stub_chunk(
+    var r: mem::Region,
+    entries: array::Array<StubEntry>,
+    var out_comp: string::String
+) -> i64 {
+    return pack_encode_stub_chunk_range(var r, entries, 0, entries.len(), var out_comp);
+}
+
+pub fn pack_encode_stub_chunk_range(
+    var r: mem::Region,
+    entries: array::Array<StubEntry>,
+    start: i64,
+    end: i64,
+    var out_comp: string::String
+) -> i64 {
+    var ulen = 0;
+    region scratch(r) {
+        var raw = string::new(var scratch);
+        let count = end - start;
+        pack_put_uvarint(var scratch, var raw, count);
+        var idx = start;
+        while idx < end {
+            if entries.at(idx) |entry| {
+                pack_put_uvarint(var scratch, var raw, entry.kept.len());
+                var ki = 0;
+                while entry.kept.get(ki) |off| {
+                    ki = ki + 1;
+                    pack_put_uvarint(var scratch, var raw, off);
+                }
+                pack_put_uvarint(var scratch, var raw, entry.priv_names.len());
+                var ni = 0;
+                while entry.priv_names.at(ni) |pname| {
+                    ni = ni + 1;
+                    pack_put_bytes(var scratch, var raw, pname.as_bytes());
+                }
+                pack_put_bytes(var scratch, var raw, entry.pub_stub.as_bytes());
+                pack_put_bytes(var scratch, var raw, entry.priv_decls.as_bytes());
+            }
+            idx = idx + 1;
+        }
+        let raw_bytes = raw.as_bytes();
+        ulen = mem::len(raw_bytes);
+        let comp = compress::zstd_compress(var scratch, raw_bytes);
+        out_comp.append_bytes(var r, comp.as_bytes());
+    }
+    return ulen;
+}
+
+pub fn pack_decode_stub_chunk(
+    var r: mem::Region,
+    pack_bytes: []u8,
+    header: PackHeader,
+    chunk_id: i64
+) -> ?DecodedStubChunk {
+    let cref = header.chunks.get(chunk_id) orelse return null;
+    let slice = pack_bytes[cref.off..cref.off + cref.clen];
+    region scratch(r) {
+        let raw = compress::zstd_decompress(var scratch, slice, mem::Limit::Bytes(16777216)) catch return null;
+        if raw.len() != cref.ulen {
+            return null;
+        }
+        let bytes = raw.as_bytes();
+        var at = 0;
+        let count = pack_get_uvarint(bytes, var at) orelse return null;
+        if count < 0 or count > 4096 {
+            return null;
+        }
+        var entries = array::with_capacity<StubEntry>(var r, count);
+        for 0..count |_| {
+            let kcount = pack_get_uvarint(bytes, var at) orelse return null;
+            if kcount < 0 or kcount > 65536 {
+                return null;
+            }
+            var kept = array::with_capacity<i64>(var r, kcount);
+            for 0..kcount |_ki| {
+                let off = pack_get_uvarint(bytes, var at) orelse return null;
+                kept.push(var r, off);
+            }
+            let ncount = pack_get_uvarint(bytes, var at) orelse return null;
+            if ncount < 0 or ncount > 65536 {
+                return null;
+            }
+            var priv_names = array::with_capacity<string::String>(var r, ncount);
+            for 0..ncount |_ni| {
+                let ns = pack_get_bytes(bytes, var at) orelse return null;
+                let item = string::from_bytes(var r, bytes[ns.start..ns.end]);
+                priv_names.push(var r, move item);
+            }
+            let ps = pack_get_bytes(bytes, var at) orelse return null;
+            let pd = pack_get_bytes(bytes, var at) orelse return null;
+            let pub_stub_str = string::from_bytes(var r, bytes[ps.start..ps.end]);
+            let priv_decls_str = string::from_bytes(var r, bytes[pd.start..pd.end]);
+            entries.push(var r, StubEntry {
+                kept: move kept,
+                priv_names: move priv_names,
+                pub_stub: move pub_stub_str,
+                priv_decls: move priv_decls_str
+            });
+        }
+        if at != mem::len(bytes) {
+            return null;
+        }
+        return DecodedStubChunk { entries: move entries };
+    }
+}
+
+pub fn pack_encode_std_chunk_range(
+    var r: mem::Region,
+    entries: array::Array<StdStubEntry>,
+    start: i64,
+    end: i64,
+    var out_comp: string::String
+) -> i64 {
+    var ulen = 0;
+    region scratch(r) {
+        var raw = string::new(var scratch);
+        let count = end - start;
+        pack_put_uvarint(var scratch, var raw, count);
+        var idx = start;
+        while idx < end {
+            if entries.at(idx) |entry| {
+                pack_put_uvarint(var scratch, var raw, entry.kept.len());
+                var ki = 0;
+                while entry.kept.get(ki) |off| {
+                    ki = ki + 1;
+                    pack_put_uvarint(var scratch, var raw, off);
+                }
+                pack_put_bytes(var scratch, var raw, entry.stripped.as_bytes());
+            }
+            idx = idx + 1;
+        }
+        let raw_bytes = raw.as_bytes();
+        ulen = mem::len(raw_bytes);
+        let comp = compress::zstd_compress(var scratch, raw_bytes);
+        out_comp.append_bytes(var r, comp.as_bytes());
+    }
+    return ulen;
+}
+
+pub fn pack_decode_std_chunk(
+    var r: mem::Region,
+    pack_bytes: []u8,
+    header: PackHeader,
+    chunk_id: i64
+) -> ?DecodedStdChunk {
+    let cref = header.chunks.get(chunk_id) orelse return null;
+    let slice = pack_bytes[cref.off..cref.off + cref.clen];
+    region scratch(r) {
+        let raw = compress::zstd_decompress(var scratch, slice, mem::Limit::Bytes(16777216)) catch return null;
+        if raw.len() != cref.ulen {
+            return null;
+        }
+        let bytes = raw.as_bytes();
+        var at = 0;
+        let count = pack_get_uvarint(bytes, var at) orelse return null;
+        if count < 0 or count > 4096 {
+            return null;
+        }
+        var entries = array::with_capacity<StdStubEntry>(var r, count);
+        for 0..count |_| {
+            let kcount = pack_get_uvarint(bytes, var at) orelse return null;
+            if kcount < 0 or kcount > 65536 {
+                return null;
+            }
+            var kept = array::with_capacity<i64>(var r, kcount);
+            for 0..kcount |_ki| {
+                let off = pack_get_uvarint(bytes, var at) orelse return null;
+                kept.push(var r, off);
+            }
+            let ss = pack_get_bytes(bytes, var at) orelse return null;
+            let stripped_str = string::from_bytes(var r, bytes[ss.start..ss.end]);
+            entries.push(var r, StdStubEntry {
+                kept: move kept,
+                stripped: move stripped_str
+            });
+        }
+        if at != mem::len(bytes) {
+            return null;
+        }
+        return DecodedStdChunk { entries: move entries };
+    }
+}
+
+pub fn pack_rel_path(var r: mem::Region, root: []u8, full: []u8) -> string::String {
+    let root_len = mem::len(root);
+    if root_len == 0 {
+        return string::from_bytes(var r, full);
+    }
+    if mem::len(full) == root_len and mem::equal_bytes(full, root) {
+        return string::from_bytes(var r, ".");
+    }
+    if mem::len(full) > root_len + 1 and mem::starts_with(full, root) and full[root_len] == '/' {
+        return string::from_bytes(var r, full[root_len + 1..mem::len(full)]);
+    }
+    return string::from_bytes(var r, full);
+}
+
+pub fn pack_join_rel(var r: mem::Region, root: []u8, rel: []u8) -> string::String {
+    if mem::len(root) == 0 {
+        return string::from_bytes(var r, rel);
+    }
+    if mem::len(rel) == 1 and rel[0] == '.' {
+        return string::from_bytes(var r, root);
+    }
+    if mem::len(rel) > 0 and rel[0] == '/' {
+        return string::from_bytes(var r, rel);
+    }
+    var out = string::from_bytes(var r, root);
+    let root_len = mem::len(root);
+    if root[root_len - 1] != '/' {
+        out.append_byte(var r, '/');
+    }
+    out.append_bytes(var r, rel);
+    return move out;
+}

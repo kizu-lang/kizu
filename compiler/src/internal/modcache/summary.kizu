@@ -2,9 +2,9 @@ import compiler::internal::buildcache;
 import compiler::internal::fsutil;
 import compiler::internal::project;
 import compiler::internal::sha256;
-import compiler::internal::stdfmt;
 import std::array;
 import std::fs;
+import std::map;
 import std::mem;
 import std::string;
 import std::time;
@@ -12,39 +12,49 @@ import std::time;
 pub struct ModuleSummary {
     pub path: string::String,
     pub source_digest: string::String,
+    pub pub_sig_digest: string::String,
     pub iface_digest: string::String,
     pub uses_print: bool,
     pub has_external_methods: bool,
     pub has_where_predicate: bool,
     pub has_ct_secrets: bool,
     pub ct_escapes_secret: bool,
+    pub has_kept_bodies: bool,
     pub kept: array::Array<i64>,
+    pub all_imports: array::Array<string::String>,
+    pub iface_imports: array::Array<string::String>,
     pub has_fast: bool,
     pub file_names: array::Array<string::String>,
     pub file_stamps: array::Array<buildcache::FileStamp>,
     pub file_digests: array::Array<string::String>,
+    pub file_chunks: array::Array<i64>,
+    pub file_entries: array::Array<i64>,
 }
 
 pub struct CheckSummary {
     pub context_digest: string::String,
     pub global_digest: string::String,
+    pub inputs_digest: string::String,
+    pub root_prefix: string::String,
     pub modules: array::Array<ModuleSummary>,
+}
+
+struct ParsedCheckPack {
+    summary: CheckSummary,
+    header: project::PackHeader,
 }
 
 pub struct CheckSession {
     pub enabled: bool,
     compiler: string::String,
+    root: string::String,
     context: string::String,
     context_digest: string::String,
     dir: string::String,
     key: string::String,
     record_path: string::String,
-    recorded: ?CheckSummary,
+    recorded: ?ParsedCheckPack,
     recorded_bytes: string::String,
-}
-
-fn record_header() -> []u8 {
-    return "kizu-modcache-check-v3";
 }
 
 pub fn open_check_session(io: Io, var r: mem::Region, identity: CheckIdentity) -> CheckSession {
@@ -82,9 +92,11 @@ pub fn open_check_session(io: Io, var r: mem::Region, identity: CheckIdentity) -
     }
     var recorded_bytes = string::new(var r);
     let recorded = read_recorded(io, var r, enabled, record_path, context_digest, var recorded_bytes);
+    let clean_root = fsutil::path_clean(var r, identity.root);
     return CheckSession {
         enabled: enabled and key.len() > 0,
         compiler: string::from_bytes(var r, identity.compiler),
+        root: move clean_root,
         context: move context,
         context_digest: move context_digest,
         dir: move dir,
@@ -102,27 +114,27 @@ fn read_recorded(
     record_path: string::String,
     context_digest: string::String,
     var raw: string::String
-) -> ?CheckSummary {
+) -> ?ParsedCheckPack {
     if !enabled {
         return null;
     }
     let path = record_path.as_bytes();
     let want = context_digest.as_bytes();
-    let text = fsutil::read_file(io, var r, path, mem::Limit::Bytes(16777216)) catch return null;
-    let text_bytes = text.as_bytes();
-    raw.append_bytes(var r, text_bytes);
-    let summary = parse_summary(var r, text_bytes) orelse return null;
-    with summary.context_digest.as_bytes() |have| {
+    let pack = fsutil::read_file(io, var r, path, mem::Limit::Bytes(67108864)) catch return null;
+    let pack_bytes = pack.as_bytes();
+    let parsed = parse_pack_summary_with_header(var r, pack_bytes) orelse return null;
+    with parsed.summary.context_digest.as_bytes() |have| {
         if !mem::equal_bytes(have, want) {
             return null;
         }
     }
-    return move summary;
+    raw.append_bytes(var r, pack_bytes);
+    return move parsed;
 }
 
 pub fn (self: CheckSession) has_hints() -> bool {
-    if self.recorded |summary| {
-        return summary.modules.len() > 0;
+    if self.recorded |pack| {
+        return pack.summary.modules.len() > 0;
     }
     return false;
 }
@@ -143,8 +155,8 @@ pub fn (self: CheckSession) copy_slot_key(var r: mem::Region, var out: string::S
 }
 
 pub fn (self: CheckSession) copy_recorded_global(var r: mem::Region, var out: string::String) -> bool {
-    if self.recorded |summary| {
-        out.append_string(var r, summary.global_digest);
+    if self.recorded |pack| {
+        out.append_string(var r, pack.summary.global_digest);
         return true;
     }
     return false;
@@ -155,16 +167,43 @@ pub fn (self: CheckSession) install(var r: mem::Region, var loader: project::Loa
         return;
     }
     loader.enable_module_tracking();
-    let dir_bytes = self.dir.as_bytes();
-    loader.set_stub_dir(var r, dir_bytes);
     loader.inputs.enabled = true;
     return;
 }
 
+fn clone_pack_header(var r: mem::Region, src: project::PackHeader) -> project::PackHeader {
+    var chunks = array::with_capacity<project::PackChunkRef>(var r, src.chunks.len());
+    var i = 0;
+    while src.chunks.get(i) |item| {
+        i = i + 1;
+        chunks.push(var r, item);
+    }
+    return project::PackHeader {
+        flags: src.flags,
+        manifest_off: src.manifest_off,
+        manifest_clen: src.manifest_clen,
+        manifest_ulen: src.manifest_ulen,
+        chunks: move chunks
+    };
+}
+
+fn clone_string_list(var r: mem::Region, src: array::Array<string::String>) -> array::Array<string::String> {
+    var out = array::with_capacity<string::String>(var r, src.len());
+    var i = 0;
+    while src.at(i) |s| {
+        i = i + 1;
+        let copy = string::from_bytes(var r, s.as_bytes());
+        out.push(var r, move copy);
+    }
+    return move out;
+}
+
 pub fn (self: CheckSession) install_hints(var r: mem::Region, var loader: project::Loader) -> void {
-    if self.recorded |summary| {
+    if self.recorded |pack| {
+        let cloned = clone_pack_header(var r, pack.header);
+        loader.install_check_pack(var r, self.recorded_bytes.as_bytes(), move cloned);
         var index = 0;
-        while summary.modules.at(index) |module| {
+        while pack.summary.modules.at(index) |module| {
             index = index + 1;
             let path_bytes = module.path.as_bytes();
             var kept_copy = array::with_capacity<i64>(var r, module.kept.len());
@@ -173,43 +212,45 @@ pub fn (self: CheckSession) install_hints(var r: mem::Region, var loader: projec
                 ki = ki + 1;
                 kept_copy.push(var r, v);
             }
-            var fnames = array::with_capacity<string::String>(var r, module.file_names.len());
-            var fi = 0;
-            while module.file_names.at(fi) |fn_str| {
-                fi = fi + 1;
-                let fn_bytes = fn_str.as_bytes();
-                let item = string::from_bytes(var r, fn_bytes);
-                fnames.push(var r, move item);
-            }
+            var fnames = clone_string_list(var r, module.file_names);
             var fstamps = array::with_capacity<buildcache::FileStamp>(var r, module.file_stamps.len());
-            fi = 0;
+            var fi = 0;
             while module.file_stamps.get(fi) |st| {
                 fi = fi + 1;
                 fstamps.push(var r, st);
             }
-            var fdigs = array::with_capacity<string::String>(var r, module.file_digests.len());
+            var fdigs = clone_string_list(var r, module.file_digests);
+            var fchunks = array::with_capacity<i64>(var r, module.file_chunks.len());
             fi = 0;
-            while module.file_digests.at(fi) |dg| {
+            while module.file_chunks.get(fi) |cid| {
                 fi = fi + 1;
-                let dg_bytes = dg.as_bytes();
-                let item = string::from_bytes(var r, dg_bytes);
-                fdigs.push(var r, move item);
+                fchunks.push(var r, cid);
             }
-            let src_dig_bytes = module.source_digest.as_bytes();
-            let iface_dig_bytes = module.iface_digest.as_bytes();
+            var fentries = array::with_capacity<i64>(var r, module.file_entries.len());
+            fi = 0;
+            while module.file_entries.get(fi) |eid| {
+                fi = fi + 1;
+                fentries.push(var r, eid);
+            }
             let hint = project::StubHint {
-                source_digest: string::from_bytes(var r, src_dig_bytes),
-                iface_digest: string::from_bytes(var r, iface_dig_bytes),
+                source_digest: string::from_bytes(var r, module.source_digest.as_bytes()),
+                pub_sig_digest: string::from_bytes(var r, module.pub_sig_digest.as_bytes()),
+                iface_digest: string::from_bytes(var r, module.iface_digest.as_bytes()),
                 uses_print: module.uses_print,
                 has_external_methods: module.has_external_methods,
                 has_where_predicate: module.has_where_predicate,
                 has_ct_secrets: module.has_ct_secrets,
                 ct_escapes_secret: module.ct_escapes_secret,
+                has_kept_bodies: module.has_kept_bodies,
                 kept: move kept_copy,
+                all_imports: clone_string_list(var r, module.all_imports),
+                iface_imports: clone_string_list(var r, module.iface_imports),
                 has_fast: module.has_fast,
                 file_names: move fnames,
                 file_stamps: move fstamps,
-                file_digests: move fdigs
+                file_digests: move fdigs,
+                file_chunks: move fchunks,
+                file_entries: move fentries
             };
             loader.add_fast_stub_hint(var r, path_bytes, move hint);
         }
@@ -232,6 +273,20 @@ pub fn (self: CheckSession) matches_global(var r: mem::Region, loader: project::
     }
 }
 
+pub fn (self: CheckSession) matches_inputs(var r: mem::Region, loader: project::Loader) -> bool {
+    if !self.enabled {
+        return false;
+    }
+    region scratch(r) {
+        var inp = string::new(var scratch);
+        let context_bytes = self.context.as_bytes();
+        if !inputs_digest(var scratch, context_bytes, loader, var inp) {
+            return false;
+        }
+        return self.recorded_inputs_is(inp.as_bytes());
+    }
+}
+
 pub fn (self: CheckSession) compute_global(var r: mem::Region, loader: project::Loader, var out: string::String) -> bool {
     if !self.enabled {
         return false;
@@ -240,60 +295,174 @@ pub fn (self: CheckSession) compute_global(var r: mem::Region, loader: project::
     return global_digest(var r, context_bytes, loader, var out);
 }
 
-fn write_stub_sidecar_if_missing(
-    io: Io,
+fn (self: CheckSession) recorded_global_is(global: []u8) -> bool {
+    if self.recorded |pack| {
+        return mem::equal_bytes(global, pack.summary.global_digest.as_bytes());
+    }
+    return false;
+}
+
+fn (self: CheckSession) recorded_inputs_is(inp: []u8) -> bool {
+    if self.recorded |pack| {
+        return mem::equal_bytes(inp, pack.summary.inputs_digest.as_bytes());
+    }
+    return false;
+}
+
+fn decode_old_stub_chunk_into(
     var r: mem::Region,
-    dir_bytes: []u8,
-    file_digest: []u8,
-    file_index: i64,
-    stripped_bytes: []u8,
-    stripped_kept: array::Array<i64>
+    pack_bytes: []u8,
+    header: project::PackHeader,
+    cid: i64,
+    var cache: map::Map<i64, project::DecodedStubChunk>
 ) -> void {
-    if !is_hex_digest(file_digest) {
-        return;
-    }
-    region scratch(r) {
-        var name = string::from_bytes(var scratch, "stub-");
-        name.append_bytes(var scratch, file_digest);
-        name.append_bytes(var scratch, ".v1");
-        let name_bytes = name.as_bytes();
-        let path = fsutil::path_join(var scratch, dir_bytes, name_bytes);
-        let path_bytes = path.as_bytes();
-        let exists = fs::exists(io, path_bytes) catch false;
-        if exists {
-            return;
-        }
-        var body = string::from_bytes(var scratch, "kizu-stub-file-v1\n");
-        body.append_bytes(var scratch, file_digest);
-        body.append_byte(var scratch, '\n');
-        var wrote = 0;
-        var at = 0;
-        while stripped_kept.get(at) |owner| {
-            if owner == file_index {
-                if stripped_kept.get(at + 1) |off| {
-                    if wrote > 0 {
-                        body.append_byte(var scratch, ' ');
-                    }
-                    stdfmt::append_i64(var scratch, var body, off);
-                    wrote = wrote + 1;
-                }
-            }
-            at = at + 2;
-        }
-        body.append_byte(var scratch, '\n');
-        stdfmt::append_i64(var scratch, var body, mem::len(stripped_bytes));
-        body.append_byte(var scratch, '\n');
-        body.append_bytes(var scratch, stripped_bytes);
-        body.append_byte(var scratch, '\n');
-        var out = string::new(var scratch);
-        let body_bytes = body.as_bytes();
-        out.append_bytes(var scratch, body_bytes);
-        sha256::append_blake3_hex_digest_in(var scratch, body_bytes, var out);
-        out.append_byte(var scratch, '\n');
-        let out_bytes = out.as_bytes();
-        buildcache::write_sidecar_atomic(io, var scratch, dir_bytes, ".stub-", file_digest, path_bytes, out_bytes);
-    }
+    let dec = project::pack_decode_stub_chunk(var r, pack_bytes, header, cid) orelse return;
+    if cache.put(var r, cid, move dec) |_| {}
     return;
+}
+
+fn build_stub_entry_from_plan(
+    var r: mem::Region,
+    plan: project::ModulePlan,
+    fi: i64
+) -> project::StubEntry {
+    var kept = array::new<i64>(var r);
+    var at = 0;
+    while plan.stripped_kept.get(at) |owner| {
+        if owner == fi {
+            if plan.stripped_kept.get(at + 1) |off| {
+                kept.push(var r, off);
+            }
+        }
+        at = at + 2;
+    }
+    var priv_names = array::new<string::String>(var r);
+    if plan.priv_names_files.at(fi) |names| {
+        var ni = 0;
+        while names.at(ni) |s| {
+            ni = ni + 1;
+            let copy = string::from_bytes(var r, s.as_bytes());
+            priv_names.push(var r, move copy);
+        }
+    }
+    var pub_stub = string::new(var r);
+    if plan.stripped_files.at(fi) |sf| {
+        pub_stub.append_bytes(var r, sf.as_bytes());
+    }
+    var priv_decls = string::new(var r);
+    if plan.priv_decls_files.at(fi) |pd| {
+        priv_decls.append_bytes(var r, pd.as_bytes());
+    }
+    return project::StubEntry {
+        kept: move kept,
+        priv_names: move priv_names,
+        pub_stub: move pub_stub,
+        priv_decls: move priv_decls
+    };
+}
+
+fn clone_stub_entry(var r: mem::Region, src: project::StubEntry) -> project::StubEntry {
+    var kept = array::with_capacity<i64>(var r, src.kept.len());
+    var i = 0;
+    while src.kept.get(i) |off| {
+        i = i + 1;
+        kept.push(var r, off);
+    }
+    return project::StubEntry {
+        kept: move kept,
+        priv_names: clone_string_list(var r, src.priv_names),
+        pub_stub: string::from_bytes(var r, src.pub_stub.as_bytes()),
+        priv_decls: string::from_bytes(var r, src.priv_decls.as_bytes())
+    };
+}
+
+fn resolve_commit_stub_entry(
+    var r: mem::Region,
+    plan: project::ModulePlan,
+    fi: i64,
+    session: CheckSession,
+    old_pack_bytes: []u8,
+    var old_decoded: map::Map<i64, project::DecodedStubChunk>
+) -> ?project::StubEntry {
+    if !plan.stubbed and fi < plan.stripped_files.len() {
+        return build_stub_entry_from_plan(var r, plan, fi);
+    }
+    let old_cid = plan.file_chunks.get(fi) orelse return null;
+    let old_eid = plan.file_entries.get(fi) orelse return null;
+    if old_cid < 0 or old_eid < 0 {
+        return null;
+    }
+    if !old_decoded.contains(old_cid) {
+        if session.recorded |pack| {
+            decode_old_stub_chunk_into(var r, old_pack_bytes, pack.header, old_cid, var old_decoded);
+        }
+    }
+    if old_decoded.at(old_cid) |dec| {
+        if dec.entries.at(old_eid) |e| {
+            return clone_stub_entry(var r, e);
+        }
+    }
+    return null;
+}
+
+fn append_commit_stub_entry(
+    var r: mem::Region,
+    plan: project::ModulePlan,
+    fi: i64,
+    session: CheckSession,
+    old_pack_bytes: []u8,
+    var old_decoded: map::Map<i64, project::DecodedStubChunk>,
+    var out: array::Array<project::StubEntry>
+) -> bool {
+    let entry = resolve_commit_stub_entry(var r, plan, fi, session, old_pack_bytes, var old_decoded) orelse return false;
+    out.push(var r, move entry);
+    return true;
+}
+
+fn find_override_index(ovs: array::Array<PendingOverride>, entry_id: i64) -> i64 {
+    var i = 0;
+    while ovs.at(i) |ov| {
+        if ov.entry_id == entry_id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+struct PendingOverride {
+    entry_id: i64,
+    entry: project::StubEntry,
+}
+
+fn plan_can_reuse_old_stub(plan: project::ModulePlan, old_mod: ModuleSummary) -> bool {
+    if !old_mod.has_fast or plan.files.len() != old_mod.file_names.len() or
+        old_mod.file_chunks.len() != plan.files.len() or
+        old_mod.file_entries.len() != plan.files.len() {
+        return false;
+    }
+    for 0..plan.files.len() |fi| {
+        let cid = old_mod.file_chunks.get(fi) orelse return false;
+        let eid = old_mod.file_entries.get(fi) orelse return false;
+        if cid < 0 or eid < 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn plan_stub_unchanged(plan: project::ModulePlan, old_mod: ModuleSummary) -> bool {
+    if plan.stubbed {
+        return true;
+    }
+    if plan.has_kept_bodies or plan.has_where_predicate or old_mod.has_kept_bodies or old_mod.has_where_predicate {
+        return false;
+    }
+    if plan.kept.len() != 0 or old_mod.kept.len() != 0 {
+        return false;
+    }
+    return mem::equal_bytes(plan.iface_digest.as_bytes(), old_mod.iface_digest.as_bytes()) and
+        mem::equal_bytes(plan.pub_sig_digest.as_bytes(), old_mod.pub_sig_digest.as_bytes());
 }
 
 pub fn (self: CheckSession) commit(io: Io, var r: mem::Region, loader: project::Loader, speculative: bool) -> bool {
@@ -303,8 +472,10 @@ pub fn (self: CheckSession) commit(io: Io, var r: mem::Region, loader: project::
     let path_bytes = self.record_path.as_bytes();
     region scratch(r) {
         var global = string::new(var scratch);
+        var inp_dig = string::new(var scratch);
         let context_bytes = self.context.as_bytes();
-        if !global_digest(var scratch, context_bytes, loader, var global) {
+        if !global_digest(var scratch, context_bytes, loader, var global) or
+            !inputs_digest(var scratch, context_bytes, loader, var inp_dig) {
             if speculative {
                 return false;
             }
@@ -314,33 +485,273 @@ pub fn (self: CheckSession) commit(io: Io, var r: mem::Region, loader: project::
             return true;
         }
         let global_bytes = global.as_bytes();
-        if speculative and !self.recorded_global_is(global_bytes) {
+        let inp_bytes = inp_dig.as_bytes();
+        if speculative and !loader.tracking.check_closure_only and !self.recorded_global_is(global_bytes) {
             return false;
         }
-        let dir_bytes = self.dir.as_bytes();
+        if speculative and loader.tracking.check_closure_only and !self.recorded_inputs_is(inp_bytes) {
+            return false;
+        }
+        let now_ms = time::unix_millis(io);
+        var valid_plans = array::new<i64>(var scratch);
+        var mod_index_by_path = map::new<[]u8, i64>(var scratch);
         var pi = 0;
         while loader.tracking.plans.at(pi) |plan| {
-            pi = pi + 1;
-            if plan.has_embed or plan.stubbed or !plan.has_fast {
-                continue;
+            if !plan.has_embed {
+                let slot = valid_plans.len();
+                let _ = mod_index_by_path.put(var scratch, plan.path.as_bytes(), slot);
+                valid_plans.push(var scratch, pi);
             }
-            var fi = 0;
-            while plan.stripped_files.at(fi) |sf| {
-                if plan.file_digests.at(fi) |dig| {
-                    let dig_bytes = dig.as_bytes();
-                    let sf_bytes = sf.as_bytes();
-                    write_stub_sidecar_if_missing(io, var scratch, dir_bytes, dig_bytes, fi, sf_bytes, plan.stripped_kept);
+            pi = pi + 1;
+        }
+        let mod_count = valid_plans.len();
+        var file_chunks_per_mod = array::with_capacity<array::Array<i64>>(var scratch, mod_count);
+        var file_entries_per_mod = array::with_capacity<array::Array<i64>>(var scratch, mod_count);
+        var resolved_stamps_per_mod = array::with_capacity<array::Array<buildcache::FileStamp>>(var scratch, mod_count);
+        var mod_can_fast = array::with_capacity<bool>(var scratch, mod_count);
+        for 0..mod_count |mi| {
+            let plan_idx = valid_plans.get_or_panic(mi);
+            var can_fast = false;
+            var stamps = array::new<buildcache::FileStamp>(var scratch);
+            if loader.tracking.plans.at(plan_idx) |plan| {
+                can_fast = plan.has_fast and plan.files.len() > 0 and plan.files.len() == plan.file_digests.len();
+                if can_fast {
+                    var fi = 0;
+                    while plan.files.at(fi) |file| {
+                        if plan.file_digests.at(fi) |dig| {
+                            if !is_hex_digest(dig.as_bytes()) {
+                                can_fast = false;
+                                break;
+                            }
+                        } else {
+                            can_fast = false;
+                            break;
+                        }
+                        if plan.file_stamps.get(fi) |existing| {
+                            stamps.push(var scratch, existing);
+                        } else if buildcache::stamp_file(io, var scratch, file.as_bytes()) |cur| {
+                            if buildcache::stamp_settled(cur, now_ms) {
+                                stamps.push(var scratch, cur);
+                            } else {
+                                can_fast = false;
+                                break;
+                            }
+                        } else {
+                            can_fast = false;
+                            break;
+                        }
+                        fi = fi + 1;
+                    }
                 }
-                fi = fi + 1;
+            }
+            mod_can_fast.push(var scratch, can_fast);
+            resolved_stamps_per_mod.push(var scratch, move stamps);
+            let empty_chunks = array::new<i64>(var scratch);
+            let empty_entries = array::new<i64>(var scratch);
+            file_chunks_per_mod.push(var scratch, move empty_chunks);
+            file_entries_per_mod.push(var scratch, move empty_entries);
+        }
+        var can_incremental_chunks = false;
+        var old_chunk_count = 0;
+        var old_mod_map = map::new<[]u8, i64>(var scratch);
+        if self.recorded |pack| {
+            old_chunk_count = pack.header.chunks.len();
+            if old_chunk_count > 0 and pack.summary.modules.len() == mod_count {
+                can_incremental_chunks = true;
+                var oi = 0;
+                while pack.summary.modules.at(oi) |om| {
+                    let _ = old_mod_map.put(var scratch, om.path.as_bytes(), oi);
+                    oi = oi + 1;
+                }
+                for 0..mod_count |mi| {
+                    let plan_idx = valid_plans.get_or_panic(mi);
+                    if !mod_can_fast.get_or_panic(mi) {
+                        can_incremental_chunks = false;
+                        break;
+                    }
+                    if loader.tracking.plans.at(plan_idx) |plan| {
+                        if old_mod_map.get(plan.path.as_bytes()) |oi2| {
+                            if pack.summary.modules.at(oi2) |om| {
+                                if !plan_can_reuse_old_stub(plan, om) {
+                                    can_incremental_chunks = false;
+                                    break;
+                                }
+                                if !plan.stubbed and !plan_stub_unchanged(plan, om) and plan.stripped_files.len() != plan.files.len() {
+                                    can_incremental_chunks = false;
+                                    break;
+                                }
+                            } else {
+                                can_incremental_chunks = false;
+                                break;
+                            }
+                        } else {
+                            can_incremental_chunks = false;
+                            break;
+                        }
+                    }
+                }
             }
         }
-        var payload = string::new(var scratch);
-        let context_digest = self.context_digest.as_bytes();
-        let now_ms = time::unix_millis(io);
-        append_summary_with_io(io, var scratch, now_ms, context_digest, global_bytes, loader, var payload);
-        let payload_bytes = payload.as_bytes();
+        var chunk_blobs = array::new<string::String>(var scratch);
+        var chunk_ulens = array::new<i64>(var scratch);
+        if can_incremental_chunks {
+            var dirty_chunks = array::with_capacity<bool>(var scratch, old_chunk_count);
+            var overrides_by_chunk = array::with_capacity<array::Array<PendingOverride>>(var scratch, old_chunk_count);
+            for 0..old_chunk_count |_| {
+                dirty_chunks.push(var scratch, false);
+                let empty_ovs = array::new<PendingOverride>(var scratch);
+                overrides_by_chunk.push(var scratch, move empty_ovs);
+            }
+            if self.recorded |pack| {
+                for 0..mod_count |mi| {
+                    let plan_idx = valid_plans.get_or_panic(mi);
+                    if loader.tracking.plans.at(plan_idx) |plan| {
+                        let oi2 = old_mod_map.get(plan.path.as_bytes()) orelse 0;
+                        if pack.summary.modules.at(oi2) |om| {
+                            let unchanged = plan_stub_unchanged(plan, om);
+                            for 0..plan.files.len() |fi| {
+                                let cid = om.file_chunks.get_or_panic(fi);
+                                let eid = om.file_entries.get_or_panic(fi);
+                                if file_chunks_per_mod.at_mut(mi) |fc| {
+                                    fc.push(var scratch, cid);
+                                }
+                                if file_entries_per_mod.at_mut(mi) |fe| {
+                                    fe.push(var scratch, eid);
+                                }
+                                if !unchanged {
+                                    dirty_chunks[cid] = true;
+                                    let entry = build_stub_entry_from_plan(var scratch, plan, fi);
+                                    if overrides_by_chunk.at_mut(cid) |ov| {
+                                        ov.push(var scratch, PendingOverride { entry_id: eid, entry: move entry });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let old_pack_bytes = self.recorded_bytes.as_bytes();
+                for 0..old_chunk_count |cid| {
+                    if !dirty_chunks.get_or_panic(cid) {
+                        let cref = pack.header.chunks.get_or_panic(cid);
+                        let raw_comp = string::from_bytes(var scratch, old_pack_bytes[cref.off..cref.off + cref.clen]);
+                        chunk_blobs.push(var scratch, move raw_comp);
+                        chunk_ulens.push(var scratch, cref.ulen);
+                    } else {
+                        let decoded = project::pack_decode_stub_chunk(var scratch, old_pack_bytes, pack.header, cid) orelse return false;
+                        var merged = array::with_capacity<project::StubEntry>(var scratch, decoded.entries.len());
+                        var ei = 0;
+                        while decoded.entries.at(ei) |orig| {
+                            var pushed = false;
+                            if overrides_by_chunk.at(cid) |ovs| {
+                                let ov_idx = find_override_index(ovs, ei);
+                                if ov_idx >= 0 {
+                                    if ovs.at(ov_idx) |ov| {
+                                        let copied = clone_stub_entry(var scratch, ov.entry);
+                                        merged.push(var scratch, move copied);
+                                        pushed = true;
+                                    }
+                                }
+                            }
+                            if !pushed {
+                                let copied = clone_stub_entry(var scratch, orig);
+                                merged.push(var scratch, move copied);
+                            }
+                            ei = ei + 1;
+                        }
+                        var comp = string::new(var scratch);
+                        let ulen = project::pack_encode_stub_chunk(var scratch, merged, var comp);
+                        chunk_blobs.push(var scratch, move comp);
+                        chunk_ulens.push(var scratch, ulen);
+                    }
+                }
+            }
+        } else {
+            let chunk_cap = project::check_pack_chunk_size();
+            var all_entries = array::new<project::StubEntry>(var scratch);
+            var old_decoded = map::new<i64, project::DecodedStubChunk>(var scratch);
+            let old_pack_bytes = self.recorded_bytes.as_bytes();
+            for 0..mod_count |mi| {
+                if !mod_can_fast.get_or_panic(mi) {
+                    continue;
+                }
+                let plan_idx = valid_plans.get_or_panic(mi);
+                if loader.tracking.plans.at(plan_idx) |plan| {
+                    var mod_entries = array::with_capacity<project::StubEntry>(var scratch, plan.files.len());
+                    var ok_mod = true;
+                    for 0..plan.files.len() |fi| {
+                        if !append_commit_stub_entry(
+                            var scratch, plan, fi, self, old_pack_bytes, var old_decoded, var mod_entries
+                        ) {
+                            ok_mod = false;
+                            break;
+                        }
+                    }
+                    if !ok_mod {
+                        mod_can_fast[mi] = false;
+                    } else {
+                        var fi2 = 0;
+                        while mod_entries.at(fi2) |me| {
+                            let global_idx = all_entries.len();
+                            let assigned_cid = global_idx / chunk_cap;
+                            let assigned_eid = global_idx % chunk_cap;
+                            let copied = clone_stub_entry(var scratch, me);
+                            all_entries.push(var scratch, move copied);
+                            if file_chunks_per_mod.at_mut(mi) |fc| {
+                                fc.push(var scratch, assigned_cid);
+                            }
+                            if file_entries_per_mod.at_mut(mi) |fe| {
+                                fe.push(var scratch, assigned_eid);
+                            }
+                            fi2 = fi2 + 1;
+                        }
+                    }
+                }
+            }
+            var cstart = 0;
+            let total_entries = all_entries.len();
+            while cstart < total_entries {
+                var cend = cstart + chunk_cap;
+                if cend > total_entries {
+                    cend = total_entries;
+                }
+                var comp = string::new(var scratch);
+                let ulen = project::pack_encode_stub_chunk_range(var scratch, all_entries, cstart, cend, var comp);
+                chunk_blobs.push(var scratch, move comp);
+                chunk_ulens.push(var scratch, ulen);
+                cstart = cend;
+            }
+        }
+        var manifest = string::new(var scratch);
+        if !encode_check_manifest(
+            var scratch,
+            self.context_digest.as_bytes(),
+            global_bytes,
+            inp_bytes,
+            self.root.as_bytes(),
+            loader,
+            valid_plans,
+            mod_index_by_path,
+            mod_can_fast,
+            resolved_stamps_per_mod,
+            file_chunks_per_mod,
+            file_entries_per_mod,
+            var manifest
+        ) {
+            return !speculative;
+        }
+        var pack_out = string::new(var scratch);
+        project::pack_build_container(
+            var scratch,
+            project::check_pack_magic(),
+            manifest.as_bytes(),
+            chunk_blobs,
+            chunk_ulens,
+            var pack_out
+        );
+        let payload_bytes = pack_out.as_bytes();
         let previous = self.recorded_bytes.as_bytes();
         if !mem::equal_bytes(payload_bytes, previous) {
+            let dir_bytes = self.dir.as_bytes();
             let key_bytes = self.key.as_bytes();
             buildcache::write_sidecar_atomic(io, var scratch, dir_bytes, ".check-", key_bytes, path_bytes, payload_bytes);
         }
@@ -348,52 +759,38 @@ pub fn (self: CheckSession) commit(io: Io, var r: mem::Region, loader: project::
     return true;
 }
 
-fn (self: CheckSession) recorded_global_is(global: []u8) -> bool {
-    if self.recorded |summary| {
-        let want = summary.global_digest.as_bytes();
-        return mem::equal_bytes(global, want);
-    }
-    return false;
-}
-
-fn append_summary_with_io(
-    io: Io,
+fn encode_check_manifest(
     var r: mem::Region,
-    now_ms: i64,
     context_digest: []u8,
     global: []u8,
+    inp_dig: []u8,
+    root_prefix: []u8,
     loader: project::Loader,
+    valid_plans: array::Array<i64>,
+    mod_index_by_path: map::Map<[]u8, i64>,
+    mod_can_fast: array::Array<bool>,
+    resolved_stamps_per_mod: array::Array<array::Array<buildcache::FileStamp>>,
+    file_chunks_per_mod: array::Array<array::Array<i64>>,
+    file_entries_per_mod: array::Array<array::Array<i64>>,
     var out: string::String
-) -> void {
-    region scratch(r) {
-        var body = string::from_bytes(var scratch, record_header());
-        body.append_byte(var scratch, '\n');
-        body.append_bytes(var scratch, context_digest);
-        body.append_byte(var scratch, '\n');
-        body.append_bytes(var scratch, global);
-        body.append_byte(var scratch, '\n');
-        var count = 0;
-        var index = 0;
-        while loader.tracking.plans.at(index) |plan| {
-            index = index + 1;
-            if !plan.has_embed {
-                count = count + 1;
+) -> bool {
+    if !project::pack_put_hex32(var r, var out, context_digest) or
+        !project::pack_put_hex32(var r, var out, global) or
+        !project::pack_put_hex32(var r, var out, inp_dig) {
+        return false;
+    }
+    project::pack_put_bytes(var r, var out, root_prefix);
+    let mod_count = valid_plans.len();
+    project::pack_put_uvarint(var r, var out, mod_count);
+    for 0..mod_count |mi| {
+        let plan_idx = valid_plans.get_or_panic(mi);
+        if loader.tracking.plans.at(plan_idx) |plan| {
+            project::pack_put_bytes(var r, var out, plan.path.as_bytes());
+            if !project::pack_put_hex32(var r, var out, plan.source_digest.as_bytes()) or
+                !project::pack_put_hex32(var r, var out, plan.pub_sig_digest.as_bytes()) or
+                !project::pack_put_hex32(var r, var out, plan.iface_digest.as_bytes()) {
+                return false;
             }
-        }
-        stdfmt::append_i64(var scratch, var body, count);
-        body.append_byte(var scratch, '\n');
-        index = 0;
-        while loader.tracking.plans.at(index) |plan| {
-            index = index + 1;
-            if plan.has_embed {
-                continue;
-            }
-            body.append_string(var scratch, plan.path);
-            body.append_byte(var scratch, '\n');
-            body.append_string(var scratch, plan.source_digest);
-            body.append_byte(var scratch, '\n');
-            body.append_string(var scratch, plan.iface_digest);
-            body.append_byte(var scratch, '\n');
             var flags = 0;
             if plan.uses_print {
                 flags = flags | 1;
@@ -410,186 +807,134 @@ fn append_summary_with_io(
             if plan.ct_escapes_secret {
                 flags = flags | 16;
             }
-            stdfmt::append_i64(var scratch, var body, flags);
-            body.append_byte(var scratch, '\n');
-            var at = 0;
-            while plan.kept.get(at) |value| {
-                if at > 0 {
-                    body.append_byte(var scratch, ' ');
-                }
-                stdfmt::append_i64(var scratch, var body, value);
-                at = at + 1;
+            if plan.has_kept_bodies {
+                flags = flags | 32;
             }
-            body.append_byte(var scratch, '\n');
-            var can_fast = plan.has_fast and plan.files.len() > 0 and
-                plan.files.len() == plan.file_digests.len();
-            var resolved_stamps = array::new<buildcache::FileStamp>(var scratch);
+            let can_fast = mod_can_fast.get_or_panic(mi);
             if can_fast {
-                var fi = 0;
-                while plan.files.at(fi) |file| {
-                    let file_bytes = file.as_bytes();
-                    if has_line_break(file_bytes) {
-                        can_fast = false;
-                        break;
-                    }
-                    if plan.file_digests.at(fi) |dig| {
-                        let dig_bytes = dig.as_bytes();
-                        if !is_hex_digest(dig_bytes) {
-                            can_fast = false;
-                            break;
-                        }
-                    } else {
-                        can_fast = false;
-                        break;
-                    }
-                    if plan.file_stamps.get(fi) |existing| {
-                        resolved_stamps.push(var scratch, existing);
-                    } else if buildcache::stamp_file(io, var scratch, file_bytes) |cur| {
-                        if buildcache::stamp_settled(cur, now_ms) {
-                            resolved_stamps.push(var scratch, cur);
-                        } else {
-                            can_fast = false;
-                            break;
-                        }
-                    } else {
-                        can_fast = false;
-                        break;
-                    }
-                    fi = fi + 1;
+                flags = flags | 64;
+            }
+            out.append_byte(var r, cast<u8>(flags));
+            var all_ids = array::new<i64>(var r);
+            var ai = 0;
+            while plan.all_imports.at(ai) |imp| {
+                ai = ai + 1;
+                if mod_index_by_path.get(imp.as_bytes()) |target_idx| {
+                    all_ids.push(var r, target_idx);
                 }
             }
+            project::pack_put_uvarint(var r, var out, all_ids.len());
+            var j = 0;
+            while all_ids.get(j) |tid| {
+                j = j + 1;
+                project::pack_put_uvarint(var r, var out, tid);
+            }
+            var iface_ids = array::new<i64>(var r);
+            var ii = 0;
+            while plan.iface_imports.at(ii) |imp| {
+                ii = ii + 1;
+                if mod_index_by_path.get(imp.as_bytes()) |target_idx| {
+                    iface_ids.push(var r, target_idx);
+                }
+            }
+            project::pack_put_uvarint(var r, var out, iface_ids.len());
+            j = 0;
+            while iface_ids.get(j) |tid| {
+                j = j + 1;
+                project::pack_put_uvarint(var r, var out, tid);
+            }
+            project::pack_put_uvarint(var r, var out, plan.kept.len());
+            var ki = 0;
+            while plan.kept.get(ki) |kv| {
+                ki = ki + 1;
+                project::pack_put_uvarint(var r, var out, kv);
+            }
             if can_fast {
-                stdfmt::append_i64(var scratch, var body, plan.files.len());
-                body.append_byte(var scratch, '\n');
-                var fi = 0;
-                while plan.files.at(fi) |file| {
-                    let st = resolved_stamps.get(fi) orelse break;
-                    if plan.file_digests.at(fi) |dig| {
-                        body.append_string(var scratch, dig);
-                        body.append_byte(var scratch, ' ');
-                        buildcache::append_stamp_fields(var scratch, st, var body);
-                        body.append_byte(var scratch, ' ');
-                        body.append_string(var scratch, file);
-                        body.append_byte(var scratch, '\n');
+                let fcount = plan.files.len();
+                project::pack_put_uvarint(var r, var out, fcount);
+                for 0..fcount |fi| {
+                    if plan.files.at(fi) |file| {
+                        let rel = project::pack_rel_path(var r, root_prefix, file.as_bytes());
+                        project::pack_put_bytes(var r, var out, rel.as_bytes());
                     }
-                    fi = fi + 1;
+                    if plan.file_digests.at(fi) |dig| {
+                        if !project::pack_put_hex32(var r, var out, dig.as_bytes()) {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                    var st = project::zero_file_stamp();
+                    if resolved_stamps_per_mod.at(mi) |st_list| {
+                        st = st_list.get(fi) orelse project::zero_file_stamp();
+                    }
+                    project::pack_put_stamp(var r, var out, st);
+                    var cid = 0 - 1;
+                    if file_chunks_per_mod.at(mi) |fc| {
+                        cid = fc.get(fi) orelse 0 - 1;
+                    }
+                    var eid = 0 - 1;
+                    if file_entries_per_mod.at(mi) |fe| {
+                        eid = fe.get(fi) orelse 0 - 1;
+                    }
+                    project::pack_put_svarint(var r, var out, cid);
+                    project::pack_put_svarint(var r, var out, eid);
                 }
             } else {
-                body.append_bytes(var scratch, "0\n");
+                project::pack_put_uvarint(var r, var out, 0);
             }
         }
-        let body_bytes = body.as_bytes();
-        out.append_bytes(var r, body_bytes);
-        sha256::append_blake3_hex_digest_in(var r, body_bytes, var out);
-        out.append_byte(var r, '\n');
     }
-    return;
+    return true;
 }
 
-struct Cursor {
-    at: i64,
+pub fn parse_pack_summary(var r: mem::Region, bytes: []u8) -> ?CheckSummary {
+    let parsed = parse_pack_summary_with_header(var r, bytes) orelse return null;
+    return move parsed.summary;
 }
 
-struct Line {
-    start: i64,
-    end: i64,
-}
-
-fn next_line(bytes: []u8, var cursor: Cursor) -> ?Line {
-    let start = cursor.at;
-    var end = start;
-    while end < mem::len(bytes) and bytes[end] != '\n' {
-        end = end + 1;
-    }
-    if end >= mem::len(bytes) {
+fn parse_pack_summary_with_header(var r: mem::Region, bytes: []u8) -> ?ParsedCheckPack {
+    let header = project::pack_verify_header(var r, bytes, project::check_pack_magic()) orelse return null;
+    let manifest = project::pack_decode_manifest(var r, bytes, header) orelse return null;
+    let body = manifest.as_bytes();
+    var at = 0;
+    var context_digest = string::new(var r);
+    var global_digest_str = string::new(var r);
+    var inputs_digest_str = string::new(var r);
+    if !project::pack_get_hex32(var r, body, var at, var context_digest) or
+        !project::pack_get_hex32(var r, body, var at, var global_digest_str) or
+        !project::pack_get_hex32(var r, body, var at, var inputs_digest_str) {
         return null;
     }
-    cursor.at = end + 1;
-    return Line { start: start, end: end };
-}
-
-fn parse_count(text: []u8) -> ?i64 {
-    if mem::len(text) == 0 or mem::len(text) > 12 {
+    let root_s = project::pack_get_bytes(body, var at) orelse return null;
+    let root_prefix = string::from_bytes(var r, body[root_s.start..root_s.end]);
+    let mod_count = project::pack_get_uvarint(body, var at) orelse return null;
+    if mod_count < 0 or mod_count > 131072 {
         return null;
     }
-    var value = 0;
-    for 0..mem::len(text) |index| {
-        let byte = text[index];
-        if byte < '0' or byte > '9' {
+    var modules = array::with_capacity<ModuleSummary>(var r, mod_count);
+    var raw_all_ids = array::with_capacity<array::Array<i64>>(var r, mod_count);
+    var raw_iface_ids = array::with_capacity<array::Array<i64>>(var r, mod_count);
+    let chunk_count = header.chunks.len();
+    for 0..mod_count |_mi| {
+        let path_s = project::pack_get_bytes(body, var at) orelse return null;
+        if path_s.end == path_s.start {
             return null;
         }
-        value = value * 10 + cast<i64>(byte - '0');
-    }
-    return value;
-}
-
-fn parse_kept(var r: mem::Region, text: []u8, var out: array::Array<i64>) -> bool {
-    var start = 0;
-    var index = 0;
-    while index <= mem::len(text) {
-        if index == mem::len(text) or text[index] == ' ' {
-            if index > start {
-                let value = parse_count(text[start..index]) orelse return false;
-                out.push(var r, value);
-            } else if mem::len(text) > 0 {
-                return false;
-            }
-            start = index + 1;
+        var src_dig = string::new(var r);
+        var pub_dig = string::new(var r);
+        var iface_dig = string::new(var r);
+        if !project::pack_get_hex32(var r, body, var at, var src_dig) or
+            !project::pack_get_hex32(var r, body, var at, var pub_dig) or
+            !project::pack_get_hex32(var r, body, var at, var iface_dig) {
+            return null;
         }
-        index = index + 1;
-    }
-    return out.len() % 2 == 0;
-}
-
-fn is_hex_digest(text: []u8) -> bool {
-    return buildcache::is_lower_hex_64(text);
-}
-
-pub fn parse_summary(var r: mem::Region, bytes: []u8) -> ?CheckSummary {
-    if mem::len(bytes) < 66 {
-        return null;
-    }
-    let footer_start = mem::len(bytes) - 65;
-    if bytes[mem::len(bytes) - 1] != '\n' {
-        return null;
-    }
-    let body = bytes[0..footer_start];
-    let footer = bytes[footer_start..mem::len(bytes) - 1];
-    if !is_hex_digest(footer) {
-        return null;
-    }
-    var check = string::new(var r);
-    sha256::append_blake3_hex_digest_in(var r, body, var check);
-    let check_bytes = check.as_bytes();
-    if !mem::equal_bytes(check_bytes, footer) {
-        return null;
-    }
-    var cursor = Cursor { at: 0 };
-    let header_line = next_line(body, var cursor) orelse return null;
-    let header = body[header_line.start..header_line.end];
-    if !mem::equal_bytes(header, record_header()) {
-        return null;
-    }
-    let context_digest_line = next_line(body, var cursor) orelse return null;
-    let context_digest = body[context_digest_line.start..context_digest_line.end];
-    let global_line = next_line(body, var cursor) orelse return null;
-    let global = body[global_line.start..global_line.end];
-    if !is_hex_digest(context_digest) or !is_hex_digest(global) {
-        return null;
-    }
-    let count_span = next_line(body, var cursor) orelse return null;
-    let count = parse_count(body[count_span.start..count_span.end]) orelse return null;
-    var modules = array::new<ModuleSummary>(var r);
-    for 0..count |_| {
-        let path_line = next_line(body, var cursor) orelse return null;
-        let path = body[path_line.start..path_line.end];
-        let source_digest_line = next_line(body, var cursor) orelse return null;
-        let source_digest = body[source_digest_line.start..source_digest_line.end];
-        let iface_digest_line = next_line(body, var cursor) orelse return null;
-        let iface_digest = body[iface_digest_line.start..iface_digest_line.end];
-        let flags_span = next_line(body, var cursor) orelse return null;
-        let flags = parse_count(body[flags_span.start..flags_span.end]) orelse return null;
-        if flags < 0 or flags > 31 {
+        if at >= mem::len(body) {
+            return null;
+        }
+        let flags = cast<i64>(body[at]);
+        at = at + 1;
+        if flags < 0 or flags > 127 {
             return null;
         }
         let uses_print = (flags & 1) != 0;
@@ -597,59 +942,138 @@ pub fn parse_summary(var r: mem::Region, bytes: []u8) -> ?CheckSummary {
         let has_where_predicate = (flags & 4) != 0;
         let has_ct_secrets = (flags & 8) != 0;
         let ct_escapes_secret = (flags & 16) != 0;
-        let kept_span = next_line(body, var cursor) orelse return null;
-        let kept_line = body[kept_span.start..kept_span.end];
-        if mem::len(path) == 0 or !is_hex_digest(source_digest) or !is_hex_digest(iface_digest) {
+        let has_kept_bodies = (flags & 32) != 0;
+        let has_fast_flag = (flags & 64) != 0;
+        let all_count = project::pack_get_uvarint(body, var at) orelse return null;
+        if all_count < 0 or all_count > mod_count {
             return null;
         }
-        var kept = array::new<i64>(var r);
-        if !parse_kept(var r, kept_line, var kept) {
-            return null;
-        }
-        let fast_count_span = next_line(body, var cursor) orelse return null;
-        let fast_count = parse_count(body[fast_count_span.start..fast_count_span.end]) orelse return null;
-        var file_names = array::new<string::String>(var r);
-        var file_stamps = array::new<buildcache::FileStamp>(var r);
-        var file_digests = array::new<string::String>(var r);
-        for 0..fast_count |_fi| {
-            let fline_span = next_line(body, var cursor) orelse return null;
-            let fline = body[fline_span.start..fline_span.end];
-            var fd_s = 0;
-            var fd_e = 0;
-            var fstamp = project::zero_file_stamp();
-            var frel_s = 0;
-            if !parse_stamped_rel_line(fline, var fd_s, var fd_e, var fstamp, var frel_s) {
+        var aids = array::with_capacity<i64>(var r, all_count);
+        for 0..all_count |_ai| {
+            let tid = project::pack_get_uvarint(body, var at) orelse return null;
+            if tid < 0 or tid >= mod_count {
                 return null;
             }
-            let fd_item = string::from_bytes(var r, fline[fd_s..fd_e]);
-            file_digests.push(var r, move fd_item);
-            file_stamps.push(var r, fstamp);
-            let fn_item = string::from_bytes(var r, fline[frel_s..mem::len(fline)]);
-            file_names.push(var r, move fn_item);
+            aids.push(var r, tid);
         }
-        let module = ModuleSummary {
-            path: string::from_bytes(var r, path),
-            source_digest: string::from_bytes(var r, source_digest),
-            iface_digest: string::from_bytes(var r, iface_digest),
+        raw_all_ids.push(var r, move aids);
+        let iface_count = project::pack_get_uvarint(body, var at) orelse return null;
+        if iface_count < 0 or iface_count > mod_count {
+            return null;
+        }
+        var iids = array::with_capacity<i64>(var r, iface_count);
+        for 0..iface_count |_ii| {
+            let tid = project::pack_get_uvarint(body, var at) orelse return null;
+            if tid < 0 or tid >= mod_count {
+                return null;
+            }
+            iids.push(var r, tid);
+        }
+        raw_iface_ids.push(var r, move iids);
+        let kept_len = project::pack_get_uvarint(body, var at) orelse return null;
+        if kept_len < 0 or kept_len > 65536 or kept_len % 2 != 0 {
+            return null;
+        }
+        var kept = array::with_capacity<i64>(var r, kept_len);
+        for 0..kept_len |_ki| {
+            let kv = project::pack_get_uvarint(body, var at) orelse return null;
+            kept.push(var r, kv);
+        }
+        let fcount = project::pack_get_uvarint(body, var at) orelse return null;
+        if fcount < 0 or fcount > 4096 {
+            return null;
+        }
+        var file_names = array::with_capacity<string::String>(var r, fcount);
+        var file_stamps = array::with_capacity<buildcache::FileStamp>(var r, fcount);
+        var file_digests = array::with_capacity<string::String>(var r, fcount);
+        var file_chunks = array::with_capacity<i64>(var r, fcount);
+        var file_entries = array::with_capacity<i64>(var r, fcount);
+        for 0..fcount |_fi| {
+            let rel_s = project::pack_get_bytes(body, var at) orelse return null;
+            let full_path = project::pack_join_rel(var r, root_prefix.as_bytes(), body[rel_s.start..rel_s.end]);
+            var fdig = string::new(var r);
+            if !project::pack_get_hex32(var r, body, var at, var fdig) {
+                return null;
+            }
+            let fstamp = project::pack_get_stamp(body, var at) orelse return null;
+            let cid = project::pack_get_svarint(body, var at) orelse return null;
+            let eid = project::pack_get_svarint(body, var at) orelse return null;
+            if cid >= chunk_count or (cid >= 0 and eid < 0) {
+                return null;
+            }
+            file_names.push(var r, move full_path);
+            file_digests.push(var r, move fdig);
+            file_stamps.push(var r, fstamp);
+            file_chunks.push(var r, cid);
+            file_entries.push(var r, eid);
+        }
+        let mod_path_str = string::from_bytes(var r, body[path_s.start..path_s.end]);
+        let empty_all_imps = array::new<string::String>(var r);
+        let empty_iface_imps = array::new<string::String>(var r);
+        modules.push(var r, ModuleSummary {
+            path: move mod_path_str,
+            source_digest: move src_dig,
+            pub_sig_digest: move pub_dig,
+            iface_digest: move iface_dig,
             uses_print: uses_print,
             has_external_methods: has_external_methods,
             has_where_predicate: has_where_predicate,
             has_ct_secrets: has_ct_secrets,
             ct_escapes_secret: ct_escapes_secret,
+            has_kept_bodies: has_kept_bodies,
             kept: move kept,
-            has_fast: fast_count > 0,
+            all_imports: move empty_all_imps,
+            iface_imports: move empty_iface_imps,
+            has_fast: has_fast_flag and fcount > 0,
             file_names: move file_names,
             file_stamps: move file_stamps,
-            file_digests: move file_digests
-        };
-        modules.push(var r, move module);
+            file_digests: move file_digests,
+            file_chunks: move file_chunks,
+            file_entries: move file_entries
+        });
     }
-    if cursor.at != mem::len(body) {
+    if at != mem::len(body) {
         return null;
     }
-    return CheckSummary {
-        context_digest: string::from_bytes(var r, context_digest),
-        global_digest: string::from_bytes(var r, global),
-        modules: move modules
+    var paths_copy = array::with_capacity<string::String>(var r, mod_count);
+    for 0..mod_count |mi| {
+        if modules.at(mi) |m| {
+            let p = string::from_bytes(var r, m.path.as_bytes());
+            paths_copy.push(var r, move p);
+        }
+    }
+    for 0..mod_count |mi| {
+        if modules.at_mut(mi) |m| {
+            if raw_all_ids.at(mi) |aids| {
+                var j = 0;
+                while aids.get(j) |tid| {
+                    j = j + 1;
+                    if paths_copy.at(tid) |p| {
+                        let copy = string::from_bytes(var r, p.as_bytes());
+                        m.all_imports.push(var r, move copy);
+                    }
+                }
+            }
+            if raw_iface_ids.at(mi) |iids| {
+                var j = 0;
+                while iids.get(j) |tid| {
+                    j = j + 1;
+                    if paths_copy.at(tid) |p| {
+                        let copy = string::from_bytes(var r, p.as_bytes());
+                        m.iface_imports.push(var r, move copy);
+                    }
+                }
+            }
+        }
+    }
+    return ParsedCheckPack {
+        summary: CheckSummary {
+            context_digest: move context_digest,
+            global_digest: move global_digest_str,
+            inputs_digest: move inputs_digest_str,
+            root_prefix: move root_prefix,
+            modules: move modules
+        },
+        header: move header
     };
 }

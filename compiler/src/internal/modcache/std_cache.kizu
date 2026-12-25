@@ -7,43 +7,12 @@ import compiler::internal::parser;
 import compiler::internal::project;
 import compiler::internal::sha256;
 import compiler::internal::source;
-import compiler::internal::stdfmt;
 import std::array;
-import std::fs;
 import std::map;
 import std::mem;
 import std::sort;
 import std::string;
 import std::time;
-
-fn std_iface_header() -> []u8 {
-    return "kizu-std-iface-v2";
-}
-
-fn std_rel_path(var r: mem::Region, std_dir: []u8, full_path: []u8) -> string::String {
-    let dir_len = mem::len(std_dir);
-    if mem::len(full_path) == dir_len and mem::equal_bytes(full_path, std_dir) {
-        return string::from_bytes(var r, ".");
-    }
-    if dir_len > 0 and mem::len(full_path) > dir_len + 1 and
-        mem::starts_with(full_path, std_dir) and full_path[dir_len] == '/' {
-        return string::from_bytes(var r, full_path[dir_len + 1..mem::len(full_path)]);
-    }
-    return string::from_bytes(var r, full_path);
-}
-
-fn join_std_rel(var r: mem::Region, std_dir: []u8, rel: []u8) -> string::String {
-    if mem::len(rel) == 1 and rel[0] == '.' {
-        return string::from_bytes(var r, std_dir);
-    }
-    var out = string::from_bytes(var r, std_dir);
-    let dir_len = mem::len(std_dir);
-    if dir_len > 0 and std_dir[dir_len - 1] != '/' {
-        out.append_byte(var r, '/');
-    }
-    out.append_bytes(var r, rel);
-    return move out;
-}
 
 fn std_cache_location(
     io: Io,
@@ -77,7 +46,7 @@ fn std_cache_location(
     out_std_dir.append_bytes(var r, std_dir_bytes);
     out_resolved_dir.append_bytes(var r, resolved_bytes);
     region scratch(r) {
-        var slot = string::from_bytes(var scratch, "kizu-std-iface-slot-v1\n");
+        var slot = string::from_bytes(var scratch, "kizu-std-iface-slot-v2\n");
         slot.append_bytes(var scratch, target);
         slot.append_byte(var scratch, '\n');
         slot.append_bytes(var scratch, cpu);
@@ -100,31 +69,15 @@ fn std_cache_location(
     return true;
 }
 
-fn parse_stamped_rel_line(
-    line: []u8,
-    var out_digest_start: i64,
-    var out_digest_end: i64,
-    var out_stamp: buildcache::FileStamp,
-    var out_rel_start: i64
-) -> bool {
-    let length = mem::len(line);
-    if length < 68 or line[64] != ' ' {
-        return false;
-    }
-    let digest = line[0..64];
-    if !buildcache::is_lower_hex_64(digest) {
-        return false;
-    }
-    var cursor = 65;
-    let stamp = buildcache::parse_stamp_fields(line, var cursor) orelse return false;
-    if cursor >= length {
-        return false;
-    }
-    out_digest_start = 0;
-    out_digest_end = 64;
-    out_stamp = stamp;
-    out_rel_start = cursor;
-    return true;
+struct StdPackParts {
+    header: project::PackHeader,
+    manifest: string::String,
+}
+
+fn open_std_pack(var r: mem::Region, pack_bytes: []u8) -> ?StdPackParts {
+    let header = project::pack_verify_header(var r, pack_bytes, project::std_pack_magic()) orelse return null;
+    let manifest = project::pack_decode_manifest(var r, pack_bytes, header) orelse return null;
+    return StdPackParts { header: move header, manifest: move manifest };
 }
 
 pub fn load_std_iface_cache(
@@ -148,60 +101,37 @@ pub fn load_std_iface_cache(
         return null;
     }
     let path_bytes = path.as_bytes();
-    let text = fsutil::read_file(io, var r, path_bytes, mem::Limit::Bytes(16777216)) catch return null;
-    let bytes = text.as_bytes();
-    let total = mem::len(bytes);
-    if total < 66 or bytes[total - 1] != '\n' {
+    let pack = fsutil::read_file(io, var r, path_bytes, mem::Limit::Bytes(33554432)) catch return null;
+    let parts = open_std_pack(var r, pack.as_bytes()) orelse return null;
+    let header = move parts.header;
+    let manifest_raw = move parts.manifest;
+    let body = manifest_raw.as_bytes();
+    var at = 0;
+    let comp_s = project::pack_get_bytes(body, var at) orelse return null;
+    if !mem::equal_bytes(body[comp_s.start..comp_s.end], compiler) {
         return null;
     }
-    let footer_start = total - 65;
-    let body = bytes[0..footer_start];
-    let footer = bytes[footer_start..total - 1];
-    if !buildcache::is_lower_hex_64(footer) {
+    let tgt_s = project::pack_get_bytes(body, var at) orelse return null;
+    if !mem::equal_bytes(body[tgt_s.start..tgt_s.end], target) {
         return null;
     }
-    region check_r(r) {
-        var check = string::new(var check_r);
-        sha256::append_blake3_hex_digest_in(var check_r, body, var check);
-        let check_bytes = check.as_bytes();
-        if !mem::equal_bytes(check_bytes, footer) {
-            return null;
-        }
-    }
-    var cursor = Cursor { at: 0 };
-    let header_span = next_line(body, var cursor) orelse return null;
-    if !mem::equal_bytes(body[header_span.start..header_span.end], std_iface_header()) {
+    let cpu_s = project::pack_get_bytes(body, var at) orelse return null;
+    if !mem::equal_bytes(body[cpu_s.start..cpu_s.end], cpu) {
         return null;
     }
-    let comp_span = next_line(body, var cursor) orelse return null;
-    if !mem::equal_bytes(body[comp_span.start..comp_span.end], compiler) {
-        return null;
-    }
-    let tgt_span = next_line(body, var cursor) orelse return null;
-    if !mem::equal_bytes(body[tgt_span.start..tgt_span.end], target) {
-        return null;
-    }
-    let cpu_span = next_line(body, var cursor) orelse return null;
-    if !mem::equal_bytes(body[cpu_span.start..cpu_span.end], cpu) {
-        return null;
-    }
-    let rdir_span = next_line(body, var cursor) orelse return null;
-    let resolved_dir_bytes = resolved_dir.as_bytes();
-    if !mem::equal_bytes(body[rdir_span.start..rdir_span.end], resolved_dir_bytes) {
+    let rdir_s = project::pack_get_bytes(body, var at) orelse return null;
+    if !mem::equal_bytes(body[rdir_s.start..rdir_s.end], resolved_dir.as_bytes()) {
         return null;
     }
     let now_ms = time::unix_millis(io);
     let std_dir_bytes = std_dir.as_bytes();
-    let mline_span = next_line(body, var cursor) orelse return null;
-    let mline = body[mline_span.start..mline_span.end];
-    var md_s = 0;
-    var md_e = 0;
-    var mstamp = project::zero_file_stamp();
-    var mrel_s = 0;
-    if !parse_stamped_rel_line(mline, var md_s, var md_e, var mstamp, var mrel_s) {
+    var mdigest = string::new(var r);
+    if !project::pack_get_hex32(var r, body, var at, var mdigest) {
         return null;
     }
-    let mpath = join_std_rel(var r, std_dir_bytes, mline[mrel_s..mem::len(mline)]);
+    let mstamp = project::pack_get_stamp(body, var at) orelse return null;
+    let mrel_s = project::pack_get_bytes(body, var at) orelse return null;
+    let mpath = project::pack_join_rel(var r, std_dir_bytes, body[mrel_s.start..mrel_s.end]);
     var cur_mstamp = project::zero_file_stamp();
     var mstamp_ok = false;
     with mpath.as_bytes() |mpath_bytes| {
@@ -215,21 +145,20 @@ pub fn load_std_iface_cache(
     if !mstamp_ok {
         return null;
     }
-    let dcount_span = next_line(body, var cursor) orelse return null;
-    let dir_count = parse_count(body[dcount_span.start..dcount_span.end]) orelse return null;
+    let dir_count = project::pack_get_uvarint(body, var at) orelse return null;
+    if dir_count < 0 or dir_count > 65536 {
+        return null;
+    }
     var dir_paths = array::with_capacity<string::String>(var r, dir_count);
     var dir_digests = array::with_capacity<string::String>(var r, dir_count);
     for 0..dir_count |_di| {
-        let dline_span = next_line(body, var cursor) orelse return null;
-        let dline = body[dline_span.start..dline_span.end];
-        var dd_s = 0;
-        var dd_e = 0;
-        var dstamp = project::zero_file_stamp();
-        var drel_s = 0;
-        if !parse_stamped_rel_line(dline, var dd_s, var dd_e, var dstamp, var drel_s) {
+        var ddig = string::new(var r);
+        if !project::pack_get_hex32(var r, body, var at, var ddig) {
             return null;
         }
-        let dpath = join_std_rel(var r, std_dir_bytes, dline[drel_s..mem::len(dline)]);
+        let dstamp = project::pack_get_stamp(body, var at) orelse return null;
+        let drel_s = project::pack_get_bytes(body, var at) orelse return null;
+        let dpath = project::pack_join_rel(var r, std_dir_bytes, body[drel_s.start..drel_s.end]);
         var dstamp_ok = false;
         with dpath.as_bytes() |dpath_bytes| {
             if buildcache::stamp_dir(io, var r, dpath_bytes) |cur_dstamp| {
@@ -242,42 +171,51 @@ pub fn load_std_iface_cache(
             return null;
         }
         dir_paths.push(var r, move dpath);
-        let ddig_item = string::from_bytes(var r, dline[dd_s..dd_e]);
-        dir_digests.push(var r, move ddig_item);
+        dir_digests.push(var r, move ddig);
     }
-    let mcount_span = next_line(body, var cursor) orelse return null;
-    let mod_count = parse_count(body[mcount_span.start..mcount_span.end]) orelse return null;
+    let mod_count = project::pack_get_uvarint(body, var at) orelse return null;
+    if mod_count < 0 or mod_count > 65536 {
+        return null;
+    }
     var modules = array::with_capacity<project::Module>(var r, mod_count);
     var deps = map::new<[]u8, array::Array<string::String>>(var r);
     var file_digests = map::new<[]u8, string::String>(var r);
     var file_stamps = map::new<[]u8, buildcache::FileStamp>(var r);
+    var file_chunks = map::new<[]u8, i64>(var r);
+    var file_entries = map::new<[]u8, i64>(var r);
     var stripped_kept = map::new<[]u8, array::Array<i64>>(var r);
     for 0..mod_count |_mi| {
-        let mp_span = next_line(body, var cursor) orelse return null;
-        let mod_path = body[mp_span.start..mp_span.end];
-        let depc_span = next_line(body, var cursor) orelse return null;
-        let dep_count = parse_count(body[depc_span.start..depc_span.end]) orelse return null;
+        let mp_s = project::pack_get_bytes(body, var at) orelse return null;
+        let mod_path = body[mp_s.start..mp_s.end];
+        let dep_count = project::pack_get_uvarint(body, var at) orelse return null;
+        if dep_count < 0 or dep_count > 65536 {
+            return null;
+        }
         var mod_deps = array::with_capacity<string::String>(var r, dep_count);
         for 0..dep_count |_dpi| {
-            let dp_span = next_line(body, var cursor) orelse return null;
-            let dep_item = string::from_bytes(var r, body[dp_span.start..dp_span.end]);
+            let dp_s = project::pack_get_bytes(body, var at) orelse return null;
+            let dep_item = string::from_bytes(var r, body[dp_s.start..dp_s.end]);
             mod_deps.push(var r, move dep_item);
         }
         if deps.put(var r, mod_path, move mod_deps) |_| {}
-        let fc_span = next_line(body, var cursor) orelse return null;
-        let file_count = parse_count(body[fc_span.start..fc_span.end]) orelse return null;
+        let file_count = project::pack_get_uvarint(body, var at) orelse return null;
+        if file_count < 0 or file_count > 65536 {
+            return null;
+        }
         var mod_files = array::with_capacity<string::String>(var r, file_count);
         for 0..file_count |_fi| {
-            let fline_span = next_line(body, var cursor) orelse return null;
-            let fline = body[fline_span.start..fline_span.end];
-            var fd_s = 0;
-            var fd_e = 0;
-            var fstamp = project::zero_file_stamp();
-            var frel_s = 0;
-            if !parse_stamped_rel_line(fline, var fd_s, var fd_e, var fstamp, var frel_s) {
+            var fdig = string::new(var r);
+            if !project::pack_get_hex32(var r, body, var at, var fdig) {
                 return null;
             }
-            let fpath = join_std_rel(var r, std_dir_bytes, fline[frel_s..mem::len(fline)]);
+            let fstamp = project::pack_get_stamp(body, var at) orelse return null;
+            let frel_s = project::pack_get_bytes(body, var at) orelse return null;
+            let chunk_id = project::pack_get_uvarint(body, var at) orelse return null;
+            let entry_id = project::pack_get_uvarint(body, var at) orelse return null;
+            if chunk_id < 0 or chunk_id >= header.chunks.len() {
+                return null;
+            }
+            let fpath = project::pack_join_rel(var r, std_dir_bytes, body[frel_s.start..frel_s.end]);
             var cur_fstamp = project::zero_file_stamp();
             var fstamp_ok = false;
             with fpath.as_bytes() |fpath_bytes| {
@@ -292,9 +230,10 @@ pub fn load_std_iface_cache(
                 return null;
             }
             with fpath.as_bytes() |fpath_bytes| {
-                let fdig_item = string::from_bytes(var r, fline[fd_s..fd_e]);
-                if file_digests.put(var r, fpath_bytes, move fdig_item) |_| {}
+                if file_digests.put(var r, fpath_bytes, move fdig) |_| {}
                 if file_stamps.put(var r, fpath_bytes, cur_fstamp) |_| {}
+                if file_chunks.put(var r, fpath_bytes, chunk_id) |_| {}
+                if file_entries.put(var r, fpath_bytes, entry_id) |_| {}
             }
             mod_files.push(var r, move fpath);
         }
@@ -306,44 +245,31 @@ pub fn load_std_iface_cache(
             test_files: move mod_test_files
         });
     }
-    let scount_span = next_line(body, var cursor) orelse return null;
-    let set_count = parse_count(body[scount_span.start..scount_span.end]) orelse return null;
+    let set_count = project::pack_get_uvarint(body, var at) orelse return null;
+    if set_count < 0 or set_count > 65536 {
+        return null;
+    }
     var sets = map::new<[]u8, map::Map<[]u8, i64>>(var r);
     for 0..set_count |_si| {
-        let sline_span = next_line(body, var cursor) orelse return null;
-        let sline = body[sline_span.start..sline_span.end];
-        var sep = 0;
-        while sep < mem::len(sline) and sline[sep] != ' ' {
-            sep = sep + 1;
-        }
-        if sep == 0 or sep + 1 >= mem::len(sline) {
+        let sn_s = project::pack_get_bytes(body, var at) orelse return null;
+        let sname = body[sn_s.start..sn_s.end];
+        let mcount = project::pack_get_uvarint(body, var at) orelse return null;
+        if mcount < 0 or mcount > 65536 {
             return null;
         }
-        let sname = sline[0..sep];
-        let mcount = parse_count(sline[sep + 1..mem::len(sline)]) orelse return null;
         var members = map::new<[]u8, i64>(var r);
         for 0..mcount |_mbi| {
-            let mb_span = next_line(body, var cursor) orelse return null;
-            let mb_line = body[mb_span.start..mb_span.end];
-            var msep = 0;
-            while msep < mem::len(mb_line) and mb_line[msep] != ' ' {
-                msep = msep + 1;
-            }
-            if msep == 0 or msep + 1 >= mem::len(mb_line) {
-                return null;
-            }
-            let mb_name = mb_line[0..msep];
-            let mb_code = parse_count(mb_line[msep + 1..mem::len(mb_line)]) orelse return null;
+            let mb_s = project::pack_get_bytes(body, var at) orelse return null;
+            let mb_code = project::pack_get_uvarint(body, var at) orelse return null;
             if mb_code < 1 {
                 return null;
             }
-            if members.put(var r, mb_name, mb_code) |_| {}
+            if members.put(var r, body[mb_s.start..mb_s.end], mb_code) |_| {}
         }
         if sets.put(var r, sname, move members) |_| {}
     }
-    let base_span = next_line(body, var cursor) orelse return null;
-    let base_code = parse_count(body[base_span.start..base_span.end]) orelse return null;
-    if base_code < 1 or cursor.at != mem::len(body) {
+    let base_code = project::pack_get_uvarint(body, var at) orelse return null;
+    if base_code < 1 or at != mem::len(body) {
         return null;
     }
     let graph = project::Graph {
@@ -357,14 +283,18 @@ pub fn load_std_iface_cache(
         use_stripped: use_stripped,
         graph: move graph,
         manifest_path: move mpath,
-        manifest_digest: string::from_bytes(var r, mline[md_s..md_e]),
+        manifest_digest: move mdigest,
         manifest_stamp: cur_mstamp,
         dir_paths: move dir_paths,
         dir_digests: move dir_digests,
         deps: move deps,
         file_digests: move file_digests,
         file_stamps: move file_stamps,
-        stripped_dir: move dir,
+        pack_bytes: move pack,
+        pack_header: move header,
+        file_chunks: move file_chunks,
+        file_entries: move file_entries,
+        decoded_chunks: map::new<i64, project::DecodedStdChunk>(var r),
         stripped_kept: move stripped_kept,
         error_codes: project::StdErrorCodes { sets: move sets, base: base_code }
     };
@@ -407,30 +337,23 @@ pub fn save_std_iface_cache(
             return;
         }
         var mdigest = string::new(var scratch);
-        let mtext_bytes = mtext.as_bytes();
-        sha256::append_blake3_hex_digest_in(var scratch, mtext_bytes, var mdigest);
+        sha256::append_blake3_hex_digest_in(var scratch, mtext.as_bytes(), var mdigest);
         var dirs = array::new<string::String>(var scratch);
         loader.inputs.dir_keys_for_prefix(var scratch, std_dir_bytes, var dirs);
         if dirs.len() == 0 {
             return;
         }
-        var body = string::from_bytes(var scratch, std_iface_header());
-        body.append_byte(var scratch, '\n');
-        body.append_bytes(var scratch, compiler);
-        body.append_byte(var scratch, '\n');
-        body.append_bytes(var scratch, target);
-        body.append_byte(var scratch, '\n');
-        body.append_bytes(var scratch, cpu);
-        body.append_byte(var scratch, '\n');
-        body.append_string(var scratch, resolved_dir);
-        body.append_byte(var scratch, '\n');
-        body.append_string(var scratch, mdigest);
-        body.append_byte(var scratch, ' ');
-        buildcache::append_stamp_fields(var scratch, mstamp, var body);
-        body.append_byte(var scratch, ' ');
-        body.append_bytes(var scratch, "kizu.toml\n");
-        stdfmt::append_i64(var scratch, var body, dirs.len());
-        body.append_byte(var scratch, '\n');
+        var body = string::new(var scratch);
+        project::pack_put_bytes(var scratch, var body, compiler);
+        project::pack_put_bytes(var scratch, var body, target);
+        project::pack_put_bytes(var scratch, var body, cpu);
+        project::pack_put_bytes(var scratch, var body, resolved_dir.as_bytes());
+        if !project::pack_put_hex32(var scratch, var body, mdigest.as_bytes()) {
+            return;
+        }
+        project::pack_put_stamp(var scratch, var body, mstamp);
+        project::pack_put_bytes(var scratch, var body, "kizu.toml");
+        project::pack_put_uvarint(var scratch, var body, dirs.len());
         var di = 0;
         while dirs.at(di) |dpath| {
             di = di + 1;
@@ -443,41 +366,39 @@ pub fn save_std_iface_cache(
             if !loader.inputs.copy_dir_digest(var scratch, dpath_bytes, var ddig) {
                 return;
             }
-            let drel = std_rel_path(var scratch, std_dir_bytes, dpath_bytes);
-            let drel_bytes = drel.as_bytes();
-            if has_line_break(drel_bytes) {
+            let drel = project::pack_rel_path(var scratch, std_dir_bytes, dpath_bytes);
+            if !project::pack_put_hex32(var scratch, var body, ddig.as_bytes()) {
                 return;
             }
-            body.append_string(var scratch, ddig);
-            body.append_byte(var scratch, ' ');
-            buildcache::append_stamp_fields(var scratch, dstamp, var body);
-            body.append_byte(var scratch, ' ');
-            body.append_string(var scratch, drel);
-            body.append_byte(var scratch, '\n');
+            project::pack_put_stamp(var scratch, var body, dstamp);
+            project::pack_put_bytes(var scratch, var body, drel.as_bytes());
         }
         var all_paths = array::new<string::String>(var scratch);
         var mi = 0;
         while graph.modules.at(mi) |module| {
             mi = mi + 1;
             if module.files.len() > 0 {
-                let mp_bytes = module.path.as_bytes();
-                let mp_item = string::from_bytes(var scratch, mp_bytes);
+                let mp_item = string::from_bytes(var scratch, module.path.as_bytes());
                 all_paths.push(var scratch, move mp_item);
             }
         }
         if sort::strings(var all_paths) {} else |_| {}
-        stdfmt::append_i64(var scratch, var body, graph.modules.len());
-        body.append_byte(var scratch, '\n');
+        let chunk_cap = project::std_pack_chunk_size();
+        var chunk_blobs = array::new<string::String>(var scratch);
+        var chunk_ulens = array::new<i64>(var scratch);
+        var all_entries = array::new<project::StdStubEntry>(var scratch);
+        project::pack_put_uvarint(var scratch, var body, graph.modules.len());
         mi = 0;
         while graph.modules.at(mi) |module| {
             mi = mi + 1;
             let mod_path = module.path.as_bytes();
-            if has_line_break(mod_path) {
-                return;
-            }
             var mod_deps = array::new<string::String>(var scratch);
             var seen_deps = map::new<[]u8, bool>(var scratch);
-            var file_entries_body = string::new(var scratch);
+            var mod_fdigs = array::new<string::String>(var scratch);
+            var mod_fstamps = array::new<buildcache::FileStamp>(var scratch);
+            var mod_frels = array::new<string::String>(var scratch);
+            var mod_fchunks = array::new<i64>(var scratch);
+            var mod_fentries = array::new<i64>(var scratch);
             var fi = 0;
             while module.files.at(fi) |file| {
                 fi = fi + 1;
@@ -486,11 +407,10 @@ pub fn save_std_iface_cache(
                 if !buildcache::stamp_settled(fstamp, now_ms) {
                     return;
                 }
-                let frel = std_rel_path(var scratch, std_dir_bytes, fpath);
-                let frel_bytes = frel.as_bytes();
-                if has_line_break(frel_bytes) {
-                    return;
-                }
+                let frel = project::pack_rel_path(var scratch, std_dir_bytes, fpath);
+                var fdigest = string::new(var scratch);
+                var stripped_owned = string::new(var scratch);
+                var kept_owned = array::new<i64>(var scratch);
                 region file_r(scratch) {
                     let ftext = fsutil::read_file(io, var file_r, fpath, mem::Limit::Unlimited) catch return;
                     let fstamp_after = buildcache::stamp_file(io, var file_r, fpath) orelse return;
@@ -498,8 +418,7 @@ pub fn save_std_iface_cache(
                         return;
                     }
                     let fbytes = ftext.as_bytes();
-                    var fdigest = string::new(var file_r);
-                    sha256::append_blake3_hex_digest_in(var file_r, fbytes, var fdigest);
+                    sha256::append_blake3_hex_digest_in(var scratch, fbytes, var fdigest);
                     project::scan_std_module_deps(var scratch, all_paths, fbytes, var seen_deps, var mod_deps);
                     var tree = ast::new(var file_r);
                     let sid = source::SourceId { index: 0 };
@@ -517,94 +436,89 @@ pub fn save_std_iface_cache(
                             var stripped, var stripped_kept
                         );
                     }
-                    file_entries_body.append_string(var scratch, fdigest);
-                    file_entries_body.append_byte(var scratch, ' ');
-                    buildcache::append_stamp_fields(var scratch, fstamp, var file_entries_body);
-                    file_entries_body.append_byte(var scratch, ' ');
-                    file_entries_body.append_string(var scratch, frel);
-                    file_entries_body.append_byte(var scratch, '\n');
-                    let fdigest_bytes = fdigest.as_bytes();
-                    var sf_name = string::from_bytes(var file_r, "std-file-");
-                    sf_name.append_bytes(var file_r, fdigest_bytes);
-                    sf_name.append_bytes(var file_r, ".v1");
-                    let sf_dir_bytes = dir.as_bytes();
-                    let sf_name_bytes = sf_name.as_bytes();
-                    let sf_path = fsutil::path_join(var file_r, sf_dir_bytes, sf_name_bytes);
-                    let sf_path_bytes = sf_path.as_bytes();
-                    let sf_exists = fs::exists(io, sf_path_bytes) catch false;
-                    if !sf_exists {
-                        var sf_body = string::from_bytes(var file_r, "kizu-std-file-v1\n");
-                        sf_body.append_bytes(var file_r, fdigest_bytes);
-                        sf_body.append_byte(var file_r, '\n');
-                        var ki = 0;
-                        while stripped_kept.get(ki) |off| {
-                            if ki > 0 {
-                                sf_body.append_byte(var file_r, ' ');
-                            }
-                            stdfmt::append_i64(var file_r, var sf_body, off);
-                            ki = ki + 1;
-                        }
-                        sf_body.append_byte(var file_r, '\n');
-                        let sbytes = stripped.as_bytes();
-                        stdfmt::append_i64(var file_r, var sf_body, mem::len(sbytes));
-                        sf_body.append_byte(var file_r, '\n');
-                        sf_body.append_bytes(var file_r, sbytes);
-                        sf_body.append_byte(var file_r, '\n');
-                        var sf_out = string::new(var file_r);
-                        let sf_body_bytes = sf_body.as_bytes();
-                        sf_out.append_bytes(var file_r, sf_body_bytes);
-                        sha256::append_blake3_hex_digest_in(var file_r, sf_body_bytes, var sf_out);
-                        sf_out.append_byte(var file_r, '\n');
-                        let sf_out_bytes = sf_out.as_bytes();
-                        buildcache::write_sidecar_atomic(
-                            io, var file_r, sf_dir_bytes, ".std-file-", fdigest_bytes, sf_path_bytes, sf_out_bytes
-                        );
+                    stripped_owned.append_bytes(var scratch, stripped.as_bytes());
+                    var ki = 0;
+                    while stripped_kept.get(ki) |off| {
+                        ki = ki + 1;
+                        kept_owned.push(var scratch, off);
                     }
                 }
+                let global_idx = all_entries.len();
+                let assigned_chunk = global_idx / chunk_cap;
+                let assigned_entry = global_idx % chunk_cap;
+                all_entries.push(var scratch, project::StdStubEntry {
+                    kept: move kept_owned,
+                    stripped: move stripped_owned
+                });
+                mod_fdigs.push(var scratch, move fdigest);
+                mod_fstamps.push(var scratch, fstamp);
+                mod_frels.push(var scratch, move frel);
+                mod_fchunks.push(var scratch, assigned_chunk);
+                mod_fentries.push(var scratch, assigned_entry);
             }
-            body.append_bytes(var scratch, mod_path);
-            body.append_byte(var scratch, '\n');
-            stdfmt::append_i64(var scratch, var body, mod_deps.len());
-            body.append_byte(var scratch, '\n');
+            project::pack_put_bytes(var scratch, var body, mod_path);
+            project::pack_put_uvarint(var scratch, var body, mod_deps.len());
             var dpi = 0;
             while mod_deps.at(dpi) |dep| {
                 dpi = dpi + 1;
-                body.append_string(var scratch, dep);
-                body.append_byte(var scratch, '\n');
+                project::pack_put_bytes(var scratch, var body, dep.as_bytes());
             }
-            stdfmt::append_i64(var scratch, var body, module.files.len());
-            body.append_byte(var scratch, '\n');
-            body.append_string(var scratch, file_entries_body);
+            project::pack_put_uvarint(var scratch, var body, mod_fdigs.len());
+            var wfi = 0;
+            while mod_fdigs.at(wfi) |fd| {
+                if !project::pack_put_hex32(var scratch, var body, fd.as_bytes()) {
+                    return;
+                }
+                let fs = mod_fstamps.get_or_panic(wfi);
+                project::pack_put_stamp(var scratch, var body, fs);
+                if mod_frels.at(wfi) |fr| {
+                    project::pack_put_bytes(var scratch, var body, fr.as_bytes());
+                }
+                project::pack_put_uvarint(var scratch, var body, mod_fchunks.get_or_panic(wfi));
+                project::pack_put_uvarint(var scratch, var body, mod_fentries.get_or_panic(wfi));
+                wfi = wfi + 1;
+            }
         }
-        stdfmt::append_i64(var scratch, var body, codes.sets.len());
-        body.append_byte(var scratch, '\n');
+        var cstart = 0;
+        let total_entries = all_entries.len();
+        while cstart < total_entries {
+            var cend = cstart + chunk_cap;
+            if cend > total_entries {
+                cend = total_entries;
+            }
+            var comp = string::new(var scratch);
+            let ulen = project::pack_encode_std_chunk_range(var scratch, all_entries, cstart, cend, var comp);
+            chunk_blobs.push(var scratch, move comp);
+            chunk_ulens.push(var scratch, ulen);
+            cstart = cend;
+        }
+        project::pack_put_uvarint(var scratch, var body, codes.sets.len());
         var si = 0;
         while codes.sets.key_at(si) |sname| {
             si = si + 1;
             if codes.sets.at(sname) |members| {
-                body.append_bytes(var scratch, sname);
-                body.append_byte(var scratch, ' ');
-                stdfmt::append_i64(var scratch, var body, members.len());
-                body.append_byte(var scratch, '\n');
+                project::pack_put_bytes(var scratch, var body, sname);
+                project::pack_put_uvarint(var scratch, var body, members.len());
                 var mbi = 0;
                 while members.key_at(mbi) |mname| {
                     mbi = mbi + 1;
                     if members.get(mname) |code| {
-                        body.append_bytes(var scratch, mname);
-                        body.append_byte(var scratch, ' ');
-                        stdfmt::append_i64(var scratch, var body, code);
-                        body.append_byte(var scratch, '\n');
+                        project::pack_put_bytes(var scratch, var body, mname);
+                        project::pack_put_uvarint(var scratch, var body, code);
                     }
                 }
             }
         }
-        stdfmt::append_i64(var scratch, var body, codes.base);
-        body.append_byte(var scratch, '\n');
+        project::pack_put_uvarint(var scratch, var body, codes.base);
         var out = string::new(var scratch);
-        let body_bytes = body.as_bytes();
-        out.append_bytes(var scratch, body_bytes);
-        sha256::append_blake3_hex_digest_in(var scratch, body_bytes, var out);
-        out.append_byte(var scratch, '\n');
+        project::pack_build_container(
+            var scratch,
+            project::std_pack_magic(),
+            body.as_bytes(),
+            chunk_blobs,
+            chunk_ulens,
+            var out
+        );
         let dir_bytes = dir.as_bytes();
         let key_bytes = key.as_bytes();
         let path_bytes = path.as_bytes();
