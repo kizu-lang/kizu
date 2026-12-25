@@ -6,27 +6,37 @@ import std::mem;
 
 pub struct DeferredStmt {
     pub statement: ast::Statement,
+    pub env: ScopeHandle,
     pub binding_mark: i64,
 }
 
+fn (var self: Engine) restore_defers(mark: i64) -> void {
+    while self.live_defers.len() > mark {
+        let _ = self.live_defers.pop();
+    }
+    return;
+}
+
 fn (var self: Engine) check_block(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, block: ast::Block) -> bool {
+    let defer_mark = self.live_defers.len();
     let err_defer_mark = self.live_err_defers.len();
     let pending_mark = self.pending_owner_temps.len();
     let places_mark = self.pending_moved_places.len();
-    if self.check_block_statements(var r, tree, env, block) {
+    if self.check_block_statements(var r, tree, env, block, defer_mark) {
+        self.restore_defers(defer_mark);
         self.restore_err_defers(err_defer_mark);
         self.truncate_owner_temps(pending_mark);
         self.truncate_moved_places(places_mark);
         return true;
     }
+    self.restore_defers(defer_mark);
     self.restore_err_defers(err_defer_mark);
     self.truncate_owner_temps(pending_mark);
     self.truncate_moved_places(places_mark);
     return false;
 }
 
-fn (var self: Engine) check_block_statements(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, block: ast::Block) -> bool {
-    var defers = array::new<DeferredStmt>(var r);
+fn (var self: Engine) check_block_statements(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, block: ast::Block, defer_mark: i64) -> bool {
     let binding_mark = self.store.id_mark();
     let pending_mark = self.pending_owner_temps.len();
     let places_mark = self.pending_moved_places.len();
@@ -38,7 +48,7 @@ fn (var self: Engine) check_block_statements(var r: mem::Region, tree: ast::Ast,
             if self.check_defer_stmt(var r, tree, env, deferred) {
                 return self.locate_failure(var r, tree.statement_span(statement));
             }
-            defers.push(var r, DeferredStmt { statement: statement, binding_mark: self.store.id_mark() });
+            self.live_defers.push(var r, DeferredStmt { statement: statement, env: env, binding_mark: self.store.id_mark() });
             index = index + 1;
             continue;
         }
@@ -52,19 +62,22 @@ fn (var self: Engine) check_block_statements(var r: mem::Region, tree: ast::Ast,
         if self.check_stmt(var r, tree, env, statement) {
             return true;
         }
-        if self.pending_alloc_taints.get(0) |taint| {
-            while self.pending_alloc_taints.pop() |_| {}
+        if self.pending_alloc_taints.get(self.taint_base) |taint| {
+            while self.pending_alloc_taints.len() > self.taint_base {
+                let _ = self.pending_alloc_taints.pop();
+            }
             return self.fail0(var r, taint.span, "borrow error: a value allocated from a tied allocator must be bound with `let`");
         }
         index = index + 1;
     }
-    if defers.len() > 0 {
-        if self.check_deferred_cleanups(var r, tree, env, defers) {
+    let terminates = self.block_terminates(tree, block);
+    if !terminates and self.live_defers.len() > defer_mark {
+        if self.check_deferred_cleanups_from(var r, tree, env, defer_mark) {
             return true;
         }
     }
     self.release_all_scope_borrows(var r, env);
-    if self.block_terminates(tree, block) {
+    if terminates {
         return false;
     }
     return self.check_owners_consumed(var r, tree, env, binding_mark, plain_exit());
@@ -338,6 +351,9 @@ fn (var self: Engine) read_deferred_call(var r: mem::Region, tree: ast::Ast, env
                         let rbase = self.names.generic_base_or_self(var r, recv_value_type);
                         if self.std_method_info(var r, rbase, recv_value_type, mname) |inst_mfn| {
                             mfn = inst_mfn;
+                        }
+                        if self.check_receiver_generic_method(var r, tree, raw_mfn, recv_value_type) {
+                            return true;
                         }
                     }
                     if self.check_call_alloc_effects(var r, tree, env, mfn, recv_binding, call.args) {
@@ -816,7 +832,7 @@ fn (var self: Engine) recheck_err_defer_call_provenance_inner(
 }
 
 fn (var self: Engine) validate_err_defer_receivers(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, var retired: array::Array<ast::Expression>) -> bool {
-    var index = 0;
+    var index = self.err_defer_base;
     while self.live_err_defers.get(index) |entry| {
         index = index + 1;
         var entry_retired = false;
@@ -876,13 +892,30 @@ fn (var self: Engine) value_type_needs_consume(var r: mem::Region, type_name: Na
     }
     self.set_type_prop_bit(var r, type_name, tp_consume_known());
     if !needs {
-        if self.names.split_generic(var r, type_name) |parts| {
+        if self.names.is_buffer_type(type_name) {
+            let elem = self.names.buffer_elem(var r, type_name);
+            needs = self.value_type_needs_consume(var r, elem);
+        } else if self.names.optional_elem(var r, type_name) |elem| {
+            needs = self.value_type_needs_consume(var r, elem);
+        } else if self.names.split_generic(var r, type_name) |parts| {
             if self.is_struct(parts.base) {
                 var fidx = 0;
                 while self.struct_field_at(parts.base, fidx) |fname| {
                     fidx = fidx + 1;
                     if self.instantiated_field_path_type(var r, type_name, fname) |ftype| {
                         if self.field_type_needs_consume(var r, ftype) {
+                            needs = true;
+                            break;
+                        }
+                    }
+                }
+            } else if self.is_union(parts.base) {
+                self.ensure_union_instance(var r, type_name);
+                var vidx = 0;
+                while self.union_variant_at(type_name, vidx) |vname| {
+                    vidx = vidx + 1;
+                    if self.union_variant_payload_name(type_name, vname) |payload| {
+                        if self.field_type_needs_consume(var r, payload) {
                             needs = true;
                             break;
                         }
@@ -918,6 +951,23 @@ fn (var self: Engine) result_type_needs_consume(var r: mem::Region, type_name: N
         return self.value_type_needs_consume(var r, current);
     }
     return false;
+}
+
+fn (var self: Engine) binding_tracks_consume_state(var r: mem::Region, value: BindingHandle) -> bool {
+    if self.store.binding_defer_cleanup(value) {
+        return false;
+    }
+    if self.store.binding_borrowed_param(value) or self.store.binding_local_borrow(value) or
+        self.store.binding_consume_exempt(value) {
+        return false;
+    }
+    if self.store.binding_pure_region_data(value) and !self.is_resource_type(self.store.binding_type(value)) {
+        return false;
+    }
+    if self.store.binding_handle_arena_id(value) != 0 {
+        return false;
+    }
+    return self.value_type_needs_consume(var r, self.store.binding_type(value));
 }
 
 fn (var self: Engine) binding_needs_consume(var r: mem::Region, value: BindingHandle) -> bool {
@@ -1096,10 +1146,10 @@ fn (var self: Engine) check_cleanup_receiver_overwrite(var r: mem::Region, tree:
 }
 
 fn (self: Engine) err_defer_covers_id(id: i64) -> bool {
-    if id == 0 or self.live_err_defers.len() == 0 {
+    if id == 0 or self.live_err_defers.len() <= self.err_defer_base {
         return false;
     }
-    var index = 0;
+    var index = self.err_defer_base;
     while self.live_err_defers.get(index) |entry| {
         if entry.id == id {
             return true;
@@ -1146,13 +1196,25 @@ fn (self: Engine) stmt_terminates(tree: ast::Ast, statement: ast::Statement) -> 
     }
 }
 
-fn (var self: Engine) check_deferred_cleanups(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, defers: array::Array<DeferredStmt>) -> bool {
+fn (var self: Engine) release_chain_borrows_since(var r: mem::Region, start: ScopeHandle, stop: ScopeHandle, mark: i64) -> void {
+    var current: ?ScopeHandle = start;
+    while current |scope| {
+        self.release_scope_borrows_since(var r, scope, mark);
+        if scope.index == stop.index {
+            return;
+        }
+        current = self.store.scope_parent(scope);
+    }
+    return;
+}
+
+fn (var self: Engine) check_deferred_cleanups_from(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, from_mark: i64) -> bool {
     let saved_replaying = self.replaying_defer;
     self.replaying_defer = true;
-    var index = defers.len();
-    while index > 0 {
+    var index = self.live_defers.len();
+    while index > from_mark {
         index = index - 1;
-        let entry = defers.get_or_panic(index);
+        let entry = self.live_defers.get_or_panic(index);
         self.release_scope_borrows_since(var r, env, entry.binding_mark);
         let deferred = defer_stmt(tree, entry.statement) orelse continue;
         if self.check_expr_stmt(var r, tree, env, deferred.expr) {
@@ -1164,14 +1226,75 @@ fn (var self: Engine) check_deferred_cleanups(var r: mem::Region, tree: ast::Ast
     return false;
 }
 
-fn (var self: Engine) check_return_stmt(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, statement: ast::Statement, value: ast::ReturnStmt) -> bool {
-    if self.current_function |function| {
-        let span = tree.statement_span(statement);
-        if self.check_deinit_completeness(var r, tree, function, env, span) {
-            return true;
+fn (var self: Engine) check_live_defers_from(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, from_mark: i64) -> bool {
+    if self.live_defers.len() <= from_mark {
+        return false;
+    }
+    let cp = self.store.begin_checkpoint(var r);
+    let saved_replaying = self.replaying_defer;
+    let saved_lazy = self.lazy_default;
+    let saved_capture = self.capture_condition;
+    let saved_borrow_return = self.borrow_return;
+    let saved_temps = self.pending_owner_temps.len();
+    let saved_places = self.pending_moved_places.len();
+    self.replaying_defer = true;
+    self.lazy_default = empty_name();
+    self.capture_condition = false;
+    self.borrow_return = false;
+    var tb_idx = self.temp_borrows_base;
+    while tb_idx < self.temp_borrows_buf.len() {
+        let borrow = self.temp_borrows_buf.get_or_panic(tb_idx);
+        self.store.release_temporary_borrow(var r, borrow.value, borrow.field, borrow.mutable);
+        tb_idx = tb_idx + 1;
+    }
+    var res_idx = self.reservations_base;
+    while res_idx < self.active_reservations_buf.len() {
+        let borrow = self.active_reservations_buf.get_or_panic(res_idx);
+        self.store.release_temporary_borrow(var r, borrow.value, borrow.field, borrow.mutable);
+        res_idx = res_idx + 1;
+    }
+    var index = self.live_defers.len();
+    while index > from_mark {
+        index = index - 1;
+        let entry = self.live_defers.get_or_panic(index);
+        self.release_chain_borrows_since(var r, env, entry.env, entry.binding_mark);
+        let deferred = defer_stmt(tree, entry.statement) orelse continue;
+        if self.check_expr_stmt(var r, tree, entry.env, deferred.expr) {
+            self.truncate_owner_temps(saved_temps);
+            self.truncate_moved_places(saved_places);
+            self.replaying_defer = saved_replaying;
+            self.lazy_default = saved_lazy;
+            self.capture_condition = saved_capture;
+            self.borrow_return = saved_borrow_return;
+            self.store.undo_checkpoint(var r, cp);
+            return self.locate_failure(var r, tree.statement_span(entry.statement));
         }
     }
-    let returned = value.value orelse return self.check_owners_consumed(var r, tree, env, 0, plain_exit());
+    self.truncate_owner_temps(saved_temps);
+    self.truncate_moved_places(saved_places);
+    self.replaying_defer = saved_replaying;
+    self.lazy_default = saved_lazy;
+    self.capture_condition = saved_capture;
+    self.borrow_return = saved_borrow_return;
+    self.store.undo_checkpoint(var r, cp);
+    return false;
+}
+
+fn (var self: Engine) check_return_stmt(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, statement: ast::Statement, value: ast::ReturnStmt) -> bool {
+    if value.value |_| {} else {
+        if self.current_function |function| {
+            let span = tree.statement_span(statement);
+            if self.check_deinit_completeness(var r, tree, function, env, span) {
+                return true;
+            }
+        }
+        let defer_base = self.defer_base;
+        if self.check_live_defers_from(var r, tree, env, defer_base) {
+            return true;
+        }
+        return self.check_owners_consumed(var r, tree, env, 0, plain_exit());
+    }
+    let returned = value.value orelse return false;
     var done = false;
     if self.check_return_value_escapes(var r, tree, env, returned, var done) {
         return true;
@@ -1207,6 +1330,16 @@ fn (var self: Engine) check_return_stmt(var r: mem::Region, tree: ast::Ast, env:
         return true;
     }
     self.clear_returned_views();
+    if self.current_function |function| {
+        let span = tree.statement_span(statement);
+        if self.check_deinit_completeness(var r, tree, function, env, span) {
+            return true;
+        }
+    }
+    let defer_base = self.defer_base;
+    if self.check_live_defers_from(var r, tree, env, defer_base) {
+        return true;
+    }
     let error_path = self.type_takes_error_path(got_type) or
         self.return_takes_error_path(var r, tree, env, returned);
     if error_path {

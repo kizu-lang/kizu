@@ -486,8 +486,17 @@ fn (self: Engine) in_generic_function() -> bool {
 }
 
 fn (var self: Engine) is_copy_place(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> bool {
-    let value = self.lookup_ident(tree, env, expression) orelse return false;
-    return self.is_copy_type(var r, self.store.binding_type(value));
+    if self.lookup_ident(tree, env, expression) |value| {
+        return self.is_copy_type(var r, self.store.binding_type(value));
+    }
+    if self.direct_field_root(var r, tree, env, expression) |root| {
+        if !is_empty(root.path) {
+            if self.instantiated_field_path_type(var r, self.store.binding_type(root.root), root.path) |field_type| {
+                return self.is_copy_type(var r, field_type);
+            }
+        }
+    }
+    return false;
 }
 
 fn (var self: Engine) move_place_expr(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, var handed_off: bool, var out: Name) -> bool {
@@ -790,12 +799,7 @@ fn (var self: Engine) check_if_expr_value(var r: mem::Region, tree: ast::Ast, en
         }
     }
     self.settle_owner_temps(var r, pending, places, left_type, producer);
-    if left_live and left_end > delta_base {
-        self.store.apply_branch_delta(var r, self.delta_buf, delta_base, left_end - delta_base, self.delta_fields_buf);
-    }
-    if right_live and right_end > right_start {
-        self.store.apply_branch_delta(var r, self.delta_buf, right_start, right_end - right_start, self.delta_fields_buf);
-    }
+    self.apply_merged_two_branch_deltas(var r, left_live, delta_base, left_end, right_live, right_start, right_end);
     self.truncate_deltas(delta_base, fields_base);
     out = left_type;
     return false;
@@ -863,14 +867,13 @@ fn (var self: Engine) check_match_expr_value(var r: mem::Region, tree: ast::Ast,
             self.truncate_deltas(delta_base, fields_base);
             return true;
         }
-    }
-    var range_idx = 0;
-    while live_ranges.get(range_idx) |range| {
-        range_idx = range_idx + 1;
-        if range.end > range.start {
-            self.store.apply_branch_delta(var r, self.delta_buf, range.start, range.end - range.start, self.delta_fields_buf);
+        if self.check_arm_field_consume_agreement_deltas(var r, tree, live_ranges, delta_base, delta_end) {
+            self.truncate_deltas(delta_base, fields_base);
+            return true;
         }
     }
+    let delta_end = self.delta_buf.len();
+    self.apply_merged_branch_ranges(var r, live_ranges, delta_base, delta_end);
     self.truncate_deltas(delta_base, fields_base);
     self.settle_owner_temps(var r, pending, places, result, expression);
     out = result;
@@ -912,17 +915,19 @@ fn (var self: Engine) check_value_block(var r: mem::Region, tree: ast::Ast, env:
     if block_len(tree, block) == 0 {
         return self.fail0(var r, ast::zero_span(), "move error: expression block must end with a value");
     }
+    let defer_mark = self.live_defers.len();
     let err_defer_mark = self.live_err_defers.len();
-    if self.check_block_value_statements(var r, tree, env, block, move_tail, var out) {
+    if self.check_block_value_statements(var r, tree, env, block, move_tail, defer_mark, var out) {
+        self.restore_defers(defer_mark);
         self.restore_err_defers(err_defer_mark);
         return true;
     }
+    self.restore_defers(defer_mark);
     self.restore_err_defers(err_defer_mark);
     return false;
 }
 
-fn (var self: Engine) check_block_value_statements(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, block: ast::Block, move_tail: bool, var out: Name) -> bool {
-    var defers = array::new<DeferredStmt>(var r);
+fn (var self: Engine) check_block_value_statements(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, block: ast::Block, move_tail: bool, defer_mark: i64, var out: Name) -> bool {
     let binding_mark = self.store.id_mark();
     let last_index = block_len(tree, block) - 1;
     let pending_mark = self.pending_owner_temps.len();
@@ -936,7 +941,7 @@ fn (var self: Engine) check_block_value_statements(var r: mem::Region, tree: ast
             if self.check_defer_stmt(var r, tree, env, deferred) {
                 return self.locate_failure(var r, tree.statement_span(statement));
             }
-            defers.push(var r, DeferredStmt { statement: statement, binding_mark: self.store.id_mark() });
+            self.live_defers.push(var r, DeferredStmt { statement: statement, env: env, binding_mark: self.store.id_mark() });
             index = index + 1;
             continue;
         }
@@ -954,10 +959,12 @@ fn (var self: Engine) check_block_value_statements(var r: mem::Region, tree: ast
     }
     self.truncate_owner_temps(pending_mark);
     self.truncate_moved_places(places_mark);
+    var last_terminates = false;
     if block_statement_at(tree, block, last_index) |last| {
         if self.check_value_stmt(var r, tree, env, last, move_tail, var out) {
             return true;
         }
+        last_terminates = self.stmt_terminates(tree, last);
         if self.names.is_view_type(out) or self.view_carrying_type(var r, out) {
             if self.check_block_local_view_escape(var r, tree, env, last, binding_mark) {
                 return true;
@@ -967,12 +974,15 @@ fn (var self: Engine) check_block_value_statements(var r: mem::Region, tree: ast
         self.release_all_scope_borrows(var r, env);
         return false;
     }
-    if defers.len() > 0 {
-        if self.check_deferred_cleanups(var r, tree, env, defers) {
+    if !last_terminates and self.live_defers.len() > defer_mark {
+        if self.check_deferred_cleanups_from(var r, tree, env, defer_mark) {
             return true;
         }
     }
     self.release_all_scope_borrows(var r, env);
+    if last_terminates {
+        return false;
+    }
     return self.check_owners_consumed(var r, tree, env, binding_mark, plain_exit());
 }
 
@@ -1298,14 +1308,13 @@ fn (var self: Engine) check_match_expr_value_stmt(var r: mem::Region, tree: ast:
             self.truncate_deltas(delta_base, fields_base);
             return true;
         }
-    }
-    var range_idx = 0;
-    while live_ranges.get(range_idx) |range| {
-        range_idx = range_idx + 1;
-        if range.end > range.start {
-            self.store.apply_branch_delta(var r, self.delta_buf, range.start, range.end - range.start, self.delta_fields_buf);
+        if self.check_arm_field_consume_agreement_deltas(var r, tree, live_ranges, delta_base, delta_end) {
+            self.truncate_deltas(delta_base, fields_base);
+            return true;
         }
     }
+    let delta_end = self.delta_buf.len();
+    self.apply_merged_branch_ranges(var r, live_ranges, delta_base, delta_end);
     self.truncate_deltas(delta_base, fields_base);
     out = result;
     return false;
@@ -1386,10 +1395,39 @@ fn classify_binary_op(tree: ast::Ast, operator: ast::Text) -> i64 {
     if op_len == 5 and mem::equal_bytes(op_bytes, "catch") {
         return 2;
     }
+    if (op_len == 3 and mem::equal_bytes(op_bytes, "and")) or
+        (op_len == 2 and op_bytes[0] == 'o' and op_bytes[1] == 'r') {
+        return 4;
+    }
     if op_len > 0 and is_bool_op_bytes(op_bytes, op_len) {
         return 3;
     }
     return 0;
+}
+
+fn (var self: Engine) read_short_circuit_right(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, right: ast::Expression, var out: Name) -> bool {
+    let delta_base = self.delta_buf.len();
+    let fields_base = self.delta_fields_buf.len();
+    let cp = self.store.begin_checkpoint(var r);
+    if self.read_expr(var r, tree, env, right, var out) {
+        self.store.undo_checkpoint(var r, cp);
+        self.truncate_deltas(delta_base, fields_base);
+        return true;
+    }
+    if self.store.checkpoint_has_mutations(cp) {
+        self.store.extract_branch_delta(var r, cp, var self.delta_buf, var self.delta_fields_buf);
+    }
+    let delta_end = self.delta_buf.len();
+    self.store.undo_checkpoint(var r, cp);
+    if delta_end > delta_base {
+        if self.check_branch_consume_agreement_deltas(var r, tree, delta_base, delta_end, delta_end, delta_end) {
+            self.truncate_deltas(delta_base, fields_base);
+            return true;
+        }
+        self.apply_merged_two_branch_deltas(var r, true, delta_base, delta_end, true, delta_end, delta_end);
+    }
+    self.truncate_deltas(delta_base, fields_base);
+    return false;
 }
 
 fn (var self: Engine) read_binary_expr(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, binary: ast::BinaryExpr, var out: Name) -> bool {
@@ -1411,6 +1449,13 @@ fn (var self: Engine) read_binary_expr(var r: mem::Region, tree: ast::Ast, env: 
         return self.read_catch_default(var r, tree, env, left, binary.right, var out);
     }
     var right = empty_name();
+    if op_kind == 4 {
+        if self.read_short_circuit_right(var r, tree, env, binary.right, var right) {
+            return true;
+        }
+        out = self.common.bool_name;
+        return false;
+    }
     if self.read_expr(var r, tree, env, binary.right, var right) {
         return true;
     }
@@ -1666,6 +1711,10 @@ fn (var self: Engine) read_try_expr(var r: mem::Region, tree: ast::Ast, env: Sco
         return true;
     }
     self.result.try_retired_err_defers.push(var r, RetiredTry { node: expression.node, receivers: move retired });
+    let defer_base = self.defer_base;
+    if self.check_live_defers_from(var r, tree, env, defer_base) {
+        return true;
+    }
     let exit = LeakExit { kind: LeakExitKind::Try, span: expression_span(tree, expression) };
     if self.check_owners_consumed(var r, tree, env, 0, exit) {
         return true;

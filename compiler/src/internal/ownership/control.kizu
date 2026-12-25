@@ -53,7 +53,13 @@ fn (var self: Engine) check_assign_stmt(var r: mem::Region, tree: ast::Ast, env:
             }
         }
         self.note_thread_storage(var r, tree, env, target, statement.value);
-        self.release_consumed_borrows(var r, target);
+        let is_mut_projection = self.store.binding_local_borrow(target) and
+            self.store.binding_mut_borrow(target) and
+            !same_name(target_type, self.common.allocator_name);
+        if !is_mut_projection {
+            self.release_consumed_borrows(var r, target);
+            self.store.clear_borrow_targets(var r, target);
+        }
         self.store.reset_assigned_binding(var r, target);
         if same_name(target_type, self.common.allocator_name) {
             self.store.bump_alloc_assign_gen(var r, target);
@@ -170,6 +176,7 @@ fn (var self: Engine) check_tied_allocator_assign(var r: mem::Region, tree: ast:
         }
     }
     self.release_consumed_borrows(var r, target);
+    self.store.clear_borrow_targets(var r, target);
     self.store.reset_assigned_binding(var r, target);
     self.store.bump_alloc_assign_gen(var r, target);
     self.store.set_local_borrow_flags(var r, target, false, false, false);
@@ -441,12 +448,7 @@ fn (var self: Engine) check_if_stmt(var r: mem::Region, tree: ast::Ast, env: Sco
             return true;
         }
     }
-    if left_live and left_end > delta_base {
-        self.store.apply_branch_delta(var r, self.delta_buf, delta_base, left_end - delta_base, self.delta_fields_buf);
-    }
-    if right_live and right_end > right_start {
-        self.store.apply_branch_delta(var r, self.delta_buf, right_start, right_end - right_start, self.delta_fields_buf);
-    }
+    self.apply_merged_two_branch_deltas(var r, left_live, delta_base, left_end, right_live, right_start, right_end);
     if statement.alternative |_| {} else {
         if deferred.root |root| {
             self.mark_field_deinit(var r, root, deferred.field);
@@ -551,6 +553,139 @@ fn (self: Engine) delta_field_deinit(start: i64, end: i64, handle: BindingHandle
     return self.field_deinit_name(handle, field);
 }
 
+fn (var self: Engine) apply_merged_two_branch_deltas(var r: mem::Region, left_live: bool, left_start: i64, left_end: i64, right_live: bool, right_start: i64, right_end: i64) -> void {
+    var live_ranges = array::new<DeltaRange>(var r);
+    if left_live {
+        live_ranges.push(var r, DeltaRange { start: left_start, end: left_end });
+    }
+    if right_live {
+        live_ranges.push(var r, DeltaRange { start: right_start, end: right_end });
+    }
+    self.apply_merged_branch_ranges(var r, live_ranges, left_start, right_end);
+    return;
+}
+
+fn (var self: Engine) apply_merged_branch_ranges(var r: mem::Region, live_ranges: array::Array<DeltaRange>, delta_base: i64, delta_end: i64) -> void {
+    if live_ranges.len() == 0 or delta_end <= delta_base {
+        return;
+    }
+    if live_ranges.len() == 1 {
+        let range = live_ranges.get_or_panic(0);
+        if range.end > range.start {
+            self.store.apply_branch_delta(var r, self.delta_buf, range.start, range.end - range.start, self.delta_fields_buf);
+        }
+        return;
+    }
+    var pos = delta_base;
+    while pos < delta_end {
+        let first = self.delta_buf.get_or_panic(pos);
+        let handle = first.handle;
+        let seen_before = self.has_delta(delta_base, pos, handle);
+        pos = pos + 1;
+        if seen_before {
+            continue;
+        }
+        var any_moved = false;
+        var any_deinit = false;
+        var moved_changed_any = false;
+        var deinit_changed_any = false;
+        var first_moved_at: ?ast::Expression = null;
+        var ridx = 0;
+        while live_ranges.get(ridx) |range| {
+            ridx = ridx + 1;
+            if self.find_delta(range.start, range.end, handle) |d| {
+                if d.moved {
+                    any_moved = true;
+                    if first_moved_at == null {
+                        first_moved_at = d.moved_at;
+                    }
+                }
+                if d.deinitialized {
+                    any_deinit = true;
+                }
+                if d.moved_changed {
+                    moved_changed_any = true;
+                }
+                if d.deinit_changed {
+                    deinit_changed_any = true;
+                }
+            } else {
+                if self.store.binding_moved(handle) {
+                    any_moved = true;
+                }
+                if self.store.binding_deinitialized(handle) {
+                    any_deinit = true;
+                }
+            }
+        }
+        var field_results = array::new<FieldFlagEntry>(var r);
+        var scan = delta_base;
+        while scan < delta_end {
+            let d = self.delta_buf.get_or_panic(scan);
+            scan = scan + 1;
+            if !same_binding(d.handle, handle) or !d.field_changed {
+                continue;
+            }
+            var fi = 0;
+            while fi < d.fields_len {
+                let entry = self.delta_fields_buf.get_or_panic(d.fields_start + fi);
+                fi = fi + 1;
+                var recorded = false;
+                var check_i = 0;
+                while field_results.get(check_i) |prev| {
+                    if same_name(prev.field, entry.field) {
+                        recorded = true;
+                        break;
+                    }
+                    check_i = check_i + 1;
+                }
+                if recorded {
+                    continue;
+                }
+                var any_field = false;
+                var fr = 0;
+                while live_ranges.get(fr) |range| {
+                    fr = fr + 1;
+                    if self.delta_field_deinit(range.start, range.end, handle, entry.field) {
+                        any_field = true;
+                        break;
+                    }
+                }
+                field_results.push(var r, FieldFlagEntry { field: entry.field, flag: any_field });
+            }
+        }
+        if moved_changed_any {
+            self.store.set_moved(var r, handle, any_moved);
+            if any_moved {
+                if self.store.binding_moved_at(handle) |_| {} else if first_moved_at |place| {
+                    self.store.set_moved_at(var r, handle, place);
+                }
+            }
+        }
+        if deinit_changed_any {
+            self.store.set_deinitialized(var r, handle, any_deinit);
+        }
+        var apply_fi = 0;
+        while field_results.get(apply_fi) |fe| {
+            apply_fi = apply_fi + 1;
+            if fe.flag {
+                self.store.mark_field_deinit(var r, handle, fe.field);
+            } else {
+                self.store.clear_field_deinit(var r, handle, fe.field);
+            }
+        }
+        var prow = delta_base;
+        while prow < delta_end {
+            let d = self.delta_buf.get_or_panic(prow);
+            prow = prow + 1;
+            if same_binding(d.handle, handle) {
+                let _ = self.store.apply_branch_delta_provenance(var r, d);
+            }
+        }
+    }
+    return;
+}
+
 fn (var self: Engine) check_branch_consume_agreement_deltas(var r: mem::Region, tree: ast::Ast, left_start: i64, left_end: i64, right_start: i64, right_end: i64) -> bool {
     var split = none_binding();
     var index = left_start;
@@ -561,7 +696,7 @@ fn (var self: Engine) check_branch_consume_agreement_deltas(var r: mem::Region, 
         if seen_before {
             continue;
         }
-        if !self.binding_needs_consume(var r, value) {
+        if !self.binding_tracks_consume_state(var r, value) {
             continue;
         }
         if self.delta_consumed(left_start, left_end, value) == self.delta_consumed(right_start, right_end, value) {
@@ -589,9 +724,8 @@ fn (var self: Engine) check_branch_field_consume_agreement_deltas(var r: mem::Re
     while pos < right_end {
         let delta = self.delta_buf.get_or_panic(pos);
         let value = delta.handle;
-        let seen_before = pos >= right_start and self.has_delta(left_start, left_end, value);
         pos = pos + 1;
-        if seen_before or !delta.field_changed {
+        if !delta.field_changed {
             continue;
         }
         let type_name = self.store.binding_type(value);
@@ -651,7 +785,7 @@ fn (var self: Engine) check_loop_region(var r: mem::Region, tree: ast::Ast, env:
             }
         }
         let cp = self.store.begin_checkpoint(var r);
-        self.enter_loop(var r, tree, label);
+        self.enter_loop(var r, tree, label, cp);
         let child = self.store.child(var r, env);
         if self.check_loop_turn(var r, tree, env, child, body, turn) {
             self.leave_loop();
@@ -733,25 +867,35 @@ fn (var self: Engine) leave_loop_turn(var r: mem::Region, tree: ast::Ast, child:
 
 fn (var self: Engine) check_loop_consumes_nothing_outside_deltas(var r: mem::Region, tree: ast::Ast, delta_base: i64, delta_end: i64) -> bool {
     var consumed = none_binding();
+    var reinit = none_binding();
     var index = delta_base;
     while index < delta_end {
         let delta = self.delta_buf.get_or_panic(index);
         index = index + 1;
-        if !delta.moved and !delta.deinitialized {
-            continue;
+        if (delta.moved_changed and delta.moved) or (delta.deinit_changed and delta.deinitialized) {
+            if self.binding_needs_consume(var r, delta.handle) {
+                consumed = self.later_binding(consumed, delta.handle);
+            }
+        } else if (delta.moved_changed and !delta.moved) or (delta.deinit_changed and !delta.deinitialized) {
+            if self.binding_tracks_consume_state(var r, delta.handle) {
+                reinit = self.later_binding(reinit, delta.handle);
+            }
         }
-        if !self.binding_needs_consume(var r, delta.handle) {
-            continue;
-        }
-        consumed = self.later_binding(consumed, delta.handle);
     }
-    let found = consumed orelse return self.check_loop_cleans_no_outer_field_deltas(var r, tree, delta_base, delta_end);
-    return self.fail1(var r, tree, self.store.binding_decl_span(found), "move error: owned value `%s` is consumed inside a loop; the body runs an unknown number of times", Arg::Str(self.store.binding_name(found)));
+    if consumed |found| {
+        return self.fail1(var r, tree, self.store.binding_decl_span(found), "move error: owned value `%s` is consumed inside a loop; the body runs an unknown number of times", Arg::Str(self.store.binding_name(found)));
+    }
+    if reinit |found| {
+        return self.fail1(var r, tree, self.store.binding_decl_span(found), "move error: owned value `%s` is reinitialized inside a loop; the body runs an unknown number of times", Arg::Str(self.store.binding_name(found)));
+    }
+    return self.check_loop_cleans_no_outer_field_deltas(var r, tree, delta_base, delta_end);
 }
 
 fn (var self: Engine) check_loop_cleans_no_outer_field_deltas(var r: mem::Region, tree: ast::Ast, delta_base: i64, delta_end: i64) -> bool {
     var cleaned_value = none_binding();
     var cleaned_field = empty_name();
+    var reinit_value = none_binding();
+    var reinit_field = empty_name();
     var pos = delta_base;
     while pos < delta_end {
         let delta = self.delta_buf.get_or_panic(pos);
@@ -765,30 +909,118 @@ fn (var self: Engine) check_loop_cleans_no_outer_field_deltas(var r: mem::Region
         while f_idx < delta.fields_len {
             let entry = self.delta_fields_buf.get_or_panic(delta.fields_start + f_idx);
             f_idx = f_idx + 1;
-            if !entry.flag {
-                continue;
-            }
             let field = entry.field;
             if self.instantiated_field_path_type(var r, type_name, field) |field_type| {
                 if !self.field_type_needs_consume(var r, field_type) {
                     continue;
                 }
             }
-            if self.field_deinit_name(value, field) {
+            let before = self.field_deinit_name(value, field);
+            if entry.flag == before {
                 continue;
             }
-            let later = self.later_binding(cleaned_value, value) orelse continue;
-            if cleaned_value |seen| {
-                if same_binding(seen, later) {
+            if entry.flag {
+                let later = self.later_binding(cleaned_value, value) orelse continue;
+                if cleaned_value |seen| {
+                    if same_binding(seen, later) {
+                        continue;
+                    }
+                }
+                cleaned_value = later;
+                cleaned_field = field;
+            } else {
+                let later = self.later_binding(reinit_value, value) orelse continue;
+                if reinit_value |seen| {
+                    if same_binding(seen, later) {
+                        continue;
+                    }
+                }
+                reinit_value = later;
+                reinit_field = field;
+            }
+        }
+    }
+    if cleaned_value |found| {
+        return self.fail2(var r, tree, self.store.binding_decl_span(found), "move error: owner field `%s.%s` is released inside a loop; the body runs an unknown number of times", Arg::Str(self.store.binding_name(found)), Arg::Str(cleaned_field));
+    }
+    if reinit_value |found| {
+        return self.fail2(var r, tree, self.store.binding_decl_span(found), "move error: owner field `%s.%s` is reinitialized inside a loop; the body runs an unknown number of times", Arg::Str(self.store.binding_name(found)), Arg::Str(reinit_field));
+    }
+    return false;
+}
+
+fn (var self: Engine) check_loop_branch_outer_deltas(var r: mem::Region, tree: ast::Ast, delta_base: i64, delta_end: i64) -> bool {
+    var consumed = none_binding();
+    var reinit = none_binding();
+    var index = delta_base;
+    while index < delta_end {
+        let delta = self.delta_buf.get_or_panic(index);
+        index = index + 1;
+        if (delta.moved_changed or delta.deinit_changed) and self.binding_tracks_consume_state(var r, delta.handle) {
+            if (delta.moved_changed and delta.moved) or (delta.deinit_changed and delta.deinitialized) {
+                consumed = self.later_binding(consumed, delta.handle);
+            } else {
+                reinit = self.later_binding(reinit, delta.handle);
+            }
+        }
+    }
+    if consumed |found| {
+        return self.fail1(var r, tree, self.store.binding_decl_span(found), "move error: owned value `%s` is consumed inside a loop; the body runs an unknown number of times", Arg::Str(self.store.binding_name(found)));
+    }
+    if reinit |found| {
+        return self.fail1(var r, tree, self.store.binding_decl_span(found), "move error: owned value `%s` is reinitialized inside a loop; the body runs an unknown number of times", Arg::Str(self.store.binding_name(found)));
+    }
+    var cleaned_value = none_binding();
+    var cleaned_field = empty_name();
+    var reinit_value = none_binding();
+    var reinit_field = empty_name();
+    var pos = delta_base;
+    while pos < delta_end {
+        let delta = self.delta_buf.get_or_panic(pos);
+        pos = pos + 1;
+        if !delta.field_changed or delta.fields_len == 0 {
+            continue;
+        }
+        let value = delta.handle;
+        let type_name = self.store.binding_type(value);
+        var f_idx = 0;
+        while f_idx < delta.fields_len {
+            let entry = self.delta_fields_buf.get_or_panic(delta.fields_start + f_idx);
+            f_idx = f_idx + 1;
+            let field = entry.field;
+            if self.instantiated_field_path_type(var r, type_name, field) |field_type| {
+                if !self.field_type_needs_consume(var r, field_type) {
                     continue;
                 }
             }
-            cleaned_value = later;
-            cleaned_field = field;
+            if entry.flag {
+                let later = self.later_binding(cleaned_value, value) orelse continue;
+                if cleaned_value |seen| {
+                    if same_binding(seen, later) {
+                        continue;
+                    }
+                }
+                cleaned_value = later;
+                cleaned_field = field;
+            } else {
+                let later = self.later_binding(reinit_value, value) orelse continue;
+                if reinit_value |seen| {
+                    if same_binding(seen, later) {
+                        continue;
+                    }
+                }
+                reinit_value = later;
+                reinit_field = field;
+            }
         }
     }
-    let found = cleaned_value orelse return false;
-    return self.fail2(var r, tree, self.store.binding_decl_span(found), "move error: owner field `%s.%s` is released inside a loop; the body runs an unknown number of times", Arg::Str(self.store.binding_name(found)), Arg::Str(cleaned_field));
+    if cleaned_value |found| {
+        return self.fail2(var r, tree, self.store.binding_decl_span(found), "move error: owner field `%s.%s` is released inside a loop; the body runs an unknown number of times", Arg::Str(self.store.binding_name(found)), Arg::Str(cleaned_field));
+    }
+    if reinit_value |found| {
+        return self.fail2(var r, tree, self.store.binding_decl_span(found), "move error: owner field `%s.%s` is reinitialized inside a loop; the body runs an unknown number of times", Arg::Str(self.store.binding_name(found)), Arg::Str(reinit_field));
+    }
+    return false;
 }
 
 fn (var self: Engine) new_capture_binding(var r: mem::Region, tree: ast::Ast, name: ast::Text, cond_type: Name, condition: ast::Expression) -> Binding {
@@ -1337,6 +1569,20 @@ fn (var self: Engine) check_for_stmt(var r: mem::Region, tree: ast::Ast, env: Sc
 fn (var self: Engine) check_loop_branch_label(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, kind: LeakExitKind, label: ast::Text) -> bool {
     let start = self.loop_start_for(var r, tree, label) orelse
         return self.fail1(var r, tree, ast::zero_span(), "move error: loop branch `%s` used outside loop", Arg::Text(label));
+    if self.check_live_defers_from(var r, tree, env, start.defer_mark) {
+        return true;
+    }
+    let delta_base = self.delta_buf.len();
+    let fields_base = self.delta_fields_buf.len();
+    self.store.extract_outer_delta_since(var r, start.cp_idx, var self.delta_buf, var self.delta_fields_buf);
+    let delta_end = self.delta_buf.len();
+    if delta_end > delta_base {
+        if self.check_loop_branch_outer_deltas(var r, tree, delta_base, delta_end) {
+            self.truncate_deltas(delta_base, fields_base);
+            return true;
+        }
+    }
+    self.truncate_deltas(delta_base, fields_base);
     return self.check_owners_consumed(var r, tree, env, start.since_id, LeakExit { kind: kind, span: ast::zero_span() });
 }
 
@@ -1357,12 +1603,12 @@ fn (var self: Engine) loop_start_for(var r: mem::Region, tree: ast::Ast, label: 
     return null;
 }
 
-fn (var self: Engine) enter_loop(var r: mem::Region, tree: ast::Ast, label: ast::Text) -> void {
+fn (var self: Engine) enter_loop(var r: mem::Region, tree: ast::Ast, label: ast::Text, cp_idx: i64) -> void {
     var name = empty_name();
     if !text_empty(tree, label) {
         name = self.names.intern_text(var r, tree, label);
     }
-    self.loop_starts.push(var r, LoopStart { label: name, since_id: self.store.id_mark() });
+    self.loop_starts.push(var r, LoopStart { label: name, since_id: self.store.id_mark(), cp_idx: cp_idx, defer_mark: self.live_defers.len() });
     return;
 }
 
@@ -1461,9 +1707,7 @@ fn (var self: Engine) check_comptime_match_variants(
             return true;
         }
     }
-    if delta_end > delta_base {
-        self.store.apply_branch_delta(var r, self.delta_buf, delta_base, delta_end - delta_base, self.delta_fields_buf);
-    }
+    self.apply_merged_branch_ranges(var r, live_ranges, delta_base, delta_end);
     self.truncate_deltas(delta_base, fields_base);
     return false;
 }
@@ -1628,9 +1872,7 @@ fn (var self: Engine) check_match_stmt(var r: mem::Region, tree: ast::Ast, env: 
             return true;
         }
     }
-    if delta_end > delta_base {
-        self.store.apply_branch_delta(var r, self.delta_buf, delta_base, delta_end - delta_base, self.delta_fields_buf);
-    }
+    self.apply_merged_branch_ranges(var r, live_ranges, delta_base, delta_end);
     self.truncate_deltas(delta_base, fields_base);
     return false;
 }
@@ -1735,7 +1977,7 @@ fn (var self: Engine) check_arm_consume_agreement_deltas(var r: mem::Region, tre
         if seen_before {
             continue;
         }
-        if !self.binding_needs_consume(var r, value) {
+        if !self.binding_tracks_consume_state(var r, value) {
             continue;
         }
         var seen = false;
@@ -1768,9 +2010,8 @@ fn (var self: Engine) check_arm_field_consume_agreement_deltas(var r: mem::Regio
     while pos < delta_end {
         let delta = self.delta_buf.get_or_panic(pos);
         let value = delta.handle;
-        let seen_before = self.has_delta(delta_base, pos, value);
         pos = pos + 1;
-        if seen_before or !delta.field_changed {
+        if !delta.field_changed {
             continue;
         }
         let type_name = self.store.binding_type(value);
