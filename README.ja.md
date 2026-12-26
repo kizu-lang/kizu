@@ -11,7 +11,7 @@ Kizu は、動作の明示性とメモリ安全性を重視したシステムプ
 [Language Tour](docs/tour.md) · [設計原則](docs/principles.md) · [English README](README.md)
 
 - **セルフホストコンパイラ。** Direct バックエンドが x86-64 と ARM64 の機械語を直接生成します。LLVM バックエンドや C コンパイラは不要です。Wasm32 をターゲットにでき、Metal と SPIR-V の GPU カーネルも生成できます。ネイティブビルドはプラットフォームのリンカを直接呼び出します。コンパイラ、`fmt`、`lint`、pure-Kizu の `lsp`、`test` が 1 つのバイナリに入っています。v0.35.0 では Darwin arm64 のバイナリは展開後で約 11 MB、4 プラットフォーム向けの圧縮アーカイブは 4.4〜4.9 MB です。各バージョンのアーカイブのサイズは [GitHub Releases](https://github.com/kizu-lang/kizu/releases) で確認できます。
-- **明示的な安全性。** MVS の引数は読み取り専用の借用（`x: T`）、変更可能な借用（`var x: T`）、所有権移動（`move x: T`）を明示します。制約付きの独自型、レキシカル freeze、`with` による射影、スコープ付きの `region`、線形な `resource` 型、型付きエラー共用体（`E!T`）、オプショナル（`?T`）を備えます。[コアの TLA+ モデル](spec/core/kizu_core_v1.tla)の健全性は TLC で検査します。
+- **明示的な安全性。** MVS の引数は読み取り専用の借用（`x: T`）、変更可能な借用（`var x: T`）、所有権移動（`move x: T`）を明示します。制約付きの独自型、レキシカル freeze、`with` による射影、スコープ付きの `region`、線形な `resource` 型、型付きエラー共用体（`E!T`）、オプショナル（`?T`）を備えます。[コアの形式モデル](spec/core/kizu_core_v1.koto)の健全性は `koto` で検査します。
 - **高速なネイティブバイナリと上限付きキャッシュ。** 型付き SSA の最適化はオプトインです。ローカルのビルドキャッシュは内容でアドレス付けされ、容量に上限があります。[決定的ベンチマークの公開計測結果](https://kizu-lang.github.io/bench/)を参照してください。
 - **Kizu 製の標準ライブラリ。** `std::tls` は外部の暗号ライブラリに依存せず TLS 1.3 を実装します。既定で耐量子ハイブリッドグループ `X25519MLKEM768`（[RFC 10024](https://www.rfc-editor.org/info/rfc10024/)）を使い、同じハンドシェイクで `X25519` も提示するため、そちらが選ばれても 1 往復で確立できます。`std::crypto` は SHA-3/SHAKE、ML-KEM、ML-DSA、SHAKE ベースの SLH-DSA を備えます。`std::io` はゼロコピーの `Scanner` と、バッファ付きの `StdinReader`、`StdoutWriter` を提供します。`std::sync` は同期プリミティブを、`std::thread::scope` はスコープ付きのスレッドを提供します。
 
@@ -74,7 +74,7 @@ pre-commit install
 just run examples/hello.kizu  # stage1 をビルドして例を実行
 just check                   # コミット用の検査を実行
 just selfhost                # 完全なブートストラップ検査を実行
-just spec-core               # TLC でコアモデルを検査
+just spec-core               # koto でコアモデルを検査
 just --list                  # 利用できるレシピを表示
 ```
 

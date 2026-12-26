@@ -1,20 +1,4 @@
 #!/usr/bin/env sh
-# Checks that the checked-in sources agree with what the compiler makes of
-# them:
-#
-#   scripts/check-sources.sh <kizu>
-#
-# - every Kizu source is in the form `kizu fmt` writes, so the formatter and
-#   the tree never disagree about the canonical form. examples/negative is
-#   left out: some of it is wrong on purpose in ways the formatter is not
-#   meant to read;
-# - every block and module spec/registry.txt generates from a table program
-#   (spec/Tls.lean, spec/CoreSafety.lean and the TLS TLA+ machines) is what
-#   that program prints now, and the generators pass their own tests. Neither
-#   Lean nor TLC is needed: a change the proofs would have to answer for shows
-#   as a stale block, and `just spec-table` brings it up to date.
-#
-# scripts/bootstrap.sh runs it with stage1, from the repository root.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -52,9 +36,7 @@ esac
 
 files_tmp="$(mktemp)"
 unformatted_tmp="$(mktemp)"
-tables=""
-ownership_tables=""
-trap 'rm -f "$files_tmp" "$unformatted_tmp" "$tables" "$ownership_tables"' EXIT
+trap 'rm -f "$files_tmp" "$unformatted_tmp"' EXIT
 
 find lib/kizu/std/src examples tests/behavior/src tests/unicode/src compiler/src compiler/runtime compiler/tests/harness/src \
   -path examples/negative -prune -o -name '*.kizu' -print | sort > "$files_tmp"
@@ -72,6 +54,5 @@ echo "fmt: ok"
 scripts/check-lint.sh "$kizu"
 
 scripts/spec-tables.sh "$kizu" -check
-"$kizu" test scripts/machine-lean/main.kizu
-"$kizu" test scripts/machine-tla/main.kizu
+"$kizu" test scripts/machine-koto/main.kizu
 echo "spec tables: ok"

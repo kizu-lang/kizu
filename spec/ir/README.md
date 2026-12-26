@@ -1,15 +1,15 @@
 # internal/ir の安全関連モデル
 
-`internal/ir`(`compiler/src/internal/ir/`)のうち安全性に効く 3 つの判断を Quint で
+`internal/ir`(`compiler/src/internal/ir/`)のうち安全性に効く 3 つの判断を `koto` で
 書いたモデルと、モデルから作ったプログラムを lowerer / optimizer に当てるモデルベース
 テストです。構成は ownership checker の検証(`spec/ownership/`)に揃えています。
 
 ```
-spec/ir/slots.qnt, slots_test.qnt    local に storage を与える判定(slots.kizu)
-spec/ir/bounds.qnt, bounds_test.qnt  index check の挿入 / 省略(bounds.kizu)
-spec/ir/defer.qnt, defer_test.qnt    defer / errdefer の実行位置(defer.kizu, control.kizu)
-scripts/ir-mbt/main.kizu             quint run の trace を層化して fixture に書く(Kizu)
-compiler/tests/mbt/ir_*.json         その fixture(checked in。slots / bounds / defer)
+spec/ir/slots.koto, slots_test.koto    local に storage を与える判定(slots.kizu)
+spec/ir/bounds.koto, bounds_test.koto  index check の挿入 / 省略(bounds.kizu)
+spec/ir/defer.koto, defer_test.koto    defer / errdefer の実行位置(defer.kizu, control.kizu)
+scripts/ir-mbt/main.kizu               koto sim の ITF trace を層化して fixture に書く(Kizu)
+compiler/tests/mbt/ir_*.json           その fixture(checked in。slots / bounds / defer)
 compiler/src/ir_slots_mbt_test.kizu    slots: compiler/ で lower した IR の local.slot をモデルと比べる
 compiler/src/ir_runtime_mbt_test.kizu  bounds / defer: compiler/ で wasm に build して実行し、出力をモデルと比べる
 compiler/tests/mbt/wasi_runs.mjs       その実行に使う node の WASI driver
@@ -47,7 +47,7 @@ retire される errdefer(ADR-0114、ownership の判定と一緒にモデル化
 
 ## モデル
 
-### slots(`slots.qnt`)
+### slots(`slots.koto`)
 
 型 A/B/C がそれぞれ同名のメソッド `poke` / `note` を、receiver と引数の受け方
 (`&` / `&var` / 値、`i64` / `&var i64`)を変えて宣言し、main が呼びます。
@@ -61,7 +61,7 @@ slots.kizu)、`ByName` は同名の宣言すべて(#1914 以前)。
 
 `ByName` では `onlyReached` が破れる反例が出ます(`--init initByName`)。
 
-### bounds(`bounds.qnt`)
+### bounds(`bounds.koto`)
 
 `a: &var Array<i64>`(長さ 0..3)と入力 `k`(-1..3)に対する、`get_or_panic` /
 `set` / `pop` / `append`、`if idx < a.len()` / `if idx >= 0` / 早期 return の guard、
@@ -82,7 +82,7 @@ slots.kizu)、`ByName` は同名の宣言すべて(#1914 以前)。
 SPEC に書かれていないので、生成するプログラムは `let n = a.len();` で 1 回だけ読む形に
 しています。
 
-### defer(`defer.qnt`)
+### defer(`defer.koto`)
 
 `defer note(id)` / `errdefer note(id)`、`if bit(x, b)`、`for 0..2`(深さ 2 まで)、
 `bit(x, b)` で条件付きの `return` / `try fail(..)` / `break` / `continue` の列です。
@@ -106,7 +106,7 @@ slots / defer は 2 本、bounds は 1 本残します(bounds は 1 本あたり
 
 * slots の replay は `compiler/src/ir_slots_mbt_test.kizu` で、`compiler/` の lowerer を見ます。
   各プログラムを type check → ownership check → lower の順に in-process で通し、
-  main の `local.slot` の集合をモデルと比べます。既知形 4 本(`slots_test.qnt` と同じ)も
+  main の `local.slot` の集合をモデルと比べます。既知形 4 本(`slots_test.koto` と同じ)も
   あります。
 * bounds / defer の replay は `compiler/src/ir_runtime_mbt_test.kizu` で、driver
   (`compiler/tests/mbt/wasi_runs.mjs`)を使い、`compiler/` の front end・optimizer・wasm backend を
@@ -127,8 +127,8 @@ slots / bounds / defer の replay を全部回すので、当てた fixture の
   bounds では optimizer が case 関数のアクセスを 113 個答えています。
 * 一回限りの広いスイープ(8 seed、bucket の上限なし): slots 772 本、bounds 413 本
   (8,160 回)、defer 589 本(9,424 回)。
-* **食い違い**: bounds で **F1**(wasm `--opt` で build が `ir verify error` になる。
-  `findings/ir-safety-quint-findings.md`)。checked-in で 3 本、スイープで 5 本。
+* **食い違い**: bounds で **F1**(wasm `--opt` で build が `ir verify error` になる)。
+  checked-in で 3 本、スイープで 5 本。
   実行結果の食い違い(範囲外で止まらない、cleanup の列が違う)は **0** です。
   F1 は findings に記録したまま判断していません。
 
@@ -169,26 +169,18 @@ fixture の予測を bounds / defer それぞれ 2 本書き換えて `KIZU_MBT_
 ## 実行方法
 
 ```sh
-just spec-ir                                   # quint test、性質の探索、fixture の再生成
+just spec-ir                                   # koto test、性質と mutant の探索、fixture の再生成
 just selfhost                                  # slots / bounds / defer の replay を含む
-
-# 性質が空振りしていないこと(どれも violation が出るのが正しい)
-cd spec/ir
-quint run slots.qnt  --init initByName          --backend rust --max-samples 2000 --invariant soundness
-quint run bounds.qnt --init initKeep            --backend rust --max-samples 3000 --invariant soundness
-quint run defer.qnt  --init initFallthroughOnly --backend rust --max-samples 2000 --invariant soundness
-quint run defer.qnt  --init initErrDeferAlways  --backend rust --max-samples 2000 --invariant soundness
 ```
 
-`quint`(0.33、rust backend)と、runtime の test には `node`(WASI preview1)が要ります。
-Java は要りません。`just selfhost` は Quint を動かさず、checked-in の fixture だけを読みます。
-生成器は `kizu run scripts/ir-mbt/main.kizu -- -model bounds -samples 300`(`kizu` は
-`just stage1` で build したもの)
-のように `--` の後に `-model`(`slots` / `bounds` / `defer` / `all`)/ `-out`(`-model` を
-1 つ選んだときだけ)/ `-samples` / `-seeds` / `-steps` / `-per` を取ります。
+`koto` は `scripts/ensure-koto.sh` が stage1 から自動ビルドします。runtime の test には
+`node`(WASI preview1)が要ります。`just selfhost` は `koto` を動かさず、checked-in の fixture だけを読みます。
+生成器は `KOTO=target/koto/bin/koto kizu run scripts/ir-mbt/main.kizu -- -model bounds -samples 300`(`kizu` は
+`just stage1` で build したもの)のように `--` の後に `-model`(`slots` / `bounds` / `defer` / `all`) /
+`-out` / `-samples` / `-seeds` / `-steps` / `-per` を取ります。
 
 ## 残課題
 
 * **native 経路**。clang のある環境で、同じ fixture を native build でも走らせる経路。
 * 範囲の節で入れなかったもの。特に `VersionLoopsForBounds` の版分けと view の index。
-* **`quint verify`(Apalache)による網羅検査**。Java が無い環境ではランダム探索だけです。
+* **`koto check` による網羅検査**。現在はランダム探索(`koto sim`)のみで、状態空間の網羅検査は未導入です。

@@ -13,7 +13,7 @@ The name comes from the Japanese word *kizu*, meaning “wound” or “scratch�
 [Language Tour](docs/tour.md) · [Design principles](docs/principles.md) · [日本語版 README](README.ja.md)
 
 - **Self-hosted compiler.** The compiler in [`compiler/`](compiler/) emits x86-64 and ARM64 machine code directly, without an LLVM backend or C compiler. It also targets WebAssembly and emits GPU kernels for Metal and SPIR-V. Native builds call the platform linker directly. A single binary includes the compiler, `fmt`, `lint`, `lsp`, and `test`. In v0.35.0, the Darwin arm64 binary is about 11 MB uncompressed, and release archives range from 4.4 to 4.9 MB across the four platforms. See [GitHub Releases](https://github.com/kizu-lang/kizu/releases) for archive sizes.
-- **Explicit safety.** MVS parameters spell out read-only borrowing (`x: T`), mutable borrowing (`var x: T`), and ownership transfer (`move x: T`). Kizu also has lexical freeze, `with` projections, scoped `region` memory, linear `resource` types, typed error unions (`E!T`), and optionals (`?T`). TLC checks soundness in the [core TLA+ model](spec/core/kizu_core_v1.tla).
+- **Explicit safety.** MVS parameters spell out read-only borrowing (`x: T`), mutable borrowing (`var x: T`), and ownership transfer (`move x: T`). Kizu also has lexical freeze, `with` projections, scoped `region` memory, linear `resource` types, typed error unions (`E!T`), and optionals (`?T`). `koto` checks soundness in the [core formal model](spec/core/kizu_core_v1.koto).
 - **Fast native binaries and a bounded cache.** The direct backend has an opt-in typed SSA optimizer. The local build cache is bounded and content-addressed. See the [live deterministic benchmarks](https://kizu-lang.github.io/bench/).
 - **Pure-Kizu standard library.** `std::tls` implements TLS 1.3 with no external crypto dependencies. It defaults to the [RFC 10024](https://www.rfc-editor.org/info/rfc10024/) hybrid group `X25519MLKEM768` and offers `X25519` in the same handshake for a 1-RTT fallback. `std::crypto` includes SHA-3/SHAKE, ML-KEM, ML-DSA, and SHAKE-based SLH-DSA. `std::io` provides the zero-copy `Scanner` and buffered `StdinReader` and `StdoutWriter`.
 
@@ -80,7 +80,7 @@ pre-commit install
 just run examples/hello.kizu  # Build stage1 and run the example
 just check                   # Run the commit checks
 just selfhost                # Run the full bootstrap checks
-just spec-core               # Check the core model with TLC
+just spec-core               # Check the core model with koto
 just --list                  # List available recipes
 ```
 

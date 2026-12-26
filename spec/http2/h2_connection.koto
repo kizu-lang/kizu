@@ -1,0 +1,436 @@
+spec H2Connection
+
+enum StreamState { Idle, Open, HalfClosedLocal, HalfClosedRemote, Closed }
+enum GoAwayState { Active, AwaitingPing, Draining }
+enum ConnError { None, FlowControl, Protocol, Calm }
+
+const MaxWin: int
+const InitialWin: int
+const MaxResets: int
+const MaxCont: int
+const CreditBeforeConsume: bool
+const SkipSettingsOverflow: bool
+const AllowInterleavedPing: bool
+const UnboundedReset: bool
+
+var streams: [2]StreamState
+var send_win: [2]int
+var recv_win: [2]int
+var unread: [2]int
+var conn_recv: int
+var conn_send: int
+var initial: int
+var continuation: int
+var continuations: int
+var interleaved: bool
+var goaway: GoAwayState
+var last: int
+var last_open_at_drain: bool
+var high: int
+var resets: int
+var err: ConnError
+
+def can_send(st: StreamState) -> bool {
+    st == StreamState::Open or st == StreamState::HalfClosedRemote
+}
+
+def can_recv(st: StreamState) -> bool {
+    st == StreamState::Open or st == StreamState::HalfClosedLocal
+}
+
+init {
+    streams[0] == StreamState::Idle
+    streams[1] == StreamState::Idle
+    send_win[0] == InitialWin
+    send_win[1] == InitialWin
+    recv_win[0] == InitialWin
+    recv_win[1] == InitialWin
+    unread[0] == 0
+    unread[1] == 0
+    conn_recv == InitialWin
+    conn_send == InitialWin
+    initial == InitialWin
+    continuation == 0
+    continuations == 0
+    interleaved == false
+    goaway == GoAwayState::Active
+    last == 0
+    last_open_at_drain == false
+    high == 0
+    resets == 0
+    err == ConnError::None
+}
+
+action open_stream(s: int) {
+    require s >= 1 and s <= 2
+    require err == ConnError::None and continuation == 0
+    require s > high and goaway != GoAwayState::Draining
+    streams'[s - 1] = StreamState::Open
+    high' = s
+    send_win'[s - 1] = initial
+}
+
+action end_local(s: int) {
+    require s >= 1 and s <= 2
+    require err == ConnError::None and continuation == 0
+    require can_send(streams[s - 1])
+    streams'[s - 1] = if streams[s - 1] == StreamState::Open then StreamState::HalfClosedLocal else StreamState::Closed
+    send_win'[s - 1] = 0
+}
+
+action end_remote(s: int) {
+    require s >= 1 and s <= 2
+    require err == ConnError::None and continuation == 0
+    require can_recv(streams[s - 1])
+    streams'[s - 1] = if streams[s - 1] == StreamState::Open then StreamState::HalfClosedRemote else StreamState::Closed
+}
+
+action receive_data(s: int) {
+    require s >= 1 and s <= 2
+    require err == ConnError::None and continuation == 0
+    require can_recv(streams[s - 1])
+    require recv_win[s - 1] > 0 and conn_recv > 0
+    unread'[s - 1] = unread[s - 1] + 1
+    if !CreditBeforeConsume {
+        recv_win'[s - 1] = recv_win[s - 1] - 1
+        conn_recv' = conn_recv - 1
+    }
+}
+
+action consume_data(s: int) {
+    require s >= 1 and s <= 2
+    require err == ConnError::None
+    require unread[s - 1] > 0
+    unread'[s - 1] = unread[s - 1] - 1
+    recv_win'[s - 1] = recv_win[s - 1] + 1
+    conn_recv' = conn_recv + 1
+}
+
+action send_data(s: int) {
+    require s >= 1 and s <= 2
+    require err == ConnError::None and continuation == 0
+    require can_send(streams[s - 1])
+    require send_win[s - 1] > 0 and conn_send > 0
+    send_win'[s - 1] = send_win[s - 1] - 1
+    conn_send' = conn_send - 1
+}
+
+action window_update(s: int, credit: int) {
+    require s >= 1 and s <= 2
+    require credit >= 1 and credit <= MaxWin
+    require err == ConnError::None and continuation == 0
+    require can_send(streams[s - 1])
+    if send_win[s - 1] + credit > MaxWin {
+        streams'[0] = StreamState::Idle
+        streams'[1] = StreamState::Idle
+        send_win'[0] = InitialWin
+        send_win'[1] = InitialWin
+        recv_win'[0] = InitialWin
+        recv_win'[1] = InitialWin
+        unread'[0] = 0
+        unread'[1] = 0
+        conn_recv' = InitialWin
+        conn_send' = InitialWin
+        initial' = InitialWin
+        continuation' = 0
+        continuations' = 0
+        goaway' = GoAwayState::Active
+        last' = 0
+        last_open_at_drain' = false
+        high' = 0
+        resets' = 0
+        err' = ConnError::FlowControl
+    } else {
+        send_win'[s - 1] = send_win[s - 1] + credit
+    }
+}
+
+action connection_update(credit: int) {
+    require credit >= 1 and credit <= MaxWin
+    require err == ConnError::None and continuation == 0
+    if conn_send + credit > MaxWin {
+        streams'[0] = StreamState::Idle
+        streams'[1] = StreamState::Idle
+        send_win'[0] = InitialWin
+        send_win'[1] = InitialWin
+        recv_win'[0] = InitialWin
+        recv_win'[1] = InitialWin
+        unread'[0] = 0
+        unread'[1] = 0
+        conn_recv' = InitialWin
+        conn_send' = InitialWin
+        initial' = InitialWin
+        continuation' = 0
+        continuations' = 0
+        goaway' = GoAwayState::Active
+        last' = 0
+        last_open_at_drain' = false
+        high' = 0
+        resets' = 0
+        err' = ConnError::FlowControl
+    } else {
+        conn_send' = conn_send + credit
+    }
+}
+
+action settings(next: int) {
+    require next >= 0 and next <= MaxWin
+    require err == ConnError::None and continuation == 0
+    require next != initial
+    let delta = next - initial
+    let a0 = if can_send(streams[0]) then send_win[0] + delta else send_win[0]
+    let a1 = if can_send(streams[1]) then send_win[1] + delta else send_win[1]
+    if !SkipSettingsOverflow and (a0 > MaxWin or a1 > MaxWin) {
+        streams'[0] = StreamState::Idle
+        streams'[1] = StreamState::Idle
+        send_win'[0] = InitialWin
+        send_win'[1] = InitialWin
+        recv_win'[0] = InitialWin
+        recv_win'[1] = InitialWin
+        unread'[0] = 0
+        unread'[1] = 0
+        conn_recv' = InitialWin
+        conn_send' = InitialWin
+        initial' = InitialWin
+        continuation' = 0
+        continuations' = 0
+        goaway' = GoAwayState::Active
+        last' = 0
+        last_open_at_drain' = false
+        high' = 0
+        resets' = 0
+        err' = ConnError::FlowControl
+    } else {
+        initial' = next
+        send_win'[0] = a0
+        send_win'[1] = a1
+    }
+}
+
+action start_head(s: int) {
+    require s >= 1 and s <= 2
+    require err == ConnError::None and continuation == 0
+    require can_recv(streams[s - 1])
+    continuation' = s
+    continuations' = 0
+}
+
+action continue_frame(s: int, fin: int) {
+    require s >= 1 and s <= 2
+    require fin >= 0 and fin <= 1
+    require err == ConnError::None and continuation != 0
+    if s != continuation {
+        streams'[0] = StreamState::Idle
+        streams'[1] = StreamState::Idle
+        send_win'[0] = InitialWin
+        send_win'[1] = InitialWin
+        recv_win'[0] = InitialWin
+        recv_win'[1] = InitialWin
+        unread'[0] = 0
+        unread'[1] = 0
+        conn_recv' = InitialWin
+        conn_send' = InitialWin
+        initial' = InitialWin
+        continuation' = 0
+        continuations' = 0
+        goaway' = GoAwayState::Active
+        last' = 0
+        last_open_at_drain' = false
+        high' = 0
+        resets' = 0
+        err' = ConnError::Protocol
+    } else if continuations == MaxCont {
+        streams'[0] = StreamState::Idle
+        streams'[1] = StreamState::Idle
+        send_win'[0] = InitialWin
+        send_win'[1] = InitialWin
+        recv_win'[0] = InitialWin
+        recv_win'[1] = InitialWin
+        unread'[0] = 0
+        unread'[1] = 0
+        conn_recv' = InitialWin
+        conn_send' = InitialWin
+        initial' = InitialWin
+        continuation' = 0
+        continuations' = 0
+        goaway' = GoAwayState::Active
+        last' = 0
+        last_open_at_drain' = false
+        high' = 0
+        resets' = 0
+        err' = ConnError::Calm
+    } else if fin == 1 {
+        continuations' = 0
+        continuation' = 0
+    } else {
+        continuations' = continuations + 1
+    }
+}
+
+action ping_during_continuation {
+    require err == ConnError::None and continuation != 0
+    if AllowInterleavedPing {
+        interleaved' = true
+    } else {
+        streams'[0] = StreamState::Idle
+        streams'[1] = StreamState::Idle
+        send_win'[0] = InitialWin
+        send_win'[1] = InitialWin
+        recv_win'[0] = InitialWin
+        recv_win'[1] = InitialWin
+        unread'[0] = 0
+        unread'[1] = 0
+        conn_recv' = InitialWin
+        conn_send' = InitialWin
+        initial' = InitialWin
+        continuation' = 0
+        continuations' = 0
+        goaway' = GoAwayState::Active
+        last' = 0
+        last_open_at_drain' = false
+        high' = 0
+        resets' = 0
+        err' = ConnError::Protocol
+    }
+}
+
+action reset_stream(s: int) {
+    require s >= 1 and s <= 2
+    require err == ConnError::None and continuation == 0
+    require streams[s - 1] != StreamState::Idle
+    if resets == MaxResets and !UnboundedReset {
+        streams'[0] = StreamState::Idle
+        streams'[1] = StreamState::Idle
+        send_win'[0] = InitialWin
+        send_win'[1] = InitialWin
+        recv_win'[0] = InitialWin
+        recv_win'[1] = InitialWin
+        unread'[0] = 0
+        unread'[1] = 0
+        conn_recv' = InitialWin
+        conn_send' = InitialWin
+        initial' = InitialWin
+        continuation' = 0
+        continuations' = 0
+        goaway' = GoAwayState::Active
+        last' = 0
+        last_open_at_drain' = false
+        high' = 0
+        resets' = 0
+        err' = ConnError::Calm
+    } else {
+        resets' = resets + 1
+        streams'[s - 1] = StreamState::Closed
+        send_win'[s - 1] = 0
+    }
+}
+
+action reset_window {
+    require err == ConnError::None and resets > 0
+    resets' = 0
+}
+
+action graceful_start {
+    require err == ConnError::None and goaway == GoAwayState::Active
+    goaway' = GoAwayState::AwaitingPing
+    last' = 2
+}
+
+action graceful_finish {
+    require err == ConnError::None and continuation == 0
+    require goaway == GoAwayState::AwaitingPing
+    goaway' = GoAwayState::Draining
+    last' = high
+    last_open_at_drain' = (high == 1 and (can_send(streams[0]) or can_recv(streams[0])))
+        or (high == 2 and (can_send(streams[1]) or can_recv(streams[1])))
+}
+
+invariant type_ok {
+    (forall i in 0..1: send_win[i] >= -MaxWin and send_win[i] <= 2 * MaxWin)
+    and (forall i in 0..1: recv_win[i] >= 0 and recv_win[i] <= 2 * InitialWin)
+    and (forall i in 0..1: unread[i] >= 0 and unread[i] <= 2 * InitialWin)
+    and conn_recv >= 0 and conn_recv <= 2 * InitialWin
+    and conn_send >= 0 and conn_send <= MaxWin
+    and initial >= 0 and initial <= MaxWin
+    and continuation >= 0 and continuation <= 2
+    and continuations >= 0 and continuations <= MaxCont
+    and last >= 0 and last <= 2
+    and high >= 0 and high <= 2
+    and resets >= 0 and resets <= MaxResets + 1
+}
+
+invariant window_non_negative_on_receive {
+    conn_recv >= 0
+    and conn_recv + unread[0] + unread[1] == InitialWin
+    and (forall i in 0..1: recv_win[i] >= 0 and recv_win[i] + unread[i] == InitialWin)
+}
+
+invariant window_no_overflow {
+    conn_send <= MaxWin
+    and (forall i in 0..1: send_win[i] <= MaxWin)
+}
+
+invariant continuation_exclusivity {
+    !interleaved
+}
+
+invariant goaway_drain_safety {
+    goaway == GoAwayState::Draining => (
+        high == last
+        and (forall s in 1..2: s > last => streams[s - 1] == StreamState::Idle)
+    )
+}
+
+invariant rapid_reset_bounded {
+    err == ConnError::None => resets <= MaxResets
+}
+
+reach half_closed_both_ways {
+    streams[0] == StreamState::HalfClosedLocal and streams[1] == StreamState::HalfClosedRemote
+}
+
+reach negative_send_window_after_settings {
+    exists i in 0..1: send_win[i] < 0
+}
+
+reach graceful_goaway_complete {
+    goaway == GoAwayState::Draining
+    and last_open_at_drain
+    and ((last == 1 and streams[0] == StreamState::Closed) or (last == 2 and streams[1] == StreamState::Closed))
+}
+
+explore {
+    MaxWin = 3
+    InitialWin = 2
+    MaxResets = 2
+    MaxCont = 1
+    CreditBeforeConsume = false
+    SkipSettingsOverflow = false
+    AllowInterleavedPing = false
+    UnboundedReset = false
+    s in 1..2
+    credit in 1..3
+    next in 0..3
+    fin in 0..1
+    max_states = 500000
+}
+
+mutant credit_before_consume {
+    override const CreditBeforeConsume = true
+    expect_fail window_non_negative_on_receive
+}
+
+mutant skip_settings_window_overflow {
+    override const SkipSettingsOverflow = true
+    expect_fail window_no_overflow
+}
+
+mutant allow_interleaved_ping_in_continuation {
+    override const AllowInterleavedPing = true
+    expect_fail continuation_exclusivity
+}
+
+mutant unbounded_rst_stream {
+    override const UnboundedReset = true
+    expect_fail rapid_reset_bounded
+}

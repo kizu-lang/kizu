@@ -1,15 +1,15 @@
 # ownership モデル
 
 `internal/ownership`(`compiler/src/internal/ownership/`)の borrow / move / deinit
-検査を Quint で書いたモデルと、そのモデルから作ったプログラムを checker に当てる
+検査を `koto` で書いたモデルと、そのモデルから作ったプログラムを checker に当てる
 モデルベーステストです。
 
 ```
-spec/ownership/ownership.qnt        モデル: checker の判定、実行時の意味、プログラムの生成器、性質
-spec/ownership/ownership_test.qnt   既知の形に対するモデルの判定(quint test)
-scripts/ownership-mbt/main.kizu     quint run の trace を層化して fixture に書く(Kizu)
-compiler/tests/mbt/ownership.json   その fixture(checked in)
-compiler/src/ownership_mbt_test.kizu  fixture を Kizu にして compiler/ の checker に当て、モデルの予測と比べる
+spec/ownership/ownership.koto        モデル: checker の判定、実行時の意味、プログラムの生成器、性質
+spec/ownership/ownership_test.koto   既知の形に対するモデルの判定(koto test)
+scripts/ownership-mbt/main.kizu      koto sim の ITF trace を層化して fixture に書く(Kizu)
+compiler/tests/mbt/ownership.json    その fixture(checked in)
+compiler/src/ownership_mbt_test.kizu fixture を Kizu にして compiler/ の checker に当て、モデルの予測と比べる
 ```
 
 ## 範囲
@@ -78,7 +78,7 @@ compiler/src/ownership_mbt_test.kizu  fixture を Kizu にして compiler/ の c
 | `atMostOneDeinit` | buffer の解放はどの出口でも高々 1 回 |
 | `noLeak` | どの出口でも解放は少なくとも 1 回(§8) |
 
-`quint run --invariant soundness` は、規則を 1 つ外したモデル(ループ持ち越しの生存、
+`koto sim --invariant soundness` は、規則を 1 つ外したモデル(ループ持ち越しの生存、
 `try` の error exit のリーク)ではそれぞれ反例を見つけます。性質が空振りしていない
 ことの確認です。
 
@@ -122,8 +122,7 @@ simulator は `any` の有効な枝を等しく選ぶので、重みは枝の構
 seed は 32 bit に散らして渡します。rust backend では隣り合う seed(`0x1` と `0x2`)の
 実行列が数十本目から一致し、旧来の 3 seed は実質 1.5 seed 分しか探索していません
 でした(`initGuided` の相異なるプログラムは同じ 3,000 回で 979 本 → 1,612 本)。
-`--max-samples` を 10,000 にすると quint(node)が trace を書く前に 4 GB の heap を
-使い切るので、広げるときは `-seeds` を増やします。trace は 1 回の実行ごとに読んで
+1 回の実行で大量の trace を溜め込まないよう、広げるときは `-seeds` を増やします。trace は 1 回の実行ごとに読んで
 消します。
 
 replay は `compiler/src/ownership_mbt_test.kizu` で、`compiler/` の checker を見ます。
@@ -167,20 +166,18 @@ check を in-process で走らせ、最初の診断の文面をクラスに分�
   `append` を借用中と誤って拒否するもので、#1913 そのものです。修正前の selfhost
   binary(3f3bbd7a)に当てても同じ 20 本と 5 本でした。
 
-モデル側の訂正 1 件と、その根拠は `findings/ownership-quint-findings.md` にあります。
-
 ## 実行方法
 
 ```sh
-just spec-ownership                                  # quint test、健全性の探索、fixture の再生成
+just spec-ownership                                  # koto test、健全性の探索、fixture の再生成
 just selfhost                                        # compiler/ の checker に当てる(kizu test compiler に含まれる)
 ```
 
-生成器は `kizu run scripts/ownership-mbt/main.kizu -- -seeds 10 -per 1000000`(`kizu` は
+生成器は `KOTO=target/koto/bin/koto kizu run scripts/ownership-mbt/main.kizu -- -seeds 10 -per 1000000`(`kizu` は
 `just stage1` で build したもの)のように `--` の後に `-model` / `-out` / `-samples` / `-seeds` / `-per` / `-modes` を取ります。
 
-`quint`(0.33、rust backend)が PATH に要ります。Java は要りません。`kizu test compiler`
-は Quint を動かさず、checked-in の fixture だけを読みます。モデルを変えたら
+`koto` は `scripts/ensure-koto.sh` が stage1 から自動ビルドします。`kizu test compiler`
+は `koto` を動かさず、checked-in の fixture だけを読みます。モデルを変えたら
 `just spec-ownership` で fixture を作り直してください。
 
 ## 残課題
@@ -191,4 +188,4 @@ just selfhost                                        # compiler/ の checker に
   次のターンの `UseAfterMove` を必ず伴い、checker はそちらを先に報告しうる)。
 * **targeted の完成率**。目標ごとに 5〜77% で、`Borrowed+DoubleDefer` が最も低い。
   完成しない実行は MAX_LEN までに目標へ届かず止まるもので、数で補っています。
-* **`quint verify`(Apalache)による網羅検査**。Java が無い環境ではランダム探索だけです。
+* **`koto check` による網羅検査**。現在はランダム探索(`koto sim`)のみで、状態空間の網羅検査は未導入です。

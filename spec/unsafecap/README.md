@@ -1,15 +1,15 @@
 # unsafe マーカーモデル
 
 SPEC §12 の `unsafe` マーカー規則 —— どの操作が未証明で、どの marker がそれを覆い、
-何が足りなければ checker が拒否するか —— を Quint で書いたモデルと、そのモデルから
+何が足りなければ checker が拒否するか —— を `koto` で書いたモデルと、そのモデルから
 作ったプログラムを checker に当てるモデルベーステストです。
 
 ```
-spec/unsafecap/unsafecap.qnt        モデル: checker の判定、実際に走る義務、生成器、性質、mutant
-spec/unsafecap/unsafecap_test.qnt   既知の形に対するモデルの判定(quint test)
-scripts/unsafecap-mbt/main.kizu     quint run の trace を層化して fixture に書く(Kizu)
-compiler/tests/mbt/unsafecap.json   その fixture(checked in)
-compiler/src/unsafecap_mbt_test.kizu  fixture を 2 file の Kizu module にして compiler/ の checker に当て、モデルの予測と比べる
+spec/unsafecap/unsafecap.koto        モデル: checker の判定、実際に走る義務、生成器、性質、mutant
+spec/unsafecap/unsafecap_test.koto   既知の形に対するモデルの判定(koto test)
+scripts/unsafecap-mbt/main.kizu      koto sim の ITF trace を層化して fixture に書く(Kizu)
+compiler/tests/mbt/unsafecap.json    その fixture(checked in)
+compiler/src/unsafecap_mbt_test.kizu fixture を 2 file の Kizu module にして compiler/ の checker に当て、モデルの予測と比べる
 ```
 
 ## 範囲
@@ -69,8 +69,8 @@ checker 層が受理したプログラムについて、義務層が次を守る
 | `noLaundering` | 関数 pointer 経由の呼び出しは、型の主張でなく呼ぶ関数として覆われる |
 | `invariantAudited` | `unsafe struct` の不変条件を変える操作は marker の下で、宣言 file の中でだけ起きる |
 
-性質が空振りしていないことは mutant で確かめます。`unsafecap.qnt` の末尾の module は
-同じモデルの規則を 1 つ壊したもので、`quint run --invariant soundness` がそれぞれ
+性質が空振りしていないことは mutant で確かめます。`unsafecap.koto` の末尾の `mutant` は
+同じモデルの規則を 1 つ壊したもので、`koto sim --mutant ... --invariant soundness` がそれぞれ
 反例を見つけます(`just spec-unsafecap` が確かめる)。
 
 | module | 壊した規則 | 破れる性質 |
@@ -80,7 +80,7 @@ checker 層が受理したプログラムについて、義務層が次を守る
 | `mutantLooseFnTypes` | 関数 pointer の束縛で型を見ない | `noLaundering` |
 | `asImplemented` | `&var b.n` の貸し出しを書き込みとみなさない(#1925 で直る前の checker) | `invariantAudited` |
 
-`asImplemented` が反例を出すことが `findings/unsafecap-quint-findings.md` の F1 です。
+`asImplemented` が反例を出すことが F1 です。
 `spec` が SPEC どおりのモデルで、fixture はここから作ります。`specBorrow` は `spec` に
 `&var b.n` の生成を足したもので、checker が F1 を直したときの比較相手です。
 
@@ -114,7 +114,7 @@ ownership check を in-process で走らせます。missing marker は help 行
 (`unsafecap::hint`)で種類まで分類します。test は次のとおりです。
 
 * `unsafe model harness agrees on the known shapes and notices each flipped verdict`:
-  `unsafecap_test.qnt` と同じ既知形 53 本。11 種すべての無印の操作が、その種類を名指す
+  `unsafecap_test.koto` と同じ既知形 53 本。11 種すべての無印の操作が、その種類を名指す
   missing marker として拒否されること(`許可なしの unsafe 操作は必ず拒否として
   検出される`)を含みます。さらに各形を判定を反転させて
   もう一度当て、必ず食い違いとして出ることを確かめます。どの形も同じ理由で落ちる
@@ -133,7 +133,7 @@ ownership check を in-process で走らせます。missing marker は help 行
 
 ### 規模と結果(2026-11-08)
 
-* `quint test`: 20 本が通る。
+* `koto test`: 19 本が通る。
 * 健全性の探索: `spec` の 3 モード × 2000 trace(seed 0x1、12 step)で `soundness` の
   違反なし。witness は `initGuided` で受理が 100%、違反を許すモードで `Unused` /
   `Boundary` / `FnTypeMismatch` / `NoSafety` のそれぞれに届く。
@@ -166,17 +166,17 @@ ownership check を in-process で走らせます。missing marker は help 行
 ## 実行方法
 
 ```sh
-just spec-unsafecap                                   # quint test、健全性と mutant の探索、fixture の再生成
+just spec-unsafecap                                   # koto test、健全性と mutant の探索、fixture の再生成
 just selfhost                                         # compiler/ の checker に当てる(kizu test compiler に含まれる)
 ```
 
-生成器は `kizu run scripts/unsafecap-mbt/main.kizu -- -main mutantInherit -invariant none`
+生成器は `KOTO=target/koto/bin/koto kizu run scripts/unsafecap-mbt/main.kizu -- -main mutantInherit -invariant none`
 (`kizu` は `just stage1` で build したもの)のように `--` の後に `-model` / `-main` /
 `-out` / `-samples` / `-seeds` / `-per` / `-invariant`(`none` で検査なし)を取ります。
 
-`quint`(0.33、rust backend)が PATH に要ります。Java は要りません。`kizu test compiler`
-は Quint を動かさず、checked-in の fixture だけを読みます。モデルを変えたら
-`just spec-unsafecap` で fixture を作り直してください(2 分ほど)。
+`koto` は `scripts/ensure-koto.sh` が stage1 から自動ビルドします。`kizu test compiler`
+は `koto` を動かさず、checked-in の fixture だけを読みます。モデルを変えたら
+`just spec-unsafecap` で fixture を作り直してください。
 
 ## 残課題
 
@@ -186,4 +186,4 @@ just selfhost                                         # compiler/ の checker �
 * **1 本あたり約 13ms**。大半は std の読み込みで、fixture を増やすと線形に伸びます。
 * **入れていない入力**(範囲の節)、特に method としての `unsafe fn` と generic の
   instantiation は、本体の marker 状態が空から始まることをコードで確かめただけです。
-* **`quint verify`(Apalache)による網羅検査**。Java が無い環境ではランダム探索だけです。
+* **`koto check` による網羅検査**。現在はランダム探索(`koto sim`)のみで、状態空間の網羅検査は未導入です。

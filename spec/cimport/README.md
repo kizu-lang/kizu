@@ -2,15 +2,15 @@
 
 SPEC §12.2 の header import(`kizu import-c-header`)—— どの C 宣言をどの
 `extern "c" fn`、`extern "c" struct`、`pub const` に変換し、何を拒否するか —— と、書き出した宣言を `kizu check` が
-どう扱うか、その宣言を呼ぶ Kizu 関数が何を要求されるかを Quint で書いたモデルと、
+どう扱うか、その宣言を呼ぶ Kizu 関数が何を要求されるかを `koto` で書いたモデルと、
 そのモデルから作ったプログラムを importer と checker に当てるモデルベーステストです。
 
 ```
-spec/cimport/cimport.qnt          モデル: importer の判定、checker の判定、C 型の真の対応、生成器、性質、mutant
-spec/cimport/cimport_test.qnt     既知の形に対するモデルの判定(quint test)
-scripts/cimport-mbt/main.kizu     quint run の trace を層化して fixture に書く(Kizu)
-compiler/tests/mbt/cimport.json   その fixture(checked in)
-compiler/src/cimport_mbt_test.kizu  fixture の header を compiler/ の importer で import し、出力と呼び出し側を check して、モデルの予測と比べる
+spec/cimport/cimport.koto          モデル: importer の判定、checker の判定、C 型の真の対応、生成器、性質、mutant
+spec/cimport/cimport_test.koto     既知の形に対するモデルの判定(koto test)
+scripts/cimport-mbt/main.kizu      koto sim の ITF trace を層化して fixture に書く(Kizu)
+compiler/tests/mbt/cimport.json    その fixture(checked in)
+compiler/src/cimport_mbt_test.kizu fixture の header を compiler/ の importer で import し、出力と呼び出し側を check して、モデルの予測と比べる
 ```
 
 ## 範囲
@@ -129,7 +129,7 @@ replay は `compiler/src/cimport_mbt_test.kizu` で、`compiler/` の importer �
 「直った」と報告して落ちます(fixture と findings の更新を促す)。test は次の 3 つです。
 
 * `C import model harness agrees on the known shapes and notices each flipped verdict`:
-  `cimport_test.qnt` と同じ既知形 41 本(`#define`、`#ifdef`、`typedef`、`struct`、`enum` を含む)。
+  `cimport_test.koto` と同じ既知形 41 本(`#define`、`#ifdef`、`typedef`、`struct`、`enum` を含む)。
   各形を判定を反転させてもう一度当て、必ず食い違いとして出ることも確かめます。
 * `C import model known shapes cover every class the classifier knows`: 分類器が知っている
   14 クラスのすべてを既知形が使うこと。
@@ -139,7 +139,7 @@ replay は `compiler/src/cimport_mbt_test.kizu` で、`compiler/` の importer �
 
 ### 規模と結果(2026-12-14)
 
-* `quint test`: 22 本が通る。
+* `koto test`: 22 本が通る。
 * 健全性の探索: `spec` の 4 モード × 3000 trace(seed 0x1)で `soundness` の違反なし。
   `reachedDefinition`(`#define` / `struct` / `enum` を含む header の受理)は各モードで 3〜49%。
 * mutant: 5 つとも 3000 trace 以内に反例(上の表)。
@@ -150,17 +150,14 @@ replay は `compiler/src/cimport_mbt_test.kizu` で、`compiler/` の importer �
 ## 実行方法
 
 ```sh
-just spec-cimport                                   # quint test、健全性と mutant の探索、fixture の再生成
+just spec-cimport                                   # koto test、健全性と mutant の探索、fixture の再生成
 just selfhost                                       # compiler/ の importer と checker に当てる(kizu test compiler に含まれる)
 ```
 
-`quint`(0.33)が PATH に要ります。Java は要りません。backend は TypeScript です。
-rust の evaluator は初回に GitHub から取得するもので、取得できない環境では動かないためです。
-TypeScript の simulator は operator を引数に取る定義を入れ子に呼ぶと外側の operator を
-見るので、入れ子の走査は `foldl` で直接書いています(`cimport.qnt` の `lexists` の comment)。
-`kizu test compiler` は Quint を動かさず、checked-in の fixture だけを読みます。モデルを変えたら
-`just spec-cimport` で fixture を作り直してください(1 分ほど)。生成器は
-`kizu run scripts/cimport-mbt/main.kizu -- -main mutantConstCollapse -invariant none`(`kizu` は
+`koto` は `scripts/ensure-koto.sh` が stage1 から自動ビルドします。`kizu test compiler`
+は `koto` を動かさず、checked-in の fixture だけを読みます。モデルを変えたら
+`just spec-cimport` で fixture を作り直してください。生成器は
+`KOTO=target/koto/bin/koto kizu run scripts/cimport-mbt/main.kizu -- -main mutantConstCollapse -invariant none`(`kizu` は
 `just stage1` で build したもの)のように `--` の後に `-model` / `-main` / `-out` /
 `-samples` / `-seeds` / `-per` / `-invariant`(`none` で検査なし)を取ります。
 
@@ -170,6 +167,6 @@ TypeScript の simulator は operator を引数に取る定義を入れ子に呼
   (各段の `const` 保持、pointer 戻り値の `?ptr<T>` 化、pointee の `volatile` 拒否)を実装し、
   モデルの `IMPL` も `spec` に揃えたので、`compiler/src/cimport_mbt_test.kizu` と
   `compiler/tests/mbt/cimport.json` は全既知形とサンプルを `spec` で検証します。
-* **`quint verify`(Apalache)による網羅検査**。Java が無い環境ではランダム探索だけです。
+* **`koto check` による網羅検査**。現在はランダム探索(`koto sim`)のみで、状態空間の網羅検査は未導入です。
   状態は 1 手で、入力の空間は有限なので、網羅検査には向いた形です。
 * **comment / 空白 / 改行の位置**は生成していません。

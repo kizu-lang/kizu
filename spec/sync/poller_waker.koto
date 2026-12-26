@@ -1,0 +1,263 @@
+spec PollerWaker
+
+enum PollerPc { Idle, Parked, Woken, Draining, StaleClear, ClosingFd, Releasing, Done }
+enum WakerPc { Absent, Ready, WakeLocked, WakeSyscall, Done }
+
+const MaxRounds: int
+const MaxWakes: int
+const SkipLockOnWake: bool
+const ClearPendingAfterReturn: bool
+const EarlyFreeOnPollerClose: bool
+
+var poller_pc: PollerPc
+var waker_pc: [2]WakerPc
+var lock: int
+var closed: bool
+var pending: bool
+var os_armed: bool
+var fd_open: bool
+var refs: int
+var freed: int
+var wake_after_close: bool
+var unseen_wake: bool
+var wait_rounds: int
+var wakes_started: int
+var saw_coalesced: bool
+var saw_parked_wake: bool
+var saw_closed_wake: bool
+var poller_freed_block: bool
+var waker_freed_block: bool
+
+def is_waker_live(p: WakerPc) -> bool {
+    p != WakerPc::Absent and p != WakerPc::Done
+}
+
+def is_waker_in_wake(p: WakerPc) -> bool {
+    p == WakerPc::WakeLocked or p == WakerPc::WakeSyscall
+}
+
+init {
+    poller_pc == PollerPc::Idle
+    waker_pc[0] == WakerPc::Ready
+    waker_pc[1] == WakerPc::Absent
+    lock == 0
+    closed == false
+    pending == false
+    os_armed == false
+    fd_open == true
+    refs == 2
+    freed == 0
+    wake_after_close == false
+    unseen_wake == false
+    wait_rounds == 0
+    wakes_started == 0
+    saw_coalesced == false
+    saw_parked_wake == false
+    saw_closed_wake == false
+    poller_freed_block == false
+    waker_freed_block == false
+}
+
+action poller_wait_enter {
+    require poller_pc == PollerPc::Idle
+    require wait_rounds < MaxRounds
+    if os_armed {
+        os_armed' = false
+        poller_pc' = PollerPc::Woken
+    } else {
+        poller_pc' = PollerPc::Parked
+    }
+}
+
+action poller_unpark {
+    require poller_pc == PollerPc::Parked
+    require os_armed
+    os_armed' = false
+    poller_pc' = PollerPc::Woken
+    saw_parked_wake' = true
+}
+
+action poller_ack_lock {
+    require !ClearPendingAfterReturn
+    require poller_pc == PollerPc::Woken
+    require lock == 0
+    lock' = 3
+    poller_pc' = PollerPc::Draining
+}
+
+action poller_ack_done {
+    require poller_pc == PollerPc::Draining
+    require lock == 3
+    pending' = false
+    unseen_wake' = false
+    lock' = 0
+    wait_rounds' = wait_rounds + 1
+    poller_pc' = PollerPc::Idle
+}
+
+action poller_deliver_before_clear {
+    require ClearPendingAfterReturn
+    require poller_pc == PollerPc::Woken
+    unseen_wake' = false
+    wait_rounds' = wait_rounds + 1
+    poller_pc' = PollerPc::StaleClear
+}
+
+action poller_stale_clear {
+    require ClearPendingAfterReturn
+    require poller_pc == PollerPc::StaleClear
+    require lock == 0
+    pending' = false
+    poller_pc' = PollerPc::Idle
+}
+
+action poller_close_lock {
+    require poller_pc == PollerPc::Idle
+    require lock == 0
+    lock' = 3
+    closed' = true
+    poller_pc' = PollerPc::ClosingFd
+}
+
+action poller_close_fd {
+    require poller_pc == PollerPc::ClosingFd
+    require lock == 3
+    lock' = 0
+    fd_open' = false
+    os_armed' = false
+    poller_pc' = PollerPc::Releasing
+}
+
+action poller_release {
+    require poller_pc == PollerPc::Releasing
+    refs' = refs - 1
+    poller_pc' = PollerPc::Done
+    if EarlyFreeOnPollerClose or refs == 1 {
+        freed' = freed + 1
+        poller_freed_block' = true
+    }
+}
+
+action wake_acquire(w: int) {
+    require w >= 0 and w <= 1
+    require waker_pc[w] == WakerPc::Ready
+    require wakes_started < MaxWakes
+    require SkipLockOnWake or lock == 0
+    if !SkipLockOnWake {
+        lock' = w + 1
+    }
+    waker_pc'[w] = WakerPc::WakeLocked
+    wakes_started' = wakes_started + 1
+}
+
+action wake_decide(w: int) {
+    require w >= 0 and w <= 1
+    require waker_pc[w] == WakerPc::WakeLocked
+    require SkipLockOnWake or lock == w + 1
+    if closed {
+        if lock == w + 1 {
+            lock' = 0
+        }
+        waker_pc'[w] = WakerPc::Ready
+        saw_closed_wake' = true
+    } else if pending {
+        if lock == w + 1 {
+            lock' = 0
+        }
+        waker_pc'[w] = WakerPc::Ready
+        unseen_wake' = true
+        saw_coalesced' = true
+    } else {
+        pending' = true
+        waker_pc'[w] = WakerPc::WakeSyscall
+    }
+}
+
+action wake_syscall(w: int) {
+    require w >= 0 and w <= 1
+    require waker_pc[w] == WakerPc::WakeSyscall
+    require SkipLockOnWake or lock == w + 1
+    if !fd_open {
+        wake_after_close' = true
+    } else {
+        os_armed' = true
+        unseen_wake' = true
+    }
+    if lock == w + 1 {
+        lock' = 0
+    }
+    waker_pc'[w] = WakerPc::Ready
+}
+
+action waker_clone {
+    require waker_pc[0] == WakerPc::Ready
+    require waker_pc[1] == WakerPc::Absent
+    refs' = refs + 1
+    waker_pc'[1] = WakerPc::Ready
+}
+
+action waker_deinit(w: int) {
+    require w >= 0 and w <= 1
+    require waker_pc[w] == WakerPc::Ready
+    refs' = refs - 1
+    waker_pc'[w] = WakerPc::Done
+    if refs == 1 {
+        freed' = freed + 1
+        waker_freed_block' = true
+    }
+}
+
+invariant type_ok {
+    lock >= 0 and lock <= 3
+    and refs == (if poller_pc == PollerPc::Done then 0 else 1) + count(w in 0..1: is_waker_live(waker_pc[w]))
+    and freed >= 0 and freed <= 2
+    and wait_rounds >= 0 and wait_rounds <= MaxRounds
+    and wakes_started >= 0 and wakes_started <= MaxWakes
+}
+
+invariant no_wake_after_close_fd {
+    !wake_after_close
+}
+
+invariant no_lost_wake_before_park {
+    (poller_pc == PollerPc::Parked and unseen_wake and !closed) => (
+        os_armed or (exists w in 0..1: is_waker_in_wake(waker_pc[w]))
+    )
+}
+
+invariant exact_free_once {
+    freed <= 1
+    and ((freed == 1) == (poller_pc == PollerPc::Done and (forall w in 0..1: !is_waker_live(waker_pc[w]))))
+    and (freed > 0 => ((forall w in 0..1: !is_waker_live(waker_pc[w])) and poller_pc == PollerPc::Done))
+}
+
+reach coalesced_wake { saw_coalesced }
+reach parked_then_woken { saw_parked_wake }
+reach wake_after_poller_close { saw_closed_wake }
+reach poller_frees_last { freed == 1 and poller_freed_block and waker_pc[1] == WakerPc::Done }
+reach waker_frees_last { freed == 1 and waker_freed_block and waker_pc[1] == WakerPc::Done }
+
+explore {
+    MaxRounds = 2
+    MaxWakes = 3
+    SkipLockOnWake = false
+    ClearPendingAfterReturn = false
+    EarlyFreeOnPollerClose = false
+    w in 0..1
+    max_states = 200000
+}
+
+mutant poller_wake_without_lock {
+    override const SkipLockOnWake = true
+    expect_fail no_wake_after_close_fd
+}
+
+mutant poller_clear_pending_after_return {
+    override const ClearPendingAfterReturn = true
+    expect_fail no_lost_wake_before_park
+}
+
+mutant poller_early_free_on_close {
+    override const EarlyFreeOnPollerClose = true
+    expect_fail exact_free_once
+}

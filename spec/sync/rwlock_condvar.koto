@@ -1,0 +1,292 @@
+spec RwlockCondvar
+
+enum ReaderPc { Idle, Held, Check, Parked, Done }
+enum WriterPc { Idle, Register, Held, Acquired, Registered, Check, Parked, Done }
+enum CvPc { Held, Snapshot, Check, Parked, Relock, Done }
+enum JoinPc { Running, Finished, Joined }
+
+const CondvarSeqAfterUnlock: bool
+const RwlockIgnoreWaitingWriter: bool
+
+var readers: [2]ReaderPc
+var reader_seen: [2]int
+var writers: [2]WriterPc
+var state: int
+var wake_writer: bool
+var wake_reader: bool
+var writer_seq: int
+var writer_seen: [2]int
+var reader_barged: bool
+var cv: CvPc
+var cv_seq: int
+var cv_seen: int
+var cv_wake: bool
+var join_pc: JoinPc
+var published: bool
+var read_result: bool
+var freed: int
+
+def is_writer_registered(p: WriterPc) -> bool {
+    p == WriterPc::Registered or p == WriterPc::Check or p == WriterPc::Parked or p == WriterPc::Acquired
+}
+
+def is_writer_active(p: WriterPc) -> bool {
+    p == WriterPc::Held or p == WriterPc::Acquired
+}
+
+init {
+    readers[0] == ReaderPc::Idle
+    readers[1] == ReaderPc::Idle
+    reader_seen[0] == 0
+    reader_seen[1] == 0
+    writers[0] == WriterPc::Idle
+    writers[1] == WriterPc::Idle
+    state == 0
+    wake_writer == false
+    wake_reader == false
+    writer_seq == 0
+    writer_seen[0] == 0
+    writer_seen[1] == 0
+    reader_barged == false
+    cv == CvPc::Held
+    cv_seq == 0
+    cv_seen == 0
+    cv_wake == false
+    join_pc == JoinPc::Running
+    published == false
+    read_result == false
+    freed == 0
+}
+
+action read_try(t: int) {
+    require t >= 0 and t <= 1
+    require readers[t] == ReaderPc::Idle
+    let active = state % 2
+    let waiting = (state / 2) % 2
+    let enter = active == 0 and (waiting == 0 or RwlockIgnoreWaitingWriter)
+    reader_seen'[t] = state
+    if enter {
+        readers'[t] = ReaderPc::Held
+        state' = state + 4
+        if waiting == 1 {
+            reader_barged' = true
+        }
+    } else {
+        readers'[t] = ReaderPc::Check
+    }
+}
+
+action reader_park(t: int) {
+    require t >= 0 and t <= 1
+    require readers[t] == ReaderPc::Check
+    readers'[t] = if reader_seen[t] == state then ReaderPc::Parked else ReaderPc::Idle
+}
+
+action read_unlock(t: int) {
+    require t >= 0 and t <= 1
+    require readers[t] == ReaderPc::Held
+    let waiting = (state / 2) % 2
+    let rcount = state / 4
+    readers'[t] = ReaderPc::Done
+    state' = state - 4
+    if rcount == 1 and waiting == 1 {
+        writer_seq' = (writer_seq + 1) % 4
+        wake_writer' = true
+    }
+}
+
+action write_try(t: int) {
+    require t >= 0 and t <= 1
+    require writers[t] == WriterPc::Idle
+    if state == 0 {
+        writers'[t] = WriterPc::Held
+        state' = 1
+    } else {
+        writers'[t] = WriterPc::Register
+    }
+}
+
+action register_writer(t: int) {
+    require t >= 0 and t <= 1
+    require writers[t] == WriterPc::Register
+    let waiting = (state / 2) % 2
+    writers'[t] = WriterPc::Registered
+    state' = state + 2 * (1 - waiting)
+}
+
+action writer_check(t: int) {
+    require t >= 0 and t <= 1
+    require writers[t] == WriterPc::Registered
+    if state == 2 {
+        writers'[t] = WriterPc::Acquired
+        state' = 3
+    } else {
+        writers'[t] = WriterPc::Check
+        writer_seen'[t] = writer_seq
+    }
+}
+
+action unregister_writer(t: int) {
+    require t >= 0 and t <= 1
+    require writers[t] == WriterPc::Acquired
+    let other = 1 - t
+    writers'[t] = WriterPc::Held
+    state' = if is_writer_registered(writers[other]) then 3 else 1
+}
+
+action writer_park(t: int) {
+    require t >= 0 and t <= 1
+    require writers[t] == WriterPc::Check
+    writers'[t] = if writer_seen[t] == writer_seq then WriterPc::Parked else WriterPc::Registered
+}
+
+action write_unlock(t: int) {
+    require t >= 0 and t <= 1
+    require writers[t] == WriterPc::Held
+    let waiting = (state / 2) % 2
+    writers'[t] = WriterPc::Done
+    state' = state - 1
+    if waiting == 1 {
+        writer_seq' = (writer_seq + 1) % 4
+        wake_writer' = true
+    } else {
+        wake_reader' = true
+    }
+}
+
+action writer_wake(t: int) {
+    require t >= 0 and t <= 1
+    require wake_writer
+    let p0 = writers[0] == WriterPc::Parked
+    let p1 = writers[1] == WriterPc::Parked
+    require (!p0 and !p1 and t == 0) or (t == 0 and p0) or (t == 1 and p1)
+    wake_writer' = false
+    if writers[t] == WriterPc::Parked {
+        writers'[t] = WriterPc::Registered
+    }
+}
+
+action reader_wake {
+    require wake_reader
+    wake_reader' = false
+    if readers[0] == ReaderPc::Parked { readers'[0] = ReaderPc::Idle }
+    if readers[1] == ReaderPc::Parked { readers'[1] = ReaderPc::Idle }
+}
+
+action cv_release {
+    require cv == CvPc::Held
+    cv' = if CondvarSeqAfterUnlock then CvPc::Snapshot else CvPc::Check
+    cv_seen' = cv_seq
+}
+
+action cv_snapshot {
+    require cv == CvPc::Snapshot
+    cv' = CvPc::Check
+    cv_seen' = cv_seq
+}
+
+action cv_notify {
+    require cv != CvPc::Held
+    require cv_seq == 0
+    cv_seq' = 1
+    cv_wake' = true
+}
+
+action cv_park {
+    require cv == CvPc::Check
+    cv' = if cv_seen == cv_seq then CvPc::Parked else CvPc::Relock
+}
+
+action cv_deliver {
+    require cv_wake
+    cv_wake' = false
+    if cv == CvPc::Parked {
+        cv' = CvPc::Relock
+    }
+}
+
+action cv_relock {
+    require cv == CvPc::Relock
+    cv' = CvPc::Done
+}
+
+action join_finish {
+    require join_pc == JoinPc::Running
+    join_pc' = JoinPc::Finished
+    published' = true
+}
+
+action join_collect {
+    require join_pc == JoinPc::Finished
+    join_pc' = JoinPc::Joined
+    read_result' = true
+    freed' = freed + 1
+}
+
+invariant type_ok {
+    (forall r in 0..1: reader_seen[r] >= 0 and reader_seen[r] <= 11)
+    and state >= 0 and state <= 11
+    and writer_seq >= 0 and writer_seq <= 3
+    and (forall w in 0..1: writer_seen[w] >= 0 and writer_seen[w] <= 3)
+    and (cv_seq == 0 or cv_seq == 1)
+    and (cv_seen == 0 or cv_seen == 1)
+    and (freed == 0 or freed == 1)
+}
+
+invariant reader_writer_exclusion {
+    count(t in 0..1: readers[t] == ReaderPc::Held) == state / 4
+    and count(t in 0..1: is_writer_active(writers[t])) == state % 2
+    and (state % 2 == 0 or state / 4 == 0)
+}
+
+invariant writer_preference {
+    !reader_barged
+    and (((state / 2) % 2 == 1) == (exists w in 0..1: is_writer_registered(writers[w])))
+}
+
+invariant writer_wake_progress {
+    (state == 2 and !wake_writer) => (
+        exists w in 0..1:
+            is_writer_registered(writers[w]) and (
+                writers[w] == WriterPc::Registered
+                or (writers[w] == WriterPc::Check and writer_seen[w] != writer_seq)
+            )
+    )
+}
+
+invariant reader_wake_progress {
+    (state == 0 and !wake_reader) => (forall r in 0..1: readers[r] != ReaderPc::Parked)
+}
+
+invariant no_condvar_lost_signal {
+    !(cv == CvPc::Parked and cv_seq == 1 and !cv_wake)
+}
+
+invariant join_happens_before_read_and_free {
+    (read_result or freed > 0) => published
+}
+
+invariant no_double_join {
+    freed <= 1
+}
+
+reach handoffs {
+    cv == CvPc::Done and cv_seq == 1 and join_pc == JoinPc::Joined and state == 3
+}
+
+explore {
+    CondvarSeqAfterUnlock = false
+    RwlockIgnoreWaitingWriter = false
+    t in 0..1
+    max_states = 500000
+}
+
+mutant condvar_seq_after_unlock {
+    override const CondvarSeqAfterUnlock = true
+    expect_fail no_condvar_lost_signal
+}
+
+mutant rwlock_ignore_waiting_writer {
+    override const RwlockIgnoreWaitingWriter = true
+    expect_fail writer_preference
+}
