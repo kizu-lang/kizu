@@ -38,6 +38,51 @@ struct BatchResult {
     error_msg: string::String,
 }
 
+struct OutputArg {
+    ok: bool,
+    spec_name: string::String,
+    out_path: string::String,
+}
+
+fn parse_output_arg(var r: mem::Region, ab: []u8) -> OutputArg {
+    let n = mem::len(ab);
+    if n == 0 {
+        return OutputArg {
+            ok: false,
+            spec_name: string::new(var r),
+            out_path: string::new(var r),
+        };
+    }
+    if mem::index_of(ab, "=") |eq_pos| {
+        if eq_pos == 0 or eq_pos + 1 >= n {
+            return OutputArg {
+                ok: false,
+                spec_name: string::new(var r),
+                out_path: string::new(var r),
+            };
+        }
+        if mem::slice(ab, 0, eq_pos) |nm| {
+            if mem::slice(ab, eq_pos + 1, n) |fp| {
+                return OutputArg {
+                    ok: true,
+                    spec_name: string::from_bytes(var r, nm),
+                    out_path: string::from_bytes(var r, fp),
+                };
+            }
+        }
+        return OutputArg {
+            ok: false,
+            spec_name: string::new(var r),
+            out_path: string::new(var r),
+        };
+    }
+    return OutputArg {
+        ok: true,
+        spec_name: filename_to_spec_name(var r, ab),
+        out_path: string::from_bytes(var r, ab),
+    };
+}
+
 fn is_ws(ch: u8) -> bool {
     return ch == 32 or ch == 9 or ch == 10 or ch == 13;
 }
@@ -731,21 +776,16 @@ fn main() -> Failure!process::ExitStatus {
                 try io::write_stderr_line(handle, ab);
                 return process::ExitStatus::Failure;
             } else {
-                if mem::index_of(ab, "=") |eq_pos| {
-                    if mem::slice(ab, 0, eq_pos) |nm| {
-                        let ns = string::from_bytes(var r, nm);
-                        spec_names.push(var r, move ns);
-                    }
-                    if mem::slice(ab, eq_pos + 1, mem::len(ab)) |fp| {
-                        let fs_s = string::from_bytes(var r, fp);
-                        out_paths.push(var r, move fs_s);
-                    }
-                } else {
-                    let derived = filename_to_spec_name(var r, ab);
-                    spec_names.push(var r, move derived);
-                    let fs_s = string::from_bytes(var r, ab);
-                    out_paths.push(var r, move fs_s);
+                let parsed_arg = parse_output_arg(var r, ab);
+                if !parsed_arg.ok {
+                    try io::write_stderr(handle, "machine-koto: invalid output argument ");
+                    try io::write_stderr_line(handle, ab);
+                    return process::ExitStatus::Failure;
                 }
+                let ns = string::from_bytes(var r, parsed_arg.spec_name.as_bytes());
+                spec_names.push(var r, move ns);
+                let fs_s = string::from_bytes(var r, parsed_arg.out_path.as_bytes());
+                out_paths.push(var r, move fs_s);
             }
             idx = idx + 1;
         }
@@ -973,5 +1013,136 @@ test "validation rejects partial tables, duplicate moves, and bad applied outcom
         let r3 = render_batch(var r, true, false, names, bad_applied, sample_door_json());
         testing::expect(!r3.ok);
         testing::expect(contains_bytes(r3.error_msg.as_bytes(), "applied outcome not listed"));
+    }
+}
+
+test "parse_output_arg rejects empty spec name or empty path" {
+    region r(mem::page_backing()) {
+        let bad1 = parse_output_arg(var r, "=out.koto");
+        testing::expect(!bad1.ok);
+        let bad2 = parse_output_arg(var r, "Door=");
+        testing::expect(!bad2.ok);
+        let bad3 = parse_output_arg(var r, "=");
+        testing::expect(!bad3.ok);
+        let bad4 = parse_output_arg(var r, "");
+        testing::expect(!bad4.ok);
+
+        let ok1 = parse_output_arg(var r, "Borrow=spec/borrow_table.koto");
+        testing::expect(ok1.ok);
+        testing::expect_equal<[]u8>("Borrow", ok1.spec_name.as_bytes());
+        testing::expect_equal<[]u8>("spec/borrow_table.koto", ok1.out_path.as_bytes());
+
+        let ok2 = parse_output_arg(var r, "spec/tls_client_machine.koto");
+        testing::expect(ok2.ok);
+        testing::expect_equal<[]u8>("TlsClientMachine", ok2.spec_name.as_bytes());
+        testing::expect_equal<[]u8>("spec/tls_client_machine.koto", ok2.out_path.as_bytes());
+    }
+}
+
+test "multi-table concatenated json renders both spec and cic tables" {
+    region r(mem::page_backing()) {
+        var joined = string::from_bytes(var r, sample_door_json());
+        joined.append_bytes(var r, "\n");
+        joined.append_bytes(var r,
+            \\{"states": ["Idle", "Done"], "events": ["Finish"], "outcomes": ["Ok", "No"],
+            \\ "start": "Idle", "ends": ["Done"], "moves": [
+            \\  {"from": "Idle", "event": "Finish", "outcome": "Ok", "to": "Done"},
+            \\  {"from": "Done", "event": "Finish", "outcome": "No", "to": "Done"}]}
+        );
+
+        var names = array::new<string::String>(var r);
+        let n1 = string::from_bytes(var r, "Door");
+        names.push(var r, move n1);
+        let n2 = string::from_bytes(var r, "Job");
+        names.push(var r, move n2);
+        let empty_applied = array::new<string::String>(var r);
+
+        let spec_res = render_batch(var r, false, true, names, empty_applied, joined.as_bytes());
+        testing::expect(spec_res.ok);
+        testing::expect_equal<i64>(2, spec_res.rendered.len());
+        if spec_res.rendered.at(0) |g0| {
+            testing::expect(contains_bytes(g0.as_bytes(), "spec Door"));
+        } else {
+            testing::fail("missing first spec table");
+        }
+        if spec_res.rendered.at(1) |g1| {
+            testing::expect(contains_bytes(g1.as_bytes(), "spec Job"));
+        } else {
+            testing::fail("missing second spec table");
+        }
+
+        var applied = array::new<string::String>(var r);
+        let a1 = string::from_bytes(var r, "Applied");
+        applied.push(var r, move a1);
+        let a2 = string::from_bytes(var r, "Ok");
+        applied.push(var r, move a2);
+
+        let cic_res = render_batch(var r, true, false, names, applied, joined.as_bytes());
+        testing::expect(cic_res.ok);
+        testing::expect_equal<i64>(2, cic_res.rendered.len());
+        if cic_res.rendered.at(0) |c0| {
+            testing::expect(contains_bytes(c0.as_bytes(), "def door_post"));
+        } else {
+            testing::fail("missing first cic table");
+        }
+        if cic_res.rendered.at(1) |c1| {
+            testing::expect(contains_bytes(c1.as_bytes(), "def job_post"));
+        } else {
+            testing::fail("missing second cic table");
+        }
+    }
+}
+
+test "malformed json and table count mismatches are rejected" {
+    region r(mem::page_backing()) {
+        var one_name = array::new<string::String>(var r);
+        let n1 = string::from_bytes(var r, "One");
+        one_name.push(var r, move n1);
+        var two_names = array::new<string::String>(var r);
+        let t1 = string::from_bytes(var r, "First");
+        two_names.push(var r, move t1);
+        let t2 = string::from_bytes(var r, "Second");
+        two_names.push(var r, move t2);
+        let empty_applied = array::new<string::String>(var r);
+
+        let r_empty = render_batch(var r, false, true, one_name, empty_applied, "   \n\t ");
+        testing::expect(!r_empty.ok);
+        testing::expect(contains_bytes(r_empty.error_msg.as_bytes(), "empty std::machine JSON input"));
+
+        let r_unclosed = render_batch(var r, false, true, one_name, empty_applied, "{\"states\": [");
+        testing::expect(!r_unclosed.ok);
+        testing::expect(contains_bytes(r_unclosed.error_msg.as_bytes(), "malformed JSON object"));
+
+        let r_garbage = render_batch(var r, false, true, one_name, empty_applied, "not-json");
+        testing::expect(!r_garbage.ok);
+        testing::expect(contains_bytes(r_garbage.error_msg.as_bytes(), "malformed JSON object"));
+
+        let r_bad_schema = render_batch(var r, false, true, one_name, empty_applied, "{}");
+        testing::expect(!r_bad_schema.ok);
+        testing::expect(contains_bytes(r_bad_schema.error_msg.as_bytes(), "failed to decode"));
+
+        var trailing = string::from_bytes(var r, sample_door_json());
+        trailing.append_bytes(var r, " trailing");
+        let r_trailing = render_batch(var r, false, true, two_names, empty_applied, trailing.as_bytes());
+        testing::expect(!r_trailing.ok);
+        testing::expect(contains_bytes(r_trailing.error_msg.as_bytes(), "malformed JSON object at table 1"));
+
+        let r_too_few = render_batch(var r, false, true, two_names, empty_applied, sample_door_json());
+        testing::expect(!r_too_few.ok);
+        testing::expect(contains_bytes(r_too_few.error_msg.as_bytes(), "table count mismatch"));
+
+        var two_tables = string::from_bytes(var r, sample_door_json());
+        two_tables.append_bytes(var r, "\n");
+        two_tables.append_bytes(var r, sample_door_json());
+        let r_too_many = render_batch(var r, false, true, one_name, empty_applied, two_tables.as_bytes());
+        testing::expect(!r_too_many.ok);
+        testing::expect(contains_bytes(r_too_many.error_msg.as_bytes(), "table count mismatch"));
+
+        var one_applied = array::new<string::String>(var r);
+        let a1 = string::from_bytes(var r, "Applied");
+        one_applied.push(var r, move a1);
+        let r_app_mismatch = render_batch(var r, true, false, two_names, one_applied, two_tables.as_bytes());
+        testing::expect(!r_app_mismatch.ok);
+        testing::expect(contains_bytes(r_app_mismatch.error_msg.as_bytes(), "applied outcome count mismatch"));
     }
 }

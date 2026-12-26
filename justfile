@@ -169,14 +169,16 @@ spec-mem: (spec-verify "mem")
 
 # Verify every CIC proof module listed in spec/registry.txt with koto prove (spec/README.md).
 spec-prove: stage1
-    eval "$(scripts/ensure-koto.sh {{kizu}})" && \
-    awk '$1 == "prove" { print $3 }' spec/registry.txt | while read -r spec; do \
+    koto_env="$(scripts/ensure-koto.sh {{kizu}})" && eval "$koto_env" && \
+    rows=$(awk '$1 == "prove" { if (NF < 3) exit 2; print $3 }' spec/registry.txt) && \
+    [ -n "$rows" ] && \
+    printf '%s\n' "$rows" | while read -r spec; do \
         "$KOTO" prove "$spec" || exit 1; done
 
 # Test the internal/ir models, check soundness and mutants, and resample the
 # programs compiler/ replays against the lowerer and optimizer (spec/ir/README.md).
 spec-ir: stage1
-    eval "$(scripts/ensure-koto.sh {{kizu}})" && \
+    koto_env="$(scripts/ensure-koto.sh {{kizu}})" && eval "$koto_env" && \
     "$KOTO" test spec/ir/slots_test.koto && \
     "$KOTO" test spec/ir/bounds_test.koto && \
     "$KOTO" test spec/ir/defer_test.koto && \
@@ -185,14 +187,16 @@ spec-ir: stage1
     "$KOTO" sim spec/ir/defer.koto --seed 0x1 --max-samples 1000 --max-steps 20 --invariant soundness --witnesses reachedErrorExit && \
     for pair in spec/ir/slots.koto:initByName:2000 spec/ir/bounds.koto:initKeep:3000 spec/ir/defer.koto:initFallthroughOnly:2000 spec/ir/defer.koto:initErrDeferAlways:2000; do \
         spec="${pair%%:*}"; rest="${pair#*:}"; init="${rest%%:*}"; samples="${rest#*:}"; \
-        if "$KOTO" sim "$spec" --init "$init" --seed 0x2 --max-samples "$samples" --max-steps 20 --invariant soundness > /dev/null; then \
-            echo "$spec ($init): no counterexample"; exit 1; fi; done && \
+        if out=$("$KOTO" sim "$spec" --init "$init" --seed 0x2 --max-samples "$samples" --max-steps 20 --invariant soundness 2>&1); then \
+            echo "$spec ($init): no counterexample" >&2; exit 1; \
+        elif ! printf '%s\n' "$out" | grep -Fq "first_violation  soundness"; then \
+            echo "$spec ($init): failed without soundness violation" >&2; printf '%s\n' "$out" >&2; exit 1; fi; done && \
     {{kizu}} run --opt scripts/ir-mbt/main.kizu
 
 # Test the ownership model, search it for an unsound acceptance, and resample
 # the programs compiler/ replays against its checker (spec/ownership/README.md).
 spec-ownership: stage1
-    eval "$(scripts/ensure-koto.sh {{kizu}})" && \
+    koto_env="$(scripts/ensure-koto.sh {{kizu}})" && eval "$koto_env" && \
     "$KOTO" test spec/ownership/ownership_test.koto && \
     "$KOTO" sim spec/ownership/ownership.koto --init initGuided --seed 0x1 --max-samples 3000 --max-steps 25 --invariant soundness --witnesses reachedAccept reachedAcceptWithLoop reachedAcceptNested && \
     "$KOTO" sim spec/ownership/ownership.koto --init initOneMistake --seed 0x1 --max-samples 3000 --max-steps 25 --invariant soundness --witnesses reachedAccept reachedAcceptNested reachedBorrowed reachedLoopConsume reachedDoubleDefer reachedOnlyBorrowed reachedOnlyDoubleDefer reachedOnlyLoopConsume && \
@@ -204,35 +208,41 @@ spec-ownership: stage1
 # each mutant to fail the search, and resample the programs compiler/ replays
 # against its checker (spec/unsafecap/README.md).
 spec-unsafecap: stage1
-    eval "$(scripts/ensure-koto.sh {{kizu}})" && \
+    koto_env="$(scripts/ensure-koto.sh {{kizu}})" && eval "$koto_env" && \
     "$KOTO" test spec/unsafecap/unsafecap_test.koto && \
     "$KOTO" sim spec/unsafecap/unsafecap.koto --init initGuided --seed 0x1 --max-samples 2000 --max-steps 12 --invariant soundness --witnesses reachedAccept reachedAcceptUnsafeFn reachedAcceptBlock reachedAcceptAway && \
     for init in initOneMistake initFree; do \
         "$KOTO" sim spec/unsafecap/unsafecap.koto --init "$init" --seed 0x1 --max-samples 2000 --max-steps 12 --invariant soundness --witnesses reachedAccept reachedAcceptUnsafeFn reachedAcceptBlock reachedAcceptAway reachedUnused reachedBoundary reachedMismatch || exit 1; done && \
     for mutant in mutantInherit mutantUnsafeFnBody mutantLooseFnTypes asImplemented; do \
-        if "$KOTO" sim spec/unsafecap/unsafecap.koto --mutant "$mutant" --init initFree --seed 0x2 --max-samples 3000 --max-steps 12 --invariant soundness > /dev/null; then \
-            echo "$mutant: no counterexample"; exit 1; fi; done && \
+        if out=$("$KOTO" sim spec/unsafecap/unsafecap.koto --mutant "$mutant" --init initFree --seed 0x2 --max-samples 3000 --max-steps 12 --invariant soundness 2>&1); then \
+            echo "$mutant: no counterexample" >&2; exit 1; \
+        elif ! printf '%s\n' "$out" | grep -Fq "first_violation  soundness"; then \
+            echo "$mutant: failed without soundness violation" >&2; printf '%s\n' "$out" >&2; exit 1; fi; done && \
     {{kizu}} run --opt scripts/unsafecap-mbt/main.kizu
 
 # Test the C header import model, search it for an unsound acceptance, require
 # each mutant to fail the search, and resample the programs compiler/ replays
 # against its importer and checker (spec/cimport/README.md).
 spec-cimport: stage1
-    eval "$(scripts/ensure-koto.sh {{kizu}})" && \
+    koto_env="$(scripts/ensure-koto.sh {{kizu}})" && eval "$koto_env" && \
     "$KOTO" test spec/cimport/cimport_test.koto && \
     "$KOTO" sim spec/cimport/cimport.koto --init initGuided --seed 0x1 --max-samples 3000 --max-steps 1 --invariant soundness --witnesses reachedAccept reachedAcceptCall reachedAcceptPtrRet reachedAcceptInnerConst reachedDefinition && \
     "$KOTO" sim spec/cimport/cimport.koto --init initOneMistake --seed 0x1 --max-samples 3000 --max-steps 1 --invariant soundness --witnesses reachedAccept reachedAcceptCall reachedAcceptPtrRet reachedAcceptInnerConst reachedVolatile reachedCheck reachedUse reachedDefinition && \
     "$KOTO" sim spec/cimport/cimport.koto --init initFree --seed 0x1 --max-samples 3000 --max-steps 1 --invariant soundness --witnesses reachedAccept reachedAcceptPtrRet reachedAcceptInnerConst reachedVolatile reachedCheck reachedUse reachedDefinition && \
     "$KOTO" sim spec/cimport/cimport.koto --init initReadonly --seed 0x1 --max-samples 3000 --max-steps 1 --invariant soundness --witnesses reachedAccept reachedAcceptCall reachedAcceptPtrRet reachedAcceptInnerConst reachedUse reachedDefinition && \
     for mutant in mutantConstCollapse mutantDropVolatile mutantRetNonNull mutantUnmarked mutantSign; do \
-        if "$KOTO" sim spec/cimport/cimport.koto --mutant "$mutant" --init initFree --seed 0x2 --max-samples 3000 --max-steps 1 --invariant soundness > /dev/null; then \
-            echo "$mutant: no counterexample"; exit 1; fi; done && \
+        if out=$("$KOTO" sim spec/cimport/cimport.koto --mutant "$mutant" --init initFree --seed 0x2 --max-samples 3000 --max-steps 1 --invariant soundness 2>&1); then \
+            echo "$mutant: no counterexample" >&2; exit 1; \
+        elif ! printf '%s\n' "$out" | grep -Fq "first_violation  soundness"; then \
+            echo "$mutant: failed without soundness violation" >&2; printf '%s\n' "$out" >&2; exit 1; fi; done && \
     {{kizu}} run --opt scripts/cimport-mbt/main.kizu
 
 # Regenerate the traces from the CIC specifications with koto eval-cic (spec/README.md).
 spec-trace: stage1
-    eval "$(scripts/ensure-koto.sh {{kizu}})" && \
-    awk '$1 == "trace" { print $3, $4, $5 }' spec/registry.txt | while read -r spec expr out; do \
+    koto_env="$(scripts/ensure-koto.sh {{kizu}})" && eval "$koto_env" && \
+    rows=$(awk '$1 == "trace" { if (NF < 5) exit 2; print $3, $4, $5 }' spec/registry.txt) && \
+    [ -n "$rows" ] && \
+    printf '%s\n' "$rows" | while read -r spec expr out; do \
         "$KOTO" eval-cic "$spec" "$expr" -o "$out" || exit 1; done
 
 # Run every formal specification check, proof, trace, and MBT generator.

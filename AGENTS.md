@@ -105,7 +105,7 @@ commit 前は原則 `pre-commit run --all-files` を通してください(数秒
 | 形式仕様一括検証 | `just spec-all` |
 
 `std::tls` や `compiler::ownership_model` を変えて生成物が古いままなら `just selfhost`(`scripts/check-sources.sh`)が落ちます。
-生成物(`spec/tls_*_machine.koto`、`spec/{borrow,resource,region}_table.koto`)は手で書き換えず、検査を通すために性質を弱めません。
+生成物(`spec/tls_*_machine.koto`、`spec/tls_*_table.koto`、`spec/{borrow,resource,region}_table.koto`)は手で書き換えず、検査を通すために性質を弱めません。
 `koto` バイナリは `scripts/ensure-koto.sh` が `scripts/koto-rev.txt` の固定リビジョンから `target/koto/bin/koto` へ自動ビルドします(`KOTO` 環境変数で差し替え可能)。
 
 ## PR Workflow

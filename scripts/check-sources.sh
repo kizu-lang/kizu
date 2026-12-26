@@ -36,9 +36,7 @@ esac
 
 files_tmp="$(mktemp)"
 unformatted_tmp="$(mktemp)"
-tables=""
-ownership_tables=""
-trap 'rm -f "$files_tmp" "$unformatted_tmp" "$tables" "$ownership_tables"' EXIT
+trap 'rm -f "$files_tmp" "$unformatted_tmp"' EXIT
 
 find lib/kizu/std/src examples tests/behavior/src tests/unicode/src compiler/src compiler/runtime compiler/tests/harness/src \
   -path examples/negative -prune -o -name '*.kizu' -print | sort > "$files_tmp"

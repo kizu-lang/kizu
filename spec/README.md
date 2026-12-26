@@ -7,7 +7,9 @@ Lean 4・TLC (JVM)・Quint (Node/Apalache) への外部依存はありません�
 ```
 spec/ledger.koto                  帳簿: 送金の意味、総和保存と再送の冪等性の CIC 証明、trace 生成
 spec/agreement.koto               契約: 状態と事象の遷移表、終了の吸収性などの CIC 証明、trace 生成
-spec/tls.koto                     TLS 1.3 の handshake: 遷移表・順序の CIC 証明、trace 生成
+spec/tls.koto                     TLS 1.3 の handshake: 生成テーブルを用いた順序の CIC 証明、trace 生成
+spec/tls_client_table.koto        std::tls から生成した client CIC テーブル
+spec/tls_server_table.koto        std::tls から生成した server CIC テーブル
 spec/tls_machine.kizu             std::tls の全組を読んで表を JSON で出す program
 spec/core_safety.koto             Core メモリ安全性: borrow/resource/region テーブルを用いた CIC 証明、fixture 生成
 spec/borrow_table.koto            compiler::ownership_model から生成した借用競合 CIC テーブル
@@ -57,7 +59,7 @@ just spec-all          # 上記すべてを一括実行する
 (必要なら `KOTO_LIB_DIR=/path/to/koto/lib`)を指定してください。
 
 `just selfhost`(`scripts/check-sources.sh`)はネットワークも `koto` バイナリも使わず、純 Kizu の
-`scripts/machine-koto/main.kizu` で `spec/tls_*_machine.koto` と `spec/{borrow,resource,region}_table.koto` の
+`scripts/machine-koto/main.kizu` で `spec/tls_*_machine.koto`・`spec/tls_*_table.koto`・`spec/{borrow,resource,region}_table.koto` の
 鮮度検査(`-check`)と単体テストだけを実行します。`scripts/machine-koto/main.kizu` の出力は `koto import-machine` と
 バイト完全一致します。
 

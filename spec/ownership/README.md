@@ -78,7 +78,7 @@ compiler/src/ownership_mbt_test.kizu fixture を Kizu にして compiler/ の ch
 | `atMostOneDeinit` | buffer の解放はどの出口でも高々 1 回 |
 | `noLeak` | どの出口でも解放は少なくとも 1 回(§8) |
 
-`quint run --invariant soundness` は、規則を 1 つ外したモデル(ループ持ち越しの生存、
+`koto sim --invariant soundness` は、規則を 1 つ外したモデル(ループ持ち越しの生存、
 `try` の error exit のリーク)ではそれぞれ反例を見つけます。性質が空振りしていない
 ことの確認です。
 
@@ -122,8 +122,7 @@ simulator は `any` の有効な枝を等しく選ぶので、重みは枝の構
 seed は 32 bit に散らして渡します。rust backend では隣り合う seed(`0x1` と `0x2`)の
 実行列が数十本目から一致し、旧来の 3 seed は実質 1.5 seed 分しか探索していません
 でした(`initGuided` の相異なるプログラムは同じ 3,000 回で 979 本 → 1,612 本)。
-`--max-samples` を 10,000 にすると quint(node)が trace を書く前に 4 GB の heap を
-使い切るので、広げるときは `-seeds` を増やします。trace は 1 回の実行ごとに読んで
+1 回の実行で大量の trace を溜め込まないよう、広げるときは `-seeds` を増やします。trace は 1 回の実行ごとに読んで
 消します。
 
 replay は `compiler/src/ownership_mbt_test.kizu` で、`compiler/` の checker を見ます。
@@ -167,8 +166,6 @@ check を in-process で走らせ、最初の診断の文面をクラスに分�
   `append` を借用中と誤って拒否するもので、#1913 そのものです。修正前の selfhost
   binary(3f3bbd7a)に当てても同じ 20 本と 5 本でした。
 
-モデル側の訂正 1 件と、その根拠は `findings/ownership-quint-findings.md` にあります。
-
 ## 実行方法
 
 ```sh
@@ -191,4 +188,4 @@ just selfhost                                        # compiler/ の checker に
   次のターンの `UseAfterMove` を必ず伴い、checker はそちらを先に報告しうる)。
 * **targeted の完成率**。目標ごとに 5〜77% で、`Borrowed+DoubleDefer` が最も低い。
   完成しない実行は MAX_LEN までに目標へ届かず止まるもので、数で補っています。
-* **`quint verify`(Apalache)による網羅検査**。Java が無い環境ではランダム探索だけです。
+* **`koto check` による網羅検査**。現在はランダム探索(`koto sim`)のみで、状態空間の網羅検査は未導入です。

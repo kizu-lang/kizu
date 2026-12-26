@@ -106,7 +106,7 @@ slots / defer は 2 本、bounds は 1 本残します(bounds は 1 本あたり
 
 * slots の replay は `compiler/src/ir_slots_mbt_test.kizu` で、`compiler/` の lowerer を見ます。
   各プログラムを type check → ownership check → lower の順に in-process で通し、
-  main の `local.slot` の集合をモデルと比べます。既知形 4 本(`slots_test.qnt` と同じ)も
+  main の `local.slot` の集合をモデルと比べます。既知形 4 本(`slots_test.koto` と同じ)も
   あります。
 * bounds / defer の replay は `compiler/src/ir_runtime_mbt_test.kizu` で、driver
   (`compiler/tests/mbt/wasi_runs.mjs`)を使い、`compiler/` の front end・optimizer・wasm backend を
@@ -127,8 +127,8 @@ slots / bounds / defer の replay を全部回すので、当てた fixture の
   bounds では optimizer が case 関数のアクセスを 113 個答えています。
 * 一回限りの広いスイープ(8 seed、bucket の上限なし): slots 772 本、bounds 413 本
   (8,160 回)、defer 589 本(9,424 回)。
-* **食い違い**: bounds で **F1**(wasm `--opt` で build が `ir verify error` になる。
-  `findings/ir-safety-quint-findings.md`)。checked-in で 3 本、スイープで 5 本。
+* **食い違い**: bounds で **F1**(wasm `--opt` で build が `ir verify error` になる)。
+  checked-in で 3 本、スイープで 5 本。
   実行結果の食い違い(範囲外で止まらない、cleanup の列が違う)は **0** です。
   F1 は findings に記録したまま判断していません。
 
@@ -183,4 +183,4 @@ just selfhost                                  # slots / bounds / defer の repl
 
 * **native 経路**。clang のある環境で、同じ fixture を native build でも走らせる経路。
 * 範囲の節で入れなかったもの。特に `VersionLoopsForBounds` の版分けと view の index。
-* **`quint verify`(Apalache)による網羅検査**。Java が無い環境ではランダム探索だけです。
+* **`koto check` による網羅検査**。現在はランダム探索(`koto sim`)のみで、状態空間の網羅検査は未導入です。
