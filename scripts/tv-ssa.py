@@ -2399,6 +2399,10 @@ def self_test(solver, kizu, steps):
     return caught == len(SELF_TESTS)
 
 
+def is_expected_unknown(detail):
+    return detail in ("unknown", "unknown {}") or detail.startswith("vacuous")
+
+
 def main():
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("kizu", type=Path)
@@ -2433,7 +2437,9 @@ def main():
             post_texts = [(level, kizu_ir(kizu, source, level)) for level in levels]
         except Unsupported as error:
             if source in CI_SOURCES:
-                raise SystemExit(f"tv-ssa: {error.detail}")
+                print(f"tv-ssa: {error.detail}", file=sys.stderr)
+                solver.close()
+                return 2
             total.skipped.append((str(source), error.reason, error.detail))
             continue
         for level, post_text in post_texts:
@@ -2441,21 +2447,29 @@ def main():
             if args.verbose or report.refuted or report.unknown:
                 print_report(f"{source} --{level}", report, args.steps, args.verbose)
             total.extend(report)
-    ok = True
+    hard_fail = False
+    timeout_fail = False
     if args.verbose:
         for seconds, label in sorted(total.times, reverse=True)[:15]:
             print(f"  {seconds:6.2f}s {label}")
     if sources:
         print(f"tv-ssa: {summary(total)}")
         proved = len(total.proved) + len(total.bounded)
-        ok = not total.refuted and not (total.unknown and (args.ci or not args.sources)) and proved >= floor
+        hard_unknown = [item for item in total.unknown if not is_expected_unknown(item[1])]
+        if total.refuted or hard_unknown or proved < floor:
+            hard_fail = True
+        if total.unknown and (args.ci or not args.sources) and not hard_fail:
+            timeout_fail = True
         if proved < floor:
             print(f"tv-ssa: {proved} proved is below the floor of {floor}")
     if args.self_test:
-        ok = self_test(solver, kizu, args.steps) and ok
+        if not self_test(solver, kizu, args.steps):
+            hard_fail = True
     solver.close()
     print(f"tv-ssa: {time.monotonic() - started:.1f}s")
-    return 0 if ok else 1
+    if hard_fail:
+        return 2
+    return 1 if timeout_fail else 0
 
 
 if __name__ == "__main__":
