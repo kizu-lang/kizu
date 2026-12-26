@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# Writes every block and module spec/registry.txt generates from a table
-# program, or with -check writes nothing and fails when one is not what it
-# would write. A `table` line names the program whose std::machine tables the
-# target's `lean` and `tla` lines take on stdin; scripts/machine-lean and
-# scripts/machine-tla reject a missing pair or a table the program no longer
-# prints.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 registry=spec/registry.txt
@@ -27,7 +21,7 @@ trap 'rm -rf "$work"' EXIT
 
 while read -r kind target rest; do
     case $kind in
-        lean | tla)
+        koto-spec | koto-cic)
             grep -Eq "^table +$target " "$registry" || fail "$target: a $kind line with no table line"
             [ -n "$rest" ] || fail "$target: a $kind line with no file"
             ;;
@@ -37,14 +31,14 @@ done < "$registry"
 while read -r kind target program; do
     [ "$kind" = table ] || continue
     [ -n "$program" ] || fail "$target: a table line with no program"
-    grep -Eq "^(lean|tla) +$target " "$registry" || fail "$target: a table line with nothing generated from it"
+    grep -Eq "^(koto-spec|koto-cic) +$target " "$registry" || fail "$target: a table line with nothing generated from it"
     tables=$work/$target.json
     "$kizu" run $program > "$tables" < /dev/null
-    while read -r output output_target files; do
+    while read -r output output_target args; do
         [ "$output_target" = "$target" ] || continue
         case $output in
-            lean) "$kizu" run scripts/machine-lean/main.kizu -- $check $files < "$tables" ;;
-            tla) "$kizu" run scripts/machine-tla/main.kizu -- $check $files < "$tables" ;;
+            koto-spec) "$kizu" run scripts/machine-koto/main.kizu -- $check --format spec $args < "$tables" ;;
+            koto-cic) "$kizu" run scripts/machine-koto/main.kizu -- $check --format cic $args < "$tables" ;;
         esac
     done < "$registry"
     echo "$target tables: ok"

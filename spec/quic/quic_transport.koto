@@ -1,0 +1,383 @@
+spec QuicTransport
+
+enum EncLevel { Initial, Handshake, OneRtt, Confirmed, Closing, Draining, Closed }
+enum SendStream { Ready, Send, DataSent, DataRecvd, ResetSent, ResetRecvd }
+enum RecvStream { Recv, SizeKnown, DataRecvd, DataRead, ResetRecvd, ResetRead }
+
+const Datagram: int
+const Window: int
+const PtoIgnoresAntiAmplification: bool
+const ClientNoPtoWhenInflightZero: bool
+const EarlyKeyUpdate: bool
+
+var enc_level: EncLevel
+var keys_alive: [4]bool
+var addr_validated: bool
+var bytes_rx: int
+var bytes_tx: int
+var in_flight: [3]int
+var acked_init: set<int>
+var acked_hs: set<int>
+var acked_app: set<int>
+var lost_init: set<int>
+var lost_hs: set<int>
+var lost_app: set<int>
+var pto_count: int
+var send_stream_state: SendStream
+var recv_stream_state: RecvStream
+var conn_max_data: int
+var stream_max_data: int
+var key_phase: int
+var key_update_in_progress: bool
+var final_size: int
+var observed_end: int
+var observed_fin: bool
+var final_size_error: bool
+var hybrid: bool
+var client_initials: int
+var flight_delivered: int
+var next_pn: int
+var loss_budget: int
+var amp_blocked: bool
+var amp_unblocked: bool
+
+def handshake_active(lvl: EncLevel) -> bool {
+    lvl == EncLevel::Initial or lvl == EncLevel::Handshake or lvl == EncLevel::OneRtt
+}
+
+def server_flight(is_hybrid: bool) -> int {
+    if is_hybrid then 7 else 2
+}
+
+def client_flight(is_hybrid: bool) -> int {
+    if is_hybrid then 2 else 1
+}
+
+def amp_permits(val: bool, tx: int, rx: int, dg: int) -> bool {
+    val or (tx + dg <= 3 * rx)
+}
+
+init {
+    enc_level == EncLevel::Initial
+    keys_alive[0] == true
+    keys_alive[1] == true
+    keys_alive[2] == false
+    keys_alive[3] == false
+    addr_validated == false
+    bytes_rx == 0
+    bytes_tx == 0
+    in_flight[0] == 0
+    in_flight[1] == 0
+    in_flight[2] == 0
+    acked_init == set_empty()
+    acked_hs == set_empty()
+    acked_app == set_empty()
+    lost_init == set_empty()
+    lost_hs == set_empty()
+    lost_app == set_empty()
+    pto_count == 0
+    send_stream_state == SendStream::Ready
+    recv_stream_state == RecvStream::Recv
+    conn_max_data == Window
+    stream_max_data == Window
+    key_phase == 0
+    key_update_in_progress == false
+    final_size == -1
+    observed_end == 0
+    observed_fin == false
+    final_size_error == false
+    hybrid == false or hybrid == true
+    client_initials == 0
+    flight_delivered == 0
+    next_pn == 1
+    loss_budget == 1
+    amp_blocked == false
+    amp_unblocked == false
+}
+
+fair action send_initial {
+    require enc_level == EncLevel::Initial
+    require client_initials < client_flight(hybrid)
+    require in_flight[0] == 0
+    in_flight'[0] = next_pn
+    next_pn' = next_pn + 1
+}
+
+fair action deliver_initial {
+    require enc_level == EncLevel::Initial
+    require in_flight[0] > 0
+    bytes_rx' = bytes_rx + Datagram
+    client_initials' = client_initials + 1
+    acked_init' = set_add(acked_init, in_flight[0])
+    in_flight'[0] = 0
+}
+
+fair action start_flight {
+    require enc_level == EncLevel::Initial
+    require client_initials == client_flight(hybrid)
+    enc_level' = EncLevel::Handshake
+}
+
+fair action send_flight_normal {
+    require enc_level == EncLevel::Handshake
+    require flight_delivered < server_flight(hybrid)
+    require in_flight[1] == 0
+    require amp_permits(addr_validated, bytes_tx, bytes_rx, Datagram)
+    bytes_tx' = bytes_tx + Datagram
+    in_flight'[1] = next_pn
+    next_pn' = next_pn + 1
+}
+
+action send_flight_probe {
+    require enc_level == EncLevel::Handshake
+    require flight_delivered < server_flight(hybrid)
+    require in_flight[1] == 0
+    require amp_blocked and !amp_permits(addr_validated, bytes_tx, bytes_rx, Datagram) and PtoIgnoresAntiAmplification
+    bytes_tx' = bytes_tx + Datagram
+    pto_count' = pto_count + 1
+    in_flight'[1] = next_pn
+    next_pn' = next_pn + 1
+}
+
+fair action deliver_flight {
+    require enc_level == EncLevel::Handshake
+    require in_flight[1] > 0
+    flight_delivered' = flight_delivered + 1
+    acked_hs' = set_add(acked_hs, in_flight[1])
+    in_flight'[1] = 0
+}
+
+fair action block_flight {
+    require enc_level == EncLevel::Handshake
+    require flight_delivered < server_flight(hybrid)
+    require in_flight[1] == 0
+    require !amp_permits(addr_validated, bytes_tx, bytes_rx, Datagram) and !amp_blocked
+    amp_blocked' = true
+}
+
+fair action client_probe {
+    require enc_level == EncLevel::Handshake
+    require amp_blocked and !amp_permits(addr_validated, bytes_tx, bytes_rx, Datagram)
+    require !ClientNoPtoWhenInflightZero or in_flight[0] > 0
+    require in_flight[1] == 0
+    let next_rx = bytes_rx + Datagram
+    bytes_rx' = next_rx
+    pto_count' = pto_count + 1
+    amp_unblocked' = (bytes_tx + Datagram <= 3 * next_rx)
+}
+
+action drop_packet(space: int) {
+    require space >= 0 and space <= 2
+    require handshake_active(enc_level) or enc_level == EncLevel::Confirmed
+    require loss_budget > 0
+    require in_flight[space] > 0
+    let pn = in_flight[space]
+    loss_budget' = loss_budget - 1
+    if space == 0 {
+        lost_init' = set_add(lost_init, pn)
+    } else if space == 1 {
+        lost_hs' = set_add(lost_hs, pn)
+    } else {
+        lost_app' = set_add(lost_app, pn)
+    }
+    in_flight'[space] = 0
+    pto_count' = pto_count + 1
+}
+
+fair action validate_handshake {
+    require enc_level == EncLevel::Handshake
+    require flight_delivered == server_flight(hybrid)
+    enc_level' = EncLevel::OneRtt
+    addr_validated' = true
+    keys_alive'[0] = false
+    keys_alive'[2] = true
+}
+
+fair action confirm {
+    require enc_level == EncLevel::OneRtt
+    enc_level' = EncLevel::Confirmed
+    keys_alive'[1] = false
+}
+
+action start_key_update {
+    require enc_level == EncLevel::Confirmed or (EarlyKeyUpdate and handshake_active(enc_level))
+    require key_phase == 0 and !key_update_in_progress
+    key_phase' = 1
+    key_update_in_progress' = true
+    keys_alive'[3] = true
+}
+
+action ack_key_update {
+    require enc_level == EncLevel::Confirmed and key_update_in_progress
+    key_update_in_progress' = false
+    keys_alive'[2] = false
+}
+
+action start_stream {
+    require enc_level == EncLevel::Confirmed and send_stream_state == SendStream::Ready
+    send_stream_state' = SendStream::Send
+}
+
+fair action send_stream {
+    require enc_level == EncLevel::Confirmed
+    require send_stream_state == SendStream::Send or send_stream_state == SendStream::DataSent
+    require recv_stream_state == RecvStream::Recv or recv_stream_state == RecvStream::SizeKnown
+    require in_flight[2] == 0
+    require Window <= conn_max_data and Window <= stream_max_data
+    send_stream_state' = SendStream::DataSent
+    in_flight'[2] = next_pn
+    next_pn' = next_pn + 1
+}
+
+fair action deliver_stream {
+    require enc_level == EncLevel::Confirmed
+    require in_flight[2] > 0
+    require recv_stream_state == RecvStream::Recv
+    recv_stream_state' = RecvStream::SizeKnown
+    final_size' = Window
+}
+
+fair action complete_stream {
+    require enc_level == EncLevel::Confirmed
+    require recv_stream_state == RecvStream::SizeKnown
+    require in_flight[2] > 0
+    send_stream_state' = SendStream::DataRecvd
+    recv_stream_state' = RecvStream::DataRecvd
+    observed_end' = final_size
+    observed_fin' = true
+    acked_app' = set_add(acked_app, in_flight[2])
+    in_flight'[2] = 0
+}
+
+action read_stream {
+    require enc_level == EncLevel::Confirmed and recv_stream_state == RecvStream::DataRecvd
+    recv_stream_state' = RecvStream::DataRead
+    conn_max_data' = conn_max_data + observed_end
+    stream_max_data' = stream_max_data + observed_end
+}
+
+action reset_stream {
+    require enc_level == EncLevel::Confirmed
+    require send_stream_state == SendStream::Send or send_stream_state == SendStream::DataSent
+    send_stream_state' = SendStream::ResetRecvd
+    recv_stream_state' = RecvStream::ResetRecvd
+    final_size' = Window
+    in_flight'[2] = 0
+}
+
+action contradict_final_size(end_pos: int, fin_flag: int) {
+    require end_pos >= 0 and end_pos <= 3
+    require fin_flag >= 0 and fin_flag <= 1
+    require enc_level == EncLevel::Confirmed and final_size >= 0 and !final_size_error
+    require end_pos > final_size or (fin_flag == 1 and end_pos != final_size)
+    observed_end' = end_pos
+    observed_fin' = fin_flag == 1
+    final_size_error' = true
+    enc_level' = EncLevel::Closing
+    send_stream_state' = SendStream::ResetRecvd
+    recv_stream_state' = RecvStream::ResetRecvd
+}
+
+fair action drain {
+    require enc_level == EncLevel::Closing
+    enc_level' = EncLevel::Draining
+}
+
+fair action close_conn {
+    require enc_level == EncLevel::Draining
+    enc_level' = EncLevel::Closed
+    keys_alive'[0] = false
+    keys_alive'[1] = false
+    keys_alive'[2] = false
+    keys_alive'[3] = false
+    key_update_in_progress' = false
+}
+
+invariant type_ok {
+    bytes_rx >= 0 and bytes_rx <= 3 * Datagram
+    and bytes_tx >= 0 and bytes_tx <= 8 * Datagram
+    and (forall s in 0..2: in_flight[s] >= 0 and in_flight[s] <= 20)
+    and (in_flight[0] != 0 => (!set_has(acked_init, in_flight[0]) and !set_has(lost_init, in_flight[0])))
+    and (in_flight[1] != 0 => (!set_has(acked_hs, in_flight[1]) and !set_has(lost_hs, in_flight[1])))
+    and (in_flight[2] != 0 => (!set_has(acked_app, in_flight[2]) and !set_has(lost_app, in_flight[2])))
+    and (forall pn in 1..20: !(set_has(acked_init, pn) and set_has(lost_init, pn)))
+    and (forall pn in 1..20: !(set_has(acked_hs, pn) and set_has(lost_hs, pn)))
+    and (forall pn in 1..20: !(set_has(acked_app, pn) and set_has(lost_app, pn)))
+    and pto_count >= 0 and pto_count <= 2
+    and conn_max_data >= Window and conn_max_data <= 2 * Window
+    and stream_max_data >= Window and stream_max_data <= 2 * Window
+    and (key_phase == 0 or key_phase == 1)
+    and (final_size == -1 or final_size == Window)
+    and observed_end >= 0 and observed_end <= Window + 1
+    and client_initials >= 0 and client_initials <= client_flight(hybrid)
+    and flight_delivered >= 0 and flight_delivered <= server_flight(hybrid)
+    and next_pn >= 1 and next_pn <= 20
+    and (loss_budget == 0 or loss_budget == 1)
+}
+
+invariant anti_amplification_invariant {
+    !addr_validated => bytes_tx <= 3 * bytes_rx
+}
+
+invariant encryption_level_monotonicity {
+    ((enc_level != EncLevel::Initial and enc_level != EncLevel::Handshake) => !keys_alive[0])
+    and (!handshake_active(enc_level) => !keys_alive[1])
+}
+
+invariant key_update_safety {
+    (key_phase > 0 => !handshake_active(enc_level))
+    and (key_update_in_progress => (key_phase == 1 and keys_alive[2] and keys_alive[3]))
+}
+
+invariant stream_final_size_consistency {
+    ((final_size >= 0 and (observed_end > final_size or (observed_fin and observed_end != final_size))) => final_size_error)
+    and (final_size_error => (enc_level == EncLevel::Closing or enc_level == EncLevel::Draining or enc_level == EncLevel::Closed))
+}
+
+liveness handshake_recovery_liveness {
+    handshake_active(enc_level) ~> (enc_level == EncLevel::Confirmed or enc_level == EncLevel::Closed)
+}
+
+liveness stream_recovery_liveness {
+    (send_stream_state == SendStream::Send or send_stream_state == SendStream::DataSent)
+        ~> (send_stream_state == SendStream::DataRecvd or send_stream_state == SendStream::ResetRecvd)
+}
+
+reach pqc_multi_packet_confirmed {
+    hybrid and client_initials == 2 and enc_level == EncLevel::Confirmed
+}
+
+reach key_update_gen1 {
+    key_phase != 0
+}
+
+reach anti_amp_blocked_then_unblocked {
+    amp_unblocked
+}
+
+explore {
+    Datagram = 1200
+    Window = 2
+    PtoIgnoresAntiAmplification = false
+    ClientNoPtoWhenInflightZero = false
+    EarlyKeyUpdate = false
+    space in 0..2
+    end_pos in 0..3
+    fin_flag in 0..1
+    max_states = 200000
+}
+
+mutant pto_ignores_anti_amplification {
+    override const PtoIgnoresAntiAmplification = true
+    expect_fail anti_amplification_invariant
+}
+
+mutant client_no_pto_when_inflight_zero {
+    override const ClientNoPtoWhenInflightZero = true
+    expect_fail handshake_recovery_liveness
+}
+
+mutant early_key_update {
+    override const EarlyKeyUpdate = true
+    expect_fail key_update_safety
+}

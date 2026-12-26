@@ -1,0 +1,703 @@
+spec Ownership
+
+data Stmt {
+    View(id: int),
+    UseView(id: int),
+    Borrow(id: int),
+    UseBorrow(id: int),
+    ReadOwner,
+    Mutate,
+    Deinit,
+    MoveOut,
+    DeferDeinit,
+    Unrelated(id: int),
+    LoopBegin(id: int),
+    WhileBegin(id: int),
+    LoopEnd,
+    TurnBegin,
+    TurnEnd,
+}
+
+enum Kind {
+    Borrowed,
+    UseAfterMove,
+    DoubleDefer,
+    Leak,
+    LoopConsume,
+}
+
+enum Fault {
+    UseAfterFree,
+    DanglingView,
+    DanglingBorrow,
+    SharedMutated,
+    DoubleFree,
+    LeakAtExit,
+    LeakOnError,
+}
+
+struct LoopEndWalk {
+    depth: int,
+    end_pos: int,
+}
+
+struct CheckState {
+    consumed: bool,
+    outerDefer: bool,
+    bodyDefer: list<bool>,
+    bodyConsumes: list<bool>,
+    errs: set<Kind>,
+}
+
+struct UnrollAcc {
+    out: list<Stmt>,
+    pending: list<Stmt>,
+}
+
+struct RunState {
+    alive: bool,
+    gen: int,
+    viewGen: map<int, int>,
+    borrowGen: map<int, int>,
+    outerDefers: int,
+    turnDefers: list<int>,
+    faults: set<Fault>,
+}
+
+struct DepthAcc {
+    d: int,
+    most: int,
+}
+
+const MAX_LEN: int = 10
+const MAX_DEPTH: int = 2
+const ALL_KINDS: set<Kind> = set_of(
+    Kind::Borrowed,
+    Kind::UseAfterMove,
+    Kind::DoubleDefer,
+    Kind::Leak,
+    Kind::LoopConsume
+)
+const TARGETS: set<set<Kind>> = filter(
+    set_powerset(ALL_KINDS),
+    k => k != set_empty<Kind>() and (set_has(k, Kind::LoopConsume) => set_has(k, Kind::UseAfterMove))
+)
+const SINGLE_TARGETS: set<set<Kind>> = filter(
+    TARGETS,
+    k => set_size(k) == 1 or k == set_of(Kind::LoopConsume, Kind::UseAfterMove)
+)
+
+def isUseOf(s: Stmt, id: int) -> bool {
+    match s {
+        Stmt::UseView(x) => x == id,
+        Stmt::UseBorrow(x) => x == id,
+        _ => false,
+    }
+}
+
+def isUseViewOrBorrow(s: Stmt) -> bool {
+    match s {
+        Stmt::UseView(_) => true,
+        Stmt::UseBorrow(_) => true,
+        _ => false,
+    }
+}
+
+def useTargetId(s: Stmt) -> int {
+    match s {
+        Stmt::UseView(x) => x,
+        Stmt::UseBorrow(x) => x,
+        _ => -1,
+    }
+}
+
+def bindingId(s: Stmt) -> int {
+    match s {
+        Stmt::View(x) => x,
+        Stmt::Borrow(x) => x,
+        _ => -1,
+    }
+}
+
+def usesOwner(s: Stmt) -> bool {
+    match s {
+        Stmt::View(_) => true,
+        Stmt::Borrow(_) => true,
+        Stmt::ReadOwner => true,
+        Stmt::Mutate => true,
+        Stmt::Deinit => true,
+        Stmt::MoveOut => true,
+        Stmt::DeferDeinit => true,
+        _ => false,
+    }
+}
+
+def exclusive(s: Stmt) -> bool {
+    s == Stmt::Mutate or s == Stmt::Deinit or s == Stmt::MoveOut
+}
+
+def consumes(s: Stmt) -> bool {
+    s == Stmt::Deinit or s == Stmt::MoveOut
+}
+
+def isLoopBegin(s: Stmt) -> bool {
+    match s {
+        Stmt::LoopBegin(_) => true,
+        Stmt::WhileBegin(_) => true,
+        _ => false,
+    }
+}
+
+def lastBool(l: list<bool>) -> bool {
+    list_get(l, list_len(l) - 1)
+}
+
+def popBool(l: list<bool>) -> list<bool> {
+    list_slice(l, 0, list_len(l) - 1)
+}
+
+def setLastBool(l: list<bool>, x: bool) -> list<bool> {
+    list_set(l, list_len(l) - 1, x)
+}
+
+def lastInt(l: list<int>) -> int {
+    list_get(l, list_len(l) - 1)
+}
+
+def popInt(l: list<int>) -> list<int> {
+    list_slice(l, 0, list_len(l) - 1)
+}
+
+def setLastInt(l: list<int>, x: int) -> list<int> {
+    list_set(l, list_len(l) - 1, x)
+}
+
+def lastSet(l: list<set<int>>) -> set<int> {
+    list_get(l, list_len(l) - 1)
+}
+
+def popSet(l: list<set<int>>) -> list<set<int>> {
+    list_slice(l, 0, list_len(l) - 1)
+}
+
+def setLastSet(l: list<set<int>>, x: set<int>) -> list<set<int>> {
+    list_set(l, list_len(l) - 1, x)
+}
+
+def anyOf(l: list<bool>) -> bool {
+    fold(l, false, (acc, b) => acc or b)
+}
+
+def openLoops(p: list<Stmt>, i: int) -> list<int> {
+    fold(
+        list_range(0, i),
+        list_empty<int>(),
+        (op, j) => if isLoopBegin(list_get(p, j)) {
+            list_append(op, j)
+        } else if list_get(p, j) == Stmt::LoopEnd {
+            popInt(op)
+        } else {
+            op
+        }
+    )
+}
+
+def loopEndOf(p: list<Stmt>, b: int) -> int {
+    let n = list_len(p) in
+    let res = fold(
+        list_range(b + 1, n),
+        LoopEndWalk { depth: 0, end_pos: n },
+        (acc, j) => if acc.end_pos < n {
+            acc
+        } else if isLoopBegin(list_get(p, j)) {
+            { ...acc, depth: acc.depth + 1 }
+        } else if list_get(p, j) == Stmt::LoopEnd {
+            if acc.depth == 0 {
+                { ...acc, end_pos: j }
+            } else {
+                { ...acc, depth: acc.depth - 1 }
+            }
+        } else {
+            acc
+        }
+    ) in
+    res.end_pos
+}
+
+def isPrefixOf(a: list<int>, b: list<int>) -> bool {
+    list_len(a) <= list_len(b)
+    and (forall k in list_range(0, list_len(a)): list_get(a, k) == list_get(b, k))
+}
+
+def liveAt(p: list<Stmt>, decl: int, pos: int) -> bool {
+    isPrefixOf(openLoops(p, decl), openLoops(p, pos))
+}
+
+def borrowedAt(p: list<Stmt>, pos: int) -> bool {
+    exists d in list_range(0, pos): bindingId(list_get(p, d)) >= 0 and liveAt(p, d, pos)
+}
+
+def outerBorrowedAtEnd(p: list<Stmt>, pos: int) -> bool {
+    let outer = popInt(openLoops(p, pos)) in
+    exists d in list_range(0, pos): bindingId(list_get(p, d)) >= 0 and isPrefixOf(openLoops(p, d), outer)
+}
+
+def checkStmt(p: list<Stmt>, st: CheckState, i: int) -> CheckState {
+    let s = list_get(p, i) in
+    let inLoop = list_len(st.bodyDefer) > 0 in
+    let deferred = st.outerDefer or anyOf(st.bodyDefer) in
+    let afterMove = if usesOwner(s) and st.consumed { set_of(Kind::UseAfterMove) } else { set_empty<Kind>() } in
+    let borrowed = if (exclusive(s) or s == Stmt::DeferDeinit) and borrowedAt(p, i) { set_of(Kind::Borrowed) } else { set_empty<Kind>() } in
+    let leak = if s == Stmt::Mutate and !st.consumed and !deferred { set_of(Kind::Leak) } else { set_empty<Kind>() } in
+    let consumesInLoop = inLoop and (consumes(s) or s == Stmt::DeferDeinit) in
+    let loopConsume = if consumesInLoop { set_of(Kind::LoopConsume) } else { set_empty<Kind>() } in
+    let doubleDefer = if s == Stmt::DeferDeinit and deferred { set_of(Kind::DoubleDefer) } else { set_empty<Kind>() } in
+    let errs = set_union(
+        set_union(set_union(set_union(set_union(st.errs, afterMove), borrowed), leak), loopConsume),
+        doubleDefer
+    ) in
+    if s == Stmt::LoopEnd {
+        let ownDefer = lastBool(st.bodyDefer) in
+        let ownConsumes = lastBool(st.bodyConsumes) in
+        let deferBorrowed = if ownDefer and outerBorrowedAtEnd(p, i) { set_of(Kind::Borrowed) } else { set_empty<Kind>() } in
+        let nextTurn = if ownConsumes { set_of(Kind::UseAfterMove) } else { set_empty<Kind>() } in
+        let outer = popBool(st.bodyConsumes) in
+        CheckState {
+            consumed: st.consumed or ownDefer,
+            outerDefer: st.outerDefer,
+            bodyDefer: popBool(st.bodyDefer),
+            bodyConsumes: if list_len(outer) > 0 and ownConsumes { setLastBool(outer, true) } else { outer },
+            errs: set_union(set_union(errs, deferBorrowed), nextTurn),
+        }
+    } else if isLoopBegin(s) {
+        {
+            ...st,
+            bodyDefer: list_append(st.bodyDefer, false),
+            bodyConsumes: list_append(st.bodyConsumes, false),
+            errs: errs,
+        }
+    } else {
+        CheckState {
+            consumed: st.consumed or consumes(s),
+            outerDefer: st.outerDefer or (s == Stmt::DeferDeinit and !inLoop),
+            bodyDefer: if s == Stmt::DeferDeinit and inLoop { setLastBool(st.bodyDefer, true) } else { st.bodyDefer },
+            bodyConsumes: if consumesInLoop { setLastBool(st.bodyConsumes, true) } else { st.bodyConsumes },
+            errs: errs,
+        }
+    }
+}
+
+const CHECK_START: CheckState = CheckState {
+    consumed: false,
+    outerDefer: false,
+    bodyDefer: [],
+    bodyConsumes: [],
+    errs: set_empty<Kind>(),
+}
+
+def checkPrefix(p: list<Stmt>) -> CheckState {
+    fold(list_range(0, list_len(p)), CHECK_START, (st, i) => checkStmt(p, st, i))
+}
+
+def errorsOf(p: list<Stmt>) -> set<Kind> {
+    let st = checkPrefix(p) in
+    let exitAfterMove = if st.consumed and st.outerDefer { set_of(Kind::UseAfterMove) } else { set_empty<Kind>() } in
+    let exitLeak = if !st.consumed and !st.outerDefer { set_of(Kind::Leak) } else { set_empty<Kind>() } in
+    set_union(set_union(st.errs, exitAfterMove), exitLeak)
+}
+
+def unrollInnermost(p: list<Stmt>, turns: int) -> list<Stmt> {
+    let r = fold(
+        p,
+        UnrollAcc { out: list_empty<Stmt>(), pending: list_empty<Stmt>() },
+        (acc, s) => if isLoopBegin(s) {
+            UnrollAcc { out: list_concat(acc.out, acc.pending), pending: [s] }
+        } else if s == Stmt::LoopEnd and list_len(acc.pending) > 0 {
+            let body = list_slice(acc.pending, 1, list_len(acc.pending)) in
+            let repeated = fold(
+                list_range(0, turns),
+                acc.out,
+                (o, _) => list_append(list_concat(list_append(o, Stmt::TurnBegin), body), Stmt::TurnEnd)
+            ) in
+            UnrollAcc { out: repeated, pending: list_empty<Stmt>() }
+        } else if list_len(acc.pending) > 0 {
+            { ...acc, pending: list_append(acc.pending, s) }
+        } else {
+            { ...acc, out: list_append(acc.out, s) }
+        }
+    ) in
+    list_concat(r.out, r.pending)
+}
+
+def unroll(p: list<Stmt>, turns: int) -> list<Stmt> {
+    unrollInnermost(unrollInnermost(p, turns), turns)
+}
+
+def lookupInt(m: map<int, int>, k: int) -> int {
+    if map_has(m, k) { map_get(m, k) } else { -1 }
+}
+
+def releaseBuf(st: RunState, n: int) -> RunState {
+    fold(
+        list_range(0, n),
+        st,
+        (acc, _) => {
+            ...acc,
+            alive: false,
+            faults: if acc.alive { acc.faults } else { set_add(acc.faults, Fault::DoubleFree) },
+        }
+    )
+}
+
+def runStmt(st: RunState, s: Stmt) -> RunState {
+    let dead = if st.alive { set_empty<Fault>() } else { set_of(Fault::UseAfterFree) } in
+    match s {
+        Stmt::View(id) => { ...st, viewGen: map_set(st.viewGen, id, st.gen), faults: set_union(st.faults, dead) },
+        Stmt::UseView(id) => {
+            ...st,
+            faults: if st.alive and lookupInt(st.viewGen, id) == st.gen {
+                st.faults
+            } else {
+                set_add(st.faults, Fault::DanglingView)
+            },
+        },
+        Stmt::Borrow(id) => { ...st, borrowGen: map_set(st.borrowGen, id, st.gen), faults: set_union(st.faults, dead) },
+        Stmt::UseBorrow(id) =>
+            let f1 = if st.alive { st.faults } else { set_add(st.faults, Fault::DanglingBorrow) } in
+            let f2 = if lookupInt(st.borrowGen, id) == st.gen { f1 } else { set_add(f1, Fault::SharedMutated) } in
+            { ...st, faults: f2 },
+        Stmt::ReadOwner => { ...st, faults: set_union(st.faults, dead) },
+        Stmt::Mutate =>
+            let pending = st.outerDefers + fold(st.turnDefers, 0, (n, k) => n + k) in
+            let onError = if pending == 0 {
+                if st.alive { set_of(Fault::LeakOnError) } else { set_empty<Fault>() }
+            } else if !st.alive or pending >= 2 {
+                set_of(Fault::DoubleFree)
+            } else {
+                set_empty<Fault>()
+            } in
+            { ...st, gen: st.gen + 1, faults: set_union(set_union(st.faults, dead), onError) },
+        Stmt::Deinit => releaseBuf(st, 1),
+        Stmt::MoveOut => releaseBuf(st, 1),
+        Stmt::DeferDeinit =>
+            if list_len(st.turnDefers) > 0 {
+                { ...st, turnDefers: setLastInt(st.turnDefers, lastInt(st.turnDefers) + 1) }
+            } else {
+                { ...st, outerDefers: st.outerDefers + 1 }
+            },
+        Stmt::TurnBegin => { ...st, turnDefers: list_append(st.turnDefers, 0) },
+        Stmt::TurnEnd => { ...releaseBuf(st, lastInt(st.turnDefers)), turnDefers: popInt(st.turnDefers) },
+        _ => st,
+    }
+}
+
+def runWith(p: list<Stmt>, turns: int) -> set<Fault> {
+    let start = RunState {
+        alive: true,
+        gen: 0,
+        viewGen: map_empty<int, int>(),
+        borrowGen: map_empty<int, int>(),
+        outerDefers: 0,
+        turnDefers: list_empty<int>(),
+        faults: set_empty<Fault>(),
+    } in
+    let st = fold(unroll(p, turns), start, (acc, s) => runStmt(acc, s)) in
+    let exited = releaseBuf(st, st.outerDefers) in
+    if exited.alive { set_add(exited.faults, Fault::LeakAtExit) } else { exited.faults }
+}
+
+def faultsOf(p: list<Stmt>) -> set<Fault> {
+    fold(set_of(0, 1, 2), set_empty<Fault>(), (acc, k) => set_union(acc, runWith(p, k)))
+}
+
+def loopDepth(p: list<Stmt>) -> int {
+    fold(
+        p,
+        DepthAcc { d: 0, most: 0 },
+        (acc, s) => if isLoopBegin(s) {
+            let nd = acc.d + 1 in
+            DepthAcc { d: nd, most: if nd > acc.most { nd } else { acc.most } }
+        } else if s == Stmt::LoopEnd {
+            { ...acc, d: acc.d - 1 }
+        } else {
+            acc
+        }
+    ).most
+}
+
+def readableSet(vs: set<int>, bs: set<int>) -> set<Stmt> {
+    set_union(
+        set_union(
+            set_of(Stmt::ReadOwner, Stmt::Mutate, Stmt::Deinit, Stmt::MoveOut, Stmt::DeferDeinit),
+            map(vs, id => Stmt::UseView(id))
+        ),
+        map(bs, id => Stmt::UseBorrow(id))
+    )
+}
+
+def breaksNewRule(brk: set<Kind>, qErrs: set<Kind>) -> bool {
+    !set_subset(qErrs, brk)
+}
+
+def advances(p: list<Stmt>, alw: set<Kind>, brk: set<Kind>, s: Stmt) -> bool {
+    let errs = checkPrefix(list_append(p, s)).errs in
+    set_subset(errs, alw) and breaksNewRule(brk, errs)
+}
+
+var prog: list<Stmt>
+var nextId: int
+var views: set<int>
+var borrows: set<int>
+var bodyNames: list<set<int>>
+var unused: set<int>
+var budget: int
+var allowed: set<Kind>
+var exact: bool
+var mistakes: int
+var broken: set<Kind>
+var done: bool
+var expected: set<Kind>
+var faults: set<Fault>
+
+action take(s: Stmt) {
+    require !done
+    let errs = checkPrefix(list_append(prog, s)).errs
+    let m = breaksNewRule(broken, errs)
+    require set_subset(errs, allowed)
+    require !m or mistakes < budget
+    mistakes' = if m { mistakes + 1 } else { mistakes }
+    broken' = errs
+    prog' = list_append(prog, s)
+}
+
+action declare(s: Stmt, isView: bool) {
+    require list_len(prog) < MAX_LEN
+    take(s)
+    nextId' = nextId + 1
+    views' = if isView { set_add(views, nextId) } else { views }
+    borrows' = if isView { borrows } else { set_add(borrows, nextId) }
+    bodyNames' = if list_len(bodyNames) > 0 { setLastSet(bodyNames, set_add(lastSet(bodyNames), nextId)) } else { bodyNames }
+    unused' = set_add(unused, nextId)
+}
+
+action read(s: Stmt, id: int) {
+    require list_len(prog) < MAX_LEN or set_has(unused, id)
+    take(s)
+    unused' = set_remove(unused, id)
+}
+
+action plain(s: Stmt) {
+    require list_len(prog) < MAX_LEN
+    take(s)
+}
+
+action unrelated {
+    require list_len(prog) < MAX_LEN
+    take(Stmt::Unrelated(nextId))
+    nextId' = nextId + 1
+}
+
+action openLoop(isWhile: bool) {
+    require list_len(prog) < MAX_LEN
+    require list_len(bodyNames) < MAX_DEPTH
+    take(if isWhile { Stmt::WhileBegin(nextId) } else { Stmt::LoopBegin(nextId) })
+    nextId' = nextId + 1
+    bodyNames' = list_append(bodyNames, set_empty<int>())
+}
+
+action closeLoop {
+    require list_len(bodyNames) > 0
+    require set_inter(unused, lastSet(bodyNames)) == set_empty<int>()
+    take(Stmt::LoopEnd)
+    views' = set_diff(views, lastSet(bodyNames))
+    borrows' = set_diff(borrows, lastSet(bodyNames))
+    bodyNames' = popSet(bodyNames)
+}
+
+action finish(closing: list<Stmt>) {
+    require !done
+    require list_len(bodyNames) == 0
+    require unused == set_empty<int>()
+    let p = list_concat(prog, closing)
+    let errs = errorsOf(p)
+    let m = breaksNewRule(broken, errs)
+    require fold(p, false, (named, s) => named or usesOwner(s))
+    require if exact { errs == allowed } else { set_subset(errs, allowed) }
+    require !m or mistakes < budget
+    mistakes' = if m { mistakes + 1 } else { mistakes }
+    prog' = p
+    broken' = errs
+    done' = true
+    expected' = errs
+    faults' = faultsOf(p)
+}
+
+action stutter {
+    require done
+}
+
+action start(rules: int, kinds: set<Kind>, exactly: bool) {
+    prog' = []
+    nextId' = 0
+    views' = set_empty<int>()
+    borrows' = set_empty<int>()
+    bodyNames' = []
+    unused' = set_empty<int>()
+    budget' = rules
+    allowed' = kinds
+    exact' = exactly
+    mistakes' = 0
+    broken' = set_empty<Kind>()
+    done' = false
+    expected' = set_empty<Kind>()
+    faults' = set_empty<Fault>()
+}
+
+init {
+    nondet b = set_of(0, 1, MAX_LEN)
+    start(b, ALL_KINDS, false)
+}
+
+init initGuided {
+    start(0, set_empty<Kind>(), false)
+}
+
+init initOneMistake {
+    start(1, ALL_KINDS, false)
+}
+
+init initFree {
+    start(MAX_LEN, ALL_KINDS, false)
+}
+
+init initTargeted {
+    nondet roll = set_of(0, 1)
+    nondet single = SINGLE_TARGETS
+    nondet some = TARGETS
+    start(MAX_LEN, if roll == 0 { single } else { some }, true)
+}
+
+action aim {
+    require exact
+    nondet s = set_add(filter(readableSet(views, borrows), x => advances(prog, allowed, broken, x)), Stmt::TurnBegin)
+    require s != Stmt::TurnBegin
+    if isUseViewOrBorrow(s) {
+        read(s, useTargetId(s))
+    } else {
+        plain(s)
+    }
+}
+
+action prepare {
+    require exact
+    any {
+        { require set_has(allowed, Kind::DoubleDefer); plain(Stmt::DeferDeinit) },
+        { require set_has(allowed, Kind::Borrowed); declare(Stmt::View(nextId), true) },
+        { require set_has(allowed, Kind::LoopConsume); openLoop(false) },
+        { require set_has(allowed, Kind::LoopConsume); openLoop(true) },
+        { require set_has(allowed, Kind::UseAfterMove); plain(Stmt::Deinit) },
+        { require set_has(allowed, Kind::UseAfterMove); plain(Stmt::MoveOut) },
+    }
+}
+
+action step {
+    any {
+        aim(),
+        prepare(),
+        any {
+            declare(Stmt::View(nextId), true),
+            { nondet id = set_add(views, -1); require id >= 0; read(Stmt::UseView(id), id) },
+            plain(Stmt::ReadOwner),
+            plain(Stmt::Mutate),
+            plain(Stmt::Deinit),
+            plain(Stmt::MoveOut),
+            plain(Stmt::DeferDeinit),
+            unrelated(),
+            openLoop(false),
+            openLoop(true),
+            closeLoop(),
+            finish(list_empty<Stmt>()),
+            finish([Stmt::Deinit]),
+            stutter(),
+        },
+    }
+}
+
+invariant noUseAfterMove {
+    (done and expected == set_empty<Kind>()) => !set_has(faults, Fault::UseAfterFree)
+}
+
+invariant noDanglingView {
+    (done and expected == set_empty<Kind>()) => !set_has(faults, Fault::DanglingView)
+}
+
+invariant noDanglingBorrow {
+    (done and expected == set_empty<Kind>()) => !set_has(faults, Fault::DanglingBorrow)
+}
+
+invariant noSharedMutation {
+    (done and expected == set_empty<Kind>()) => !set_has(faults, Fault::SharedMutated)
+}
+
+invariant atMostOneDeinit {
+    (done and expected == set_empty<Kind>()) => !set_has(faults, Fault::DoubleFree)
+}
+
+invariant noLeak {
+    (done and expected == set_empty<Kind>()) => set_inter(faults, set_of(Fault::LeakAtExit, Fault::LeakOnError)) == set_empty<Fault>()
+}
+
+invariant soundness {
+    (done and expected == set_empty<Kind>()) => (
+        !set_has(faults, Fault::UseAfterFree)
+        and !set_has(faults, Fault::DanglingView)
+        and !set_has(faults, Fault::DanglingBorrow)
+        and !set_has(faults, Fault::SharedMutated)
+        and !set_has(faults, Fault::DoubleFree)
+        and set_inter(faults, set_of(Fault::LeakAtExit, Fault::LeakOnError)) == set_empty<Fault>()
+    )
+}
+
+reach reachedAccept {
+    done and expected == set_empty<Kind>()
+}
+
+reach reachedAcceptWithLoop {
+    done and expected == set_empty<Kind>() and loopDepth(prog) >= 1
+}
+
+reach reachedAcceptNested {
+    done and expected == set_empty<Kind>() and loopDepth(prog) >= 2
+}
+
+reach reachedBorrowed {
+    done and set_has(expected, Kind::Borrowed)
+}
+
+reach reachedUseAfterMove {
+    done and set_has(expected, Kind::UseAfterMove)
+}
+
+reach reachedLeak {
+    done and set_has(expected, Kind::Leak)
+}
+
+reach reachedLoopConsume {
+    done and set_has(expected, Kind::LoopConsume)
+}
+
+reach reachedDoubleDefer {
+    done and set_has(expected, Kind::DoubleDefer)
+}
+
+reach reachedOnlyBorrowed {
+    done and expected == set_of(Kind::Borrowed)
+}
+
+reach reachedOnlyDoubleDefer {
+    done and expected == set_of(Kind::DoubleDefer)
+}
+
+reach reachedOnlyLoopConsume {
+    done and expected == set_of(Kind::LoopConsume, Kind::UseAfterMove)
+}

@@ -1,0 +1,392 @@
+spec Defer
+
+data Stmt {
+    Defer(id: int),
+    ErrDefer(id: int),
+    Note(id: int),
+    IfBegin(b: int),
+    LoopBegin(id: int),
+    End,
+    Return(b: int),
+    Fail(b: int),
+    Break(b: int),
+    Continue(b: int),
+}
+
+enum Exit {
+    Normal,
+    Errored,
+}
+
+enum Rule {
+    Spec,
+    FallthroughOnly,
+    ErrDeferAlways,
+}
+
+struct EndWalk {
+    depth: int,
+    found: int,
+}
+
+struct Entry {
+    serial: int,
+    id: int,
+    onError: bool,
+}
+
+struct Frame {
+    start: int,
+    is_loop: bool,
+    turn: int,
+    entries: list<Entry>,
+}
+
+struct Machine {
+    pc: int,
+    frames: list<Frame>,
+    out: list<int>,
+    status: str,
+    serial: int,
+    registered: map<int, Entry>,
+    left: map<int, Exit>,
+    ran: map<int, int>,
+    batches: list<list<int>>,
+}
+
+const BITS: set<int> = set_range(0, 3)
+const INPUTS: set<int> = set_range(0, 15)
+const TURNS: int = 2
+const MAX_LEN: int = 10
+const MAX_STEPS: int = 120
+const ERROR_RESULT: int = -1
+
+def bit(x: int, b: int) -> bool {
+    let p2 = if b == 0 { 1 } else if b == 1 { 2 } else if b == 2 { 4 } else { 8 } in
+    (x / p2) % 2 == 1
+}
+
+def isOpen(s: Stmt) -> bool {
+    match s {
+        Stmt::IfBegin(_) => true,
+        Stmt::LoopBegin(_) => true,
+        _ => false,
+    }
+}
+
+def isLoop(s: Stmt) -> bool {
+    match s {
+        Stmt::LoopBegin(_) => true,
+        _ => false,
+    }
+}
+
+def endOf(p: list<Stmt>, pc: int) -> int {
+    let walk = fold(
+        list_range(pc + 1, list_len(p)),
+        EndWalk { depth: 0, found: -1 },
+        (acc, j) => if acc.found >= 0 {
+            acc
+        } else if isOpen(list_get(p, j)) {
+            EndWalk { depth: acc.depth + 1, found: -1 }
+        } else if list_get(p, j) == Stmt::End and acc.depth == 0 {
+            EndWalk { depth: 0, found: j }
+        } else if list_get(p, j) == Stmt::End {
+            EndWalk { depth: acc.depth - 1, found: -1 }
+        } else {
+            acc
+        }
+    ) in
+    walk.found
+}
+
+def fnFrame() -> Frame {
+    Frame { start: -1, is_loop: false, turn: 0, entries: list_empty<Entry>() }
+}
+
+def leaveTop(r: Rule, m: Machine, how: Exit, jump: bool) -> Machine {
+    let f = list_get(m.frames, list_len(m.frames) - 1) in
+    let n = list_len(f.entries) in
+    let order = fold(
+        list_range(0, n),
+        list_empty<Entry>(),
+        (acc, j) => list_append(acc, list_get(f.entries, n - 1 - j))
+    ) in
+    let allow_jump = match r {
+        Rule::Spec => true,
+        Rule::FallthroughOnly => !jump,
+        Rule::ErrDeferAlways => true,
+    } in
+    let runs = filter(order, e => allow_jump and (!e.onError or how == Exit::Errored or r == Rule::ErrDeferAlways)) in
+    {
+        ...m,
+        frames: list_slice(m.frames, 0, list_len(m.frames) - 1),
+        out: fold(runs, m.out, (acc, e) => list_append(acc, e.id)),
+        left: fold(f.entries, m.left, (acc, e) => map_set(acc, e.serial, how)),
+        ran: fold(runs, m.ran, (acc, e) => map_set(acc, e.serial, map_get(acc, e.serial) + 1)),
+        batches: list_append(m.batches, fold(runs, list_empty<int>(), (acc, e) => list_append(acc, e.serial))),
+    }
+}
+
+def leaveToLoop(r: Rule, m: Machine) -> Machine {
+    fold(
+        list_range(0, MAX_LEN),
+        m,
+        (acc, _) => if list_get(acc.frames, list_len(acc.frames) - 1).is_loop {
+            acc
+        } else {
+            leaveTop(r, acc, Exit::Normal, true)
+        }
+    )
+}
+
+def leaveAll(r: Rule, m: Machine, how: Exit) -> Machine {
+    fold(
+        list_range(0, MAX_LEN + 1),
+        m,
+        (acc, _) => if list_len(acc.frames) == 0 { acc } else { leaveTop(r, acc, how, true) }
+    )
+}
+
+def register(m: Machine, id: int, onError: bool) -> Machine {
+    let e = Entry { serial: m.serial, id: id, onError: onError } in
+    let f = list_get(m.frames, list_len(m.frames) - 1) in
+    {
+        ...m,
+        frames: list_set(m.frames, list_len(m.frames) - 1, { ...f, entries: list_append(f.entries, e) }),
+        serial: m.serial + 1,
+        registered: map_set(m.registered, e.serial, e),
+        ran: map_set(m.ran, e.serial, 0),
+        pc: m.pc + 1,
+    }
+}
+
+def endTurn(r: Rule, p: list<Stmt>, m: Machine, jump: bool) -> Machine {
+    let f = list_get(m.frames, list_len(m.frames) - 1) in
+    let left_m = leaveTop(r, m, Exit::Normal, jump) in
+    if f.turn + 1 < TURNS {
+        {
+            ...left_m,
+            frames: list_append(left_m.frames, { ...f, turn: f.turn + 1, entries: list_empty<Entry>() }),
+            pc: f.start + 1,
+        }
+    } else {
+        { ...left_m, pc: endOf(p, f.start) + 1 }
+    }
+}
+
+def execStep(r: Rule, p: list<Stmt>, x: int, m: Machine) -> Machine {
+    if m.status != "run" {
+        m
+    } else if m.pc >= list_len(p) {
+        { ...leaveAll(r, m, Exit::Normal), status: "ok" }
+    } else {
+        match list_get(p, m.pc) {
+            Stmt::Defer(id) => register(m, id, false),
+            Stmt::ErrDefer(id) => register(m, id, true),
+            Stmt::Note(id) => { ...m, out: list_append(m.out, id), pc: m.pc + 1 },
+            Stmt::IfBegin(b) =>
+                if bit(x, b) {
+                    {
+                        ...m,
+                        frames: list_append(m.frames, Frame { start: m.pc, is_loop: false, turn: 0, entries: list_empty<Entry>() }),
+                        pc: m.pc + 1,
+                    }
+                } else {
+                    { ...m, pc: endOf(p, m.pc) + 1 }
+                },
+            Stmt::LoopBegin(_) => {
+                ...m,
+                frames: list_append(m.frames, Frame { start: m.pc, is_loop: true, turn: 0, entries: list_empty<Entry>() }),
+                pc: m.pc + 1,
+            },
+            Stmt::End =>
+                if list_get(m.frames, list_len(m.frames) - 1).is_loop {
+                    endTurn(r, p, m, false)
+                } else {
+                    { ...leaveTop(r, m, Exit::Normal, false), pc: m.pc + 1 }
+                },
+            Stmt::Return(b) =>
+                if bit(x, b) {
+                    { ...leaveAll(r, m, Exit::Normal), status: "ok" }
+                } else {
+                    { ...m, pc: m.pc + 1 }
+                },
+            Stmt::Fail(b) =>
+                if bit(x, b) {
+                    { ...leaveAll(r, m, Exit::Errored), status: "error" }
+                } else {
+                    { ...m, pc: m.pc + 1 }
+                },
+            Stmt::Break(b) =>
+                if bit(x, b) {
+                    let inner = leaveToLoop(r, m) in
+                    let loopStart = list_get(inner.frames, list_len(inner.frames) - 1).start in
+                    { ...leaveTop(r, inner, Exit::Normal, true), pc: endOf(p, loopStart) + 1 }
+                } else {
+                    { ...m, pc: m.pc + 1 }
+                },
+            Stmt::Continue(b) =>
+                if bit(x, b) {
+                    endTurn(r, p, leaveToLoop(r, m), true)
+                } else {
+                    { ...m, pc: m.pc + 1 }
+                },
+        }
+    }
+}
+
+def runOn(r: Rule, p: list<Stmt>, x: int) -> Machine {
+    let m0 = Machine {
+        pc: 0,
+        frames: [fnFrame()],
+        out: list_empty<int>(),
+        status: "run",
+        serial: 0,
+        registered: map_empty<int, Entry>(),
+        left: map_empty<int, Exit>(),
+        ran: map_empty<int, int>(),
+        batches: list_empty<list<int>>(),
+    } in
+    fold(list_range(0, MAX_STEPS), m0, (acc, _) => execStep(r, p, x, acc))
+}
+
+def printed(m: Machine) -> list<int> {
+    list_append(m.out, if m.status == "error" { ERROR_RESULT } else { 0 })
+}
+
+def exitsSound(m: Machine) -> bool {
+    m.status != "run"
+    and (forall r in map_keys(m.registered): map_has(m.left, r))
+    and (forall r in map_keys(m.registered):
+        let e = map_get(m.registered, r) in
+        let want = if !e.onError or map_get(m.left, r) == Exit::Errored { 1 } else { 0 } in
+        map_get(m.ran, r) == want)
+    and fold(
+        m.batches,
+        true,
+        (ok, batch) => ok and fold(
+            list_range(1, list_len(batch)),
+            true,
+            (o, j) => o and list_get(batch, j - 1) > list_get(batch, j)
+        )
+    )
+}
+
+def inLoop(o: list<Stmt>) -> bool {
+    fold(o, false, (acc, s) => acc or isLoop(s))
+}
+
+var prog: list<Stmt>
+var open: list<Stmt>
+var nextId: int
+var rule: Rule
+var done: bool
+var expected: map<int, list<int>>
+var sound: bool
+
+action start(r: Rule) {
+    prog' = []
+    open' = []
+    nextId' = 1
+    rule' = r
+    done' = false
+    expected' = map_empty<int, list<int>>()
+    sound' = true
+}
+
+init {
+    start(Rule::Spec)
+}
+
+init initFallthroughOnly {
+    start(Rule::FallthroughOnly)
+}
+
+init initErrDeferAlways {
+    start(Rule::ErrDeferAlways)
+}
+
+action add(s: Stmt, o: list<Stmt>) {
+    require !done
+    require list_len(prog) < MAX_LEN
+    prog' = list_append(prog, s)
+    open' = o
+    nextId' = nextId + 1
+    done' = false
+}
+
+action addCleanup {
+    nondet is_err = set_of(true, false)
+    add(if is_err { Stmt::ErrDefer(nextId) } else { Stmt::Defer(nextId) }, open)
+}
+
+action addNote {
+    add(Stmt::Note(100 + nextId), open)
+}
+
+action addExit {
+    nondet b = BITS
+    nondet kind in 0..3
+    require kind < 2 or inLoop(open)
+    add(
+        if kind == 0 { Stmt::Return(b) }
+        else if kind == 1 { Stmt::Fail(b) }
+        else if kind == 2 { Stmt::Break(b) }
+        else { Stmt::Continue(b) },
+        open
+    )
+}
+
+action openBlock {
+    nondet b = BITS
+    nondet is_loop = set_of(true, false)
+    let s = if is_loop { Stmt::LoopBegin(nextId) } else { Stmt::IfBegin(b) }
+    require list_len(open) < 2
+    add(s, list_append(open, s))
+}
+
+action closeBlock {
+    require list_len(open) > 0
+    require !isOpen(list_get(prog, list_len(prog) - 1))
+    add(Stmt::End, list_slice(open, 0, list_len(open) - 1))
+}
+
+action finish {
+    require !done
+    require list_len(open) == 0
+    require list_len(prog) > 0
+    let runs = map_by(INPUTS, x => runOn(rule, prog, x))
+    done' = true
+    expected' = map_by(INPUTS, x => printed(map_get(runs, x)))
+    sound' = forall x in INPUTS: exitsSound(map_get(runs, x))
+}
+
+action halt {
+    require done or (list_len(prog) >= MAX_LEN and list_len(open) > 0)
+}
+
+action step {
+    any {
+        addCleanup(),
+        addCleanup(),
+        addNote(),
+        addExit(),
+        addExit(),
+        openBlock(),
+        closeBlock(),
+        closeBlock(),
+        finish(),
+        halt(),
+    }
+}
+
+invariant soundness {
+    done => sound
+}
+
+reach reachedErrorExit {
+    done and (exists x in INPUTS:
+        let out = map_get(expected, x) in
+        list_get(out, list_len(out) - 1) == ERROR_RESULT)
+}

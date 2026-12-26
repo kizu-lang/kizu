@@ -1,0 +1,543 @@
+spec Slab
+
+enum Phase { Open, Trimmed, Closed }
+
+const MaxRetained: int
+const SkipFullRelink: bool
+const KeepSlabsOnRelease: bool
+const UnboundedRetention: bool
+const StaleSlotsOnReuse: bool
+
+var owned: [2]bool
+var active: [2]int
+var empty_segs: int
+var cls: [4]int
+var last_cls: [4]int
+var bump: [4]int
+var free_slots: [12]bool
+var used: [4]int
+var avail: [8]bool
+var empty: [4]bool
+var held_cls: [12]int
+var ever_served: bool
+var cross_reused: bool
+var reclaimed: bool
+var phase: Phase
+
+def cap_of(c: int) -> int {
+    if c == 1 then 2 else 1
+}
+
+def avail_idx(c: int, s: int) -> int {
+    (c - 1) * 4 + s
+}
+
+def slot_idx(s: int, x: int) -> int {
+    s * 3 + x
+}
+
+def seg_of(s: int) -> int {
+    s / 2
+}
+
+init {
+    forall g in 0..1: owned[g] == false
+    forall g in 0..1: active[g] == 0
+    empty_segs == 0
+    forall s in 0..3: cls[s] == 0
+    forall s in 0..3: last_cls[s] == 0
+    forall s in 0..3: bump[s] == 0
+    forall i in 0..11: free_slots[i] == false
+    forall s in 0..3: used[s] == 0
+    forall i in 0..7: avail[i] == false
+    forall s in 0..3: empty[s] == false
+    forall i in 0..11: held_cls[i] == 0
+    ever_served == false
+    cross_reused == false
+    reclaimed == false
+    phase == Phase::Open
+}
+
+action alloc_avail_clean(s: int, xs: int) {
+    require !StaleSlotsOnReuse
+    require phase != Phase::Closed
+    require s >= 0 and s <= 3
+    require xs >= 0 and xs <= 1
+    require avail[s]
+    require forall k in 0..3: k < s => !avail[k]
+    let hf = free_slots[s * 3] or free_slots[s * 3 + 1]
+    require (hf and free_slots[slot_idx(s, xs)] and (xs == 0 or !free_slots[s * 3])) or (!hf and xs == bump[s])
+    let idx = slot_idx(s, xs)
+    held_cls'[idx] = 1
+    used'[s] = used[s] + 1
+    ever_served' = true
+    if hf {
+        free_slots'[idx] = false
+        let rem_free = if xs == 0 then free_slots[s * 3 + 1] else free_slots[s * 3]
+        if !rem_free and bump[s] == 2 {
+            avail'[s] = false
+        }
+    } else {
+        let nb = bump[s] + 1
+        bump'[s] = nb
+        if nb == 2 {
+            avail'[s] = false
+        }
+    }
+    phase' = Phase::Open
+}
+
+action alloc_avail_stale(c: int, s: int, x: int) {
+    require StaleSlotsOnReuse
+    require phase != Phase::Closed
+    require c >= 1 and c <= 2
+    require s >= 0 and s <= 3
+    require x >= 0 and x <= 2
+    require avail[avail_idx(c, s)]
+    let hf = free_slots[s * 3] or free_slots[s * 3 + 1] or free_slots[s * 3 + 2]
+    require (hf and free_slots[slot_idx(s, x)]) or (!hf and x == bump[s])
+    let idx = slot_idx(s, x)
+    held_cls'[idx] = c
+    used'[s] = used[s] + 1
+    ever_served' = true
+    if hf {
+        free_slots'[idx] = false
+        let rem_free = (if x == 0 then false else free_slots[s * 3])
+            or (if x == 1 then false else free_slots[s * 3 + 1])
+            or (if x == 2 then false else free_slots[s * 3 + 2])
+        if !rem_free and bump[s] == cap_of(c) {
+            avail'[avail_idx(c, s)] = false
+        }
+    } else {
+        let nb = bump[s] + 1
+        bump'[s] = nb
+        if nb == cap_of(c) {
+            avail'[avail_idx(c, s)] = false
+        }
+    }
+    phase' = Phase::Open
+}
+
+action alloc_empty_clean(c: int, s: int) {
+    require !StaleSlotsOnReuse
+    require phase != Phase::Closed
+    require c >= 1 and c <= 2
+    require s >= 0 and s <= 3
+    require forall k in 0..3: !avail[avail_idx(c, k)]
+    require empty[s]
+    require forall k in 0..3: k < s => !empty[k]
+    let g = seg_of(s)
+    cls'[s] = c
+    if last_cls[s] != 0 and last_cls[s] != c {
+        cross_reused' = true
+    }
+    last_cls'[s] = c
+    free_slots'[s * 3] = false
+    free_slots'[s * 3 + 1] = false
+    free_slots'[s * 3 + 2] = false
+    bump'[s] = 1
+    held_cls'[s * 3] = c
+    used'[s] = 1
+    empty'[s] = false
+    if active[g] == 0 {
+        empty_segs' = empty_segs - 1
+    }
+    active'[g] = active[g] + 1
+    ever_served' = true
+    avail'[avail_idx(c, s)] = (c == 1)
+    phase' = Phase::Open
+}
+
+action alloc_empty_stale(c: int, s: int, x: int) {
+    require StaleSlotsOnReuse
+    require phase != Phase::Closed
+    require c >= 1 and c <= 2
+    require s >= 0 and s <= 3
+    require x >= 0 and x <= 2
+    require forall k in 0..3: !avail[avail_idx(c, k)]
+    require empty[s]
+    let g = seg_of(s)
+    let hf = free_slots[s * 3] or free_slots[s * 3 + 1] or free_slots[s * 3 + 2]
+    let cur_bump = bump[s]
+    require (hf and free_slots[slot_idx(s, x)]) or (!hf and x == cur_bump)
+    let idx = slot_idx(s, x)
+    cls'[s] = c
+    if last_cls[s] != 0 and last_cls[s] != c {
+        cross_reused' = true
+    }
+    last_cls'[s] = c
+    held_cls'[idx] = c
+    used'[s] = 1
+    empty'[s] = false
+    if active[g] == 0 {
+        empty_segs' = empty_segs - 1
+    }
+    active'[g] = active[g] + 1
+    ever_served' = true
+    if hf {
+        free_slots'[idx] = false
+        let rem_free = (if x == 0 then false else free_slots[s * 3])
+            or (if x == 1 then false else free_slots[s * 3 + 1])
+            or (if x == 2 then false else free_slots[s * 3 + 2])
+        avail'[avail_idx(c, s)] = !(!rem_free and cur_bump == cap_of(c))
+    } else {
+        let nb = cur_bump + 1
+        bump'[s] = nb
+        avail'[avail_idx(c, s)] = (nb != cap_of(c))
+    }
+    phase' = Phase::Open
+}
+
+action alloc_grow_clean(c: int, g: int) {
+    require !StaleSlotsOnReuse
+    require phase != Phase::Closed
+    require c >= 1 and c <= 2
+    require g >= 0 and g <= 1
+    require forall k in 0..3: !avail[avail_idx(c, k)]
+    require forall k in 0..3: !empty[k]
+    require !owned[g]
+    require g == 0 or owned[0]
+    let s = g * 2
+    let other = g * 2 + 1
+    owned'[g] = true
+    active'[g] = 1
+    empty'[other] = true
+    cls'[s] = c
+    last_cls'[s] = c
+    last_cls'[other] = 0
+    free_slots'[s * 3] = false
+    free_slots'[s * 3 + 1] = false
+    free_slots'[s * 3 + 2] = false
+    bump'[s] = 1
+    held_cls'[s * 3] = c
+    used'[s] = 1
+    ever_served' = true
+    avail'[avail_idx(c, s)] = (c == 1)
+    phase' = Phase::Open
+}
+
+action alloc_grow_stale(c: int, g: int, sub: int, x: int) {
+    require StaleSlotsOnReuse
+    require phase != Phase::Closed
+    require c >= 1 and c <= 2
+    require g >= 0 and g <= 1
+    require sub >= 0 and sub <= 1
+    require x >= 0 and x <= 2
+    require forall k in 0..3: !avail[avail_idx(c, k)]
+    require forall k in 0..3: !empty[k]
+    require !owned[g]
+    let s = g * 2 + sub
+    let other = g * 2 + (1 - sub)
+    let hf = free_slots[s * 3] or free_slots[s * 3 + 1] or free_slots[s * 3 + 2]
+    let cur_bump = bump[s]
+    require (hf and free_slots[slot_idx(s, x)]) or (!hf and x == cur_bump)
+    let idx = slot_idx(s, x)
+    owned'[g] = true
+    active'[g] = 1
+    empty'[other] = true
+    cls'[s] = c
+    last_cls'[s] = c
+    held_cls'[idx] = c
+    used'[s] = 1
+    ever_served' = true
+    if hf {
+        free_slots'[idx] = false
+        let rem_free = (if x == 0 then false else free_slots[s * 3])
+            or (if x == 1 then false else free_slots[s * 3 + 1])
+            or (if x == 2 then false else free_slots[s * 3 + 2])
+        avail'[avail_idx(c, s)] = !(!rem_free and cur_bump == cap_of(c))
+    } else {
+        let nb = cur_bump + 1
+        bump'[s] = nb
+        avail'[avail_idx(c, s)] = (nb != cap_of(c))
+    }
+    phase' = Phase::Open
+}
+
+action free_slot_clean(s: int, xs: int) {
+    require !StaleSlotsOnReuse
+    require phase != Phase::Closed
+    require s >= 0 and s <= 3
+    require xs >= 0 and xs <= 1
+    let idx = slot_idx(s, xs)
+    require held_cls[idx] != 0
+    let c = cls[s]
+    let g = seg_of(s)
+    let was_full = !(free_slots[s * 3] or free_slots[s * 3 + 1]) and bump[s] == cap_of(c)
+    let left = used[s] - 1
+    let act = active[g] - 1
+    held_cls'[idx] = 0
+    used'[s] = left
+    phase' = Phase::Open
+    if left != 0 {
+        free_slots'[idx] = true
+        if was_full and !SkipFullRelink {
+            avail'[avail_idx(c, s)] = true
+        }
+    } else {
+        free_slots'[s * 3] = false
+        free_slots'[s * 3 + 1] = false
+        free_slots'[s * 3 + 2] = false
+        bump'[s] = 0
+        avail'[avail_idx(c, s)] = false
+        cls'[s] = 0
+        active'[g] = act
+        if act != 0 {
+            empty'[s] = true
+        } else if empty_segs >= MaxRetained and !UnboundedRetention {
+            if KeepSlabsOnRelease {
+                empty'[s] = true
+            } else {
+                empty'[g * 2] = false
+                empty'[g * 2 + 1] = false
+            }
+            last_cls'[g * 2] = 0
+            last_cls'[g * 2 + 1] = 0
+            owned'[g] = false
+            reclaimed' = true
+        } else {
+            empty'[s] = true
+            empty_segs' = empty_segs + 1
+        }
+    }
+}
+
+action free_slot_stale(s: int, x: int) {
+    require StaleSlotsOnReuse
+    require phase != Phase::Closed
+    require s >= 0 and s <= 3
+    require x >= 0 and x <= 2
+    let idx = slot_idx(s, x)
+    require held_cls[idx] != 0
+    let c = cls[s]
+    let g = seg_of(s)
+    let was_full = !(free_slots[s * 3] or free_slots[s * 3 + 1] or free_slots[s * 3 + 2]) and bump[s] == cap_of(c)
+    let left = used[s] - 1
+    let act = active[g] - 1
+    held_cls'[idx] = 0
+    free_slots'[idx] = true
+    used'[s] = left
+    phase' = Phase::Open
+    if left != 0 {
+        if was_full and !SkipFullRelink {
+            avail'[avail_idx(c, s)] = true
+        }
+    } else {
+        avail'[avail_idx(c, s)] = false
+        cls'[s] = 0
+        active'[g] = act
+        if act != 0 {
+            empty'[s] = true
+        } else if empty_segs >= MaxRetained and !UnboundedRetention {
+            if KeepSlabsOnRelease {
+                empty'[s] = true
+            } else {
+                empty'[g * 2] = false
+                empty'[g * 2 + 1] = false
+            }
+            owned'[g] = false
+            reclaimed' = true
+        } else {
+            empty'[s] = true
+            empty_segs' = empty_segs + 1
+        }
+    }
+}
+
+action trim {
+    require phase != Phase::Closed
+    if owned[0] and active[0] == 0 {
+        owned'[0] = false
+        empty'[0] = false
+        empty'[1] = false
+        last_cls'[0] = 0
+        last_cls'[1] = 0
+    }
+    if owned[1] and active[1] == 0 {
+        owned'[1] = false
+        empty'[2] = false
+        empty'[3] = false
+        last_cls'[2] = 0
+        last_cls'[3] = 0
+    }
+    empty_segs' = 0
+    phase' = Phase::Trimmed
+}
+
+action deinit {
+    require phase != Phase::Closed
+    owned'[0] = false
+    owned'[1] = false
+    active'[0] = 0
+    active'[1] = 0
+    empty_segs' = 0
+    cls'[0] = 0
+    cls'[1] = 0
+    cls'[2] = 0
+    cls'[3] = 0
+    last_cls'[0] = 0
+    last_cls'[1] = 0
+    last_cls'[2] = 0
+    last_cls'[3] = 0
+    used'[0] = 0
+    used'[1] = 0
+    used'[2] = 0
+    used'[3] = 0
+    avail'[0] = false
+    avail'[1] = false
+    avail'[2] = false
+    avail'[3] = false
+    avail'[4] = false
+    avail'[5] = false
+    avail'[6] = false
+    avail'[7] = false
+    empty'[0] = false
+    empty'[1] = false
+    empty'[2] = false
+    empty'[3] = false
+    held_cls'[0] = 0
+    held_cls'[1] = 0
+    held_cls'[2] = 0
+    held_cls'[3] = 0
+    held_cls'[4] = 0
+    held_cls'[5] = 0
+    held_cls'[6] = 0
+    held_cls'[7] = 0
+    held_cls'[8] = 0
+    held_cls'[9] = 0
+    held_cls'[10] = 0
+    held_cls'[11] = 0
+    bump'[0] = 0
+    bump'[1] = 0
+    bump'[2] = 0
+    bump'[3] = 0
+    free_slots'[0] = false
+    free_slots'[1] = false
+    free_slots'[2] = false
+    free_slots'[3] = false
+    free_slots'[4] = false
+    free_slots'[5] = false
+    free_slots'[6] = false
+    free_slots'[7] = false
+    free_slots'[8] = false
+    free_slots'[9] = false
+    free_slots'[10] = false
+    free_slots'[11] = false
+    ever_served' = false
+    cross_reused' = false
+    reclaimed' = false
+    phase' = Phase::Closed
+}
+
+invariant type_ok {
+    (forall g in 0..1: active[g] >= 0 and active[g] <= 2)
+    and empty_segs >= 0 and empty_segs <= 2
+    and (forall s in 0..3: cls[s] >= 0 and cls[s] <= 2 and last_cls[s] >= 0 and last_cls[s] <= 2 and bump[s] >= 0 and bump[s] <= 3 and used[s] >= 0 and used[s] <= 3)
+    and (forall i in 0..11: held_cls[i] >= 0 and held_cls[i] <= 2)
+}
+
+invariant used_count_exact {
+    forall s in 0..3:
+        used[s] == count(x in 0..2: held_cls[s * 3 + x] != 0)
+}
+
+invariant disjoint_live_slots {
+    forall s in 0..3:
+        cls[s] != 0 => (
+            forall x in 0..2:
+                !(held_cls[s * 3 + x] != 0 and free_slots[s * 3 + x])
+                and ((held_cls[s * 3 + x] != 0 or free_slots[s * 3 + x]) == (x < bump[s]))
+        )
+}
+
+invariant slots_within_capacity {
+    forall s in 0..3:
+        forall x in 0..2:
+            held_cls[s * 3 + x] != 0 => x < cap_of(held_cls[s * 3 + x])
+}
+
+invariant class_coherent {
+    forall s in 0..3:
+        forall x in 0..2:
+            held_cls[s * 3 + x] != 0 => cls[s] == held_cls[s * 3 + x]
+}
+
+invariant list_membership_coherent {
+    (forall s in 0..3: empty[s] == (owned[seg_of(s)] and cls[s] == 0))
+    and (forall c in 1..2:
+            forall s in 0..3:
+                avail[avail_idx(c, s)] == (owned[seg_of(s)] and cls[s] == c
+                    and !(!(free_slots[s * 3] or free_slots[s * 3 + 1] or free_slots[s * 3 + 2]) and bump[s] == cap_of(c))))
+    and (forall s in 0..3: cls[s] != 0 => used[s] > 0)
+}
+
+invariant no_dangling_slab_ref {
+    (forall s in 0..3: empty[s] => owned[seg_of(s)])
+    and (forall c in 1..2: forall s in 0..3: avail[avail_idx(c, s)] => owned[seg_of(s)])
+    and (forall s in 0..3: forall x in 0..2: held_cls[s * 3 + x] != 0 => owned[seg_of(s)])
+}
+
+invariant segment_accounting_exact {
+    (forall g in 0..1:
+        owned[g] => active[g] == count(k in 0..1: cls[g * 2 + k] != 0))
+    and empty_segs == count(g in 0..1: owned[g] and active[g] == 0)
+}
+
+invariant bounded_retention {
+    count(g in 0..1: owned[g] and active[g] == 0) <= MaxRetained
+}
+
+invariant trim_reclaims {
+    phase == Phase::Trimmed => (empty_segs == 0 and (!(exists i in 0..11: held_cls[i] != 0) => (!owned[0] and !owned[1])))
+}
+
+invariant deinit_reclaims {
+    phase == Phase::Closed => (!owned[0] and !owned[1] and !(exists i in 0..11: held_cls[i] != 0))
+}
+
+reach cross_class_reuse {
+    cross_reused and (exists s in 0..3: cls[s] != 0)
+}
+
+reach segment_reclaimed {
+    reclaimed
+}
+
+reach trimmed_to_zero {
+    phase == Phase::Trimmed and !owned[0] and !owned[1] and ever_served
+}
+
+explore {
+    MaxRetained = 1
+    SkipFullRelink = false
+    KeepSlabsOnRelease = false
+    UnboundedRetention = false
+    StaleSlotsOnReuse = false
+    c in 1..2
+    g in 0..1
+    sub in 0..1
+    s in 0..3
+    xs in 0..1
+    x in 0..2
+    max_states = 500000
+}
+
+mutant skip_full_relink {
+    override const SkipFullRelink = true
+    expect_fail list_membership_coherent
+}
+
+mutant keep_slabs_on_release {
+    override const KeepSlabsOnRelease = true
+    expect_fail no_dangling_slab_ref
+}
+
+mutant unbounded_retention {
+    override const UnboundedRetention = true
+    expect_fail bounded_retention
+}
+
+mutant stale_slots_on_reuse {
+    override const StaleSlotsOnReuse = true
+    expect_fail slots_within_capacity
+}

@@ -1,0 +1,380 @@
+spec ChannelMpmc
+
+enum Pc { Ready, Retry, Absent, Registered, Parked, Woken, Closing, Done }
+
+const Capacity: int
+const WakeOneOnClose: bool
+const EarlyRingFree: bool
+const ForwardWakeOnTimeout: bool
+
+var pc: [4]Pc
+var lock: int
+var ring: [2]int
+var head: int
+var tail: int
+var q_count: int
+var shadow_q: [2]int
+var shadow_len: int
+var msg_balance: int
+var fifo_ok: bool
+var pending: [2]int
+var refs: [2]int
+var closed: [2]bool
+var seq: [2]int
+var observed: [4]int
+var waiters: [2]int
+var freed: bool
+
+def side_of(t: int) -> int {
+    if t < 2 then 0 else 1
+}
+
+def is_waiting(p: Pc) -> bool {
+    p == Pc::Registered or p == Pc::Parked or p == Pc::Woken
+}
+
+def is_live_ref(p: Pc) -> bool {
+    p != Pc::Absent and p != Pc::Closing and p != Pc::Done
+}
+
+def can_proceed_fn(t: int, cl_tx: bool, cl_rx: bool, cnt: int, cap: int) -> bool {
+    if t < 2 then (cl_rx or cnt < cap) else (cl_tx or cnt != 0)
+}
+
+init {
+    pc[0] == Pc::Ready
+    pc[1] == Pc::Absent
+    pc[2] == Pc::Ready
+    pc[3] == Pc::Absent
+    lock == 0
+    ring[0] == 0
+    ring[1] == 0
+    head == 0
+    tail == 0
+    q_count == 0
+    shadow_q[0] == 0
+    shadow_q[1] == 0
+    shadow_len == 0
+    msg_balance == 0
+    fifo_ok == true
+    pending[0] == 2
+    pending[1] == 2
+    refs[0] == 1
+    refs[1] == 1
+    closed[0] == false
+    closed[1] == false
+    seq[0] == 0
+    seq[1] == 0
+    forall t in 0..3: observed[t] == 0
+    waiters[0] == 0
+    waiters[1] == 0
+    freed == false
+}
+
+action acquire(t: int) {
+    require t >= 0 and t <= 3
+    require lock == 0
+    require pc[t] == Pc::Ready or pc[t] == Pc::Retry
+    lock' = t + 1
+}
+
+action register_waiter(t: int) {
+    require t >= 0 and t <= 3
+    require lock == t + 1
+    require !can_proceed_fn(t, closed[0], closed[1], q_count, Capacity)
+    require t >= 2 or pending[t] > 0
+    let s = side_of(t)
+    pc'[t] = Pc::Registered
+    observed'[t] = seq[s]
+    waiters'[s] = waiters[s] + 1
+    lock' = 0
+}
+
+action enter_futex(t: int) {
+    require t >= 0 and t <= 3
+    require pc[t] == Pc::Registered
+    let s = side_of(t)
+    let other = if t < 2 then 1 - t else 5 - t
+    let cp = can_proceed_fn(t, closed[0], closed[1], q_count, Capacity)
+    pc'[t] = if observed[t] == seq[s] and !cp then Pc::Parked else Pc::Woken
+    observed'[t] = 0
+    if pc[other] != Pc::Registered {
+        seq'[s] = 0
+    }
+}
+
+action return_from_futex(t: int) {
+    require t >= 0 and t <= 3
+    require pc[t] == Pc::Parked or pc[t] == Pc::Woken
+    let s = side_of(t)
+    pc'[t] = Pc::Retry
+    waiters'[s] = waiters[s] - 1
+}
+
+action timeout(t: int) {
+    require t >= 0 and t <= 3
+    require is_waiting(pc[t])
+    let s = side_of(t)
+    let other = if t < 2 then 1 - t else 5 - t
+    let do_fwd = ForwardWakeOnTimeout and waiters[s] > 1 and pc[other] == Pc::Parked
+    waiters'[s] = waiters[s] - 1
+    pc'[t] = Pc::Ready
+    observed'[t] = 0
+    if pc[other] != Pc::Registered {
+        seq'[s] = 0
+    }
+    if do_fwd {
+        pc'[other] = Pc::Woken
+    }
+}
+
+action send_msg(tx: int, rx: int) {
+    require tx >= 0 and tx <= 1
+    require rx >= 2 and rx <= 3
+    require lock == tx + 1
+    require pending[tx] > 0
+    require can_proceed_fn(tx, closed[0], closed[1], q_count, Capacity)
+    if closed[1] {
+        require rx == 2
+        pending'[tx] = pending[tx] - 1
+        pc'[tx] = Pc::Ready
+        lock' = 0
+    } else {
+        let rx_parked = pc[2] == Pc::Parked or pc[3] == Pc::Parked
+        require (!rx_parked and rx == 2) or (rx_parked and pc[rx] == Pc::Parked)
+        let item = 2 * tx + pending[tx]
+        pending'[tx] = pending[tx] - 1
+        ring'[tail] = item
+        tail' = (tail + 1) % Capacity
+        q_count' = q_count + 1
+        if shadow_len < Capacity {
+            shadow_q'[shadow_len] = item
+            shadow_len' = shadow_len + 1
+        } else {
+            fifo_ok' = false
+        }
+        msg_balance' = msg_balance + 1
+        if pc[2] == Pc::Registered or pc[3] == Pc::Registered {
+            seq'[1] = (seq[1] + 1) % 2
+        }
+        pc'[tx] = Pc::Ready
+        if rx_parked {
+            pc'[rx] = Pc::Woken
+        }
+        lock' = 0
+    }
+}
+
+action recv_msg(rx: int, tx: int) {
+    require rx >= 2 and rx <= 3
+    require tx >= 0 and tx <= 1
+    require lock == rx + 1
+    require can_proceed_fn(rx, closed[0], closed[1], q_count, Capacity)
+    if q_count == 0 {
+        require tx == 0
+        pc'[rx] = Pc::Ready
+        lock' = 0
+    } else {
+        let tx_parked = pc[0] == Pc::Parked or pc[1] == Pc::Parked
+        require (!tx_parked and tx == 0) or (tx_parked and pc[tx] == Pc::Parked)
+        let item = ring[head]
+        ring'[head] = 0
+        head' = (head + 1) % Capacity
+        q_count' = q_count - 1
+        if shadow_len > 0 and shadow_q[0] == item {
+            shadow_q'[0] = if shadow_len > 1 then shadow_q[1] else 0
+            shadow_q'[1] = 0
+            shadow_len' = shadow_len - 1
+        } else {
+            fifo_ok' = false
+        }
+        msg_balance' = msg_balance - 1
+        if pc[0] == Pc::Registered or pc[1] == Pc::Registered {
+            seq'[0] = (seq[0] + 1) % 2
+        }
+        pc'[rx] = Pc::Ready
+        if tx_parked {
+            pc'[tx] = Pc::Woken
+        }
+        lock' = 0
+    }
+}
+
+action unlock_noop(t: int) {
+    require t >= 0 and t <= 3
+    require lock == t + 1
+    require pc[t] == Pc::Ready
+    lock' = 0
+}
+
+action clone_handle(cl: int) {
+    require cl >= 0 and cl <= 1
+    let t = cl * 2
+    require lock == t + 1
+    require pc[t] == Pc::Ready
+    require pc[t + 1] == Pc::Absent
+    let s = side_of(t)
+    pc'[t + 1] = Pc::Ready
+    refs'[s] = refs[s] + 1
+    lock' = 0
+}
+
+action disconnect(rx: int) {
+    require rx >= 2 and rx <= 3
+    require lock == rx + 1
+    require pc[rx] == Pc::Ready
+    require !closed[1]
+    closed'[1] = true
+    if pc[0] == Pc::Registered or pc[1] == Pc::Registered {
+        seq'[0] = (seq[0] + 1) % 2
+    }
+    if pc[0] == Pc::Parked { pc'[0] = Pc::Woken }
+    if pc[1] == Pc::Parked { pc'[1] = Pc::Woken }
+    lock' = 0
+}
+
+action close_handle(t: int, su: int) {
+    require t >= 0 and t <= 3
+    require su >= 0 and su <= 1
+    require lock == t + 1
+    require pc[t] == Pc::Ready
+    let s = side_of(t)
+    let other_s = 1 - s
+    let u = other_s * 2 + su
+    let nrefs = refs[s] - 1
+    let will_close = nrefs == 0 and !closed[s]
+    let other_parked = if other_s == 0 then (pc[0] == Pc::Parked or pc[1] == Pc::Parked) else (pc[2] == Pc::Parked or pc[3] == Pc::Parked)
+    let wake_one = will_close and WakeOneOnClose and other_parked
+    require (!wake_one and su == 0) or (wake_one and pc[u] == Pc::Parked)
+    refs'[s] = nrefs
+    pc'[t] = Pc::Closing
+    if will_close {
+        closed'[s] = true
+        if (other_s == 0 and (pc[0] == Pc::Registered or pc[1] == Pc::Registered))
+            or (other_s == 1 and (pc[2] == Pc::Registered or pc[3] == Pc::Registered))
+        {
+            seq'[other_s] = (seq[other_s] + 1) % 2
+        }
+        if wake_one {
+            pc'[u] = Pc::Woken
+        } else if other_s == 0 {
+            if pc[0] == Pc::Parked { pc'[0] = Pc::Woken }
+            if pc[1] == Pc::Parked { pc'[1] = Pc::Woken }
+        } else {
+            if pc[2] == Pc::Parked { pc'[2] = Pc::Woken }
+            if pc[3] == Pc::Parked { pc'[3] = Pc::Woken }
+        }
+    }
+    lock' = 0
+}
+
+action release_handle(t: int) {
+    require t >= 0 and t <= 3
+    require pc[t] == Pc::Closing
+    pc'[t] = Pc::Done
+    if EarlyRingFree {
+        freed' = refs[1] == 0
+    } else {
+        freed' = forall k in 0..3: k == t or pc[k] == Pc::Absent or pc[k] == Pc::Done
+    }
+}
+
+invariant type_ok {
+    lock >= 0 and lock <= 4
+    and (forall i in 0..1: pending[i] >= 0 and pending[i] <= 2)
+    and msg_balance >= 0 and msg_balance <= 4
+    and shadow_len >= 0 and shadow_len <= Capacity
+    and (forall i in 0..1: ring[i] >= 0 and ring[i] <= 4)
+    and head >= 0 and head < Capacity
+    and tail >= 0 and tail < Capacity
+    and q_count >= 0
+    and tail == (head + q_count) % Capacity
+    and (forall s in 0..1: seq[s] >= 0 and seq[s] <= 1)
+    and (forall t in 0..3: observed[t] >= 0 and observed[t] <= 1)
+    and refs[0] == count(t in 0..1: is_live_ref(pc[t]))
+    and refs[1] == count(t in 2..3: is_live_ref(pc[t]))
+    and waiters[0] == count(t in 0..1: is_waiting(pc[t]))
+    and waiters[1] == count(t in 2..3: is_waiting(pc[t]))
+}
+
+invariant capacity_bound {
+    q_count <= Capacity
+}
+
+invariant fifo_and_conservation {
+    fifo_ok
+    and msg_balance == q_count
+    and shadow_len == q_count
+    and (forall j in 0..1: j < q_count => shadow_q[j] == ring[(head + j) % Capacity])
+}
+
+invariant no_parked_after_close {
+    forall t in 0..3:
+        pc[t] == Pc::Parked => (if t < 2 then !closed[1] else !closed[0])
+}
+
+invariant no_stranded_waiter {
+    forall t in 0..3:
+        (pc[t] == Pc::Parked and can_proceed_fn(t, closed[0], closed[1], q_count, Capacity)) => (
+            exists u in 0..3:
+                side_of(u) == side_of(t)
+                and (pc[u] == Pc::Ready or pc[u] == Pc::Registered or pc[u] == Pc::Woken or pc[u] == Pc::Retry)
+        )
+}
+
+invariant no_lost_signal_on_timeout {
+    forall t in 0..3:
+        (pc[t] == Pc::Parked and can_proceed_fn(t, closed[0], closed[1], q_count, Capacity)) => (
+            exists u in 0..3:
+                side_of(u) == side_of(t)
+                and (pc[u] == Pc::Registered or pc[u] == Pc::Woken or pc[u] == Pc::Retry)
+        )
+}
+
+invariant no_use_after_free {
+    freed == (forall t in 0..3: pc[t] == Pc::Absent or pc[t] == Pc::Done)
+}
+
+reach full {
+    q_count == Capacity
+}
+
+reach two_parked {
+    pc[2] == Pc::Parked and pc[3] == Pc::Parked and refs[0] == 2
+}
+
+reach freed_reached {
+    freed
+}
+
+reach full_close {
+    refs[1] == 0 and q_count == Capacity
+}
+
+explore {
+    Capacity = 2
+    WakeOneOnClose = false
+    EarlyRingFree = false
+    ForwardWakeOnTimeout = true
+    t in 0..3
+    tx in 0..1
+    rx in 2..3
+    cl in 0..1
+    su in 0..1
+    max_states = 500000
+}
+
+mutant wake_one_on_last_close {
+    override const WakeOneOnClose = true
+    expect_fail no_parked_after_close
+}
+
+mutant early_ring_free {
+    override const EarlyRingFree = true
+    expect_fail no_use_after_free
+}
+
+mutant drop_timeout_wake_forward {
+    override const ForwardWakeOnTimeout = false
+    expect_fail no_lost_signal_on_timeout
+}

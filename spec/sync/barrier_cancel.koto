@@ -1,0 +1,335 @@
+spec BarrierCancel
+
+enum Mode { Barrier, Cancel }
+enum BarrierPc { Idle, ArrivedWait, Parked, PublishGen, ResetArrived, Done }
+enum CancelPc { Idle, Registered, Checked, Parked, UnregCancel, UnregTimeout, DoneCanceled, DoneTimeout }
+enum CancelerPc { Idle, Stored, Done }
+
+const Parties: int
+const MaxGen: int
+const BarrierWakeOne: bool
+const BarrierPublishGenBeforeReset: bool
+const CancelSkipRecheck: bool
+
+var mode: Mode
+var b_pc: [3]BarrierPc
+var b_phase: [3]int
+var b_my_gen: [3]int
+var b_state_gen: int
+var b_arrived: int
+var b_gen: int
+var b_wake: int
+var b_arrivals: [2]int
+var b_leaders: [2]int
+var c_state: int
+var c_waiters: int
+var c_wake: bool
+var c_canceler: CancelerPc
+var c_pc: [2]CancelPc
+
+def is_c_registered(p: CancelPc) -> bool {
+    p == CancelPc::Registered
+    or p == CancelPc::Checked
+    or p == CancelPc::Parked
+    or p == CancelPc::UnregCancel
+    or p == CancelPc::UnregTimeout
+}
+
+init {
+    mode == Mode::Barrier or mode == Mode::Cancel
+    forall t in 0..2: b_pc[t] == BarrierPc::Idle
+    forall t in 0..2: b_phase[t] == 0
+    forall t in 0..2: b_my_gen[t] == 0
+    b_state_gen == 0
+    b_arrived == 0
+    b_gen == 0
+    b_wake == 0
+    forall g in 0..1: b_arrivals[g] == 0
+    forall g in 0..1: b_leaders[g] == 0
+    c_state == 0
+    c_waiters == 0
+    c_wake == false
+    c_canceler == CancelerPc::Idle
+    forall w in 0..1: c_pc[w] == CancelPc::Idle
+}
+
+action barrier_arrive(t: int) {
+    require mode == Mode::Barrier
+    require t >= 0 and t <= 2
+    require b_pc[t] == BarrierPc::Idle
+    require b_phase[t] < MaxGen
+    require b_gen < MaxGen
+    require BarrierPublishGenBeforeReset or b_state_gen == b_gen
+    let g = b_gen
+    let next_arrived = b_arrived + 1
+    b_arrivals'[g] = b_arrivals[g] + 1
+    b_my_gen'[t] = g
+    if BarrierPublishGenBeforeReset {
+        if next_arrived >= Parties {
+            b_arrived' = if next_arrived > Parties then Parties else next_arrived
+            b_leaders'[g] = b_leaders[g] + 1
+            b_pc'[t] = BarrierPc::PublishGen
+        } else {
+            b_arrived' = next_arrived
+            b_pc'[t] = BarrierPc::ArrivedWait
+        }
+    } else {
+        if next_arrived == Parties {
+            b_arrived' = 0
+            b_state_gen' = b_state_gen + 1
+            b_leaders'[g] = b_leaders[g] + 1
+            b_pc'[t] = BarrierPc::PublishGen
+        } else {
+            b_arrived' = next_arrived
+            b_pc'[t] = BarrierPc::ArrivedWait
+        }
+    }
+}
+
+action barrier_publish_gen(t: int) {
+    require mode == Mode::Barrier
+    require t >= 0 and t <= 2
+    require b_pc[t] == BarrierPc::PublishGen
+    require b_gen < MaxGen
+    b_gen' = b_gen + 1
+    b_wake' = b_wake + 1
+    if BarrierPublishGenBeforeReset {
+        if b_state_gen < MaxGen {
+            b_state_gen' = b_state_gen + 1
+        }
+        b_pc'[t] = BarrierPc::ResetArrived
+    } else {
+        let np = b_phase[t] + 1
+        b_phase'[t] = np
+        b_pc'[t] = if np == MaxGen then BarrierPc::Done else BarrierPc::Idle
+    }
+}
+
+action barrier_reset_arrived(t: int) {
+    require mode == Mode::Barrier
+    require t >= 0 and t <= 2
+    require b_pc[t] == BarrierPc::ResetArrived
+    b_arrived' = 0
+    let np = b_phase[t] + 1
+    b_phase'[t] = np
+    b_pc'[t] = if np == MaxGen then BarrierPc::Done else BarrierPc::Idle
+}
+
+action barrier_wait_or_park(t: int) {
+    require mode == Mode::Barrier
+    require t >= 0 and t <= 2
+    require b_pc[t] == BarrierPc::ArrivedWait
+    if b_gen != b_my_gen[t] {
+        let np = b_phase[t] + 1
+        b_phase'[t] = np
+        b_pc'[t] = if np == MaxGen then BarrierPc::Done else BarrierPc::Idle
+    } else {
+        b_pc'[t] = BarrierPc::Parked
+    }
+}
+
+action barrier_wake_deliver(u: int) {
+    require mode == Mode::Barrier
+    require u >= 0 and u <= 2
+    require b_wake > 0
+    let any_parked = exists k in 0..2: b_pc[k] == BarrierPc::Parked
+    require (!any_parked and u == 0) or (!BarrierWakeOne and u == 0) or (BarrierWakeOne and b_pc[u] == BarrierPc::Parked)
+    b_wake' = b_wake - 1
+    if any_parked {
+        if BarrierWakeOne {
+            b_pc'[u] = BarrierPc::ArrivedWait
+        } else {
+            if b_pc[0] == BarrierPc::Parked { b_pc'[0] = BarrierPc::ArrivedWait }
+            if b_pc[1] == BarrierPc::Parked { b_pc'[1] = BarrierPc::ArrivedWait }
+            if b_pc[2] == BarrierPc::Parked { b_pc'[2] = BarrierPc::ArrivedWait }
+        }
+    }
+}
+
+action barrier_spurious(t: int) {
+    require mode == Mode::Barrier
+    require t >= 0 and t <= 2
+    require b_pc[t] == BarrierPc::Parked
+    b_pc'[t] = BarrierPc::ArrivedWait
+}
+
+action cancel_fast_path(w: int) {
+    require mode == Mode::Cancel
+    require w >= 0 and w <= 1
+    require c_pc[w] == CancelPc::Idle
+    require c_state == 1
+    c_pc'[w] = CancelPc::DoneCanceled
+}
+
+action cancel_register(w: int) {
+    require mode == Mode::Cancel
+    require w >= 0 and w <= 1
+    require c_pc[w] == CancelPc::Idle
+    require c_state == 0
+    c_waiters' = c_waiters + 1
+    c_pc'[w] = if CancelSkipRecheck then CancelPc::Checked else CancelPc::Registered
+}
+
+action cancel_recheck(w: int) {
+    require mode == Mode::Cancel
+    require w >= 0 and w <= 1
+    require c_pc[w] == CancelPc::Registered
+    c_pc'[w] = if c_state == 1 then CancelPc::UnregCancel else CancelPc::Checked
+}
+
+action cancel_park(w: int) {
+    require mode == Mode::Cancel
+    require w >= 0 and w <= 1
+    require c_pc[w] == CancelPc::Checked
+    if CancelSkipRecheck {
+        c_pc'[w] = CancelPc::Parked
+    } else if c_state == 0 {
+        c_pc'[w] = CancelPc::Parked
+    } else {
+        c_pc'[w] = CancelPc::Registered
+    }
+}
+
+action cancel_timeout(w: int) {
+    require mode == Mode::Cancel
+    require w >= 0 and w <= 1
+    require c_pc[w] == CancelPc::Checked or c_pc[w] == CancelPc::Parked
+    c_pc'[w] = if c_state == 1 then CancelPc::UnregCancel else CancelPc::UnregTimeout
+}
+
+action cancel_spurious(w: int) {
+    require mode == Mode::Cancel
+    require w >= 0 and w <= 1
+    require c_pc[w] == CancelPc::Parked
+    c_pc'[w] = CancelPc::Registered
+}
+
+action cancel_unregister(w: int) {
+    require mode == Mode::Cancel
+    require w >= 0 and w <= 1
+    require c_pc[w] == CancelPc::UnregCancel or c_pc[w] == CancelPc::UnregTimeout
+    c_waiters' = c_waiters - 1
+    c_pc'[w] = if c_pc[w] == CancelPc::UnregCancel then CancelPc::DoneCanceled else CancelPc::DoneTimeout
+}
+
+action cancel_trigger {
+    require mode == Mode::Cancel
+    require c_canceler == CancelerPc::Idle
+    c_state' = 1
+    c_canceler' = CancelerPc::Stored
+}
+
+action cancel_check_waiters {
+    require mode == Mode::Cancel
+    require c_canceler == CancelerPc::Stored
+    c_canceler' = CancelerPc::Done
+    c_wake' = c_waiters > 0
+}
+
+action cancel_deliver_wake {
+    require mode == Mode::Cancel
+    require c_wake
+    c_wake' = false
+    if c_pc[0] == CancelPc::Parked { c_pc'[0] = CancelPc::Registered }
+    if c_pc[1] == CancelPc::Parked { c_pc'[1] = CancelPc::Registered }
+}
+
+action cancel_idempotent {
+    require mode == Mode::Cancel
+    require c_canceler == CancelerPc::Done
+    require c_state == 1
+    c_state' = 1
+}
+
+invariant type_ok {
+    (forall t in 0..2: b_phase[t] >= 0 and b_phase[t] <= MaxGen and b_my_gen[t] >= 0 and b_my_gen[t] <= MaxGen)
+    and b_state_gen >= 0 and b_state_gen <= MaxGen
+    and b_arrived >= 0 and b_arrived <= Parties
+    and b_gen >= 0 and b_gen <= MaxGen
+    and b_wake >= 0 and b_wake <= MaxGen
+    and (forall g in 0..1: b_arrivals[g] >= 0 and b_arrivals[g] <= Parties * MaxGen)
+    and (forall g in 0..1: b_leaders[g] >= 0 and b_leaders[g] <= Parties * MaxGen)
+    and (c_state == 0 or c_state == 1)
+    and c_waiters >= 0 and c_waiters <= 2
+}
+
+invariant phase_separation {
+    mode == Mode::Barrier => (
+        (forall t in 0..2: forall g in 0..1: b_phase[t] > g => b_arrivals[g] == Parties)
+        and (forall t in 0..2: forall u in 0..2: b_phase[t] <= b_phase[u] + 1)
+    )
+}
+
+invariant unique_leader_per_generation {
+    mode == Mode::Barrier => (
+        (forall g in 0..1: b_leaders[g] <= 1)
+        and (forall g in 0..1: (exists t in 0..2: b_phase[t] > g) => b_leaders[g] == 1)
+    )
+}
+
+invariant no_barrier_lost_wakeup {
+    (mode == Mode::Barrier and b_wake == 0) => (
+        forall t in 0..2: b_pc[t] == BarrierPc::Parked => b_gen == b_my_gen[t]
+    )
+}
+
+invariant barrier_arrival_count_exact {
+    mode == Mode::Barrier => (
+        b_arrived == count(t in 0..2: b_phase[t] == b_state_gen and (b_pc[t] == BarrierPc::ArrivedWait or b_pc[t] == BarrierPc::Parked))
+    )
+}
+
+invariant no_parked_after_cancel {
+    (mode == Mode::Cancel and c_state == 1 and c_canceler == CancelerPc::Done and !c_wake) => (
+        forall w in 0..1: c_pc[w] != CancelPc::Parked
+    )
+}
+
+invariant cancel_waiters_accurate {
+    mode == Mode::Cancel => (
+        c_waiters == count(w in 0..1: is_c_registered(c_pc[w]))
+    )
+}
+
+reach barrier_two_phases {
+    mode == Mode::Barrier and (forall t in 0..2: b_phase[t] == MaxGen)
+}
+
+reach barrier_two_parked {
+    mode == Mode::Barrier and count(t in 0..2: b_pc[t] == BarrierPc::Parked) == Parties - 1
+}
+
+reach cancel_two_parked_and_woken {
+    mode == Mode::Cancel and c_state == 1 and (forall w in 0..1: c_pc[w] == CancelPc::DoneCanceled)
+}
+
+reach cancel_timeout {
+    mode == Mode::Cancel and (exists w in 0..1: c_pc[w] == CancelPc::DoneTimeout)
+}
+
+explore {
+    Parties = 3
+    MaxGen = 2
+    BarrierWakeOne = false
+    BarrierPublishGenBeforeReset = false
+    CancelSkipRecheck = false
+    t in 0..2
+    u in 0..2
+    w in 0..1
+    max_states = 200000
+}
+
+mutant barrier_wake_one {
+    override const BarrierWakeOne = true
+    expect_fail no_barrier_lost_wakeup
+}
+
+mutant barrier_publish_gen_before_reset {
+    override const BarrierPublishGenBeforeReset = true
+    expect_fail phase_separation
+}
+
+mutant cancel_skip_recheck {
+    override const CancelSkipRecheck = true
+    expect_fail no_parked_after_cancel
+}

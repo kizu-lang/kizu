@@ -80,7 +80,7 @@ pre-commit install
 just run examples/hello.kizu  # Build stage1 and run the example
 just check                   # Run the commit checks
 just selfhost                # Run the full bootstrap checks
-just spec-core               # Check the core model with TLC
+just spec-core               # Check the core model with koto
 just --list                  # List available recipes
 ```
 

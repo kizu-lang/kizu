@@ -1,15 +1,15 @@
 # unsafe マーカーモデル
 
 SPEC §12 の `unsafe` マーカー規則 —— どの操作が未証明で、どの marker がそれを覆い、
-何が足りなければ checker が拒否するか —— を Quint で書いたモデルと、そのモデルから
+何が足りなければ checker が拒否するか —— を `koto` で書いたモデルと、そのモデルから
 作ったプログラムを checker に当てるモデルベーステストです。
 
 ```
-spec/unsafecap/unsafecap.qnt        モデル: checker の判定、実際に走る義務、生成器、性質、mutant
-spec/unsafecap/unsafecap_test.qnt   既知の形に対するモデルの判定(quint test)
-scripts/unsafecap-mbt/main.kizu     quint run の trace を層化して fixture に書く(Kizu)
-compiler/tests/mbt/unsafecap.json   その fixture(checked in)
-compiler/src/unsafecap_mbt_test.kizu  fixture を 2 file の Kizu module にして compiler/ の checker に当て、モデルの予測と比べる
+spec/unsafecap/unsafecap.koto        モデル: checker の判定、実際に走る義務、生成器、性質、mutant
+spec/unsafecap/unsafecap_test.koto   既知の形に対するモデルの判定(koto test)
+scripts/unsafecap-mbt/main.kizu      koto sim の ITF trace を層化して fixture に書く(Kizu)
+compiler/tests/mbt/unsafecap.json    その fixture(checked in)
+compiler/src/unsafecap_mbt_test.kizu fixture を 2 file の Kizu module にして compiler/ の checker に当て、モデルの予測と比べる
 ```
 
 ## 範囲
@@ -166,17 +166,17 @@ ownership check を in-process で走らせます。missing marker は help 行
 ## 実行方法
 
 ```sh
-just spec-unsafecap                                   # quint test、健全性と mutant の探索、fixture の再生成
+just spec-unsafecap                                   # koto test、健全性と mutant の探索、fixture の再生成
 just selfhost                                         # compiler/ の checker に当てる(kizu test compiler に含まれる)
 ```
 
-生成器は `kizu run scripts/unsafecap-mbt/main.kizu -- -main mutantInherit -invariant none`
+生成器は `KOTO=target/koto/bin/koto kizu run scripts/unsafecap-mbt/main.kizu -- -main mutantInherit -invariant none`
 (`kizu` は `just stage1` で build したもの)のように `--` の後に `-model` / `-main` /
 `-out` / `-samples` / `-seeds` / `-per` / `-invariant`(`none` で検査なし)を取ります。
 
-`quint`(0.33、rust backend)が PATH に要ります。Java は要りません。`kizu test compiler`
-は Quint を動かさず、checked-in の fixture だけを読みます。モデルを変えたら
-`just spec-unsafecap` で fixture を作り直してください(2 分ほど)。
+`koto` は `scripts/ensure-koto.sh` が stage1 から自動ビルドします。`kizu test compiler`
+は `koto` を動かさず、checked-in の fixture だけを読みます。モデルを変えたら
+`just spec-unsafecap` で fixture を作り直してください。
 
 ## 残課題
 

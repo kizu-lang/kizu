@@ -1,0 +1,977 @@
+import std::array;
+import std::fmt;
+import std::fs;
+import std::io;
+import std::json;
+import std::mem;
+import std::process;
+import std::string;
+import std::testing;
+
+error Failure = mem::Error or fs::Error or io::Error or json::DecodeError or process::Error;
+
+pub struct Move {
+    pub from: string::String,
+    pub event: string::String,
+    pub outcome: string::String,
+    pub to: string::String,
+}
+
+pub struct Table {
+    pub states: array::Array<string::String>,
+    pub events: array::Array<string::String>,
+    pub outcomes: array::Array<string::String>,
+    pub start: string::String,
+    pub ends: array::Array<string::String>,
+    pub moves: array::Array<Move>,
+}
+
+struct ParseResult {
+    ok: bool,
+    tables: array::Array<Table>,
+    error_msg: string::String,
+}
+
+struct BatchResult {
+    ok: bool,
+    rendered: array::Array<string::String>,
+    error_msg: string::String,
+}
+
+fn is_ws(ch: u8) -> bool {
+    return ch == 32 or ch == 9 or ch == 10 or ch == 13;
+}
+
+fn skip_ws(bytes: []u8, pos: i64) -> i64 {
+    let n = mem::len(bytes);
+    var i = pos;
+    while i < n and is_ws(bytes[i]) {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn find_json_object_end(bytes: []u8, start: i64) -> i64 {
+    let n = mem::len(bytes);
+    if start >= n or bytes[start] != 123 {
+        return -1;
+    }
+    var i = start;
+    var depth: i64 = 0;
+    var in_str = false;
+    var esc = false;
+    while i < n {
+        let ch = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == 92 {
+                esc = true;
+            } else if ch == 34 {
+                in_str = false;
+            }
+        } else {
+            if ch == 34 {
+                in_str = true;
+            } else if ch == 123 {
+                depth = depth + 1;
+            } else if ch == 125 {
+                depth = depth - 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn list_has_bytes(items: array::Array<string::String>, target: []u8) -> bool {
+    var i: i64 = 0;
+    while items.at(i) |s| {
+        if mem::equal_bytes(s.as_bytes(), target) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn count_moves(tbl: Table, from_b: []u8, ev_b: []u8, limit: i64) -> i64 {
+    var cnt: i64 = 0;
+    var i: i64 = 0;
+    while i < limit {
+        if tbl.moves.at(i) |mv| {
+            if mem::equal_bytes(mv.from.as_bytes(), from_b) and mem::equal_bytes(mv.event.as_bytes(), ev_b) {
+                cnt = cnt + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return cnt;
+}
+
+fn validate_table(var r: mem::Region, tbl: Table, table_idx: i64, var err_msg: string::String) -> bool {
+    if tbl.states.len() == 0 {
+        err_msg.append_bytes(var r, "machine table ");
+        fmt::append_i64(var r, var err_msg, table_idx);
+        err_msg.append_bytes(var r, " has no states");
+        return false;
+    }
+    if tbl.events.len() == 0 {
+        err_msg.append_bytes(var r, "machine table ");
+        fmt::append_i64(var r, var err_msg, table_idx);
+        err_msg.append_bytes(var r, " has no events");
+        return false;
+    }
+    if tbl.outcomes.len() == 0 {
+        err_msg.append_bytes(var r, "machine table ");
+        fmt::append_i64(var r, var err_msg, table_idx);
+        err_msg.append_bytes(var r, " has no outcomes");
+        return false;
+    }
+    if !list_has_bytes(tbl.states, tbl.start.as_bytes()) {
+        err_msg.append_bytes(var r, "machine table ");
+        fmt::append_i64(var r, var err_msg, table_idx);
+        err_msg.append_bytes(var r, " start state not listed in states: ");
+        err_msg.append_bytes(var r, tbl.start.as_bytes());
+        return false;
+    }
+    var ei: i64 = 0;
+    while tbl.ends.at(ei) |es| {
+        if !list_has_bytes(tbl.states, es.as_bytes()) {
+            err_msg.append_bytes(var r, "machine table ");
+            fmt::append_i64(var r, var err_msg, table_idx);
+            err_msg.append_bytes(var r, " end state not listed in states: ");
+            err_msg.append_bytes(var r, es.as_bytes());
+            return false;
+        }
+        ei = ei + 1;
+    }
+    var mi: i64 = 0;
+    while tbl.moves.at(mi) |mv| {
+        let fb = mv.from.as_bytes();
+        let eb = mv.event.as_bytes();
+        let ob = mv.outcome.as_bytes();
+        let tb = mv.to.as_bytes();
+        if !list_has_bytes(tbl.states, fb) or !list_has_bytes(tbl.states, tb) {
+            err_msg.append_bytes(var r, "machine table ");
+            fmt::append_i64(var r, var err_msg, table_idx);
+            err_msg.append_bytes(var r, " move references unlisted state");
+            return false;
+        }
+        if !list_has_bytes(tbl.events, eb) {
+            err_msg.append_bytes(var r, "machine table ");
+            fmt::append_i64(var r, var err_msg, table_idx);
+            err_msg.append_bytes(var r, " move references unlisted event: ");
+            err_msg.append_bytes(var r, eb);
+            return false;
+        }
+        if !list_has_bytes(tbl.outcomes, ob) {
+            err_msg.append_bytes(var r, "machine table ");
+            fmt::append_i64(var r, var err_msg, table_idx);
+            err_msg.append_bytes(var r, " move references unlisted outcome: ");
+            err_msg.append_bytes(var r, ob);
+            return false;
+        }
+        if count_moves(tbl, fb, eb, mi) > 0 {
+            err_msg.append_bytes(var r, "machine table ");
+            fmt::append_i64(var r, var err_msg, table_idx);
+            err_msg.append_bytes(var r, " has duplicate move for ");
+            err_msg.append_bytes(var r, fb);
+            err_msg.append_bytes(var r, " / ");
+            err_msg.append_bytes(var r, eb);
+            return false;
+        }
+        mi = mi + 1;
+    }
+    var si: i64 = 0;
+    while tbl.states.at(si) |st| {
+        var evi: i64 = 0;
+        while tbl.events.at(evi) |ev| {
+            if count_moves(tbl, st.as_bytes(), ev.as_bytes(), tbl.moves.len()) == 0 {
+                err_msg.append_bytes(var r, "machine table ");
+                fmt::append_i64(var r, var err_msg, table_idx);
+                err_msg.append_bytes(var r, " missing move for ");
+                err_msg.append_bytes(var r, st.as_bytes());
+                err_msg.append_bytes(var r, " / ");
+                err_msg.append_bytes(var r, ev.as_bytes());
+                return false;
+            }
+            evi = evi + 1;
+        }
+        si = si + 1;
+    }
+    return true;
+}
+
+fn parse_tables(var r: mem::Region, json_bytes: []u8) -> ParseResult {
+    var tables = array::new<Table>(var r);
+    var err_msg = string::new(var r);
+    let n = mem::len(json_bytes);
+    var pos = skip_ws(json_bytes, 0);
+    if pos >= n {
+        err_msg.append_bytes(var r, "empty std::machine JSON input");
+        return ParseResult { ok: false, tables: move tables, error_msg: move err_msg };
+    }
+    var tidx: i64 = 0;
+    while pos < n {
+        let end = find_json_object_end(json_bytes, pos);
+        if end < 0 {
+            err_msg.append_bytes(var r, "malformed JSON object at table ");
+            fmt::append_i64(var r, var err_msg, tidx);
+            return ParseResult { ok: false, tables: move tables, error_msg: move err_msg };
+        }
+        if mem::slice(json_bytes, pos, end) |doc| {
+            if json::decode<Table>(var r, doc) |tbl| {
+                if !validate_table(var r, tbl, tidx, var err_msg) {
+                    return ParseResult { ok: false, tables: move tables, error_msg: move err_msg };
+                }
+                tables.push(var r, move tbl);
+            } else |_| {
+                err_msg.append_bytes(var r, "failed to decode std::machine JSON table ");
+                fmt::append_i64(var r, var err_msg, tidx);
+                return ParseResult { ok: false, tables: move tables, error_msg: move err_msg };
+            }
+        } else {
+            err_msg.append_bytes(var r, "slice out of bounds while reading machine JSON");
+            return ParseResult { ok: false, tables: move tables, error_msg: move err_msg };
+        }
+        tidx = tidx + 1;
+        pos = skip_ws(json_bytes, end);
+    }
+    return ParseResult { ok: true, tables: move tables, error_msg: move err_msg };
+}
+
+fn filename_to_spec_name(var r: mem::Region, path_bytes: []u8) -> string::String {
+    let n = mem::len(path_bytes);
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        if path_bytes[i] == 47 or path_bytes[i] == 92 {
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var end = n;
+    if mem::ends_with(path_bytes, ".koto") {
+        end = n - 5;
+    } else if mem::ends_with(path_bytes, ".kspec") {
+        end = n - 6;
+    }
+    if end < start {
+        end = start;
+    }
+    var out = string::new(var r);
+    var upper_next = true;
+    i = start;
+    while i < end {
+        let ch = path_bytes[i];
+        let is_low = ch >= 97 and ch <= 122;
+        let is_up = ch >= 65 and ch <= 90;
+        let is_dig = ch >= 48 and ch <= 57;
+        if is_low or is_up or is_dig {
+            if out.len() == 0 and is_dig {
+                out.append_byte(var r, 77);
+            }
+            if upper_next and is_low {
+                out.append_byte(var r, ch - 32);
+            } else {
+                out.append_byte(var r, ch);
+            }
+            upper_next = false;
+        } else {
+            upper_next = true;
+        }
+        i = i + 1;
+    }
+    if out.len() == 0 {
+        out.append_bytes(var r, "Machine");
+    }
+    return move out;
+}
+
+fn render_spec_table(var r: mem::Region, spec_name: []u8, tbl: Table, module_only: bool) -> string::String {
+    var out = string::new(var r);
+    out.append_bytes(var r, "spec ");
+    out.append_bytes(var r, spec_name);
+    out.append_bytes(var r, "\n\nenum State { ");
+    var i: i64 = 0;
+    while tbl.states.at(i) |s| {
+        if i > 0 {
+            out.append_bytes(var r, ", ");
+        }
+        out.append_bytes(var r, s.as_bytes());
+        i = i + 1;
+    }
+    out.append_bytes(var r, " }\nenum Event { ");
+    i = 0;
+    while tbl.events.at(i) |e| {
+        if i > 0 {
+            out.append_bytes(var r, ", ");
+        }
+        out.append_bytes(var r, e.as_bytes());
+        i = i + 1;
+    }
+    out.append_bytes(var r, " }\nenum Outcome { ");
+    i = 0;
+    while tbl.outcomes.at(i) |o| {
+        if i > 0 {
+            out.append_bytes(var r, ", ");
+        }
+        out.append_bytes(var r, o.as_bytes());
+        i = i + 1;
+    }
+    out.append_bytes(var r, " }\n\nvar state: State\nvar previous: State\nvar last_event: Event\nvar last_outcome: Outcome\nvar moved: bool\n\ninit {\n    state == State::");
+    out.append_bytes(var r, tbl.start.as_bytes());
+    out.append_bytes(var r, "\n    previous == State::");
+    out.append_bytes(var r, tbl.start.as_bytes());
+    out.append_bytes(var r, "\n    moved == false\n");
+    if tbl.events.at(0) |e0| {
+        out.append_bytes(var r, "    last_event == Event::");
+        out.append_bytes(var r, e0.as_bytes());
+        out.append_byte(var r, 10);
+    }
+    if tbl.outcomes.at(0) |o0| {
+        out.append_bytes(var r, "    last_outcome == Outcome::");
+        out.append_bytes(var r, o0.as_bytes());
+        out.append_byte(var r, 10);
+    }
+    out.append_bytes(var r, "}\n\n");
+
+    var mi: i64 = 0;
+    while tbl.moves.at(mi) |mv| {
+        out.append_bytes(var r, "action move_");
+        out.append_bytes(var r, mv.from.as_bytes());
+        out.append_byte(var r, 95);
+        out.append_bytes(var r, mv.event.as_bytes());
+        out.append_bytes(var r, " {\n    require state == State::");
+        out.append_bytes(var r, mv.from.as_bytes());
+        out.append_bytes(var r, "\n    previous' = state\n    state' = State::");
+        out.append_bytes(var r, mv.to.as_bytes());
+        out.append_bytes(var r, "\n    last_event' = Event::");
+        out.append_bytes(var r, mv.event.as_bytes());
+        out.append_bytes(var r, "\n    last_outcome' = Outcome::");
+        out.append_bytes(var r, mv.outcome.as_bytes());
+        out.append_bytes(var r, "\n    moved' = true\n}\n\n");
+        mi = mi + 1;
+    }
+
+    if !module_only {
+        var ei: i64 = 0;
+        while tbl.ends.at(ei) |end_s| {
+            out.append_bytes(var r, "invariant end_absorbing_");
+            out.append_bytes(var r, end_s.as_bytes());
+            out.append_bytes(var r, " { state == State::");
+            out.append_bytes(var r, end_s.as_bytes());
+            out.append_bytes(var r, " => state' == State::");
+            out.append_bytes(var r, end_s.as_bytes());
+            out.append_bytes(var r, " }\n");
+            out.append_bytes(var r, "reach end_");
+            out.append_bytes(var r, end_s.as_bytes());
+            out.append_bytes(var r, " { state == State::");
+            out.append_bytes(var r, end_s.as_bytes());
+            out.append_bytes(var r, " }\n");
+            ei = ei + 1;
+        }
+
+        if tbl.ends.len() > 0 {
+            out.append_bytes(var r, "\nprove inductive {\n");
+            ei = 0;
+            while tbl.ends.at(ei) |end_s| {
+                out.append_bytes(var r, "    end_absorbing_");
+                out.append_bytes(var r, end_s.as_bytes());
+                out.append_byte(var r, 10);
+                ei = ei + 1;
+            }
+            out.append_bytes(var r, "}\n");
+        }
+    }
+    return move out;
+}
+
+fn append_lower_first(var r: mem::Region, var out: string::String, bytes: []u8) -> void {
+    let n = mem::len(bytes);
+    if n == 0 {
+        return;
+    }
+    let ch0 = bytes[0];
+    if ch0 >= 65 and ch0 <= 90 {
+        out.append_byte(var r, ch0 + 32);
+    } else {
+        out.append_byte(var r, ch0);
+    }
+    if n > 1 {
+        if mem::slice(bytes, 1, n) |rest| {
+            out.append_bytes(var r, rest);
+        }
+    }
+    return;
+}
+
+fn append_snake_lower(var r: mem::Region, var out: string::String, bytes: []u8) -> void {
+    let n = mem::len(bytes);
+    var i: i64 = 0;
+    while i < n {
+        let ch = bytes[i];
+        let is_up = ch >= 65 and ch <= 90;
+        if is_up {
+            if i > 0 {
+                let prev = bytes[i - 1];
+                let prev_low = prev >= 97 and prev <= 122;
+                let prev_dig = prev >= 48 and prev <= 57;
+                if prev_low or prev_dig {
+                    out.append_byte(var r, 95);
+                }
+            }
+            out.append_byte(var r, ch + 32);
+        } else {
+            out.append_byte(var r, ch);
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+fn render_cic_inductive(
+    var r: mem::Region,
+    var out: string::String,
+    prefix: []u8,
+    suffix: []u8,
+    items: array::Array<string::String>
+) -> void {
+    out.append_bytes(var r, "inductive ");
+    out.append_bytes(var r, prefix);
+    out.append_bytes(var r, suffix);
+    out.append_bytes(var r, " : Type {\n");
+    let n = items.len();
+    var i: i64 = 0;
+    while items.at(i) |it| {
+        out.append_bytes(var r, "    ");
+        append_lower_first(var r, var out, it.as_bytes());
+        out.append_bytes(var r, " : ");
+        out.append_bytes(var r, prefix);
+        out.append_bytes(var r, suffix);
+        if i + 1 < n {
+            out.append_byte(var r, 44);
+        }
+        out.append_byte(var r, 10);
+        i = i + 1;
+    }
+    out.append_bytes(var r, "}\n\n");
+    return;
+}
+
+fn render_cic_table(
+    var r: mem::Region,
+    prefix: []u8,
+    tbl: Table,
+    applied_override: []u8,
+    var err_msg: string::String
+) -> ?string::String {
+    var applied = string::new(var r);
+    if mem::len(applied_override) > 0 {
+        if !list_has_bytes(tbl.outcomes, applied_override) {
+            err_msg.append_bytes(var r, "applied outcome not listed in table outcomes: ");
+            err_msg.append_bytes(var r, applied_override);
+            return null;
+        }
+        applied.append_bytes(var r, applied_override);
+    } else if tbl.outcomes.at(0) |o0| {
+        applied.append_bytes(var r, o0.as_bytes());
+    } else {
+        err_msg.append_bytes(var r, "machine table has no outcomes");
+        return null;
+    }
+    let applied_b = applied.as_bytes();
+
+    var out = string::new(var r);
+    out.append_bytes(var r, "module ");
+    out.append_bytes(var r, prefix);
+    out.append_bytes(var r, "\n\nimport std.data\n\n");
+
+    render_cic_inductive(var r, var out, prefix, "Outcome", tbl.outcomes);
+    render_cic_inductive(var r, var out, prefix, "State", tbl.states);
+    render_cic_inductive(var r, var out, prefix, "Event", tbl.events);
+
+    var snake = string::new(var r);
+    append_snake_lower(var r, var snake, prefix);
+    let snake_b = snake.as_bytes();
+
+    out.append_bytes(var r, "def ");
+    out.append_bytes(var r, snake_b);
+    out.append_bytes(var r, "_table (s : ");
+    out.append_bytes(var r, prefix);
+    out.append_bytes(var r, "State) (e : ");
+    out.append_bytes(var r, prefix);
+    out.append_bytes(var r, "Event) : Option ");
+    out.append_bytes(var r, prefix);
+    out.append_bytes(var r, "State :=\n    match s, e {\n");
+
+    var matched_count: i64 = 0;
+    var mi: i64 = 0;
+    while tbl.moves.at(mi) |mv| {
+        if mem::equal_bytes(mv.outcome.as_bytes(), applied_b) {
+            matched_count = matched_count + 1;
+        }
+        mi = mi + 1;
+    }
+    let need_wild = matched_count < tbl.moves.len();
+    var emitted: i64 = 0;
+    mi = 0;
+    while tbl.moves.at(mi) |mv| {
+        if mem::equal_bytes(mv.outcome.as_bytes(), applied_b) {
+            out.append_bytes(var r, "        | .");
+            append_lower_first(var r, var out, mv.from.as_bytes());
+            out.append_bytes(var r, ", .");
+            append_lower_first(var r, var out, mv.event.as_bytes());
+            out.append_bytes(var r, " => Option.some ");
+            out.append_bytes(var r, prefix);
+            out.append_bytes(var r, "State ");
+            out.append_bytes(var r, prefix);
+            out.append_bytes(var r, "State.");
+            append_lower_first(var r, var out, mv.to.as_bytes());
+            emitted = emitted + 1;
+            if emitted < matched_count or need_wild {
+                out.append_byte(var r, 44);
+            }
+            out.append_byte(var r, 10);
+        }
+        mi = mi + 1;
+    }
+    if need_wild {
+        out.append_bytes(var r, "        | _, _ => Option.none ");
+        out.append_bytes(var r, prefix);
+        out.append_bytes(var r, "State\n");
+    }
+    out.append_bytes(var r, "    }\n\n");
+
+    out.append_bytes(var r, "def ");
+    out.append_bytes(var r, snake_b);
+    out.append_bytes(var r, "_post (s : ");
+    out.append_bytes(var r, prefix);
+    out.append_bytes(var r, "State) (e : ");
+    out.append_bytes(var r, prefix);
+    out.append_bytes(var r, "Event) : Prod ");
+    out.append_bytes(var r, prefix);
+    out.append_bytes(var r, "State ");
+    out.append_bytes(var r, prefix);
+    out.append_bytes(var r, "Outcome :=\n    match s, e {\n");
+    let total_moves = tbl.moves.len();
+    mi = 0;
+    while tbl.moves.at(mi) |mv| {
+        out.append_bytes(var r, "        | .");
+        append_lower_first(var r, var out, mv.from.as_bytes());
+        out.append_bytes(var r, ", .");
+        append_lower_first(var r, var out, mv.event.as_bytes());
+        out.append_bytes(var r, " => Prod { fst := ");
+        out.append_bytes(var r, prefix);
+        out.append_bytes(var r, "State.");
+        append_lower_first(var r, var out, mv.to.as_bytes());
+        out.append_bytes(var r, ", snd := ");
+        out.append_bytes(var r, prefix);
+        out.append_bytes(var r, "Outcome.");
+        append_lower_first(var r, var out, mv.outcome.as_bytes());
+        out.append_bytes(var r, " }");
+        if mi + 1 < total_moves {
+            out.append_byte(var r, 44);
+        }
+        out.append_byte(var r, 10);
+        mi = mi + 1;
+    }
+    out.append_bytes(var r, "    }\n");
+    return move out;
+}
+
+fn render_batch(
+    var r: mem::Region,
+    cic_format: bool,
+    module_only: bool,
+    spec_names: array::Array<string::String>,
+    applied_names: array::Array<string::String>,
+    json_bytes: []u8
+) -> BatchResult {
+    let parsed = parse_tables(var r, json_bytes);
+    if !parsed.ok {
+        return BatchResult {
+            ok: false,
+            rendered: array::new<string::String>(var r),
+            error_msg: string::from_bytes(var r, parsed.error_msg.as_bytes()),
+        };
+    }
+    if parsed.tables.len() != spec_names.len() {
+        var msg = string::from_bytes(var r, "table count mismatch: got ");
+        fmt::append_i64(var r, var msg, parsed.tables.len());
+        msg.append_bytes(var r, " JSON tables for ");
+        fmt::append_i64(var r, var msg, spec_names.len());
+        msg.append_bytes(var r, " outputs");
+        return BatchResult {
+            ok: false,
+            rendered: array::new<string::String>(var r),
+            error_msg: move msg,
+        };
+    }
+    if cic_format and applied_names.len() > 0 and applied_names.len() != parsed.tables.len() {
+        var msg = string::from_bytes(var r, "applied outcome count mismatch: got ");
+        fmt::append_i64(var r, var msg, applied_names.len());
+        msg.append_bytes(var r, " for ");
+        fmt::append_i64(var r, var msg, parsed.tables.len());
+        msg.append_bytes(var r, " tables");
+        return BatchResult {
+            ok: false,
+            rendered: array::new<string::String>(var r),
+            error_msg: move msg,
+        };
+    }
+    var rendered = array::with_capacity<string::String>(var r, parsed.tables.len());
+    var i: i64 = 0;
+    while parsed.tables.at(i) |tbl| {
+        var sname = string::new(var r);
+        if spec_names.at(i) |nm| {
+            sname.append_bytes(var r, nm.as_bytes());
+        }
+        if cic_format {
+            var app_ov = string::new(var r);
+            if applied_names.at(i) |an| {
+                app_ov.append_bytes(var r, an.as_bytes());
+            }
+            var err_m = string::new(var r);
+            if render_cic_table(var r, sname.as_bytes(), tbl, app_ov.as_bytes(), var err_m) |txt| {
+                rendered.push(var r, move txt);
+            } else {
+                return BatchResult {
+                    ok: false,
+                    rendered: array::new<string::String>(var r),
+                    error_msg: move err_m,
+                };
+            }
+        } else {
+            let txt = render_spec_table(var r, sname.as_bytes(), tbl, module_only);
+            rendered.push(var r, move txt);
+        }
+        i = i + 1;
+    }
+    return BatchResult {
+        ok: true,
+        rendered: move rendered,
+        error_msg: string::new(var r),
+    };
+}
+
+fn split_comma_names(var r: mem::Region, text: []u8) -> array::Array<string::String> {
+    var out = array::new<string::String>(var r);
+    let n = mem::len(text);
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= n {
+        if i == n or text[i] == 44 {
+            if i > start {
+                if mem::slice(text, start, i) |seg| {
+                    let s = string::from_bytes(var r, seg);
+                    out.push(var r, move s);
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn main() -> Failure!process::ExitStatus {
+    let handle = io::blocking();
+    region r(mem::page_backing()) {
+        var check = false;
+        var cic_format = false;
+        var module_only = false;
+        var applied_names = array::new<string::String>(var r);
+        var spec_names = array::new<string::String>(var r);
+        var out_paths = array::new<string::String>(var r);
+        var idx: i64 = 0;
+        let argc = process::arg_count();
+        while idx < argc {
+            let ab = try process::arg(idx);
+            if mem::equal_bytes(ab, "-check") or mem::equal_bytes(ab, "--check") {
+                check = true;
+            } else if mem::equal_bytes(ab, "--module") {
+                module_only = true;
+            } else if mem::equal_bytes(ab, "--format") {
+                idx = idx + 1;
+                if idx >= argc {
+                    try io::write_stderr_line(handle, "machine-koto: missing argument for --format");
+                    return process::ExitStatus::Failure;
+                }
+                let fb = try process::arg(idx);
+                if mem::equal_bytes(fb, "cic") {
+                    cic_format = true;
+                } else if mem::equal_bytes(fb, "spec") {
+                    cic_format = false;
+                } else {
+                    try io::write_stderr(handle, "machine-koto: unknown format ");
+                    try io::write_stderr_line(handle, fb);
+                    return process::ExitStatus::Failure;
+                }
+            } else if mem::equal_bytes(ab, "--applied") {
+                idx = idx + 1;
+                if idx >= argc {
+                    try io::write_stderr_line(handle, "machine-koto: missing argument for --applied");
+                    return process::ExitStatus::Failure;
+                }
+                let av = try process::arg(idx);
+                let parts = split_comma_names(var r, av);
+                var pi: i64 = 0;
+                while parts.at(pi) |pt| {
+                    let cp = string::from_bytes(var r, pt.as_bytes());
+                    applied_names.push(var r, move cp);
+                    pi = pi + 1;
+                }
+            } else if mem::len(ab) > 0 and ab[0] == 45 {
+                try io::write_stderr(handle, "machine-koto: unknown option ");
+                try io::write_stderr_line(handle, ab);
+                return process::ExitStatus::Failure;
+            } else {
+                if mem::index_of(ab, "=") |eq_pos| {
+                    if mem::slice(ab, 0, eq_pos) |nm| {
+                        let ns = string::from_bytes(var r, nm);
+                        spec_names.push(var r, move ns);
+                    }
+                    if mem::slice(ab, eq_pos + 1, mem::len(ab)) |fp| {
+                        let fs_s = string::from_bytes(var r, fp);
+                        out_paths.push(var r, move fs_s);
+                    }
+                } else {
+                    let derived = filename_to_spec_name(var r, ab);
+                    spec_names.push(var r, move derived);
+                    let fs_s = string::from_bytes(var r, ab);
+                    out_paths.push(var r, move fs_s);
+                }
+            }
+            idx = idx + 1;
+        }
+
+        if out_paths.len() == 0 {
+            try io::write_stderr_line(handle, "usage: machine-koto [-check] [--format spec|cic] [--module] [--applied a,b] <[Name=]out.koto>... < tables.json");
+            return process::ExitStatus::Failure;
+        }
+
+        let input = try io::read_stdin(handle, var r, mem::Limit::Unlimited);
+        let batch = render_batch(var r, cic_format, module_only, spec_names, applied_names, input.as_bytes());
+        if !batch.ok {
+            try io::write_stderr(handle, "machine-koto: ");
+            try io::write_stderr_line(handle, batch.error_msg.as_bytes());
+            return process::ExitStatus::Failure;
+        }
+
+        var stale = false;
+        var oi: i64 = 0;
+        while out_paths.at(oi) |op| {
+            let op_bytes = op.as_bytes();
+            if batch.rendered.at(oi) |ks| {
+                let ks_bytes = ks.as_bytes();
+                if check {
+                    if fs::read_file(handle, var r, op_bytes, mem::Limit::Unlimited) |existing| {
+                        if !mem::equal_bytes(existing.as_bytes(), ks_bytes) {
+                            try io::write_stderr(handle, "machine-koto: ");
+                            try io::write_stderr(handle, op_bytes);
+                            try io::write_stderr_line(handle, " is out of step with the tables; run `just spec-table`");
+                            stale = true;
+                        }
+                    } else |_| {
+                        try io::write_stderr(handle, "machine-koto: ");
+                        try io::write_stderr(handle, op_bytes);
+                        try io::write_stderr_line(handle, " could not be read; run `just spec-table`");
+                        stale = true;
+                    }
+                } else {
+                    try fs::write_file(handle, op_bytes, ks_bytes);
+                }
+            }
+            oi = oi + 1;
+        }
+        if stale {
+            return process::ExitStatus::Failure;
+        }
+    }
+    return process::ExitStatus::Success;
+}
+
+fn sample_door_json() -> []u8 {
+    return
+        \\{"states": ["Open", "Shut"], "events": ["Close"], "outcomes": ["Applied", "Refused"],
+        \\ "start": "Open", "ends": ["Shut"], "moves": [
+        \\  {"from": "Open", "event": "Close", "outcome": "Applied", "to": "Shut"},
+        \\  {"from": "Shut", "event": "Close", "outcome": "Refused", "to": "Shut"}]}
+    ;
+}
+
+fn contains_bytes(text: []u8, part: []u8) -> bool {
+    if mem::index_of(text, part) |_| {
+        return true;
+    }
+    return false;
+}
+
+test "spec format renders module and full spec matching koto import-machine" {
+    region r(mem::page_backing()) {
+        var names = array::new<string::String>(var r);
+        let door_name = string::from_bytes(var r, "DoorMachine");
+        names.push(var r, move door_name);
+        let empty_applied = array::new<string::String>(var r);
+
+        let mod_res = render_batch(var r, false, true, names, empty_applied, sample_door_json());
+        testing::expect(mod_res.ok);
+        testing::expect_equal<i64>(1, mod_res.rendered.len());
+        if mod_res.rendered.at(0) |got| {
+            let want =
+                \\spec DoorMachine
+                \\
+                \\enum State { Open, Shut }
+                \\enum Event { Close }
+                \\enum Outcome { Applied, Refused }
+                \\
+                \\var state: State
+                \\var previous: State
+                \\var last_event: Event
+                \\var last_outcome: Outcome
+                \\var moved: bool
+                \\
+                \\init {
+                \\    state == State::Open
+                \\    previous == State::Open
+                \\    moved == false
+                \\    last_event == Event::Close
+                \\    last_outcome == Outcome::Applied
+                \\}
+                \\
+                \\action move_Open_Close {
+                \\    require state == State::Open
+                \\    previous' = state
+                \\    state' = State::Shut
+                \\    last_event' = Event::Close
+                \\    last_outcome' = Outcome::Applied
+                \\    moved' = true
+                \\}
+                \\
+                \\action move_Shut_Close {
+                \\    require state == State::Shut
+                \\    previous' = state
+                \\    state' = State::Shut
+                \\    last_event' = Event::Close
+                \\    last_outcome' = Outcome::Refused
+                \\    moved' = true
+                \\}
+                \\
+                \\
+            ;
+            testing::expect_equal<[]u8>(want, got.as_bytes());
+        } else {
+            testing::fail("missing rendered spec module");
+        }
+
+        let full_res = render_batch(var r, false, false, names, empty_applied, sample_door_json());
+        testing::expect(full_res.ok);
+        if full_res.rendered.at(0) |got| {
+            testing::expect(contains_bytes(got.as_bytes(), "invariant end_absorbing_Shut"));
+            testing::expect(contains_bytes(got.as_bytes(), "reach end_Shut"));
+            testing::expect(contains_bytes(got.as_bytes(), "prove inductive {"));
+        } else {
+            testing::fail("missing rendered full spec");
+        }
+    }
+}
+
+test "cic format renders module matching koto import-machine" {
+    region r(mem::page_backing()) {
+        var names = array::new<string::String>(var r);
+        let lock_name = string::from_bytes(var r, "DoorLock");
+        names.push(var r, move lock_name);
+        var applied = array::new<string::String>(var r);
+        let app_name = string::from_bytes(var r, "Applied");
+        applied.push(var r, move app_name);
+
+        let res = render_batch(var r, true, false, names, applied, sample_door_json());
+        testing::expect(res.ok);
+        testing::expect_equal<i64>(1, res.rendered.len());
+        if res.rendered.at(0) |got| {
+            let want =
+                \\module DoorLock
+                \\
+                \\import std.data
+                \\
+                \\inductive DoorLockOutcome : Type {
+                \\    applied : DoorLockOutcome,
+                \\    refused : DoorLockOutcome
+                \\}
+                \\
+                \\inductive DoorLockState : Type {
+                \\    open : DoorLockState,
+                \\    shut : DoorLockState
+                \\}
+                \\
+                \\inductive DoorLockEvent : Type {
+                \\    close : DoorLockEvent
+                \\}
+                \\
+                \\def door_lock_table (s : DoorLockState) (e : DoorLockEvent) : Option DoorLockState :=
+                \\    match s, e {
+                \\        | .open, .close => Option.some DoorLockState DoorLockState.shut,
+                \\        | _, _ => Option.none DoorLockState
+                \\    }
+                \\
+                \\def door_lock_post (s : DoorLockState) (e : DoorLockEvent) : Prod DoorLockState DoorLockOutcome :=
+                \\    match s, e {
+                \\        | .open, .close => Prod { fst := DoorLockState.shut, snd := DoorLockOutcome.applied },
+                \\        | .shut, .close => Prod { fst := DoorLockState.shut, snd := DoorLockOutcome.refused }
+                \\    }
+                \\
+            ;
+            testing::expect_equal<[]u8>(want, got.as_bytes());
+        } else {
+            testing::fail("missing rendered cic table");
+        }
+    }
+}
+
+test "filename_to_spec_name derives PascalCase names" {
+    region r(mem::page_backing()) {
+        let a = filename_to_spec_name(var r, "spec/tls_client_machine.koto");
+        testing::expect_equal<[]u8>("TlsClientMachine", a.as_bytes());
+        let b = filename_to_spec_name(var r, "spec\\tls_server_machine.koto");
+        testing::expect_equal<[]u8>("TlsServerMachine", b.as_bytes());
+        let c = filename_to_spec_name(var r, "42_test.koto");
+        testing::expect_equal<[]u8>("M42Test", c.as_bytes());
+    }
+}
+
+test "validation rejects partial tables, duplicate moves, and bad applied outcomes" {
+    region r(mem::page_backing()) {
+        var names = array::new<string::String>(var r);
+        let bad_name = string::from_bytes(var r, "Bad");
+        names.push(var r, move bad_name);
+        let empty_applied = array::new<string::String>(var r);
+
+        let partial =
+            \\{"states": ["A"], "events": ["B"], "outcomes": ["C"], "start": "A", "ends": [], "moves": []}
+        ;
+        let r1 = render_batch(var r, false, true, names, empty_applied, partial);
+        testing::expect(!r1.ok);
+        testing::expect(contains_bytes(r1.error_msg.as_bytes(), "missing move for A / B"));
+
+        let dup =
+            \\{"states": ["A"], "events": ["B"], "outcomes": ["C"], "start": "A", "ends": [], "moves": [
+            \\  {"from": "A", "event": "B", "outcome": "C", "to": "A"},
+            \\  {"from": "A", "event": "B", "outcome": "C", "to": "A"}]}
+        ;
+        let r2 = render_batch(var r, false, true, names, empty_applied, dup);
+        testing::expect(!r2.ok);
+        testing::expect(contains_bytes(r2.error_msg.as_bytes(), "duplicate move for A / B"));
+
+        var bad_applied = array::new<string::String>(var r);
+        let miss_name = string::from_bytes(var r, "Missing");
+        bad_applied.push(var r, move miss_name);
+        let r3 = render_batch(var r, true, false, names, bad_applied, sample_door_json());
+        testing::expect(!r3.ok);
+        testing::expect(contains_bytes(r3.error_msg.as_bytes(), "applied outcome not listed"));
+    }
+}

@@ -1,0 +1,230 @@
+spec SharedRc
+
+enum Pc { Absent, Ready, Borrowing, UnwrappingRestore, UnwrappingFree, DeinitFree, Done }
+
+const MaxClones: int
+const MaxBorrows: int
+const MaxUnwrapRetries: int
+const DecrementBeforeCheckUnwrap: bool
+const FreeWhenPrevGt1: bool
+const SkipTryUnwrapCas: bool
+
+var pc: [3]Pc
+var refs: int
+var freed: int
+var uaf: bool
+var clones_done: int
+var borrows_done: int
+var retries_done: int
+var saw_concurrent_borrow: bool
+var saw_shared_retry: bool
+var saw_unique_unwrap: bool
+var saw_deinit_free: bool
+
+def is_live(p: Pc) -> bool {
+    p == Pc::Ready or p == Pc::Borrowing or p == Pc::UnwrappingRestore
+}
+
+def is_pending_free(p: Pc) -> bool {
+    p == Pc::UnwrappingFree or p == Pc::DeinitFree
+}
+
+def is_finished(p: Pc) -> bool {
+    p == Pc::Absent or p == Pc::Done
+}
+
+init {
+    pc[0] == Pc::Ready
+    pc[1] == Pc::Absent
+    pc[2] == Pc::Absent
+    refs == 1
+    freed == 0
+    uaf == false
+    clones_done == 0
+    borrows_done == 0
+    retries_done == 0
+    saw_concurrent_borrow == false
+    saw_shared_retry == false
+    saw_unique_unwrap == false
+    saw_deinit_free == false
+}
+
+action clone_handle(t: int, dst: int) {
+    require t >= 0 and t <= 2 and dst >= 0 and dst <= 2
+    require pc[t] == Pc::Ready or pc[t] == Pc::Borrowing
+    require pc[dst] == Pc::Absent
+    require clones_done < MaxClones
+    if freed > 0 { uaf' = true }
+    refs' = refs + 1
+    pc'[dst] = Pc::Ready
+    clones_done' = clones_done + 1
+}
+
+action borrow_enter(t: int) {
+    require t >= 0 and t <= 2
+    require pc[t] == Pc::Ready
+    require borrows_done < MaxBorrows
+    if freed > 0 { uaf' = true }
+    pc'[t] = Pc::Borrowing
+    borrows_done' = borrows_done + 1
+    if exists other in 0..2: other != t and pc[other] == Pc::Borrowing {
+        saw_concurrent_borrow' = true
+    }
+}
+
+action borrow_exit(t: int) {
+    require t >= 0 and t <= 2
+    require pc[t] == Pc::Borrowing
+    if freed > 0 { uaf' = true }
+    pc'[t] = Pc::Ready
+}
+
+action try_unwrap_atomic(t: int) {
+    require !DecrementBeforeCheckUnwrap and !SkipTryUnwrapCas
+    require t >= 0 and t <= 2
+    require pc[t] == Pc::Ready
+    if freed > 0 { uaf' = true }
+    if refs == 1 {
+        refs' = 0
+        pc'[t] = Pc::UnwrappingFree
+    } else {
+        require retries_done < MaxUnwrapRetries
+        retries_done' = retries_done + 1
+        saw_shared_retry' = true
+    }
+}
+
+action try_unwrap_buggy_dec(t: int) {
+    require DecrementBeforeCheckUnwrap
+    require t >= 0 and t <= 2
+    require pc[t] == Pc::Ready
+    if freed > 0 { uaf' = true }
+    if refs == 1 {
+        refs' = 0
+        pc'[t] = Pc::UnwrappingFree
+    } else {
+        require retries_done < MaxUnwrapRetries
+        refs' = if refs > 0 then refs - 1 else 0
+        pc'[t] = Pc::UnwrappingRestore
+        retries_done' = retries_done + 1
+        saw_shared_retry' = true
+    }
+}
+
+action try_unwrap_buggy_restore(t: int) {
+    require DecrementBeforeCheckUnwrap
+    require t >= 0 and t <= 2
+    require pc[t] == Pc::UnwrappingRestore
+    if freed > 0 { uaf' = true }
+    refs' = refs + 1
+    pc'[t] = Pc::Ready
+}
+
+action try_unwrap_skip_cas(t: int) {
+    require SkipTryUnwrapCas
+    require t >= 0 and t <= 2
+    require pc[t] == Pc::Ready
+    if freed > 0 { uaf' = true }
+    refs' = if refs > 0 then refs - 1 else 0
+    pc'[t] = Pc::UnwrappingFree
+}
+
+action try_unwrap_finish(t: int) {
+    require t >= 0 and t <= 2
+    require pc[t] == Pc::UnwrappingFree
+    if freed > 0 { uaf' = true }
+    freed' = freed + 1
+    saw_unique_unwrap' = true
+    pc'[t] = Pc::Done
+}
+
+action deinit_sub(t: int) {
+    require t >= 0 and t <= 2
+    require pc[t] == Pc::Ready
+    if freed > 0 { uaf' = true }
+    refs' = if refs > 0 then refs - 1 else 0
+    if refs == 1 or (FreeWhenPrevGt1 and refs > 1) {
+        pc'[t] = Pc::DeinitFree
+    } else {
+        pc'[t] = Pc::Done
+    }
+}
+
+action deinit_free(t: int) {
+    require t >= 0 and t <= 2
+    require pc[t] == Pc::DeinitFree
+    if freed > 0 { uaf' = true }
+    freed' = freed + 1
+    saw_deinit_free' = true
+    pc'[t] = Pc::Done
+}
+
+invariant type_ok {
+    refs >= 0 and refs <= 4
+    and freed >= 0 and freed <= 3
+    and clones_done >= 0 and clones_done <= MaxClones
+    and borrows_done >= 0 and borrows_done <= MaxBorrows
+    and retries_done >= 0 and retries_done <= MaxUnwrapRetries
+    and ((!DecrementBeforeCheckUnwrap and !FreeWhenPrevGt1 and !SkipTryUnwrapCas) => refs == count(t in 0..2: is_live(pc[t])))
+}
+
+invariant payload_freed_iff_zero {
+    freed <= 1
+    and (freed == 1 => (count(t in 0..2: is_live(pc[t])) == 0 and count(t in 0..2: is_pending_free(pc[t])) == 0))
+    and ((forall t in 0..2: is_finished(pc[t])) => freed == 1)
+}
+
+invariant exclusive_unwrap {
+    (exists t in 0..2: pc[t] == Pc::UnwrappingFree) => (
+        count(t in 0..2: is_live(pc[t])) == 0
+        and count(t in 0..2: is_pending_free(pc[t])) == 1
+        and freed == 0
+    )
+}
+
+invariant no_use_after_free {
+    !uaf
+}
+
+reach unique_unwrap {
+    saw_unique_unwrap and freed == 1 and (forall t in 0..2: is_finished(pc[t]))
+}
+
+reach shared_retry {
+    saw_shared_retry
+}
+
+reach multi_thread_deinit_free {
+    saw_deinit_free and saw_concurrent_borrow and freed == 1 and (forall t in 0..2: is_finished(pc[t]))
+}
+
+reach retry_then_unique {
+    saw_shared_retry and saw_unique_unwrap and freed == 1 and (forall t in 0..2: is_finished(pc[t]))
+}
+
+explore {
+    MaxClones = 3
+    MaxBorrows = 3
+    MaxUnwrapRetries = 2
+    DecrementBeforeCheckUnwrap = false
+    FreeWhenPrevGt1 = false
+    SkipTryUnwrapCas = false
+    t in 0..2
+    dst in 0..2
+    max_states = 200000
+}
+
+mutant shared_dec_before_check_unwrap {
+    override const DecrementBeforeCheckUnwrap = true
+    expect_fail exclusive_unwrap
+}
+
+mutant shared_free_when_prev_gt1 {
+    override const FreeWhenPrevGt1 = true
+    expect_fail payload_freed_iff_zero
+}
+
+mutant shared_skip_unwrap_cas {
+    override const SkipTryUnwrapCas = true
+    expect_fail exclusive_unwrap
+}

@@ -1,0 +1,231 @@
+spec H3Connection
+
+enum Phase { WantHeaders, Body, TrailersDone, Done, Reset }
+enum StreamErr { None, H3MessageError, H3RequestCancelled }
+enum ConnErr {
+    None,
+    H3StreamCreationError,
+    H3ClosedCriticalStream,
+    H3MissingSettings,
+    H3FrameUnexpected,
+    H3IdError,
+    H3MessageError,
+    H3RequestCancelled
+}
+enum LastOp {
+    Init,
+    OpenUni,
+    Duplicate,
+    CloseCritical,
+    SecondSettings,
+    Settings,
+    ControlData,
+    EarlyData,
+    GoAway,
+    Request,
+    FailStream
+}
+
+const AllowEarlyData: bool
+const AllowDuplicateControl: bool
+const AllowIncreasingGoAway: bool
+const KillOnStreamError: bool
+
+var uni_streams: [4]int
+var control_settings_seen: bool
+var req_streams: [2]Phase
+var goaway_id: int
+var previous_goaway: int
+var conn_closed_error: ConnErr
+var stream_errors: [2]StreamErr
+var last: LastOp
+
+init {
+    forall k in 0..3: uni_streams[k] == 0
+    control_settings_seen == false
+    req_streams[0] == Phase::WantHeaders
+    req_streams[1] == Phase::WantHeaders
+    goaway_id == 8
+    previous_goaway == 8
+    conn_closed_error == ConnErr::None
+    stream_errors[0] == StreamErr::None
+    stream_errors[1] == StreamErr::None
+    last == LastOp::Init
+}
+
+action open_uni(k: int) {
+    require conn_closed_error == ConnErr::None
+    require k >= 0 and k <= 3
+    require uni_streams[k] < 2
+    let is_crit = k < 3
+    if is_crit and uni_streams[k] != 0 and !(k == 0 and AllowDuplicateControl) {
+        conn_closed_error' = ConnErr::H3StreamCreationError
+    } else {
+        uni_streams'[k] = uni_streams[k] + 1
+    }
+    last' = if is_crit and uni_streams[k] != 0 then LastOp::Duplicate else LastOp::OpenUni
+}
+
+action close_critical(k: int) {
+    require conn_closed_error == ConnErr::None
+    require k >= 0 and k <= 2
+    require uni_streams[k] != 0
+    conn_closed_error' = ConnErr::H3ClosedCriticalStream
+    last' = LastOp::CloseCritical
+}
+
+action settings {
+    require conn_closed_error == ConnErr::None
+    require uni_streams[0] != 0
+    last' = if control_settings_seen then LastOp::SecondSettings else LastOp::Settings
+    conn_closed_error' = if control_settings_seen then ConnErr::H3FrameUnexpected else ConnErr::None
+    control_settings_seen' = true
+}
+
+action control_data {
+    require conn_closed_error == ConnErr::None
+    require uni_streams[0] != 0
+    last' = if control_settings_seen then LastOp::ControlData else LastOp::EarlyData
+    if control_settings_seen {
+        conn_closed_error' = ConnErr::H3FrameUnexpected
+    } else if AllowEarlyData {
+        conn_closed_error' = ConnErr::None
+    } else {
+        conn_closed_error' = ConnErr::H3MissingSettings
+    }
+}
+
+action send_goaway(r: int) {
+    require conn_closed_error == ConnErr::None
+    require control_settings_seen
+    require r >= 0 and r <= 1
+    let id = r * 4
+    previous_goaway' = goaway_id
+    last' = LastOp::GoAway
+    if id <= goaway_id or AllowIncreasingGoAway {
+        goaway_id' = id
+    } else {
+        conn_closed_error' = ConnErr::H3IdError
+    }
+}
+
+action advance_want_body(r: int) {
+    require conn_closed_error == ConnErr::None
+    require r >= 0 and r <= 1
+    require req_streams[r] == Phase::WantHeaders
+    require r * 4 < goaway_id
+    req_streams'[r] = Phase::Body
+    last' = LastOp::Request
+}
+
+action advance_body_trailers(r: int) {
+    require conn_closed_error == ConnErr::None
+    require r >= 0 and r <= 1
+    require req_streams[r] == Phase::Body
+    req_streams'[r] = Phase::TrailersDone
+    last' = LastOp::Request
+}
+
+action advance_body_done(r: int) {
+    require conn_closed_error == ConnErr::None
+    require r >= 0 and r <= 1
+    require req_streams[r] == Phase::Body
+    req_streams'[r] = Phase::Done
+    last' = LastOp::Request
+}
+
+action advance_trailers_done(r: int) {
+    require conn_closed_error == ConnErr::None
+    require r >= 0 and r <= 1
+    require req_streams[r] == Phase::TrailersDone
+    req_streams'[r] = Phase::Done
+    last' = LastOp::Request
+}
+
+action fail_stream(r: int, err_kind: int) {
+    require conn_closed_error == ConnErr::None
+    require r >= 0 and r <= 1
+    require err_kind >= 0 and err_kind <= 1
+    require req_streams[r] != Phase::Done and req_streams[r] != Phase::Reset
+    req_streams'[r] = Phase::Reset
+    stream_errors'[r] = if err_kind == 0 then StreamErr::H3MessageError else StreamErr::H3RequestCancelled
+    if KillOnStreamError {
+        conn_closed_error' = if err_kind == 0 then ConnErr::H3MessageError else ConnErr::H3RequestCancelled
+    } else {
+        conn_closed_error' = ConnErr::None
+    }
+    last' = LastOp::FailStream
+}
+
+invariant type_ok {
+    (forall k in 0..3: uni_streams[k] >= 0 and uni_streams[k] <= 2)
+    and (goaway_id == 0 or goaway_id == 4 or goaway_id == 8)
+    and (previous_goaway == 0 or previous_goaway == 4 or previous_goaway == 8)
+}
+
+invariant critical_stream_uniqueness_and_permanence {
+    (forall k in 0..2: uni_streams[k] <= 1)
+    and (last == LastOp::Duplicate => conn_closed_error == ConnErr::H3StreamCreationError)
+    and (last == LastOp::CloseCritical => conn_closed_error == ConnErr::H3ClosedCriticalStream)
+}
+
+invariant settings_first_on_control {
+    (last == LastOp::EarlyData => conn_closed_error == ConnErr::H3MissingSettings)
+    and (last == LastOp::SecondSettings => conn_closed_error == ConnErr::H3FrameUnexpected)
+}
+
+invariant goaway_monotonic_non_increasing {
+    goaway_id <= previous_goaway
+}
+
+invariant stream_vs_connection_error_isolation {
+    (last == LastOp::FailStream => conn_closed_error == ConnErr::None)
+    and (last == LastOp::ControlData => conn_closed_error == ConnErr::H3FrameUnexpected)
+    and (forall r in 0..1: (stream_errors[r] != StreamErr::None) == (req_streams[r] == Phase::Reset))
+}
+
+reach grease_stream_ignored_and_request_done {
+    uni_streams[3] > 0 and conn_closed_error == ConnErr::None and req_streams[0] == Phase::Done
+}
+
+reach stream_error_isolated_while_sibling_succeeds {
+    control_settings_seen
+    and conn_closed_error == ConnErr::None
+    and stream_errors[0] == StreamErr::H3MessageError
+    and req_streams[1] == Phase::Done
+}
+
+reach graceful_goaway_drained {
+    goaway_id == 4 and conn_closed_error == ConnErr::None and req_streams[1] == Phase::Done
+}
+
+explore {
+    AllowEarlyData = false
+    AllowDuplicateControl = false
+    AllowIncreasingGoAway = false
+    KillOnStreamError = false
+    k in 0..3
+    r in 0..1
+    err_kind in 0..1
+    max_states = 200000
+}
+
+mutant allow_data_before_settings {
+    override const AllowEarlyData = true
+    expect_fail settings_first_on_control
+}
+
+mutant allow_second_control_stream {
+    override const AllowDuplicateControl = true
+    expect_fail critical_stream_uniqueness_and_permanence
+}
+
+mutant allow_increasing_goaway {
+    override const AllowIncreasingGoAway = true
+    expect_fail goaway_monotonic_non_increasing
+}
+
+mutant stream_error_kills_connection {
+    override const KillOnStreamError = true
+    expect_fail stream_vs_connection_error_isolation
+}

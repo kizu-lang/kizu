@@ -1,15 +1,15 @@
 # ownership モデル
 
 `internal/ownership`(`compiler/src/internal/ownership/`)の borrow / move / deinit
-検査を Quint で書いたモデルと、そのモデルから作ったプログラムを checker に当てる
+検査を `koto` で書いたモデルと、そのモデルから作ったプログラムを checker に当てる
 モデルベーステストです。
 
 ```
-spec/ownership/ownership.qnt        モデル: checker の判定、実行時の意味、プログラムの生成器、性質
-spec/ownership/ownership_test.qnt   既知の形に対するモデルの判定(quint test)
-scripts/ownership-mbt/main.kizu     quint run の trace を層化して fixture に書く(Kizu)
-compiler/tests/mbt/ownership.json   その fixture(checked in)
-compiler/src/ownership_mbt_test.kizu  fixture を Kizu にして compiler/ の checker に当て、モデルの予測と比べる
+spec/ownership/ownership.koto        モデル: checker の判定、実行時の意味、プログラムの生成器、性質
+spec/ownership/ownership_test.koto   既知の形に対するモデルの判定(koto test)
+scripts/ownership-mbt/main.kizu      koto sim の ITF trace を層化して fixture に書く(Kizu)
+compiler/tests/mbt/ownership.json    その fixture(checked in)
+compiler/src/ownership_mbt_test.kizu fixture を Kizu にして compiler/ の checker に当て、モデルの予測と比べる
 ```
 
 ## 範囲
@@ -172,15 +172,15 @@ check を in-process で走らせ、最初の診断の文面をクラスに分�
 ## 実行方法
 
 ```sh
-just spec-ownership                                  # quint test、健全性の探索、fixture の再生成
+just spec-ownership                                  # koto test、健全性の探索、fixture の再生成
 just selfhost                                        # compiler/ の checker に当てる(kizu test compiler に含まれる)
 ```
 
-生成器は `kizu run scripts/ownership-mbt/main.kizu -- -seeds 10 -per 1000000`(`kizu` は
+生成器は `KOTO=target/koto/bin/koto kizu run scripts/ownership-mbt/main.kizu -- -seeds 10 -per 1000000`(`kizu` は
 `just stage1` で build したもの)のように `--` の後に `-model` / `-out` / `-samples` / `-seeds` / `-per` / `-modes` を取ります。
 
-`quint`(0.33、rust backend)が PATH に要ります。Java は要りません。`kizu test compiler`
-は Quint を動かさず、checked-in の fixture だけを読みます。モデルを変えたら
+`koto` は `scripts/ensure-koto.sh` が stage1 から自動ビルドします。`kizu test compiler`
+は `koto` を動かさず、checked-in の fixture だけを読みます。モデルを変えたら
 `just spec-ownership` で fixture を作り直してください。
 
 ## 残課題

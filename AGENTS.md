@@ -92,18 +92,21 @@ commit 前は原則 `pre-commit run --all-files` を通してください(数秒
 
 ## 形式仕様
 
-`spec/` の Lean、TLA+、Quint は `just selfhost` でも CI でも動かしません。CI を長くしないためで、
-対応する箇所を変えた人が手元で回します。形は `spec/README.md` にあります。
+`spec/` の形式仕様はすべて [koto](https://github.com/kizu-lang/koto)(`.koto`)に統一しています。`just selfhost` や CI では
+モデル検査・証明本体は回さず、オフラインのテーブル鮮度検査(`scripts/spec-tables.sh -check` と
+`scripts/machine-koto/main.kizu` の単体テスト)だけを走らせます。対応する箇所を変えた人が手元で回します。形は `spec/README.md` にあります。
 
 | 変えたもの | 流すもの |
 | --- | --- |
-| `std::tls` の状態機械 | `just spec-table`(生成と TLC の検査)、`just spec-trace`(Lean) |
-| `spec/tls_*_properties.tla` | `just spec-verify tls` |
-| `spec/*.lean` | `just spec-trace` |
-| `spec/registry.txt` に登録した TLA+ モデル | `just spec-verify <対象>` |
+| `std::tls` / `compiler::ownership_model` の状態機械 | `just spec-table`(生成と `tls` 検査)、`just spec-prove`、`just spec-trace` |
+| `spec/tls_*.koto`、`spec/suite.txt` に登録したモデル | `just spec-verify <対象>`(または `just spec-verify` で全 95 件) |
+| `spec/{agreement,ledger,tls,core_safety}.koto` | `just spec-prove`、`just spec-trace` |
+| `spec/{ir,ownership,unsafecap,cimport}/*.koto` | `just spec-ir` / `spec-ownership` / `spec-unsafecap` / `spec-cimport` |
+| 形式仕様一括検証 | `just spec-all` |
 
-`std::tls` を変えて生成物が古いままなら `just selfhost`(`scripts/check-sources.sh`)が落ちます。生成された範囲と
-`spec/tls_client.tla`、`spec/tls_server.tla` は手で書き換えず、検査を通すために性質を弱めません。
+`std::tls` や `compiler::ownership_model` を変えて生成物が古いままなら `just selfhost`(`scripts/check-sources.sh`)が落ちます。
+生成物(`spec/tls_*_machine.koto`、`spec/{borrow,resource,region}_table.koto`)は手で書き換えず、検査を通すために性質を弱めません。
+`koto` バイナリは `scripts/ensure-koto.sh` が `scripts/koto-rev.txt` の固定リビジョンから `target/koto/bin/koto` へ自動ビルドします(`KOTO` 環境変数で差し替え可能)。
 
 ## PR Workflow
 

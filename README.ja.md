@@ -74,7 +74,7 @@ pre-commit install
 just run examples/hello.kizu  # stage1 をビルドして例を実行
 just check                   # コミット用の検査を実行
 just selfhost                # 完全なブートストラップ検査を実行
-just spec-core               # TLC でコアモデルを検査
+just spec-core               # koto でコアモデルを検査
 just --list                  # 利用できるレシピを表示
 ```
 
