@@ -1167,6 +1167,8 @@ def main(argv=None):
                     solver.close()
                     return 2
                 print(f"tv-direct: SKIP:{error.reason} {source}: {error.detail}")
+                if error.reason in ("does_not_compile", "malformed_mir"):
+                    hard_fail = True
         total = tv.Report()
         for (short, layer), report in totals.items():
             print(f"tv-direct [{short}/{layer}]: {tv.summary(report)}")
@@ -1182,10 +1184,13 @@ def main(argv=None):
             cut_steps |= record.steps
             if record.failed or (args.ci and record.skipped):
                 hard_fail = True
+            if args.cutpoints and not args.ci and not record.proved:
+                print(f"tv-direct cut-point [{short}/mir]: 0 loops proved by induction")
+                hard_fail = True
         if cuts:
             print(f"tv-direct cut-point: {len(cut_proved)} loops proved by induction, steps per post iteration "
                   f"{','.join(map(str, sorted(cut_steps)))}")
-        if args.cutpoints and not args.ci and not cut_proved:
+        if args.cutpoints and not args.ci and not cuts:
             hard_fail = True
         if args.verbose:
             for seconds, label in sorted(total.times, reverse=True)[:15]:
@@ -1194,8 +1199,12 @@ def main(argv=None):
         if sources:
             proved = len(total.proved) + len(total.bounded)
             failing = [label for label, reason, _ in total.skipped if reason == "unimplemented_opcode"]
+            malformed = [label for label, reason, _ in total.skipped if reason == "malformed_mir"]
             hard_unknown = [item for item in total.unknown if not is_expected_unknown(item[1])]
             if total.refuted or hard_unknown or proved < floor:
+                hard_fail = True
+            if malformed:
+                print(f"tv-direct: {len(malformed)} functions have malformed MIR")
                 hard_fail = True
             if failing and (args.ci or any(Path(s).resolve().parent == CORPUS for s in sources)):
                 print(f"tv-direct: {len(failing)} functions use instructions the lifters do not know")
