@@ -1,0 +1,210 @@
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::testing;
+
+fn make_test_func(
+    var r: mem::Region,
+    var module: Module,
+    name_bytes: []u8,
+    param_type_bytes: []u8,
+    ret_type_bytes: []u8,
+    export_abi_bytes: []u8
+) -> Function {
+    let fname = module.names.intern(var r, name_bytes);
+    var params = array::new<Param>(var r);
+    if mem::len(param_type_bytes) > 0 {
+        let pname = module.names.intern(var r, "%x");
+        let ptype = module.names.intern(var r, param_type_bytes);
+        params.push(var r, Param {
+            name: pname,
+            type_name: ptype,
+            passing: Passing::Value
+        });
+    }
+    let ret_type = module.names.intern(var r, ret_type_bytes);
+    let exp_abi = if mem::len(export_abi_bytes) > 0 { module.names.intern(var r, export_abi_bytes) } else { empty_name() };
+    let mod_name = module.names.intern(var r, "test_mod");
+    let fnode = FunctionNode {
+        name: fname,
+        params: move params,
+        return_type: ret_type,
+        blocks: array::new<Block>(var r),
+        export_abi: exp_abi,
+        export_name: empty_name(),
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
+        var_params: 0,
+        module: mod_name,
+        instance: false,
+        cpu: stdtarget::Cpu::Baseline
+    };
+    let handle = module.function_nodes.add(var r, move fnode);
+    let func = Function { node: handle };
+    module.functions.push(var r, func);
+    return func;
+}
+
+fn add_inc_body(
+    var r: mem::Region,
+    var module: Module,
+    func: Function,
+    type_bytes: []u8,
+    const_bytes: []u8,
+    res_name_bytes: []u8
+) -> void {
+    let t = module.names.intern(var r, type_bytes);
+    let entry_name = module.names.intern(var r, "entry");
+    let blk = module.add_block(var r, func, entry_name);
+    let px = module.names.intern(var r, "%x");
+    let pc = module.names.intern(var r, "%c");
+    let c_imm = module.names.intern(var r, const_bytes);
+    let p = Value { name: px, type_name: t };
+    let c = Value { name: pc, type_name: t };
+    let _ = module.emit_instr0(var r, blk, c, Op::Const, empty_name(), c_imm);
+    let rname = module.names.intern(var r, res_name_bytes);
+    let plus = module.names.intern(var r, "+");
+    let sum = Value { name: rname, type_name: t };
+    let _ = module.emit_instr2(var r, blk, sum, Op::Binary, plus, empty_name(), p, c);
+    module.set_terminator(blk, return_terminator(sum));
+    return;
+}
+
+test "pre-opt icf merges alpha-equivalent functions and preserves guards" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let f1 = make_test_func(var r, var module, "mod::inc_a", "i64", "i64", "");
+        add_inc_body(var r, var module, f1, "i64", "1", "%r1");
+        let f2 = make_test_func(var r, var module, "mod::inc_b", "i64", "i64", "");
+        add_inc_body(var r, var module, f2, "i64", "1", "%r2");
+        let f_diff_const = make_test_func(var r, var module, "mod::inc_2", "i64", "i64", "");
+        add_inc_body(var r, var module, f_diff_const, "i64", "2", "%r3");
+        let f_diff_sign = make_test_func(var r, var module, "mod::inc_u64", "u64", "u64", "");
+        add_inc_body(var r, var module, f_diff_sign, "u64", "1", "%r4");
+        let f_export = make_test_func(var r, var module, "mod::inc_exp", "i64", "i64", "c");
+        add_inc_body(var r, var module, f_export, "i64", "1", "%r5");
+        let f_addr = make_test_func(var r, var module, "mod::inc_addr", "i64", "i64", "");
+        add_inc_body(var r, var module, f_addr, "i64", "1", "%r6");
+        let f_main = make_test_func(var r, var module, "main", "", "void", "");
+        let mb_name = module.names.intern(var r, "entry");
+        let mb = module.add_block(var r, f_main, mb_name);
+        let pname = module.names.intern(var r, "%p");
+        let ptype = module.names.intern(var r, "fn(i64) -> i64");
+        let ptr_v = Value { name: pname, type_name: ptype };
+        let addr_target = module.function_name(f_addr);
+        let _ = module.emit_instr0(var r, mb, ptr_v, Op::FuncAddr, addr_target, empty_name());
+        module.set_terminator(mb, return_terminator(empty_value()));
+
+        let merged = compute_pre_opt_icf_in_region(var r, var module);
+        testing::expect_equal<i64>(merged, 1);
+        testing::expect(!module.is_icf_alias(module.function_name(f1)));
+        testing::expect(module.is_icf_alias(module.function_name(f2)));
+        testing::expect(same_name(module.icf_canonical(module.function_name(f2)), module.function_name(f1)));
+        testing::expect(!module.is_icf_alias(module.function_name(f_diff_const)));
+        testing::expect(!module.is_icf_alias(module.function_name(f_diff_sign)));
+        testing::expect(!module.is_icf_alias(module.function_name(f_export)));
+        testing::expect(!module.is_icf_alias(module.function_name(f_addr)));
+    }
+}
+
+test "pre-opt icf merges structurally equivalent structs and header-only containers" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let fx_name = module.names.intern(var r, "x");
+        let fy_name = module.names.intern(var r, "y");
+        let i64_name = module.names.intern(var r, "i64");
+        let tag_a_name = module.names.intern(var r, "TagA");
+        let tag_b_name = module.names.intern(var r, "TagB");
+        var fields_a = array::new<Field>(var r);
+        fields_a.push(var r, Field { name: fx_name, type_name: i64_name });
+        let _ = module.structs.put(var r, "TagA", Struct { name: tag_a_name, fields: move fields_a });
+        var fields_b = array::new<Field>(var r);
+        fields_b.push(var r, Field { name: fy_name, type_name: i64_name });
+        let _ = module.structs.put(var r, "TagB", Struct { name: tag_b_name, fields: move fields_b });
+
+        let entry_name = module.names.intern(var r, "entry");
+        let vx_name = module.names.intern(var r, "%x");
+        let vv_name = module.names.intern(var r, "%v");
+
+        let ga = make_test_func(var r, var module, "get_a", "TagA", "i64", "");
+        let ba = module.add_block(var r, ga, entry_name);
+        let pa = Value { name: vx_name, type_name: tag_a_name };
+        let ra = Value { name: vv_name, type_name: i64_name };
+        let _ = module.emit_instr1(var r, ba, ra, Op::Field, fx_name, empty_name(), pa);
+        module.set_terminator(ba, return_terminator(ra));
+
+        let gb = make_test_func(var r, var module, "get_b", "TagB", "i64", "");
+        let bb = module.add_block(var r, gb, entry_name);
+        let pb = Value { name: vx_name, type_name: tag_b_name };
+        let rb = Value { name: vv_name, type_name: i64_name };
+        let _ = module.emit_instr1(var r, bb, rb, Op::Field, fy_name, empty_name(), pb);
+        module.set_terminator(bb, return_terminator(rb));
+
+        let arr_u8_name = module.names.intern(var r, "&std::array::Array<u8>");
+        let arr_taga_name = module.names.intern(var r, "&std::array::Array<TagA>");
+
+        let la = make_test_func(var r, var module, "len_u8", "&std::array::Array<u8>", "i64", "");
+        let bla = module.add_block(var r, la, entry_name);
+        let pla = Value { name: vx_name, type_name: arr_u8_name };
+        let rla = Value { name: vv_name, type_name: i64_name };
+        let _ = module.emit_instr1(var r, bla, rla, Op::ArrayLen, empty_name(), empty_name(), pla);
+        module.set_terminator(bla, return_terminator(rla));
+
+        let lb = make_test_func(var r, var module, "len_taga", "&std::array::Array<TagA>", "i64", "");
+        let blb = module.add_block(var r, lb, entry_name);
+        let plb = Value { name: vx_name, type_name: arr_taga_name };
+        let rlb = Value { name: vv_name, type_name: i64_name };
+        let _ = module.emit_instr1(var r, blb, rlb, Op::ArrayLen, empty_name(), empty_name(), plb);
+        module.set_terminator(blb, return_terminator(rlb));
+
+        let merged = compute_pre_opt_icf_in_region(var r, var module);
+        testing::expect_equal<i64>(merged, 2);
+        testing::expect(same_name(module.icf_canonical(module.function_name(gb)), module.function_name(ga)));
+        testing::expect(same_name(module.icf_canonical(module.function_name(lb)), module.function_name(la)));
+    }
+}
+
+test "pre-opt icf skips debug_info and excludes ct secret roots and callers" {
+    region r(mem::page_backing()) {
+        var mod_ct = new_module(var r);
+        mod_ct.has_ct_secrets = true;
+        let i64_name = mod_ct.names.intern(var r, "i64");
+        let entry_name = mod_ct.names.intern(var r, "entry");
+        let vx = mod_ct.names.intern(var r, "%x");
+        let vs = mod_ct.names.intern(var r, "%s");
+        let root_a = make_test_func(var r, var mod_ct, "mod::ct_root_a", "i64", "i64", "");
+        let ba = mod_ct.add_block(var r, root_a, entry_name);
+        let _ = mod_ct.emit_instr1(var r, ba, Value { name: vs, type_name: i64_name }, Op::CtSecret, empty_name(), empty_name(), Value { name: vx, type_name: i64_name });
+        mod_ct.set_terminator(ba, return_terminator(Value { name: vs, type_name: i64_name }));
+        let root_b = make_test_func(var r, var mod_ct, "mod::ct_root_b", "i64", "i64", "");
+        let bb = mod_ct.add_block(var r, root_b, entry_name);
+        let _ = mod_ct.emit_instr1(var r, bb, Value { name: vs, type_name: i64_name }, Op::CtSecret, empty_name(), empty_name(), Value { name: vx, type_name: i64_name });
+        mod_ct.set_terminator(bb, return_terminator(Value { name: vs, type_name: i64_name }));
+        let caller_a = make_test_func(var r, var mod_ct, "mod::ct_caller_a", "i64", "i64", "");
+        let bca = mod_ct.add_block(var r, caller_a, entry_name);
+        let root_a_name = mod_ct.function_name(root_a);
+        let _ = mod_ct.emit_instr1(var r, bca, Value { name: vs, type_name: i64_name }, Op::Call, root_a_name, empty_name(), Value { name: vx, type_name: i64_name });
+        mod_ct.set_terminator(bca, return_terminator(Value { name: vs, type_name: i64_name }));
+        let caller_b = make_test_func(var r, var mod_ct, "mod::ct_caller_b", "i64", "i64", "");
+        let bcb = mod_ct.add_block(var r, caller_b, entry_name);
+        let _ = mod_ct.emit_instr1(var r, bcb, Value { name: vs, type_name: i64_name }, Op::Call, root_a_name, empty_name(), Value { name: vx, type_name: i64_name });
+        mod_ct.set_terminator(bcb, return_terminator(Value { name: vs, type_name: i64_name }));
+        let plain_a = make_test_func(var r, var mod_ct, "mod::plain_a", "i64", "i64", "");
+        add_inc_body(var r, var mod_ct, plain_a, "i64", "1", "%r1");
+        let plain_b = make_test_func(var r, var mod_ct, "mod::plain_b", "i64", "i64", "");
+        add_inc_body(var r, var mod_ct, plain_b, "i64", "1", "%r2");
+        testing::expect_equal<i64>(compute_pre_opt_icf_in_region(var r, var mod_ct), 1);
+        testing::expect(!mod_ct.is_icf_alias(mod_ct.function_name(root_b)));
+        testing::expect(!mod_ct.is_icf_alias(mod_ct.function_name(caller_b)));
+        testing::expect(mod_ct.is_icf_alias(mod_ct.function_name(plain_b)));
+
+        var mod_dbg = new_module(var r);
+        mod_dbg.debug_info = true;
+        let c = make_test_func(var r, var mod_dbg, "mod::c", "i64", "i64", "");
+        add_inc_body(var r, var mod_dbg, c, "i64", "1", "%r1");
+        let d = make_test_func(var r, var mod_dbg, "mod::d", "i64", "i64", "");
+        add_inc_body(var r, var mod_dbg, d, "i64", "1", "%r2");
+        testing::expect_equal<i64>(compute_pre_opt_icf_in_region(var r, var mod_dbg), 0);
+    }
+}

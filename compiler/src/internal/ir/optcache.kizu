@@ -1774,6 +1774,9 @@ pub fn optcache_stage_a(
                 keep_target_reachable_functions_in_region(var src_r, var module, cache.prune_roots, abi_bytes);
             }
         }
+        if stdtarget::is_native(target) {
+            let _ = compute_pre_opt_icf_in_region(var src_r, var module);
+        }
         let count = module.functions.len();
         if recursive.len() > 0 {
             region rec_r(src_r) {
@@ -1842,6 +1845,7 @@ pub fn optcache_stage_a(
             var hit_shard = array::with_capacity<i64>(var opt_r, count);
             var hit_entry = array::with_capacity<i64>(var opt_r, count);
             var stage_a_dirty = array::new<i64>(var opt_r);
+            var non_alias_count = 0;
             if cache.enabled {
                 var digest_sc = new_fn_digest_scratch(var opt_r, src_limit);
                 var seen_gen = array::with_capacity<i64>(var opt_r, src_limit);
@@ -1853,6 +1857,17 @@ pub fn optcache_stage_a(
                 var tmp_dig = string::new(var opt_r);
                 let ctx_bytes = ctx_dig.as_bytes();
                 for 0..count |fi| {
+                    let fname = module.function_name(module.functions.get_or_panic(fi));
+                    if module.is_icf_alias(fname) {
+                        let empty_sak = string::new(var cache_r);
+                        cache.stage_a_keys.push(var cache_r, move empty_sak);
+                        stage_a_hit.push(var opt_r, false);
+                        hit_shard.push(var opt_r, 0 - 1);
+                        hit_entry.push(var opt_r, 0 - 1);
+                        cache.skip_verify[fi] = true;
+                        continue;
+                    }
+                    non_alias_count = non_alias_count + 1;
                     var sak_tmp = string::new(var opt_r);
                     opt_compute_stage_a_key(
                         var opt_r, ctx_bytes, module, fi, func_by_name_id, read_only_flags,
@@ -1863,7 +1878,7 @@ pub fn optcache_stage_a(
                     var s_idx = 0 - 1;
                     var e_idx = 0 - 1;
                     if cache.loaded_fn_count > 0 {
-                        let fn_text = name_text(module.names, module.function_name(module.functions.get_or_panic(fi)));
+                        let fn_text = name_text(module.names, fname);
                         let fn_bytes = fn_text.as_bytes();
                         if cache.fn_shard.get(fn_bytes) |si| {
                             if cache.fn_entry.get(fn_bytes) |ei| {
@@ -1892,15 +1907,21 @@ pub fn optcache_stage_a(
                 }
             } else {
                 for 0..count |fi| {
+                    let fname = module.function_name(module.functions.get_or_panic(fi));
                     let empty_sak = string::new(var cache_r);
                     cache.stage_a_keys.push(var cache_r, move empty_sak);
                     stage_a_hit.push(var opt_r, false);
                     hit_shard.push(var opt_r, 0 - 1);
                     hit_entry.push(var opt_r, 0 - 1);
-                    stage_a_dirty.push(var opt_r, fi);
+                    if module.is_icf_alias(fname) {
+                        cache.skip_verify[fi] = true;
+                    } else {
+                        non_alias_count = non_alias_count + 1;
+                        stage_a_dirty.push(var opt_r, fi);
+                    }
                 }
             }
-            let use_full_parallel = !cache.enabled or cache.loaded_fn_count == 0 or stage_a_dirty.len() * 2 >= count;
+            let use_full_parallel = !cache.enabled or cache.loaded_fn_count == 0 or stage_a_dirty.len() * 2 >= non_alias_count;
             if use_full_parallel {
                 cache.ran_parallel = true;
                 var stage_a_module = clone_module_shell_for_stage(var stage_a_r, module);
@@ -1920,6 +1941,7 @@ pub fn optcache_stage_a(
                 var pure_map = map::new<i64, bool>(var stage_a_r);
                 if optimize_opt {
                     pure_map = collect_pure_functions(var stage_a_r, stage_a_module);
+                    propagate_icf_pure(var stage_a_r, stage_a_module, var pure_map);
                 }
                 if cache.enabled {
                     var seen_call_gen = array::new<i64>(var opt_r);
@@ -1927,6 +1949,9 @@ pub fn optcache_stage_a(
                     var sum_gen = 0;
                     for 0..count |fi| {
                         let sf = stage_a_module.functions.get_or_panic(fi);
+                        if stage_a_module.is_icf_alias(stage_a_module.function_name(sf)) {
+                            continue;
+                        }
                         let cs = cache.call_callees.len();
                         let rs = cache.ref_callees.len();
                         let rfs_s = cache.rfs.len();
@@ -1949,6 +1974,12 @@ pub fn optcache_stage_a(
                     }
                     var sb_buf = string::new(var opt_r);
                     for 0..count |fi| {
+                        if module.is_icf_alias(module.function_name(module.functions.get_or_panic(fi))) {
+                            let empty_sbk = string::new(var cache_r);
+                            cache.stage_b_keys.push(var cache_r, move empty_sbk);
+                            cache.stage_b_hit.push(var cache_r, true);
+                            continue;
+                        }
                         var sbk_tmp = string::new(var opt_r);
                         if cache.stage_a_keys.at(fi) |sak| {
                             let sak_bytes = sak.as_bytes();
@@ -2078,6 +2109,7 @@ pub fn optcache_stage_a(
                     var opt_r, module, cache.pure_cand_flags, cache.call_callees, cache.call_starts, cache.call_lens,
                     src_limit, var pure_flags
                 );
+                propagate_icf_pure_flags(module, var pure_flags);
             } else {
                 for 0..src_limit |_i| {
                     pure_flags.push(var opt_r, false);
@@ -2085,6 +2117,12 @@ pub fn optcache_stage_a(
             }
             var sb_buf = string::new(var opt_r);
             for 0..count |fi| {
+                if module.is_icf_alias(module.function_name(module.functions.get_or_panic(fi))) {
+                    let empty_sbk = string::new(var cache_r);
+                    cache.stage_b_keys.push(var cache_r, move empty_sbk);
+                    cache.stage_b_hit.push(var cache_r, true);
+                    continue;
+                }
                 var sbk_tmp = string::new(var opt_r);
                 if cache.stage_a_keys.at(fi) |sak| {
                     let sak_bytes = sak.as_bytes();
@@ -2130,6 +2168,14 @@ pub fn optcache_stage_a(
             out_module = clone_module_shell_for_stage(var out_r, stage_a_module);
             var out_dig_sc = new_fn_digest_scratch(var opt_r, out_module.names.id_limit() + 256);
             for 0..count |fi| {
+                let src_fn = module.functions.get_or_panic(fi);
+                if module.is_icf_alias(module.function_name(src_fn)) {
+                    append_icf_stub_fn(var out_r, module, src_fn, var out_module);
+                    let empty_fd = string::new(var cache_r);
+                    cache.final_digests.push(var cache_r, move empty_fd);
+                    cache.skip_verify[fi] = true;
+                    continue;
+                }
                 var decoded_ok = false;
                 if cache.stage_b_hit.get_or_panic(fi) {
                     let si = hit_shard.get_or_panic(fi);
@@ -2259,6 +2305,11 @@ pub fn optcache_finish_and_verify(
                 var out_dig_sc = new_fn_digest_scratch(var fin_r, out_module.names.id_limit());
                 for 0..count |fi| {
                     let ofn = out_module.functions.get_or_panic(fi);
+                    if out_module.is_icf_alias(out_module.function_name(ofn)) {
+                        let empty_fd = string::new(var cache_r);
+                        cache.final_digests.push(var cache_r, move empty_fd);
+                        continue;
+                    }
                     let fid = name_id(out_module.function_name(ofn));
                     var copied = false;
                     if out_module.cached_ir_digests.at(fid) |existing| {
@@ -2286,6 +2337,9 @@ pub fn optcache_finish_and_verify(
             var mod_dirty = array::new<bool>(var fin_r);
             for 0..count |fi| {
                 let fnode = out_module.function_nodes.at(out_module.functions.get_or_panic(fi).node);
+                if out_module.is_icf_alias(fnode.name) {
+                    continue;
+                }
                 let mtext = name_text(out_module.names, fnode.module);
                 let mbytes = mtext.as_bytes();
                 let mkey = if mem::len(mbytes) > 0 { mbytes } else { "_root" };
@@ -2390,8 +2444,11 @@ pub fn optcache_finish_and_verify(
         var rebuilt_recursive = array::with_capacity<Function>(var out_r, cache.recursive_indices.len());
         for 0..cache.recursive_indices.len() |ri| {
             let idx = cache.recursive_indices.get_or_panic(ri);
-            rebuilt_recursive.push(var out_r, out_module.functions.get_or_panic(idx));
-            cache.skip_verify[idx] = false;
+            let rf = out_module.functions.get_or_panic(idx);
+            if !out_module.is_icf_alias(out_module.function_name(rf)) {
+                rebuilt_recursive.push(var out_r, rf);
+                cache.skip_verify[idx] = false;
+            }
         }
         pack_recursive_parameters(var out_r, var out_module, rebuilt_recursive, recursive_arg_reg_limit(target, arm64));
     }
