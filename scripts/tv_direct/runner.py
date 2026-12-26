@@ -899,7 +899,8 @@ class Solver(tv.Solver):
 
 
 ABSTRACT_RLIMIT = 5_000_000
-PRODUCT_ABSTRACT_RLIMIT = 1_500_000
+QFBV_RLIMIT = 1_000_000
+PRODUCT_ABSTRACT_ASSERT_LIMIT = 128
 FEASIBLE_RLIMIT = 1_000_000
 FEASIBLE_LIMIT = 64
 DECLARED = re.compile(r"^\((?:declare-const|define-fun) (\S+) ", re.M)
@@ -962,10 +963,12 @@ def prove(solver, problem):
 def prove_uncached(solver, problem):
     products = check_command(problem.script) == PORTFOLIO
     divides = any(head in line for line in problem.script for head in DIVIDE)
-    abstracted = abstract(problem.script, problem.check) if divides else None
+    abstracted = abstract(problem.script, problem.check) if divides or products else None
+    if abstracted is not None and not divides and len(abstracted[0]) - len(problem.script) > PRODUCT_ABSTRACT_ASSERT_LIMIT:
+        abstracted = None
     if abstracted is not None and check_command(abstracted[0]) != PORTFOLIO:
         script, check = abstracted
-        solver.fresh(PRODUCT_ABSTRACT_RLIMIT if products else ABSTRACT_RLIMIT)
+        solver.fresh(ABSTRACT_RLIMIT)
         solver.send("\n".join(script))
         solver.send(f"(assert {check})")
         solver.send(f"(check-sat-using {BLAST_TACTIC})")
@@ -977,23 +980,36 @@ def prove_uncached(solver, problem):
     return prove_concrete(solver, problem)
 
 
+def run_concrete(solver, script, assertion=None):
+    cmd = check_command(script)
+    if cmd == PORTFOLIO:
+        solver.fresh(QFBV_RLIMIT)
+        solver.send("\n".join(script))
+        if assertion is not None:
+            solver.send(f"(assert {assertion})")
+        solver.send("(check-sat-using qfbv)")
+        verdict, errors = solver.answer()
+        if verdict in ("sat", "unsat") and not errors:
+            return verdict, errors
+        cmd = BIT_BLAST
+    solver.fresh()
+    solver.send("\n".join(script))
+    if assertion is not None:
+        solver.send(f"(assert {assertion})")
+    solver.send(cmd)
+    return solver.answer()
+
+
 def prove_concrete(solver, problem, vacuity_only=False):
     if problem.bounded:
-        solver.fresh()
-        solver.send("\n".join(problem.script))
-        solver.send(check_command(problem.script))
-        verdict, errors = solver.answer()
+        verdict, errors = run_concrete(solver, problem.script)
         if errors:
             return "error", errors
         if verdict != "sat":
             return ("vacuous" if verdict == "unsat" else verdict), ""
         if vacuity_only:
             return "unsat", {}
-    solver.fresh()
-    solver.send("\n".join(problem.script))
-    solver.send(f"(assert {problem.check})")
-    solver.send(check_command(problem.script))
-    verdict, errors = solver.answer()
+    verdict, errors = run_concrete(solver, problem.script, problem.check)
     model = {}
     if verdict == "sat":
         inputs, shown, _ = problem.shown
@@ -1096,6 +1112,10 @@ def check_cutpoints(solver, ssa_text, stage, steps, label, names):
     return found
 
 
+def is_expected_unknown(detail):
+    return detail in ("unknown", "unknown {}") or detail.startswith("vacuous")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="tv-direct", description=DESCRIPTION)
     parser.add_argument("kizu", type=Path)
@@ -1106,6 +1126,7 @@ def main(argv=None):
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--timeout", type=int, default=20)
     parser.add_argument("--ci", action="store_true")
+    parser.add_argument("--cutpoints", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--min-proved", type=int)
     parser.add_argument("--all-tiers", action="store_true")
@@ -1125,12 +1146,13 @@ def main(argv=None):
     sources = list(args.sources)
     if args.ci or (not sources and not args.self_test):
         sources = CI_SOURCES + sources
-    ok = True
+    hard_fail = False
     with tempfile.TemporaryDirectory(prefix="tv-direct-") as workdir:
         build = Build(kizu, workdir)
         totals = {}
         cuts = {}
-        plan = [(source, tiered(targets) if args.all_tiers else targets, layers, None if args.ci else "all", True)
+        plan = [(source, tiered(targets) if args.all_tiers else targets, layers,
+                 "all" if args.cutpoints and not args.ci else None, not args.cutpoints or args.ci)
                 for source in sources]
         if args.ci:
             plan += [(source, planned(targets, tiers), args.layer or ["obj"], None, True) for source, tiers in CI_PLAN]
@@ -1141,8 +1163,12 @@ def main(argv=None):
                            checks)
             except Unsupported as error:
                 if Path(source).resolve().parent == CORPUS:
-                    raise SystemExit(f"tv-direct: {error.detail}")
+                    print(f"tv-direct: {error.detail}", file=sys.stderr)
+                    solver.close()
+                    return 2
                 print(f"tv-direct: SKIP:{error.reason} {source}: {error.detail}")
+                if error.reason in ("does_not_compile", "malformed_mir"):
+                    hard_fail = True
         total = tv.Report()
         for (short, layer), report in totals.items():
             print(f"tv-direct [{short}/{layer}]: {tv.summary(report)}")
@@ -1157,25 +1183,41 @@ def main(argv=None):
             cut_proved += record.proved
             cut_steps |= record.steps
             if record.failed or (args.ci and record.skipped):
-                ok = False
+                hard_fail = True
+            if args.cutpoints and not args.ci and not record.proved:
+                print(f"tv-direct cut-point [{short}/mir]: 0 loops proved by induction")
+                hard_fail = True
         if cuts:
             print(f"tv-direct cut-point: {len(cut_proved)} loops proved by induction, steps per post iteration "
                   f"{','.join(map(str, sorted(cut_steps)))}")
+        if args.cutpoints and not args.ci and not cuts:
+            hard_fail = True
         if args.verbose:
             for seconds, label in sorted(total.times, reverse=True)[:15]:
                 print(f"  {seconds:6.2f}s {label}")
+        timeout_only = False
         if sources:
             proved = len(total.proved) + len(total.bounded)
             failing = [label for label, reason, _ in total.skipped if reason == "unimplemented_opcode"]
-            ok = ok and not total.refuted and not total.unknown and proved >= floor
+            malformed = [label for label, reason, _ in total.skipped if reason == "malformed_mir"]
+            hard_unknown = [item for item in total.unknown if not is_expected_unknown(item[1])]
+            if total.refuted or hard_unknown or proved < floor:
+                hard_fail = True
+            if malformed:
+                print(f"tv-direct: {len(malformed)} functions have malformed MIR")
+                hard_fail = True
             if failing and (args.ci or any(Path(s).resolve().parent == CORPUS for s in sources)):
                 print(f"tv-direct: {len(failing)} functions use instructions the lifters do not know")
-                ok = False
+                hard_fail = True
             if proved < floor:
                 print(f"tv-direct: {proved} proved is below the floor of {floor}")
+            timeout_only = bool(total.unknown) and not hard_fail
         if args.self_test:
             from .selftest import self_test
-            ok = self_test(solver, build, args.steps) and ok
+            if not self_test(solver, build, args.steps):
+                hard_fail = True
     solver.close()
     print(f"tv-direct: {time.monotonic() - started:.1f}s")
-    return 0 if ok else 1
+    if hard_fail:
+        return 2
+    return 1 if timeout_only else 0

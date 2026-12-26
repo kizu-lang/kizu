@@ -100,11 +100,20 @@ class MirSimd:
                      total)
             return
         if op in ("PackedBitmask", "PackedMaskTest"):
-            if op == "PackedMaskTest" and lifter.number(inst, "imm") == 2 and self.arm:
+            if op == "PackedMaskTest" and self.arm:
                 source = self.vreg(machine, state, rn, 128)
-                parts = L.split(source, 128, 16)
-                narrowed = [extract(11, 4, part, 16) for part in parts]
-                lifter.put(machine, state, rd, machine.ctx.bind(L.join(narrowed)))
+                imm = lifter.number(inst, "imm")
+                if imm == 2:
+                    parts = L.split(source, 128, 16)
+                    narrowed = [extract(11, 4, part, 16) for part in parts]
+                    lifter.put(machine, state, rd, machine.ctx.bind(L.join(narrowed)))
+                    return
+                test = "bvult" if imm == 1 else "bvugt"
+                lanes = L.split(source, 128, 8)
+                best = lanes[0]
+                for item in lanes[1:]:
+                    best = machine.ctx.bind(ite(f"({test} {item} {best})", item, best), "(_ BitVec 8)")
+                lifter.put(machine, state, rd, machine.ctx.bind(zext(best, 8, 64)))
                 return
             total = 8 * width
             source = self.vreg(machine, state, rn, total)

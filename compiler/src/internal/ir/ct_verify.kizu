@@ -1,5 +1,6 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
+import compiler::internal::typ;
 import std::array;
 import std::map;
 import std::mem;
@@ -484,6 +485,10 @@ fn visit_instr(
             if carries_memory(module, source.type_name) and module.names.is_integer_type(node.result.type_name) {
                 return null;
             }
+            if is_pointer_to_reference_cast(module, node) and memory_tainted(module, run, source, 8) {
+                mark_all(var run_r, var run, node.result);
+                return null;
+            }
             propagate_inputs(var run_r, module, var run, node);
             return null;
         },
@@ -592,8 +597,17 @@ fn visit_store(var run_r: mem::Region, module: Module, var run: CtRun in run_r, 
     if stored {
         var writes_scalars = false;
         if scalar_cell {
-            if node.args.get(1) |stored_val| {
-                writes_scalars = holds_scalars(module, stored_val.type_name);
+            if node.args.get(0) |target| {
+                if !module.names.is_pointer_value(target.type_name) {
+                    if node.args.get(1) |stored_val| {
+                        if holds_scalars(module, stored_val.type_name) {
+                            writes_scalars = true;
+                        } else if node.op != Op::FieldRefSet and !module.names.is_buffer_type(stored_val.type_name) and
+                            scalars_tainted(module, run, stored_val, 8) {
+                            writes_scalars = true;
+                        }
+                    }
+                }
             }
         }
         if node.args.get(0) |target| {
@@ -604,12 +618,48 @@ fn visit_store(var run_r: mem::Region, module: Module, var run: CtRun in run_r, 
     return null;
 }
 
+fn loads_from_contents(module: Module, node: InstrNode, source: Value) -> bool {
+    if module.names.is_pointer_value(source.type_name) {
+        return true;
+    }
+    let ct = op_traits(node.op).ct;
+    if ct == CtClass::IndexedLoadArg1 or ct == CtClass::VectorLoadIndexed {
+        return true;
+    }
+    return ct == CtClass::LoadFromArg0 and node.op != Op::RefLoad and node.op != Op::VolatileLoad and node.op != Op::AtomicLoad;
+}
+
+fn optional_inner_type(module: Module, type_name: Name) -> ?Name {
+    let retained = name_text(module.names, type_name);
+    let bytes = retained.as_bytes();
+    if typ::optional_elem(bytes) |elem| {
+        return module.names.lookup(elem);
+    }
+    return null;
+}
+
+fn optional_public_tag_load(module: Module, run: CtRun, node: InstrNode) -> bool {
+    if node.op != Op::ArrayGet and node.op != Op::ArrayPop and node.op != Op::MapGet {
+        return false;
+    }
+    if node.args.get(1) |key| {
+        if memory_tainted(module, run, key, 8) or scalars_tainted(module, run, key, 8) {
+            return false;
+        }
+    }
+    let elem = optional_inner_type(module, node.result.type_name) orelse return false;
+    return plain_scalar(module, elem) or module.names.is_buffer_type(elem);
+}
+
 fn visit_load(var run_r: mem::Region, module: Module, var run: CtRun in run_r, node: InstrNode) -> ?CtReason {
     if node.args.get(0) |source| {
-        if memory_tainted(module, run, source, 8) {
+        let mem_tainted = memory_tainted(module, run, source, 8);
+        if mem_tainted {
             mark(var run_r, var run, node.result);
         }
-        if !plain_scalar(module, node.result.type_name) and scalars_tainted(module, run, source, 8) {
+        if !plain_scalar(module, node.result.type_name) and
+            (scalars_tainted(module, run, source, 8) or
+            (mem_tainted and loads_from_contents(module, node, source) and !optional_public_tag_load(module, run, node))) {
             mark_scalars(var run_r, var run, node.result);
         }
         return null;
@@ -831,12 +881,17 @@ fn sink_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason {
             }
             return null;
         },
-        IndexedTableArg0 => return index_reason(run, node, 0, 64),
-        IndexedArg1 => return index_reason(run, node, 1, 2),
-        IndexedArg1To2 => return index_reason(run, node, 1, 3),
-        IndexedLoadArg1 => return index_reason(run, node, 1, 2),
-        IndexedStoreArg1 => return index_reason(run, node, 1, 2),
-        IndexedRangeArg1 => return index_reason(run, node, 1, 64),
+        IndexedTableArg0 => return index_reason(module, run, node, 0, 64),
+        IndexedArg1 => return index_reason(module, run, node, 1, 2),
+        IndexedArg1To2 => return index_reason(module, run, node, 1, 3),
+        IndexedLoadArg1 => return index_reason(module, run, node, 1, 2),
+        IndexedStoreArg1 => {
+            if node.op == Op::MapInsert or node.op == Op::MapReplace {
+                return index_reason(module, run, node, 1, 3);
+            }
+            return index_reason(module, run, node, 1, 2);
+        },
+        IndexedRangeArg1 => return index_reason(module, run, node, 1, 64),
         VectorLoadIndexed => return scalar_index_reason(module, run, node),
         VectorStoreIndexed => return scalar_index_reason(module, run, node),
         PropagateValue => return null,
@@ -861,11 +916,11 @@ fn float_reason(run: CtRun, node: InstrNode) -> ?CtReason {
     return null;
 }
 
-fn index_reason(run: CtRun, node: InstrNode, first: i64, end: i64) -> ?CtReason {
+fn index_reason(module: Module, run: CtRun, node: InstrNode, first: i64, end: i64) -> ?CtReason {
     var index = first;
     while index < end {
         let arg = node.args.get(index) orelse return null;
-        if is_tainted(run, arg) {
+        if memory_tainted(module, run, arg, 8) {
             return CtReason::Address;
         }
         index = index + 1;
@@ -902,13 +957,43 @@ fn same_object(op: Op) -> bool {
     };
 }
 
+fn view_object(op: Op) -> bool {
+    return op == Op::BufferAsBytes or op == Op::ArrayAsBytes or op == Op::SliceSlice or
+        op == Op::SlicePtr or op == Op::SliceFromPtr or op == Op::PtrOffset;
+}
+
 fn inner_object(op: Op) -> bool {
     return match op_traits(op).alias {
-        InnerSubobjectProj => op != Op::FieldAddr,
+        InnerSubobjectProj => op != Op::FieldAddr and !view_object(op),
         TransparentValue => false,
         SameObjectProj => false,
         None => false,
     };
+}
+
+fn is_buffer_reference(module: Module, type_name: Name) -> bool {
+    let retained = name_text(module.names, type_name);
+    let bytes = retained.as_bytes();
+    var start = 0;
+    if mem::starts_with(bytes, "&var ") {
+        start = 5;
+    } else if mem::starts_with(bytes, "&") {
+        start = 1;
+    } else {
+        return false;
+    }
+    let target = bytes[start..mem::len(bytes)];
+    return mem::len(target) >= 2 and target[0] == '[' and target[1] != ']';
+}
+
+fn is_pointer_to_reference_cast(module: Module, node: InstrNode) -> bool {
+    if node.op != Op::Cast {
+        return false;
+    }
+    let base = node.args.get(0) orelse return false;
+    return module.names.is_pointer_value(base.type_name) and
+        module.names.is_reference_type(node.result.type_name) and
+        !is_buffer_reference(module, node.result.type_name);
 }
 
 fn part_of(var run_r: mem::Region, module: Module, type_name: Name) -> CtPart {
@@ -1063,10 +1148,16 @@ fn scalars_tainted(module: Module, run: CtRun, value: Value, depth: i64) -> bool
         return false;
     }
     let base = node.args.get(0) orelse return false;
-    if node.op == Op::FieldAddr and part_at(run, value) == CtPart::Contents {
+    if is_pointer_to_reference_cast(module, node) {
         return memory_tainted(module, run, base, depth - 1);
     }
-    if node.op == Op::FieldAddr or same_object(node.op) {
+    if node.op == Op::FieldAddr and part_at(run, value) == CtPart::Contents {
+        if is_buffer_reference(module, value.type_name) {
+            return scalars_tainted(module, run, base, depth - 1);
+        }
+        return memory_tainted(module, run, base, depth - 1);
+    }
+    if node.op == Op::FieldAddr or same_object(node.op) or view_object(node.op) {
         return scalars_tainted(module, run, base, depth - 1);
     }
     if inner_object(node.op) {
@@ -1154,9 +1245,12 @@ fn taint_memory(
             Scalars => true,
             Nested => scalars,
         };
+    } else if node.op == Op::Cast and module.names.is_pointer_value(base.type_name) and
+        module.names.is_reference_type(value.type_name) {
+        base_scalars = false;
     } else if same_object(node.op) {
         base_scalars = scalars;
-    } else if !inner_object(node.op) {
+    } else if !inner_object(node.op) and !view_object(node.op) {
         return;
     }
     if needs_taint(run, base, store, base_scalars) {
