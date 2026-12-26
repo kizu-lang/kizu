@@ -899,7 +899,8 @@ class Solver(tv.Solver):
 
 
 ABSTRACT_RLIMIT = 5_000_000
-PRODUCT_ABSTRACT_RLIMIT = 1_500_000
+QFBV_RLIMIT = 1_000_000
+PRODUCT_ABSTRACT_ASSERT_LIMIT = 128
 FEASIBLE_RLIMIT = 1_000_000
 FEASIBLE_LIMIT = 64
 DECLARED = re.compile(r"^\((?:declare-const|define-fun) (\S+) ", re.M)
@@ -962,10 +963,12 @@ def prove(solver, problem):
 def prove_uncached(solver, problem):
     products = check_command(problem.script) == PORTFOLIO
     divides = any(head in line for line in problem.script for head in DIVIDE)
-    abstracted = abstract(problem.script, problem.check) if divides else None
+    abstracted = abstract(problem.script, problem.check) if divides or products else None
+    if abstracted is not None and not divides and len(abstracted[0]) - len(problem.script) > PRODUCT_ABSTRACT_ASSERT_LIMIT:
+        abstracted = None
     if abstracted is not None and check_command(abstracted[0]) != PORTFOLIO:
         script, check = abstracted
-        solver.fresh(PRODUCT_ABSTRACT_RLIMIT if products else ABSTRACT_RLIMIT)
+        solver.fresh(ABSTRACT_RLIMIT)
         solver.send("\n".join(script))
         solver.send(f"(assert {check})")
         solver.send(f"(check-sat-using {BLAST_TACTIC})")
@@ -977,23 +980,36 @@ def prove_uncached(solver, problem):
     return prove_concrete(solver, problem)
 
 
+def run_concrete(solver, script, assertion=None):
+    cmd = check_command(script)
+    if cmd == PORTFOLIO:
+        solver.fresh(QFBV_RLIMIT)
+        solver.send("\n".join(script))
+        if assertion is not None:
+            solver.send(f"(assert {assertion})")
+        solver.send("(check-sat-using qfbv)")
+        verdict, errors = solver.answer()
+        if verdict in ("sat", "unsat") and not errors:
+            return verdict, errors
+        cmd = BIT_BLAST
+    solver.fresh()
+    solver.send("\n".join(script))
+    if assertion is not None:
+        solver.send(f"(assert {assertion})")
+    solver.send(cmd)
+    return solver.answer()
+
+
 def prove_concrete(solver, problem, vacuity_only=False):
     if problem.bounded:
-        solver.fresh()
-        solver.send("\n".join(problem.script))
-        solver.send(check_command(problem.script))
-        verdict, errors = solver.answer()
+        verdict, errors = run_concrete(solver, problem.script)
         if errors:
             return "error", errors
         if verdict != "sat":
             return ("vacuous" if verdict == "unsat" else verdict), ""
         if vacuity_only:
             return "unsat", {}
-    solver.fresh()
-    solver.send("\n".join(problem.script))
-    solver.send(f"(assert {problem.check})")
-    solver.send(check_command(problem.script))
-    verdict, errors = solver.answer()
+    verdict, errors = run_concrete(solver, problem.script, problem.check)
     model = {}
     if verdict == "sat":
         inputs, shown, _ = problem.shown
@@ -1106,6 +1122,7 @@ def main(argv=None):
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--timeout", type=int, default=20)
     parser.add_argument("--ci", action="store_true")
+    parser.add_argument("--cutpoints", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--min-proved", type=int)
     parser.add_argument("--all-tiers", action="store_true")
@@ -1130,7 +1147,8 @@ def main(argv=None):
         build = Build(kizu, workdir)
         totals = {}
         cuts = {}
-        plan = [(source, tiered(targets) if args.all_tiers else targets, layers, None if args.ci else "all", True)
+        plan = [(source, tiered(targets) if args.all_tiers else targets, layers,
+                 "all" if args.cutpoints and not args.ci else None, True)
                 for source in sources]
         if args.ci:
             plan += [(source, planned(targets, tiers), args.layer or ["obj"], None, True) for source, tiers in CI_PLAN]
