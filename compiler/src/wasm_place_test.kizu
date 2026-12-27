@@ -323,6 +323,90 @@ fn wasm_place_append_hex_byte(var r: mem::Region, var out: string::String, byte:
     return;
 }
 
+fn run_browser_module(
+    io: Io, var r: mem::Region, node: []u8, module: ir::Module, script: []u8
+) -> process::Error!void {
+    var encoded = string::new(var r);
+    if wasm::emit_browser_binary_in_region(var r, module, var encoded) |failed| {
+        testing::fail(failed.message.as_bytes());
+        return;
+    }
+    var hex = string::new(var r);
+    let bytes = encoded.as_bytes();
+    var idx = 0;
+    while idx < mem::len(bytes) {
+        wasm_place_append_hex_byte(var r, var hex, bytes[idx]);
+        idx = idx + 1;
+    }
+    var argv = array::new<string::String>(var r);
+    let exec_path = string::from_bytes(var r, node);
+    argv.push(var r, move exec_path);
+    let eval_flag = string::from_bytes(var r, "-e");
+    argv.push(var r, move eval_flag);
+    let script_arg = string::from_bytes(var r, script);
+    argv.push(var r, move script_arg);
+    argv.push(var r, move hex);
+    let child = try process::run(io, var r, argv);
+    testing::expect_equal<i64>(0, child.status);
+    return;
+}
+
+test "Wasm switch conditions survive a skipped use before string selection" {
+    region r(mem::page_backing()) {
+        let source =
+            \\fn label(slot: i64) -> []u8 {
+            \\    if slot == 0 { return "Alpha"; }
+            \\    if slot == 1 { return "Beta"; }
+            \\    if slot == 2 { return "Gamma"; }
+            \\    return "";
+            \\}
+            \\
+            \\export "browser" fn choose(slot: i64, check: bool) -> i64 {
+            \\    let number = if slot == 0 { 11 } else if slot == 1 { 22 } else if slot == 2 { 33 } else { 0 };
+            \\    if check {
+            \\        if slot == 0 { return -1; }
+            \\    }
+            \\    print(label(slot));
+            \\    return number;
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\let output = '';
+            \\function write(stream, ptr, len) {
+            \\    output += Buffer.from(ex.memory.buffer, ptr, len).toString();
+            \\    return 0;
+            \\}
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write}}).exports;
+            \\assert.equal(ex.choose(0n, true), -1n);
+            \\assert.deepEqual([0n, 1n, 2n, 3n].map(i => ex.choose(i, false)), [11n, 22n, 33n, 0n]);
+            \\assert.equal(ex.choose(1n, true), 22n);
+            \\assert.equal(output, 'Alpha\nBeta\nGamma\n\nBeta\n');
+        ;
+        let io = io::blocking();
+        let target = stdtarget::Target::WasmBrowser;
+        var lowered = try lower_test_ir(io, var r, source, target);
+        keep_target_program(var r, var lowered, "browser");
+        if ir::verify_in_region(var r, lowered) |failed| {
+            return testing::fail(failed.message.as_bytes());
+        }
+        let levels = [3]ir::OptLevel { ir::OptLevel::None, ir::OptLevel::Speed, ir::OptLevel::Size };
+        for 0..3 |i| {
+            region case_r(r) {
+                var module = lowered.clone_into(var case_r);
+                if ir::optimize_verifying_each_pass(var case_r, var module, target, levels[i], false) |failed| {
+                    return testing::fail(failed.message.as_bytes());
+                }
+                keep_target_program(var case_r, var module, "browser");
+                try run_browser_module(io, var case_r, "node", module, script);
+            }
+        }
+    }
+}
+
 test "WASM constrained scalar browser exports and signed division avoid double evaluation" {
     region r(mem::page_backing()) {
         let io = io::blocking();
@@ -420,19 +504,6 @@ test "WASM constrained scalar browser exports and signed division avoid double e
                         lowerer.module.set_terminator(b_entry, ir::return_terminator(quot_val));
 
                         keep_target_program(var r, var lowerer.module, "browser");
-                        var encoded = string::new(var r);
-                        if wasm::emit_browser_binary_in_region(var r, lowerer.module, var encoded) |failed| {
-                            let text = failed.error_in(var r, loader.sources);
-                            testing::fail(text.as_bytes());
-                            return;
-                        }
-                        var hex = string::new(var r);
-                        let bytes = encoded.as_bytes();
-                        var idx = 0;
-                        while idx < mem::len(bytes) {
-                            wasm_place_append_hex_byte(var r, var hex, bytes[idx]);
-                            idx = idx + 1;
-                        }
                         let script =
                             \\const assert = require('node:assert/strict');
                             \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
@@ -445,17 +516,7 @@ test "WASM constrained scalar browser exports and signed division avoid double e
                             \\assert.equal(ex.cdiv_once(65536, -2147483648), -2147483648);
                             \\assert.equal(dv.getInt32(65536, true), 1);
                         ;
-                        var argv = array::new<string::String>(var r);
-                        let exec_path = string::from_bytes(var r, node.as_bytes());
-                        argv.push(var r, move exec_path);
-                        let eval_flag = string::from_bytes(var r, "-e");
-                        argv.push(var r, move eval_flag);
-                        let script_arg = string::from_bytes(var r, script);
-                        argv.push(var r, move script_arg);
-                        let hex_arg = string::from_bytes(var r, hex.as_bytes());
-                        argv.push(var r, move hex_arg);
-                        let child = try process::run(io, var r, argv);
-                        testing::expect_equal<i64>(0, child.status);
+                        try run_browser_module(io, var r, node.as_bytes(), lowerer.module, script);
                     },
                 }
             },
