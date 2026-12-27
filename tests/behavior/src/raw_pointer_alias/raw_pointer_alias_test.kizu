@@ -1,4 +1,5 @@
 import std::array;
+import std::map;
 import std::mem;
 import std::testing;
 
@@ -82,6 +83,18 @@ fn sum_returned_view_reads(var count: Count, observed: ptr<const Mark>, limit: i
     return total;
 }
 
+fn sum_chosen_view_reads(var count: Count, observed: ptr<const Mark>, other: []Mark, limit: i64) -> i64 {
+    if limit < 0 { return sum_chosen_view_reads(var count, observed, other, 0); }
+    let view = unsafe view_from_ptr(observed, 1);
+    let marks = if limit > 2 { view } else { other };
+    var total: i64 = 0;
+    for 0..limit |i| {
+        count.value = count.value + i;
+        total = total + marks[0].position;
+    }
+    return total;
+}
+
 fn window_over(marks: []Mark, start: i64) -> Window {
     if start < 0 { return window_over(marks, 0); }
     return Window { marks: marks[start..] };
@@ -135,6 +148,10 @@ test "loops over a borrowed field observe every access through an aliasing point
         testing::expect_equal<i64>(14, sum_returned_view_reads(var cell, unsafe cast<ptr<const Mark>>(raw), 4));
         cell.value = 1;
         testing::expect_equal<i64>(14, sum_held_view_reads(var cell, unsafe cast<ptr<const Mark>>(raw), 4));
+        cell.value = 1;
+        let spare = [1]Mark{ Mark { position: 9 } };
+        let marks = spare.as_slice();
+        testing::expect_equal<i64>(14, sum_chosen_view_reads(var cell, unsafe cast<ptr<const Mark>>(raw), marks, 4));
         cell.value = 1;
         testing::expect_equal<i64>(22, count_past_writes(var cell, unsafe cast<ptr<Mark>>(raw), 3));
         cell.value = 1;
@@ -252,6 +269,244 @@ test "an array element behind a pointer observes writes through its own address"
             testing::expect_equal<i64>(14, sum_element_reads(var count, shelf, 4));
             count.value = 7;
             testing::expect_equal<i64>(708, reread_element(var count, shelf, 100));
+        }
+        unsafe free(raw);
+    }
+}
+
+fn empty_shelves(var r: mem::Region, start: i64) -> array::Array<array::Array<Mark>> {
+    if start < 0 { return empty_shelves(var r, 0); }
+    return array::new<array::Array<Mark>>(var r);
+}
+
+fn sum_moved_element_reads(
+    var r: mem::Region, var count: Count, marks: ptr<array::Array<Mark>>, limit: i64
+) -> i64 {
+    if limit < 0 { return sum_moved_element_reads(var r, var count, marks, 0); }
+    var shelves = empty_shelves(var r, 0);
+    shelves.push(var r, unsafe ptr_read(marks));
+    var total: i64 = 0;
+    if shelves.at(0) |shelf| {
+        if shelf.at(0) |mark| {
+            for 0..limit |i| {
+                count.value = count.value + i;
+                total = total + mark.position;
+            }
+        }
+    }
+    return total;
+}
+
+fn reread_moved_element(
+    var r: mem::Region, var count: Count, marks: ptr<array::Array<Mark>>, scale: i64
+) -> i64 {
+    if scale < 0 { return reread_moved_element(var r, var count, marks, 0); }
+    var shelves = empty_shelves(var r, 0);
+    shelves.push(var r, unsafe ptr_read(marks));
+    var result: i64 = 0;
+    if shelves.at_mut(0) |shelf| {
+        if shelf.at_mut(0) |mark| {
+            let before = mark.position;
+            count.value = before + 1;
+            result = before * scale + mark.position;
+        }
+    }
+    return result;
+}
+
+test "an array moved out of a pointer into another array keeps observing its element" {
+    region r(mem::page_backing()) {
+        var marks = array::new<Mark>(var r);
+        marks.push(var r, Mark { position: 1 });
+        let counts = unsafe mut_view_from_ptr(unsafe cast<ptr<Count>>(first_mark(var marks)), 1);
+        let raw = unsafe malloc(mem::size_of<array::Array<Mark>>());
+        let place = unsafe cast<ptr<array::Array<Mark>>>(raw);
+        unsafe place.* = move marks;
+        with counts[0] |var count| {
+            testing::expect_equal<i64>(14, sum_moved_element_reads(var r, var count, place, 4));
+            count.value = 7;
+            testing::expect_equal<i64>(708, reread_moved_element(var r, var count, place, 100));
+        }
+        unsafe free(raw);
+    }
+}
+
+fn sum_replaced_element_reads(
+    var held: array::Array<Mark>, var count: Count, place: ptr<array::Array<Mark>>, source: ptr<array::Array<Mark>>, limit: i64
+) -> i64 {
+    if limit < 0 { return sum_replaced_element_reads(var held, var count, place, source, 0); }
+    unsafe place.* = unsafe ptr_read(source);
+    var total: i64 = 0;
+    for 0..limit |i| {
+        count.value = i + 1;
+        total = total * 10 + held.get_or_panic(0).position;
+    }
+    for 0..limit |i| {
+        count.value = i + 3;
+        if held.get(0) |mark| { total = total * 10 + mark.position; }
+    }
+    for 0..limit |i| {
+        count.value = i;
+        held.set(0, Mark { position: i + 5 });
+        total = total * 10 + count.value;
+    }
+    for 0..limit |i| {
+        count.value = i;
+        let _ = held.replace(0, Mark { position: i + 7 });
+        total = total * 10 + count.value;
+    }
+    for 0..limit |i| {
+        count.value = i + 1;
+        held.swap(0, 1);
+        total = total * 10 + count.value;
+    }
+    return total;
+}
+
+test "an array replaced through a pointer keeps observing its elements" {
+    region r(mem::page_backing()) {
+        var marks = array::new<Mark>(var r);
+        marks.push(var r, Mark { position: 1 });
+        marks.push(var r, Mark { position: 9 });
+        let counts = unsafe mut_view_from_ptr(unsafe cast<ptr<Count>>(first_mark(var marks)), 1);
+        let raw = unsafe malloc(mem::size_of<array::Array<Mark>>() * 2);
+        let place = unsafe cast<ptr<array::Array<Mark>>>(raw);
+        let source = unsafe ptr_offset(place, 1);
+        unsafe place.* = array::new<Mark>(var r);
+        unsafe source.* = move marks;
+        let holder = unsafe mut_view_from_ptr(place, 1);
+        with holder[0] |var held| {
+            with counts[0] |var count| {
+                testing::expect_equal<i64>(1234567891, sum_replaced_element_reads(var held, var count, place, source, 2));
+            }
+        }
+        unsafe free(raw);
+    }
+}
+
+fn sum_replaced_lookups(
+    var held: map::Map<i64, i64>,
+    var count: Count,
+    place: ptr<map::Map<i64, i64>>,
+    source: ptr<map::Map<i64, i64>>,
+    wanted: i64,
+    limit: i64
+) -> i64 {
+    if limit < 0 { return sum_replaced_lookups(var held, var count, place, source, wanted, 0); }
+    unsafe place.* = unsafe ptr_read(source);
+    var total: i64 = 0;
+    for 0..limit |_| {
+        count.value = count.value ^ 1;
+        total = total * 10 + (held.get(wanted) orelse 0);
+    }
+    for 0..limit |_| {
+        count.value = count.value ^ 1;
+        total = total * 10;
+        if held.contains(wanted) { total = total + 1; }
+    }
+    for 0..limit |_| {
+        count.value = count.value ^ 1;
+        total = total * 10;
+        if held.at(wanted) |_| { total = total + 1; }
+    }
+    for 0..limit |_| {
+        count.value = count.value ^ 1;
+        total = total * 10;
+        if held.at_mut(wanted) |_| { total = total + 1; }
+    }
+    for 0..limit |_| {
+        count.value = count.value ^ 1;
+        total = total * 10 + (held.key_at(0) orelse wanted) - wanted;
+    }
+    return total;
+}
+
+fn word_holding(words: ptr<const i64>, wanted: i64, limit: i64) -> i64 {
+    let view = unsafe view_from_ptr(words, limit);
+    for 0..limit |i| {
+        if view[i] == wanted { return i; }
+    }
+    testing::fail("the map keeps its key outside the memory it was given");
+    return 0;
+}
+
+test "a map replaced through a pointer keeps observing its keys" {
+    let raw = unsafe malloc(4096);
+    let bytes = unsafe mut_view_from_ptr(raw, 4096);
+    region r(mem::fixed_backing(var bytes)) {
+        let wanted = 987654321012;
+        let table = unsafe malloc(mem::size_of<map::Map<i64, i64>>() * 2);
+        let place = unsafe cast<ptr<map::Map<i64, i64>>>(table);
+        let source = unsafe ptr_offset(place, 1);
+        var numbers = map::new<i64, i64>(var r);
+        let _ = numbers.put(var r, wanted, 5);
+        unsafe place.* = map::new<i64, i64>(var r);
+        unsafe source.* = move numbers;
+        let words = unsafe cast<ptr<i64>>(raw);
+        let key = unsafe ptr_offset(words, word_holding(unsafe cast<ptr<const i64>>(raw), wanted, 512));
+        let counts = unsafe mut_view_from_ptr(unsafe cast<ptr<Count>>(key), 1);
+        let holder = unsafe mut_view_from_ptr(place, 1);
+        with holder[0] |var held| {
+            with counts[0] |var count| {
+                testing::expect_equal<i64>(501010110, sum_replaced_lookups(var held, var count, place, source, wanted, 2));
+            }
+        }
+        unsafe free(table);
+    }
+    unsafe free(raw);
+}
+unsafe fn marks_at(address: usize) -> array::Array<Mark> {
+    if address == 0 { return unsafe marks_at(1); }
+    return unsafe ptr_read(unsafe ptr_from_int<ptr<array::Array<Mark>>>(address));
+}
+unsafe fn keep_marks(address: usize, move marks: array::Array<Mark>) -> void {
+    if address == 0 {
+        unsafe keep_marks(1, move marks);
+        return;
+    }
+    unsafe (unsafe ptr_from_int<ptr<array::Array<Mark>>>(address)).* = move marks;
+    return;
+}
+
+fn sum_reads_at_address(var count: Count, address: usize, limit: i64) -> i64 {
+    if limit < 0 { return sum_reads_at_address(var count, address, 0); }
+    var held = unsafe marks_at(address);
+    var total: i64 = 0;
+    if held.at(0) |mark| {
+        for 0..limit |i| {
+            count.value = count.value + i;
+            total = total + mark.position;
+        }
+    }
+    unsafe keep_marks(address, move held);
+    return total;
+}
+
+fn reread_at_address(var count: Count, address: usize, scale: i64) -> i64 {
+    if scale < 0 { return reread_at_address(var count, address, 0); }
+    var held = unsafe marks_at(address);
+    var result: i64 = 0;
+    if held.at(0) |mark| {
+        let before = mark.position;
+        count.value = before + 1;
+        result = before * scale + mark.position;
+    }
+    unsafe keep_marks(address, move held);
+    return result;
+}
+
+test "an array taken from a numeric address keeps observing its element" {
+    region r(mem::page_backing()) {
+        var marks = array::new<Mark>(var r);
+        marks.push(var r, Mark { position: 1 });
+        let counts = unsafe mut_view_from_ptr(unsafe cast<ptr<Count>>(first_mark(var marks)), 1);
+        let raw = unsafe malloc(mem::size_of<array::Array<Mark>>());
+        unsafe (unsafe cast<ptr<array::Array<Mark>>>(raw)).* = move marks;
+        let address = unsafe int_from_ptr<usize>(raw);
+        with counts[0] |var count| {
+            testing::expect_equal<i64>(14, sum_reads_at_address(var count, address, 4));
+            count.value = 7;
+            testing::expect_equal<i64>(708, reread_at_address(var count, address, 100));
         }
         unsafe free(raw);
     }
