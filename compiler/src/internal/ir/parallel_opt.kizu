@@ -137,6 +137,7 @@ pub struct SharedIrMeta {
     header_params: array::Array<Param>,
     pure_flags: array::Array<bool>,
     unsafe_flags: array::Array<bool>,
+    icf_canonical: array::Array<Name>,
     return_fields: array::Array<ReturnFieldFact>,
     threaded_flags: array::Array<bool>,
     target: stdtarget::Target,
@@ -498,10 +499,12 @@ fn build_ir_meta(
     var func_by_name_id = array::with_capacity<i64>(var r, limit);
     var pure_flags = array::with_capacity<bool>(var r, limit);
     var unsafe_flags = array::with_capacity<bool>(var r, limit);
+    var icf_canonical = array::with_capacity<Name>(var r, limit);
     for 0..limit |id| {
         func_by_name_id.push(var r, 0 - 1);
         pure_flags.push(var r, pure.get(id) orelse false);
         unsafe_flags.push(var r, module.unsafe_functions.contains(id));
+        icf_canonical.push(var r, module.icf_aliases.get(id) orelse empty_name());
     }
     var headers = array::with_capacity<FlatFuncHeader>(var r, module.functions.len());
     var header_params = array::new<Param>(var r);
@@ -574,6 +577,7 @@ fn build_ir_meta(
         header_params: move header_params,
         pure_flags: move pure_flags,
         unsafe_flags: move unsafe_flags,
+        icf_canonical: move icf_canonical,
         return_fields: move return_fields,
         threaded_flags: threaded_flags.clone(var r),
         target: target,
@@ -628,6 +632,15 @@ fn append_func_to_batch_ctx(var r: mem::Region, module: Module, fi: i64, var ctx
     let function = module.functions.get_or_panic(fi);
     let fnode = module.function_nodes.at(function.node);
     let blocks_start = ctx.blocks.len();
+    if module.is_icf_alias(fnode.name) {
+        ctx.bodies.push(var r, FlatFuncBody {
+            fn_index: fi,
+            blocks_start: blocks_start,
+            blocks_len: 0,
+            weight: 0
+        });
+        return;
+    }
     var weight = fnode.blocks.len();
     for 0..fnode.blocks.len() |bi| {
         let block = fnode.blocks.get_or_panic(bi);
@@ -1297,6 +1310,13 @@ fn hydrate_step_into(
                     cblocks.push(var r, Block { node: sbhandle });
                 }
                 let loc_cname = map_snap_name(var r, ctx.meta, callee.name, var h.module, var h.global_to_local, var h.local_to_global);
+                if cgid < ctx.meta.icf_canonical.len() {
+                    let rep_gname = ctx.meta.icf_canonical.get_or_panic(cgid);
+                    if !is_empty(rep_gname) {
+                        let loc_rep = map_snap_name(var r, ctx.meta, rep_gname, var h.module, var h.global_to_local, var h.local_to_global);
+                        let _ = h.module.icf_aliases.put(var r, name_id(loc_cname), loc_rep);
+                    }
+                }
                 if cgid < ctx.meta.unsafe_flags.len() and ctx.meta.unsafe_flags.get_or_panic(cgid) {
                     let _ = h.module.unsafe_functions.put(var r, name_id(loc_cname), true);
                 }
@@ -1304,9 +1324,21 @@ fn hydrate_step_into(
                     if cgid < ctx.meta.pure_flags.len() and ctx.meta.pure_flags.get_or_panic(cgid) {
                         let _ = h.local_pure.put(var r, name_id(loc_cname), true);
                     }
-                    for 0..callee.rf_len |rfi| {
-                        let rf = ctx.meta.return_fields.get_or_panic(callee.rf_start + rfi);
-                        if h.global_to_local.get(name_id(rf.field)) |loc_f| {
+                    var rf_hdr = callee;
+                    if cgid < ctx.meta.icf_canonical.len() {
+                        let rep_gname = ctx.meta.icf_canonical.get_or_panic(cgid);
+                        let rep_gid = name_id(rep_gname);
+                        if rep_gid > 0 and rep_gid < ctx.meta.func_by_name_id.len() {
+                            let rep_idx = ctx.meta.func_by_name_id.get_or_panic(rep_gid);
+                            if rep_idx >= 0 {
+                                rf_hdr = ctx.meta.headers.get_or_panic(rep_idx);
+                            }
+                        }
+                    }
+                    for 0..rf_hdr.rf_len |rfi| {
+                        let rf = ctx.meta.return_fields.get_or_panic(rf_hdr.rf_start + rfi);
+                        let mapped_field = remap_meta_struct_field(ctx.meta, rf_hdr.return_type, callee.return_type, rf.field) orelse continue;
+                        if h.global_to_local.get(name_id(mapped_field)) |loc_f| {
                             if h.global_to_local.get(name_id(rf.field_type)) |loc_t| {
                                 h.local_return_fields.push(var r, ReturnFieldFact {
                                     callee: loc_cname,
@@ -1340,6 +1372,41 @@ fn hydrate_step_into(
     }
     hydrate_type_closure(var r, ctx.meta, var h.module, var h.global_to_local, var h.local_to_global, var h.visited_types, var type_queue);
     return main_fn;
+}
+
+fn remap_meta_struct_field(
+    meta: SharedIrMeta,
+    src_struct: Name,
+    dst_struct: Name,
+    field: Name
+) -> ?Name {
+    if same_name(src_struct, dst_struct) {
+        return field;
+    }
+    let src_s = meta.name_bytes.as_bytes();
+    let src_id = name_id(src_struct);
+    let dst_id = name_id(dst_struct);
+    if src_id <= 0 or src_id >= meta.name_starts.len() or dst_id <= 0 or dst_id >= meta.name_starts.len() {
+        return null;
+    }
+    let ss = meta.name_starts.get_or_panic(src_id);
+    let sl = meta.name_lens.get_or_panic(src_id);
+    let ds = meta.name_starts.get_or_panic(dst_id);
+    let dl = meta.name_lens.get_or_panic(dst_id);
+    let src_idx = meta.struct_by_name.get(src_s[ss..ss + sl]) orelse return null;
+    let dst_idx = meta.struct_by_name.get(src_s[ds..ds + dl]) orelse return null;
+    let src_st = meta.structs.get_or_panic(src_idx);
+    let dst_st = meta.structs.get_or_panic(dst_idx);
+    for 0..src_st.fields_len |fi| {
+        let sf = meta.struct_fields.get_or_panic(src_st.fields_start + fi);
+        if same_name(sf.name, field) {
+            if fi < dst_st.fields_len {
+                return meta.struct_fields.get_or_panic(dst_st.fields_start + fi).name;
+            }
+            return null;
+        }
+    }
+    return null;
 }
 
 pub fn hydrate_direct_into(
@@ -1591,6 +1658,47 @@ fn record_worker_verify_error(batch_pos: i64, failed: diagnostic::Diagnostic, va
     return;
 }
 
+fn emit_icf_stub_into_state(
+    batch_pos: i64,
+    fn_index: i64,
+    ctx: BatchIrCtx,
+    var state: WorkerIrState in _
+) -> parallel::RunError!void {
+    let page = mem::page_allocator();
+    let hdr = ctx.meta.headers.get_or_panic(fn_index);
+    let params_start = state.params.len();
+    for 0..hdr.params_len |pi| {
+        let p = ctx.meta.header_params.get_or_panic(hdr.params_start + pi);
+        state.params.push_alloc(page, p) catch return parallel::RunError::Failed;
+    }
+    let rec = IrFnRecord {
+        batch_pos: batch_pos,
+        fn_index: fn_index,
+        threaded: false,
+        name: hdr.name,
+        params_start: params_start,
+        params_len: hdr.params_len,
+        return_type: hdr.return_type,
+        blocks_start: state.blocks.len(),
+        blocks_len: 0,
+        export_abi: hdr.export_abi,
+        export_name: hdr.export_name,
+        workgroup_x: hdr.workgroup_x,
+        workgroup_y: hdr.workgroup_y,
+        workgroup_z: hdr.workgroup_z,
+        var_params: hdr.var_params,
+        module: hdr.module,
+        instance: hdr.instance,
+        cpu: hdr.cpu,
+        new_names_start: state.new_name_starts.len(),
+        new_names_len: 0,
+        final_digest_start: 0,
+        final_digest_len: 0
+    };
+    state.records.push_alloc(page, rec) catch return parallel::RunError::Failed;
+    return;
+}
+
 fn run_ir_opt_with_hydrator(
     var r: mem::Region,
     ctx: BatchIrCtx,
@@ -1598,7 +1706,15 @@ fn run_ir_opt_with_hydrator(
     var h: MiniBatchHydrator in r,
     var state: WorkerIrState in _
 ) -> parallel::RunError!void {
-    let fn_index = ctx.bodies.get_or_panic(batch_pos).fn_index;
+    let body = ctx.bodies.get_or_panic(batch_pos);
+    let fn_index = body.fn_index;
+    if body.blocks_len == 0 {
+        let hdr = ctx.meta.headers.get_or_panic(fn_index);
+        let hid = name_id(hdr.name);
+        if hid > 0 and hid < ctx.meta.icf_canonical.len() and !is_empty(ctx.meta.icf_canonical.get_or_panic(hid)) {
+            return emit_icf_stub_into_state(batch_pos, fn_index, ctx, var state);
+        }
+    }
     if !ctx.meta.stage_b {
         let function = hydrate_step_into(var r, ctx, batch_pos, false, true, var h);
         var was_threaded = false;
@@ -1989,6 +2105,14 @@ fn clone_module_shell_for_stage(var r: mem::Region, source: Module) -> Module {
             let _ = unsafe_functions.put(var r, key, flag);
         }
     }
+    var icf_aliases = map::new<i64, Name>(var r);
+    index = 0;
+    while source.icf_aliases.key_at(index) |key| {
+        index = index + 1;
+        if source.icf_aliases.get(key) |target| {
+            let _ = icf_aliases.put(var r, key, target);
+        }
+    }
     return Module {
         names: source.names.clone_into(var r),
         has_constrained_types: source.has_constrained_types,
@@ -2015,12 +2139,14 @@ fn clone_module_shell_for_stage(var r: mem::Region, source: Module) -> Module {
         modules: source.modules.clone(var r),
         optimized: source.optimized,
         debug_info: source.debug_info,
+        no_icf: source.no_icf,
         debug_span: source.debug_span,
         function_spans: move function_spans,
         cached_ir_digests: map::new<i64, string::String>(var r),
         unsafe_functions: move unsafe_functions,
         test_entries: source.test_entries.clone(var r),
-        lazy_store: new_lazy_fn_store(var r)
+        lazy_store: new_lazy_fn_store(var r),
+        icf_aliases: move icf_aliases
     };
 }
 
@@ -2143,6 +2269,9 @@ pub fn optimize_at_level_with_pool(
                 return move failed;
             }
         }
+        if stdtarget::is_native(target) {
+            let _ = compute_pre_opt_icf_in_region(var r, var module);
+        }
         let count = module.functions.len();
         var recursive_indices = array::new<i64>(var r);
         if recursive.len() > 0 {
@@ -2177,6 +2306,7 @@ pub fn optimize_at_level_with_pool(
             var pure = map::new<i64, bool>(var stage_a_r);
             if optimize_opt {
                 pure = collect_pure_functions(var stage_a_r, stage_a_module);
+                propagate_icf_pure(var stage_a_r, stage_a_module, var pure);
             }
             let a_limit = stage_a_module.names.id_limit();
             let orig_limit = module.names.id_limit();
@@ -2233,7 +2363,10 @@ pub fn optimize_at_level_with_pool(
                 var rebuilt_recursive = array::with_capacity<Function>(var r, recursive_indices.len());
                 for 0..recursive_indices.len() |ri| {
                     let idx = recursive_indices.get_or_panic(ri);
-                    rebuilt_recursive.push(var r, module.functions.get_or_panic(idx));
+                    let rf = module.functions.get_or_panic(idx);
+                    if !module.is_icf_alias(module.function_name(rf)) {
+                        rebuilt_recursive.push(var r, rf);
+                    }
                 }
                 pack_recursive_parameters(var r, var module, rebuilt_recursive, recursive_arg_reg_limit(target, arm64));
                 if verify_changed_with_scratch(var r, var post_verify_r, var verifier, module, var verify, "pack_recursive_parameters", rebuilt_recursive) |failed| {

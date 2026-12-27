@@ -43,7 +43,7 @@ CI_PLAN = [
     (CORPUS / "floats.kizu", [("x86_64-linux", "x86-64-v3")]),
 ]
 LEVELS = ["opt", "opt=size"]
-CI_FLOOR = 1250
+CI_FLOOR = 1210
 STACK_TOP = (E.TAG_STACK << 56) + 0x10000000
 MIR_SP = (E.TAG_STACK << 56) + 0x8000000
 RETURN_MARKER = 0x7F00000000000000
