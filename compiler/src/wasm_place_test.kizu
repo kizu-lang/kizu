@@ -471,6 +471,11 @@ test "Wasm raw pointer aliases see every write in order" {
             \\    right: i64,
             \\}
             \\
+            \\struct Cells {
+            \\    first: [1]i64,
+            \\    second: i64,
+            \\}
+            \\
             \\fn sum_reads(var count: Count, observed: ptr<const Count>, limit: i64) -> i64 {
             \\    if limit < 0 { return sum_reads(var count, observed, 0); }
             \\    var total: i64 = 0;
@@ -554,6 +559,52 @@ test "Wasm raw pointer aliases see every write in order" {
             \\    upper[at] = high;
             \\}
             \\
+            \\fn second_after_write(cells: Cells, var pair: Pair) -> i64 {
+            \\    pair.right = 50;
+            \\    return cells.second;
+            \\}
+            \\
+            \\export "browser" fn keep_argument(addr: usize) -> i64 {
+            \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Cells>>(addr), 1);
+            \\    let pairs = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Pair>>(addr), 1);
+            \\    with pairs[0] |var pair| {
+            \\        let element = second_after_write(view[0], var pair);
+            \\        pair.right = 8;
+            \\        with view[0] |var cells| {
+            \\            return element * 100 + second_after_write(cells, var pair);
+            \\        }
+            \\    }
+            \\}
+            \\
+            \\fn pass_pointed_element(var pair: Pair, source: ptr<const Cells>, at: i64) -> i64 {
+            \\    if at < 0 { return pass_pointed_element(var pair, source, 0); }
+            \\    let view = unsafe view_from_ptr(source, 1);
+            \\    let before = view[at].second;
+            \\    return second_after_write(view[at], var pair) * 100 + before;
+            \\}
+            \\
+            \\fn pass_viewed_element(view: []Cells, target: ptr<Pair>, at: i64) -> i64 {
+            \\    if at < 0 { return pass_viewed_element(view, target, 0); }
+            \\    let pairs = unsafe mut_view_from_ptr(target, 1);
+            \\    let before = view[at].second;
+            \\    with pairs[at] |var pair| {
+            \\        return second_after_write(view[at], var pair) * 100 + before;
+            \\    }
+            \\}
+            \\
+            \\export "browser" fn keep_element(addr: usize, viewed: bool) -> i64 {
+            \\    let source = unsafe ptr_from_int<ptr<const Cells>>(addr);
+            \\    let target = unsafe ptr_from_int<ptr<Pair>>(addr);
+            \\    if viewed {
+            \\        let view = unsafe view_from_ptr(source, 1);
+            \\        return pass_viewed_element(view, target, 0);
+            \\    }
+            \\    let pairs = unsafe mut_view_from_ptr(target, 1);
+            \\    with pairs[0] |var pair| {
+            \\        return pass_pointed_element(var pair, source, 0);
+            \\    }
+            \\}
+            \\
             \\export "browser" fn keep_copy(addr: usize) -> i64 {
             \\    let pair = unsafe ptr_from_int<ptr<Pair>>(addr);
             \\    let copied = unsafe pair.*;
@@ -581,9 +632,127 @@ test "Wasm raw pointer aliases see every write in order" {
             \\cells.set([1n, 2n, 3n]);
             \\ex.store_pairs(addr, addr + 8, 0n, true);
             \\assert.deepEqual([...cells], [1n, 2n, 103n]);
+            \\cells.set([1n, 7n, 3n]);
+            \\assert.equal(ex.keep_argument(addr), 708n);
+            \\assert.deepEqual([...cells], [1n, 50n, 3n]);
+            \\for (const viewed of [false, true]) {
+            \\    cells.set([1n, 7n, 3n]);
+            \\    assert.equal(ex.keep_element(addr, viewed), 707n);
+            \\    assert.deepEqual([...cells], [1n, 50n, 3n]);
+            \\}
             \\cells.set([3n, 4n, 5n]);
             \\assert.equal(ex.keep_copy(addr), 34n);
             \\assert.deepEqual([...cells], [40n, 50n, 5n]);
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}
+
+test "Wasm code passes a struct behind a pointer in place when the callee writes elsewhere" {
+    region r(mem::page_backing()) {
+        let source =
+            \\struct Sheet {
+            \\    cells: [196608]i64,
+            \\    used: i64,
+            \\}
+            \\
+            \\struct Total {
+            \\    sums: [1]i64,
+            \\}
+            \\
+            \\struct Last {
+            \\    value: i64,
+            \\}
+            \\
+            \\struct Book {
+            \\    sheet: Sheet,
+            \\    total: Total,
+            \\}
+            \\
+            \\fn note_last(sheet: Sheet, var last: Last) -> void {
+            \\    last.value = last.value * 10 + sheet.cells[sheet.used - 1];
+            \\}
+            \\
+            \\fn add_last(sheet: Sheet, var total: Total) -> void {
+            \\    total.sums[0] = total.sums[0] * 10 + sheet.cells[sheet.used - 1];
+            \\}
+            \\
+            \\fn (var self: Total) add_first(sheet: Sheet) -> void {
+            \\    self.sums[0] = self.sums[0] * 10 + sheet.cells[0];
+            \\}
+            \\
+            \\export "browser" fn sum_last(addr: usize, start: i64) -> i64 {
+            \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Book>>(addr), 1);
+            \\    var last = Last { value: start };
+            \\    with view[0] |var book| {
+            \\        note_last(book.sheet, var last);
+            \\        book.sheet.used = book.sheet.used - 1;
+            \\        note_last(book.sheet, var last);
+            \\        add_last(book.sheet, var book.total);
+            \\        book.total.add_first(book.sheet);
+            \\    }
+            \\    return last.value;
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\const cells = 3 * 65536;
+            \\assert.ok(ex.memory.buffer.byteLength < cells * 8);
+            \\const addr = ex.memory.grow(25) * 65536;
+            \\const book = new BigInt64Array(ex.memory.buffer, addr, cells + 2);
+            \\book.set([4n, 5n, 6n]);
+            \\book.set([3n, 1n], cells);
+            \\assert.equal(ex.sum_last(addr, 7n), 765n);
+            \\assert.deepEqual([...book.subarray(cells)], [2n, 154n]);
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}
+
+test "Wasm code passes one local in place to a method of another" {
+    region r(mem::page_backing()) {
+        let source =
+            \\struct Sheet {
+            \\    cells: [196608]i64,
+            \\    used: i64,
+            \\}
+            \\
+            \\struct Tally {
+            \\    sums: [196608]i64,
+            \\    used: i64,
+            \\}
+            \\
+            \\fn (var self: Tally) add(sheet: Sheet) -> void {
+            \\    self.sums[sheet.used] = self.sums[sheet.used] + sheet.cells[sheet.used];
+            \\    self.used = self.used + 1;
+            \\}
+            \\
+            \\export "browser" fn add_twice(addr: usize, at: i64) -> i64 {
+            \\    let source = unsafe ptr_from_int<ptr<const i64>>(addr);
+            \\    var sheet = Sheet { cells: [196608]i64{}, used: at };
+            \\    var tally = Tally { sums: [196608]i64{}, used: 0 };
+            \\    sheet.cells[at] = unsafe source.*;
+            \\    tally.add(sheet);
+            \\    sheet.cells[at] = 5;
+            \\    tally.add(sheet);
+            \\    return tally.sums[at] * 10 + tally.used;
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\const local = 3 * 65536 * 8;
+            \\assert.ok(ex.memory.buffer.byteLength < local * 3);
+            \\const addr = ex.memory.grow(1) * 65536;
+            \\new BigInt64Array(ex.memory.buffer, addr, 1)[0] = 7n;
+            \\assert.equal(ex.add_twice(addr, 2n), 122n);
         ;
         try check_browser_program(var r, source, script);
     }
