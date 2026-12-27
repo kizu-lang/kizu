@@ -108,6 +108,24 @@ fn icf_has_ct_op(module: Module, fnode: FunctionNode) -> bool {
     return false;
 }
 
+fn icf_op_embeds_span(op: Op) -> bool {
+    return match op {
+        CondFail => true,
+        PanicFail => true,
+        TestFail => true,
+        TestMark => true,
+        TestExpectEqual => true,
+        ArrayGetOrPanic => true,
+        ArrayReplace => true,
+        ArrayPopOrPanic => true,
+        MapTakeValueAt => true,
+        ArenaPopOrPanic => true,
+        ArenaAdd => true,
+        ArenaAt => true,
+        _ => false,
+    };
+}
+
 fn icf_is_field_op(op: Op) -> bool {
     return op == Op::Field or op == Op::FieldRef or op == Op::FieldSet or
         op == Op::FieldRefSet or op == Op::FieldAddr;
@@ -146,6 +164,8 @@ struct IcfTypeCanon {
     id_by_name: array::Array<i64>,
     key_to_id: map::Map<[]u8, i64>,
     keys: array::Array<string::String>,
+    scc_stack: array::Array<i64>,
+    next_dfn: i64,
 }
 
 fn new_icf_type_canon(var r: mem::Region, name_limit: i64) -> IcfTypeCanon {
@@ -156,8 +176,20 @@ fn new_icf_type_canon(var r: mem::Region, name_limit: i64) -> IcfTypeCanon {
     return IcfTypeCanon {
         id_by_name: move id_by_name,
         key_to_id: map::new<[]u8, i64>(var r),
-        keys: array::new<string::String>(var r)
+        keys: array::new<string::String>(var r),
+        scc_stack: array::new<i64>(var r),
+        next_dfn: 1
     };
+}
+
+fn icf_min_low(a: i64, b: i64) -> i64 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    return if a < b { a } else { b };
 }
 
 fn (var self: IcfTypeCanon) intern_key(var r: mem::Region, bytes: []u8) -> i64 {
@@ -214,13 +246,23 @@ fn icf_find_top_level_byte(bytes: []u8, needle: u8) -> i64 {
     return -1;
 }
 
-fn (var self: IcfTypeCanon) canon_bytes(var r: mem::Region, module: Module, bytes: []u8, depth: i64) -> i64 {
+fn (var self: IcfTypeCanon) canon_bytes(
+    var r: mem::Region,
+    module: Module,
+    bytes: []u8,
+    depth: i64,
+    var out_low: i64,
+    var out_trunc: bool
+) -> i64 {
     let blen = mem::len(bytes);
     if blen == 0 {
         return 0;
     }
     if depth > 24 {
-        return self.intern_key(var r, bytes);
+        out_trunc = true;
+        var nkey = string::from_bytes(var r, "N:");
+        nkey.append_bytes(var r, bytes);
+        return self.intern_str(var r, nkey);
     }
     if module.names.lookup(bytes) |found| {
         let id = name_id(found);
@@ -229,7 +271,8 @@ fn (var self: IcfTypeCanon) canon_bytes(var r: mem::Region, module: Module, byte
             if cached >= 0 {
                 return cached;
             }
-            if cached == -2 {
+            if cached <= -2 {
+                out_low = icf_min_low(out_low, 0 - cached - 1);
                 return -2;
             }
         }
@@ -250,28 +293,44 @@ fn (var self: IcfTypeCanon) canon_bytes(var r: mem::Region, module: Module, byte
         return self.intern_str(var r, key);
     }
     if mem::starts_with(bytes, "&var ") {
-        let inner = self.canon_bytes(var r, module, bytes[5..blen], depth + 1);
+        var ilow = 0;
+        var itrunc = false;
+        let inner = self.canon_bytes(var r, module, bytes[5..blen], depth + 1, var ilow, var itrunc);
+        out_low = icf_min_low(out_low, ilow);
+        if itrunc { out_trunc = true; }
         if inner == -2 { return -2; }
         var key = string::from_bytes(var r, "&v:");
         append_i64(var r, var key, inner);
         return self.intern_str(var r, key);
     }
     if bytes[0] == '&' {
-        let inner = self.canon_bytes(var r, module, bytes[1..blen], depth + 1);
+        var ilow = 0;
+        var itrunc = false;
+        let inner = self.canon_bytes(var r, module, bytes[1..blen], depth + 1, var ilow, var itrunc);
+        out_low = icf_min_low(out_low, ilow);
+        if itrunc { out_trunc = true; }
         if inner == -2 { return -2; }
         var key = string::from_bytes(var r, "&:");
         append_i64(var r, var key, inner);
         return self.intern_str(var r, key);
     }
     if mem::starts_with(bytes, "?ptr<const ") and bytes[blen - 1] == '>' {
-        let inner = self.canon_bytes(var r, module, bytes[11..blen - 1], depth + 1);
+        var ilow = 0;
+        var itrunc = false;
+        let inner = self.canon_bytes(var r, module, bytes[11..blen - 1], depth + 1, var ilow, var itrunc);
+        out_low = icf_min_low(out_low, ilow);
+        if itrunc { out_trunc = true; }
         if inner == -2 { return -2; }
         var key = string::from_bytes(var r, "?pc:");
         append_i64(var r, var key, inner);
         return self.intern_str(var r, key);
     }
     if mem::starts_with(bytes, "?ptr<") and bytes[blen - 1] == '>' {
-        let inner = self.canon_bytes(var r, module, bytes[5..blen - 1], depth + 1);
+        var ilow = 0;
+        var itrunc = false;
+        let inner = self.canon_bytes(var r, module, bytes[5..blen - 1], depth + 1, var ilow, var itrunc);
+        out_low = icf_min_low(out_low, ilow);
+        if itrunc { out_trunc = true; }
         if inner == -2 { return -2; }
         var key = string::from_bytes(var r, "?p:");
         append_i64(var r, var key, inner);
@@ -279,7 +338,11 @@ fn (var self: IcfTypeCanon) canon_bytes(var r: mem::Region, module: Module, byte
     }
     if bytes[0] == '?' {
         let rest = bytes[1..blen];
-        let inner = self.canon_bytes(var r, module, rest, depth + 1);
+        var ilow = 0;
+        var itrunc = false;
+        let inner = self.canon_bytes(var r, module, rest, depth + 1, var ilow, var itrunc);
+        out_low = icf_min_low(out_low, ilow);
+        if itrunc { out_trunc = true; }
         if inner == -2 { return -2; }
         let niche = module.has_zero_niche(rest);
         var key = string::from_bytes(var r, if niche { "?n:" } else { "?t:" });
@@ -287,21 +350,33 @@ fn (var self: IcfTypeCanon) canon_bytes(var r: mem::Region, module: Module, byte
         return self.intern_str(var r, key);
     }
     if mem::starts_with(bytes, "ptr<const ") and bytes[blen - 1] == '>' {
-        let inner = self.canon_bytes(var r, module, bytes[10..blen - 1], depth + 1);
+        var ilow = 0;
+        var itrunc = false;
+        let inner = self.canon_bytes(var r, module, bytes[10..blen - 1], depth + 1, var ilow, var itrunc);
+        out_low = icf_min_low(out_low, ilow);
+        if itrunc { out_trunc = true; }
         if inner == -2 { return -2; }
         var key = string::from_bytes(var r, "pc:");
         append_i64(var r, var key, inner);
         return self.intern_str(var r, key);
     }
     if mem::starts_with(bytes, "ptr<") and bytes[blen - 1] == '>' {
-        let inner = self.canon_bytes(var r, module, bytes[4..blen - 1], depth + 1);
+        var ilow = 0;
+        var itrunc = false;
+        let inner = self.canon_bytes(var r, module, bytes[4..blen - 1], depth + 1, var ilow, var itrunc);
+        out_low = icf_min_low(out_low, ilow);
+        if itrunc { out_trunc = true; }
         if inner == -2 { return -2; }
         var key = string::from_bytes(var r, "p:");
         append_i64(var r, var key, inner);
         return self.intern_str(var r, key);
     }
     if mem::starts_with(bytes, "[]") {
-        let inner = self.canon_bytes(var r, module, bytes[2..blen], depth + 1);
+        var ilow = 0;
+        var itrunc = false;
+        let inner = self.canon_bytes(var r, module, bytes[2..blen], depth + 1, var ilow, var itrunc);
+        out_low = icf_min_low(out_low, ilow);
+        if itrunc { out_trunc = true; }
         if inner == -2 { return -2; }
         var key = string::from_bytes(var r, "sl:");
         append_i64(var r, var key, inner);
@@ -310,7 +385,11 @@ fn (var self: IcfTypeCanon) canon_bytes(var r: mem::Region, module: Module, byte
     if bytes[0] == '[' {
         for 1..blen |ci| {
             if bytes[ci] == ']' {
-                let inner = self.canon_bytes(var r, module, bytes[ci + 1..blen], depth + 1);
+                var ilow = 0;
+                var itrunc = false;
+                let inner = self.canon_bytes(var r, module, bytes[ci + 1..blen], depth + 1, var ilow, var itrunc);
+                out_low = icf_min_low(out_low, ilow);
+                if itrunc { out_trunc = true; }
                 if inner == -2 { return -2; }
                 var key = string::from_bytes(var r, "bf:");
                 key.append_bytes(var r, bytes[1..ci]);
@@ -322,7 +401,11 @@ fn (var self: IcfTypeCanon) canon_bytes(var r: mem::Region, module: Module, byte
     }
     let bang = icf_find_top_level_byte(bytes, '!');
     if bang > 0 and bang + 1 < blen {
-        let inner = self.canon_bytes(var r, module, bytes[bang + 1..blen], depth + 1);
+        var ilow = 0;
+        var itrunc = false;
+        let inner = self.canon_bytes(var r, module, bytes[bang + 1..blen], depth + 1, var ilow, var itrunc);
+        out_low = icf_min_low(out_low, ilow);
+        if itrunc { out_trunc = true; }
         if inner == -2 { return -2; }
         var key = string::from_bytes(var r, "eu:");
         key.append_bytes(var r, bytes[0..bang]);
@@ -335,21 +418,33 @@ fn (var self: IcfTypeCanon) canon_bytes(var r: mem::Region, module: Module, byte
             return self.intern_key(var r, "H:*");
         }
         if mem::starts_with(bytes, "std::array::Array<") {
-            let inner = self.canon_bytes(var r, module, bytes[18..blen - 1], depth + 1);
+            var ilow = 0;
+            var itrunc = false;
+            let inner = self.canon_bytes(var r, module, bytes[18..blen - 1], depth + 1, var ilow, var itrunc);
+            out_low = icf_min_low(out_low, ilow);
+            if itrunc { out_trunc = true; }
             if inner == -2 { return -2; }
             var key = string::from_bytes(var r, "Ar:");
             append_i64(var r, var key, inner);
             return self.intern_str(var r, key);
         }
         if mem::starts_with(bytes, "std::arena::Arena<") {
-            let inner = self.canon_bytes(var r, module, bytes[18..blen - 1], depth + 1);
+            var ilow = 0;
+            var itrunc = false;
+            let inner = self.canon_bytes(var r, module, bytes[18..blen - 1], depth + 1, var ilow, var itrunc);
+            out_low = icf_min_low(out_low, ilow);
+            if itrunc { out_trunc = true; }
             if inner == -2 { return -2; }
             var key = string::from_bytes(var r, "An:");
             append_i64(var r, var key, inner);
             return self.intern_str(var r, key);
         }
         if mem::starts_with(bytes, "std::mem::Box<") {
-            let inner = self.canon_bytes(var r, module, bytes[14..blen - 1], depth + 1);
+            var ilow = 0;
+            var itrunc = false;
+            let inner = self.canon_bytes(var r, module, bytes[14..blen - 1], depth + 1, var ilow, var itrunc);
+            out_low = icf_min_low(out_low, ilow);
+            if itrunc { out_trunc = true; }
             if inner == -2 { return -2; }
             var key = string::from_bytes(var r, "Bx:");
             append_i64(var r, var key, inner);
@@ -365,8 +460,14 @@ fn (var self: IcfTypeCanon) canon_bytes(var r: mem::Region, module: Module, byte
                     vs = vs + 1;
                 }
                 let vpart = inner[vs..mem::len(inner)];
-                let kid = self.canon_bytes(var r, module, kpart, depth + 1);
-                let vid = self.canon_bytes(var r, module, vpart, depth + 1);
+                var klow = 0;
+                var vlow = 0;
+                var ktrunc = false;
+                var vtrunc = false;
+                let kid = self.canon_bytes(var r, module, kpart, depth + 1, var klow, var ktrunc);
+                let vid = self.canon_bytes(var r, module, vpart, depth + 1, var vlow, var vtrunc);
+                out_low = icf_min_low(out_low, icf_min_low(klow, vlow));
+                if ktrunc or vtrunc { out_trunc = true; }
                 if kid == -2 or vid == -2 { return -2; }
                 var key = string::from_bytes(var r, "Mp:");
                 append_i64(var r, var key, kid);
@@ -378,34 +479,77 @@ fn (var self: IcfTypeCanon) canon_bytes(var r: mem::Region, module: Module, byte
     }
     if module.structs.at(bytes) |declared| {
         let name_slot = name_id(declared.name);
-        if name_slot > 0 and name_slot < self.id_by_name.len() {
-            self.id_by_name[name_slot] = -2;
+        if name_slot <= 0 or name_slot >= self.id_by_name.len() {
+            var nkey = string::from_bytes(var r, "N:");
+            nkey.append_bytes(var r, bytes);
+            return self.intern_str(var r, nkey);
         }
+        let existing = self.id_by_name.get_or_panic(name_slot);
+        if existing >= 0 {
+            return existing;
+        }
+        if existing <= -2 {
+            out_low = icf_min_low(out_low, 0 - existing - 1);
+            return -2;
+        }
+        let my_dfn = self.next_dfn;
+        self.next_dfn = self.next_dfn + 1;
+        self.id_by_name[name_slot] = 0 - my_dfn - 1;
+        self.scc_stack.push(var r, name_slot);
+        var my_low = my_dfn;
+        var has_cycle = false;
+        var any_trunc = false;
         var key = string::from_bytes(var r, "S{");
-        var cyclic = false;
         var fi = 0;
         while declared.fields.get(fi) |fld| {
-            if fi > 0 {
+            if fi > 0 and !has_cycle {
                 key.append_byte(var r, ';');
             }
             fi = fi + 1;
-            let fid = self.canon_name(var r, module, fld.type_name, depth + 1);
-            if fid == -2 {
-                cyclic = true;
-                break;
+            var flow = 0;
+            var ftrunc = false;
+            let fid = self.canon_name(var r, module, fld.type_name, depth + 1, var flow, var ftrunc);
+            if ftrunc {
+                any_trunc = true;
             }
-            append_i64(var r, var key, fid);
+            if flow > 0 {
+                has_cycle = true;
+                if flow < my_low {
+                    my_low = flow;
+                }
+            }
+            if fid == -2 {
+                has_cycle = true;
+            } else if !has_cycle {
+                append_i64(var r, var key, fid);
+            }
         }
+        if any_trunc {
+            out_trunc = true;
+        }
+        if my_low < my_dfn {
+            out_low = icf_min_low(out_low, my_low);
+            return -2;
+        }
+        if has_cycle {
+            while self.scc_stack.pop() |m_slot| {
+                let m_text = name_text(module.names, Name { id: m_slot });
+                let m_bytes = m_text.as_bytes();
+                var nkey = string::from_bytes(var r, "N:");
+                nkey.append_bytes(var r, m_bytes);
+                self.id_by_name[m_slot] = self.intern_str(var r, nkey);
+                if m_slot == name_slot {
+                    break;
+                }
+            }
+            return self.id_by_name.get_or_panic(name_slot);
+        }
+        let _ = self.scc_stack.pop();
         key.append_byte(var r, '}');
-        var res = 0;
-        if cyclic {
-            var nkey = string::from_bytes(var r, "N:");
-            nkey.append_bytes(var r, bytes);
-            res = self.intern_str(var r, nkey);
+        let res = self.intern_str(var r, key);
+        if any_trunc {
+            self.id_by_name[name_slot] = -1;
         } else {
-            res = self.intern_str(var r, key);
-        }
-        if name_slot > 0 and name_slot < self.id_by_name.len() {
             self.id_by_name[name_slot] = res;
         }
         return res;
@@ -415,7 +559,14 @@ fn (var self: IcfTypeCanon) canon_bytes(var r: mem::Region, module: Module, byte
     return self.intern_str(var r, nkey);
 }
 
-fn (var self: IcfTypeCanon) canon_name(var r: mem::Region, module: Module, name: Name, depth: i64) -> i64 {
+fn (var self: IcfTypeCanon) canon_name(
+    var r: mem::Region,
+    module: Module,
+    name: Name,
+    depth: i64,
+    var out_low: i64,
+    var out_trunc: bool
+) -> i64 {
     if is_empty(name) {
         return 0;
     }
@@ -425,14 +576,15 @@ fn (var self: IcfTypeCanon) canon_name(var r: mem::Region, module: Module, name:
         if cached >= 0 {
             return cached;
         }
-        if cached == -2 {
+        if cached <= -2 {
+            out_low = icf_min_low(out_low, 0 - cached - 1);
             return -2;
         }
     }
     let text = name_text(module.names, name);
     let tbytes = text.as_bytes();
-    let res = self.canon_bytes(var r, module, tbytes, depth);
-    if res >= 0 and id > 0 and id < self.id_by_name.len() {
+    let res = self.canon_bytes(var r, module, tbytes, depth, var out_low, var out_trunc);
+    if res >= 0 and out_low == 0 and !out_trunc and id > 0 and id < self.id_by_name.len() {
         self.id_by_name[id] = res;
     }
     return res;
@@ -450,7 +602,9 @@ fn (var self: IcfTypeCanon) type_id(var r: mem::Region, module: Module, name: Na
             return erased;
         }
     }
-    return self.canon_name(var r, module, name, 0);
+    var low = 0;
+    var trunc = false;
+    return self.canon_name(var r, module, name, 0, var low, var trunc);
 }
 
 struct IcfAlphaScratch {
@@ -656,6 +810,10 @@ fn icf_prefix_hash(
                 h = icf_mix(h, cast<u64>(name_id(inode.extern_abi)));
                 h = icf_mix(h, cast<u64>(name_id(inode.extern_name)));
                 h = icf_mix(h, cast<u64>(name_id(inode.immediate)));
+                if icf_op_embeds_span(inode.op) {
+                    h = icf_mix(h, cast<u64>(inode.span.start.line));
+                    h = icf_mix(h, cast<u64>(inode.span.start.column));
+                }
                 h = icf_mix(h, cast<u64>(inode.args.len()));
                 var ai = 0;
                 while inode.args.get(ai) |arg| {
@@ -735,6 +893,11 @@ fn icf_functions_equal(
                 !same_name(ia.extern_name, ib.extern_name) or
                 !same_name(ia.immediate, ib.immediate) {
                 return false;
+            }
+            if icf_op_embeds_span(ia.op) {
+                if ia.span.start.line != ib.span.start.line or ia.span.start.column != ib.span.start.column {
+                    return false;
+                }
             }
             if ia.args.len() != ib.args.len() or ia.call_params.len() != ib.call_params.len() or
                 ia.fields.len() != ib.fields.len() or ia.incoming.len() != ib.incoming.len() or
@@ -934,15 +1097,6 @@ fn icf_collect_ct_excluded(var r: mem::Region, module: Module, limit: i64) -> ar
     for 0..limit |_i| {
         excluded.push(var r, false);
     }
-    if !module.has_ct_secrets {
-        return move excluded;
-    }
-    var edge_head = array::with_capacity<i64>(var r, limit);
-    for 0..limit |_i| {
-        edge_head.push(var r, -1);
-    }
-    var edge_caller = array::new<i64>(var r);
-    var edge_next = array::new<i64>(var r);
     var queue = array::new<i64>(var r);
     var fi = 0;
     while module.functions.get(fi) |function| {
@@ -951,9 +1105,32 @@ fn icf_collect_ct_excluded(var r: mem::Region, module: Module, limit: i64) -> ar
         let fid = name_id(fnode.name);
         var is_root = false;
         if module.lazy_info_of(fnode.name) |info| {
-            if info.ct_secret {
+            if info.ct_secret or info.ct_declassify {
                 is_root = true;
             }
+        } else if icf_has_ct_op(module, fnode) {
+            is_root = true;
+        }
+        if is_root and fid > 0 and fid < limit and !excluded.get_or_panic(fid) {
+            excluded[fid] = true;
+            queue.push(var r, fid);
+        }
+    }
+    if queue.len() == 0 {
+        return move excluded;
+    }
+    var edge_head = array::with_capacity<i64>(var r, limit);
+    for 0..limit |_i| {
+        edge_head.push(var r, -1);
+    }
+    var edge_caller = array::new<i64>(var r);
+    var edge_next = array::new<i64>(var r);
+    fi = 0;
+    while module.functions.get(fi) |function| {
+        fi = fi + 1;
+        let fnode = module.function_nodes.at(function.node);
+        let fid = name_id(fnode.name);
+        if module.lazy_info_of(fnode.name) |info| {
             for 0..info.call_len |ci| {
                 let cid = name_id(module.lazy_store.names.get_or_panic(info.call_start + ci));
                 if cid > 0 and cid < limit {
@@ -972,9 +1149,6 @@ fn icf_collect_ct_excluded(var r: mem::Region, module: Module, limit: i64) -> ar
                 while bnode.instrs.get(ii) |instr| {
                     ii = ii + 1;
                     let inode = module.instrs.at(instr.node);
-                    if inode.op == Op::CtSecret or inode.op == Op::CtDeclassify {
-                        is_root = true;
-                    }
                     if inode.op == Op::Call and is_empty(inode.extern_abi) {
                         let cid = name_id(inode.operand);
                         if cid > 0 and cid < limit {
@@ -999,10 +1173,6 @@ fn icf_collect_ct_excluded(var r: mem::Region, module: Module, limit: i64) -> ar
                     }
                 }
             }
-        }
-        if is_root and fid > 0 and fid < limit and !excluded.get_or_panic(fid) {
-            excluded[fid] = true;
-            queue.push(var r, fid);
         }
     }
     var head = 0;
@@ -1043,7 +1213,7 @@ fn icf_sig_hash(
 }
 
 pub fn compute_pre_opt_icf_in_region(var r: mem::Region, var module: Module) -> i64 {
-    if module.debug_info {
+    if module.debug_info or module.no_icf {
         return 0;
     }
     let fn_count = module.functions.len();
@@ -1116,9 +1286,6 @@ pub fn compute_pre_opt_icf_in_region(var r: mem::Region, var module: Module) -> 
                 !module.names.is(fnode.name, "main") and
                 !module.names.starts_with(fnode.name, "test.");
             if ok and nid > 0 and nid < limit and (addr_taken.get_or_panic(nid) or ct_excluded.get_or_panic(nid)) {
-                ok = false;
-            }
-            if ok and !module.has_ct_secrets and icf_has_ct_op(module, fnode) {
                 ok = false;
             }
             eligible.push(var scratch, ok);
