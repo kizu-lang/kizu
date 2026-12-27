@@ -1,0 +1,114 @@
+import std::array;
+import std::mem;
+import std::string;
+import std::testing;
+
+test "intern_const_data deduplicates identical bytes and separates alignment" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let payload = [4]u8{ 1, 2, 3, 4 };
+        let pbytes = payload.as_bytes();
+        let s1 = module.intern_const_data(var r, 4, pbytes);
+        let s2 = module.intern_const_data(var r, 4, pbytes);
+        let s3 = module.intern_const_data(var r, 8, pbytes);
+        testing::expect(same_name(s1, s2));
+        testing::expect(!same_name(s1, s3));
+        testing::expect_equal<i64>(2, module.const_data.len());
+        if module.find_const_data(s1) |entry| {
+            testing::expect_equal<i64>(4, entry.align);
+            testing::expect_equal<i64>(4, entry.len);
+            testing::expect(mem::equal_bytes(module.const_data_slice(entry), pbytes));
+        } else {
+            testing::fail("missing interned const data");
+        }
+    }
+}
+
+test "verifier enforces immutable ref and known symbol on ConstAddr" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let payload = [8]u8{ 10, 0, 0, 0, 20, 0, 0, 0 };
+        let pbytes = payload.as_bytes();
+        let sym = module.intern_const_data(var r, 4, pbytes);
+        let void_ty = module.names.intern(var r, "void");
+        let ref_ty = module.names.intern(var r, "&[2]i32");
+        let fn_h = make_test_func(var r, var module, "good_const_addr", "", "void", "");
+        let entry_name = module.names.intern(var r, "entry");
+        let blk = module.add_block(var r, fn_h, entry_name);
+        let rname = module.names.intern(var r, "%1");
+        let _ = module.emit_instr0(var r, blk, Value { name: rname, type_name: ref_ty }, Op::ConstAddr, empty_name(), sym);
+        module.set_terminator(blk, return_terminator(Value {
+            name: void_ty,
+            type_name: void_ty
+        }));
+        if verify_in_region(var r, module) |_| {
+            testing::fail("valid ConstAddr failed IR verification");
+        }
+
+        var bad_mut = new_module(var r);
+        let bad_sym = bad_mut.intern_const_data(var r, 4, pbytes);
+        let bad_fn = make_test_func(var r, var bad_mut, "bad_mut", "", "void", "");
+        let bad_entry = bad_mut.names.intern(var r, "entry");
+        let bad_blk = bad_mut.add_block(var r, bad_fn, bad_entry);
+        let bad_void = bad_mut.names.intern(var r, "void");
+        let bad_res = bad_mut.names.intern(var r, "%1");
+        let mut_ty = bad_mut.names.intern(var r, "&var [2]i32");
+        let _ = bad_mut.emit_instr0(var r, bad_blk, Value { name: bad_res, type_name: mut_ty }, Op::ConstAddr, empty_name(), bad_sym);
+        bad_mut.set_terminator(bad_blk, return_terminator(Value {
+            name: bad_void,
+            type_name: bad_void
+        }));
+        if verify_in_region(var r, bad_mut) |_| {} else {
+            testing::fail("mutable ConstAddr should fail IR verification");
+        }
+    }
+}
+
+test "module fragment round-trip preserves ConstData referenced by ConstAddr" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let payload = [4]u8{ 42, 0, 0, 0 };
+        let pbytes = payload.as_bytes();
+        let sym = module.intern_const_data(var r, 4, pbytes);
+        let mod_name = module.names.intern(var r, "test_mod");
+        let fn_name = module.names.intern(var r, "test_mod::get_addr");
+        let void_ty = module.names.intern(var r, "void");
+        let ref_ty = module.names.intern(var r, "&[1]i32");
+        let fn_h = make_test_func(var r, var module, "test_mod::get_addr", "", "void", "");
+        let entry_name = module.names.intern(var r, "entry");
+        let blk = module.add_block(var r, fn_h, entry_name);
+        let rname = module.names.intern(var r, "%1");
+        let _ = module.emit_instr0(var r, blk, Value { name: rname, type_name: ref_ty }, Op::ConstAddr, empty_name(), sym);
+        module.set_terminator(blk, return_terminator(Value {
+            name: void_ty,
+            type_name: void_ty
+        }));
+
+        var records = array::new<RecordedFnFragment>(var r);
+        records.push(var r, RecordedFnFragment {
+            fn_index: 0,
+            module_name: mod_name,
+            fn_name: fn_name,
+            gen_req_start: 0,
+            gen_req_len: 0,
+            type_inst_start: 0,
+            type_inst_len: 0
+        });
+        let empty_reqs = array::new<GenericReqRecord>(var r);
+        let empty_insts = array::new<Name>(var r);
+        var encoded = string::new(var r);
+        encode_module_fragment_payload(var r, module, records, empty_reqs, empty_insts, "test_mod", var encoded);
+        let encoded_bytes = encoded.as_bytes();
+        if decode_module_fragment_payload(var r, encoded_bytes) |decoded| {
+            testing::expect_equal<i64>(1, decoded.const_name_idx.len());
+            testing::expect_equal<i64>(4, decoded.const_align.get_or_panic(0));
+            testing::expect_equal<i64>(4, decoded.const_bytes_len.get_or_panic(0));
+            let raw = decoded.raw.as_bytes();
+            let bs = decoded.const_bytes_start.get_or_panic(0);
+            let bl = decoded.const_bytes_len.get_or_panic(0);
+            testing::expect(mem::equal_bytes(raw[bs..bs + bl], pbytes));
+        } else {
+            testing::fail("decode_module_fragment_payload failed");
+        }
+    }
+}
