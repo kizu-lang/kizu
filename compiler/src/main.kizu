@@ -410,61 +410,54 @@ fn keep_target_program(
     return;
 }
 
-fn prune_pre_opt_program_roots(
+fn collect_pre_opt_program_roots(
     var r: mem::Region,
-    var module: ir::Module,
     package_name: []u8,
-    export_abi: []u8
+    var roots: array::Array<string::String> in r
 ) -> void {
-    region scratch(r) {
-        var roots = array::new<string::String>(var scratch);
-        let main_root = string::from_bytes(var scratch, "main");
-        roots.push(var scratch, move main_root);
-        if mem::len(package_name) > 0 {
-            var pkg_main = string::from_bytes(var scratch, package_name);
-            pkg_main.append_bytes(var scratch, "::main");
-            roots.push(var scratch, move pkg_main);
-        }
-        ir::keep_target_reachable_functions_in_region(var r, var module, roots, export_abi);
+    let main_root = string::from_bytes(var r, "main");
+    roots.push(var r, move main_root);
+    if mem::len(package_name) > 0 {
+        var pkg_main = string::from_bytes(var r, package_name);
+        pkg_main.append_bytes(var r, "::main");
+        roots.push(var r, move pkg_main);
     }
     return;
 }
 
-fn prune_pre_opt_native_roots(
+fn collect_pre_opt_native_roots(
     var r: mem::Region,
-    var module: ir::Module,
+    module: ir::Module,
     package_name: []u8,
-    emit: []u8
-) -> void {
+    emit: []u8,
+    var roots: array::Array<string::String> in r
+) -> bool {
     if !mem::equal_bytes(emit, "obj") {
-        prune_pre_opt_program_roots(var r, var module, package_name, "c");
-        return;
+        collect_pre_opt_program_roots(var r, package_name, var roots);
+        return true;
     }
     if module.function_named("main") |_| {
-        return;
+        return false;
     }
     if mem::len(package_name) > 0 {
         region scratch(r) {
             var pkg_main = string::from_bytes(var scratch, package_name);
             pkg_main.append_bytes(var scratch, "::main");
             if module.function_named(pkg_main.as_bytes()) |_| {
-                return;
+                return false;
             }
         }
     }
-    region scratch(r) {
-        let roots = array::new<string::String>(var scratch);
-        ir::keep_target_reachable_functions_in_region(var r, var module, roots, "c");
-    }
-    return;
+    return true;
 }
 
-fn prune_pre_opt_test_roots(
+fn collect_pre_opt_test_roots(
     var r: mem::Region,
-    var module: ir::Module,
+    module: ir::Module,
     filtered_tests: array::Array<ir::Name>,
-    filter_set: bool
-) -> void {
+    filter_set: bool,
+    var roots: array::Array<string::String> in r
+) -> bool {
     region scratch(r) {
         var names = array::new<ir::Name>(var scratch);
         if filter_set {
@@ -473,18 +466,16 @@ fn prune_pre_opt_test_roots(
             ir::test_function_names(var scratch, module, var names);
         }
         if names.len() == 0 {
-            return;
+            return false;
         }
-        var roots = array::with_capacity<string::String>(var scratch, names.len());
         for 0..names.len() |i| {
             let tname = names.get_or_panic(i);
             let text = ir::name_text(module.names, tname);
-            let copy = string::from_bytes(var scratch, text.as_bytes());
-            roots.push(var scratch, move copy);
+            let copy = string::from_bytes(var r, text.as_bytes());
+            roots.push(var r, move copy);
         }
-        ir::keep_target_reachable_functions_in_region(var r, var module, roots, "c");
     }
-    return;
+    return true;
 }
 
 fn keep_gpu_roots(var r: mem::Region, var module: ir::Module) -> void {
@@ -2707,24 +2698,33 @@ fn lower_target(
             var module = move mut_lowered.module;
             let sources = move mut_lowered.sources;
             let package_name = move mut_lowered.package_name;
+            let is_wasm_out = output == Output::Wasm or output == Output::WasmBinary or
+                output == Output::WasmBrowser or output == Output::WasmBrowserBinary or
+                output == Output::WasmBrowserEsm;
+            var wasm_export_abi = "";
+            if output == Output::WasmBrowser or
+                output == Output::WasmBrowserBinary or
+                output == Output::WasmBrowserEsm {
+                wasm_export_abi = "browser";
+            }
             if output == Output::Metal or output == Output::Spirv or output == Output::Ptx {
                 keep_gpu_roots(var r, var module);
-            }
-            if opt != ir::OptLevel::None and
-                (output == Output::Wasm or output == Output::WasmBinary or
-                output == Output::WasmBrowser or output == Output::WasmBrowserBinary or
-                output == Output::WasmBrowserEsm) {
-                var export_abi = "";
-                if output == Output::WasmBrowser or
-                    output == Output::WasmBrowserBinary or
-                    output == Output::WasmBrowserEsm {
-                    export_abi = "browser";
-                }
-                prune_pre_opt_program_roots(var r, var module, package_name.as_bytes(), export_abi);
             }
             let arm64 = output == Output::Mir and stdtarget::evaluate(build_target, cpu, stdtarget::Predicate::IsArm64);
             if opt != ir::OptLevel::None {
                 region opt_io_r(mem::page_backing()) {
+                    var prune_roots = array::new<string::String>(var opt_io_r);
+                    var has_prune = false;
+                    var prune_abi = "";
+                    if is_wasm_out {
+                        collect_pre_opt_program_roots(var opt_io_r, package_name.as_bytes(), var prune_roots);
+                        prune_abi = wasm_export_abi;
+                        has_prune = true;
+                        ir::keep_target_reachable_functions_in_region(var r, var module, prune_roots, prune_abi);
+                    } else if output == Output::Metal or output == Output::Spirv or output == Output::Ptx {
+                        prune_abi = "gpu";
+                        has_prune = true;
+                    }
                     var comp_dig = string::new(var opt_io_r);
                     resolve_compiler_digest_best_effort(io, var opt_io_r, var comp_dig);
                     var opt_shard_dir = string::new(var opt_io_r);
@@ -2734,6 +2734,9 @@ fn lower_target(
                         io, var opt_io_r, module, comp_bytes,
                         build_target, opt, arm64, var opt_shard_dir, var opt_cache
                     );
+                    if has_prune {
+                        opt_cache.set_reachable_roots(var opt_io_r, prune_roots, prune_abi);
+                    }
                     if ir::optimize_with_optcache(
                         io, var opt_io_r, var r, var module, build_target, opt, arm64,
                         var pool, var opt_cache
@@ -4660,6 +4663,8 @@ fn native_target_with(
                             Failed(code) => return code,
                             Ready(ready) => {
                                 var pre_module = move ready;
+                                var pre_roots = array::new<string::String>(var pre_opt_r);
+                                var has_pre_roots = false;
                                 if selective_test {
                                     if meta_holder.at(0) |meta_ref| {
                                         if std_errors_holder.at(0) |err_ref| {
@@ -4680,24 +4685,36 @@ fn native_target_with(
                                                 try io::write_stdout_line(io, "test: ok");
                                                 return 0;
                                             }
-                                            ir::keep_target_reachable_functions_in_region(var pre_opt_r, var pre_module, test_run_names, "c");
+                                            for 0..test_run_names.len() |ti| {
+                                                if test_run_names.at(ti) |tr| {
+                                                    let copy = string::from_bytes(var pre_opt_r, tr.as_bytes());
+                                                    pre_roots.push(var pre_opt_r, move copy);
+                                                }
+                                            }
+                                            has_pre_roots = true;
                                         }
                                     }
                                 } else if command != NativeCommand::Test {
                                     if meta_holder.at(0) |meta_ref| {
                                         with options.emit.as_bytes() |emit| {
-                                            prune_pre_opt_native_roots(var pre_opt_r, var pre_module, meta_ref.package_name.as_bytes(), emit);
+                                            has_pre_roots = collect_pre_opt_native_roots(var pre_opt_r, pre_module, meta_ref.package_name.as_bytes(), emit, var pre_roots);
                                         }
                                     }
                                 } else {
                                     if meta_holder.at(0) |meta_ref| {
-                                        prune_pre_opt_test_roots(var pre_opt_r, var pre_module, meta_ref.filtered_tests, options.test_filter_set);
+                                        has_pre_roots = collect_pre_opt_test_roots(var pre_opt_r, pre_module, meta_ref.filtered_tests, options.test_filter_set, var pre_roots);
                                     }
+                                }
+                                if has_pre_roots {
+                                    ir::keep_target_reachable_functions_in_region(var pre_opt_r, var pre_module, pre_roots, "c");
                                 }
                                 load_opt_cache_shards(
                                     io, var opt_cache_r, pre_module, comp_bytes,
                                     build_target, options.opt, arm64, var opt_shard_dir, var opt_cache
                                 );
+                                if has_pre_roots {
+                                    opt_cache.set_reachable_roots(var opt_cache_r, pre_roots, "c");
+                                }
                                 let sa = ir::optcache_stage_a(
                                     io, var pre_opt_r, var stage_a_r, var opt_cache_r, var module_r,
                                     var pre_module, build_target, options.opt, arm64,
