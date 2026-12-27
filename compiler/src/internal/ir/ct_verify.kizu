@@ -65,7 +65,9 @@ struct CtViolation {
 }
 
 struct CtState {
-    functions: map::Map<i64, Function>,
+    fn_slot_by_id: array::Array<i64>,
+    reaches_secret: array::Array<bool>,
+    enum_or_err: array::Array<bool>,
     contexts: array::Array<CtContext>,
     heads: map::Map<i64, i64>,
     deps: array::Array<CtDep>,
@@ -74,6 +76,51 @@ struct CtState {
     hit_stubbed_callee: bool,
     secret_mods: array::Array<Name>,
     seen_secret_mods: map::Map<i64, bool>,
+    ctx_gen: i64,
+    taint_epoch: i64,
+    tainted_gen: array::Array<i64>,
+    scalars_gen: array::Array<i64>,
+    written_gen: array::Array<i64>,
+    written_scalars_gen: array::Array<i64>,
+    def_gen: array::Array<i64>,
+    def_instr: array::Array<?Instr>,
+    part_val: array::Array<u8>,
+    mem_false_epoch: array::Array<i64>,
+    mem_false_depth: array::Array<u8>,
+    scal_false_epoch: array::Array<i64>,
+    scal_false_depth: array::Array<u8>,
+    mem_active: array::Array<u8>,
+    scal_active: array::Array<u8>,
+}
+
+fn ensure_ct_state_capacity(var scratch: mem::Region, var state: CtState in scratch, limit: i64) -> void {
+    while state.tainted_gen.len() < limit {
+        state.tainted_gen.push(var scratch, 0);
+        state.scalars_gen.push(var scratch, 0);
+        state.written_gen.push(var scratch, 0);
+        state.written_scalars_gen.push(var scratch, 0);
+        state.def_gen.push(var scratch, 0);
+        state.def_instr.push(var scratch, null);
+        state.part_val.push(var scratch, 0);
+        state.mem_false_epoch.push(var scratch, 0);
+        state.mem_false_depth.push(var scratch, 0);
+        state.scal_false_epoch.push(var scratch, 0);
+        state.scal_false_depth.push(var scratch, 0);
+        state.mem_active.push(var scratch, 0);
+        state.scal_active.push(var scratch, 0);
+    }
+    return;
+}
+
+fn ct_function_by_id(module: Module, state: CtState, id: i64) -> ?Function {
+    if id <= 0 or id >= state.fn_slot_by_id.len() {
+        return null;
+    }
+    let slot = state.fn_slot_by_id.get_or_panic(id);
+    if slot < 0 {
+        return null;
+    }
+    return module.functions.get(slot);
 }
 
 fn record_secret_mod(var scratch: mem::Region, var state: CtState in scratch, mname: Name) -> void {
@@ -90,13 +137,28 @@ enum CtPart {
     Nested,
 }
 
+fn ct_part_to_u8(part: CtPart) -> u8 {
+    return match part {
+        Nested => 0,
+        Contents => 1,
+        Scalars => 2,
+    };
+}
+
+fn u8_to_ct_part(tag: u8) -> CtPart {
+    if tag == 1 {
+        return CtPart::Contents;
+    }
+    if tag == 2 {
+        return CtPart::Scalars;
+    }
+    return CtPart::Nested;
+}
+
 struct CtRun {
-    tainted: map::Map<i64, bool>,
-    scalars: map::Map<i64, bool>,
-    written: map::Map<i64, bool>,
-    written_scalars: map::Map<i64, bool>,
-    parts: map::Map<i64, CtPart>,
-    defs: map::Map<i64, Instr>,
+    ctx_gen: i64,
+    taint_count: i64,
+    scalar_count: i64,
     changed: bool,
     returns_secret: bool,
     returns_scalars: bool,
@@ -111,8 +173,47 @@ pub fn verify_constant_time_in_region(var r: mem::Region, var module: Module) ->
     var secret_mods = array::new<Name>(var r);
     var escaping_mods = array::new<Name>(var r);
     region scratch(r) {
+        let limit = module.names.id_limit();
+        var fn_slot_by_id = array::with_capacity<i64>(var scratch, limit);
+        var reaches_secret = array::with_capacity<bool>(var scratch, limit);
+        var enum_or_err = array::with_capacity<bool>(var scratch, limit);
+        for 0..limit |_i| {
+            fn_slot_by_id.push(var scratch, -1);
+            reaches_secret.push(var scratch, false);
+            enum_or_err.push(var scratch, false);
+        }
+        var index = 0;
+        while module.functions.get(index) |function| {
+            let id = name_id(module.function_name(function));
+            if id > 0 and id < limit {
+                fn_slot_by_id[id] = index;
+            }
+            index = index + 1;
+        }
+        var eidx = 0;
+        while module.enums.key_at(eidx) |key| {
+            eidx = eidx + 1;
+            if module.enums.at(key) |declared| {
+                let id = name_id(declared.name);
+                if id > 0 and id < limit {
+                    enum_or_err[id] = true;
+                }
+            }
+        }
+        eidx = 0;
+        while module.error_sets.key_at(eidx) |key| {
+            eidx = eidx + 1;
+            if module.error_sets.at(key) |declared| {
+                let id = name_id(declared.name);
+                if id > 0 and id < limit {
+                    enum_or_err[id] = true;
+                }
+            }
+        }
         var state = CtState {
-            functions: map::new<i64, Function>(var scratch),
+            fn_slot_by_id: move fn_slot_by_id,
+            reaches_secret: move reaches_secret,
+            enum_or_err: move enum_or_err,
             contexts: array::new<CtContext>(var scratch),
             heads: map::new<i64, i64>(var scratch),
             deps: array::new<CtDep>(var scratch),
@@ -120,14 +221,27 @@ pub fn verify_constant_time_in_region(var r: mem::Region, var module: Module) ->
             head: 0,
             hit_stubbed_callee: false,
             secret_mods: array::new<Name>(var scratch),
-            seen_secret_mods: map::new<i64, bool>(var scratch)
+            seen_secret_mods: map::new<i64, bool>(var scratch),
+            ctx_gen: 0,
+            taint_epoch: 0,
+            tainted_gen: array::new<i64>(var scratch),
+            scalars_gen: array::new<i64>(var scratch),
+            written_gen: array::new<i64>(var scratch),
+            written_scalars_gen: array::new<i64>(var scratch),
+            def_gen: array::new<i64>(var scratch),
+            def_instr: array::new<?Instr>(var scratch),
+            part_val: array::new<u8>(var scratch),
+            mem_false_epoch: array::new<i64>(var scratch),
+            mem_false_depth: array::new<u8>(var scratch),
+            scal_false_epoch: array::new<i64>(var scratch),
+            scal_false_depth: array::new<u8>(var scratch),
+            mem_active: array::new<u8>(var scratch),
+            scal_active: array::new<u8>(var scratch)
         };
-        var index = 0;
-        while module.functions.get(index) |function| {
-            index = index + 1;
-            let _ = state.functions.put(var scratch, name_id(module.function_name(function)), function);
-        }
         seed_secret_roots(var scratch, module, var state);
+        if state.queue.len() > 0 {
+            ensure_ct_state_capacity(var scratch, var state, module.names.id_limit());
+        }
         while state.queue.get(state.head) |context| {
             state.head = state.head + 1;
             if state.contexts.at_mut(context) |entry| {
@@ -135,6 +249,10 @@ pub fn verify_constant_time_in_region(var r: mem::Region, var module: Module) ->
             }
             if !module.ensure_function_hydrated(var r, state.contexts.get_or_panic(context).function) {
                 break;
+            }
+            let cur_limit = module.names.id_limit();
+            if cur_limit > state.tainted_gen.len() {
+                ensure_ct_state_capacity(var scratch, var state, cur_limit);
             }
             if analyze_context(var scratch, module, var state, context) |violation| {
                 let problem = violation_diagnostic(var r, module, state, violation);
@@ -179,27 +297,33 @@ pub fn verify_constant_time_in_region(var r: mem::Region, var module: Module) ->
 }
 
 fn seed_secret_roots(var scratch: mem::Region, module: Module, var state: CtState in scratch) -> void {
+    let limit = state.reaches_secret.len();
     var edges = array::new<CtEdge>(var scratch);
-    var edge_heads = map::new<i64, i64>(var scratch);
-    var reached = map::new<i64, bool>(var scratch);
+    var edge_heads = array::with_capacity<i64>(var scratch, limit);
+    for 0..limit |_i| {
+        edge_heads.push(var scratch, -1);
+    }
     var pending = array::new<Function>(var scratch);
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
         let node = module.function_nodes.at(function.node);
+        let self_id = name_id(node.name);
         if module.lazy_info_of(node.name) |info| {
             if info.ct_secret {
                 record_secret_mod(var scratch, var state, node.module);
-                if !reached.contains(name_id(node.name)) {
-                    let _ = reached.put(var scratch, name_id(node.name), true);
+                if self_id > 0 and self_id < limit and !state.reaches_secret.get_or_panic(self_id) {
+                    state.reaches_secret[self_id] = true;
                     pending.push(var scratch, function);
                 }
             }
             for 0..info.call_len |call_index| {
                 let callee = name_id(module.lazy_store.names.get_or_panic(info.call_start + call_index));
-                let previous = edge_heads.get(callee) orelse -1;
-                let _ = edge_heads.put(var scratch, callee, edges.len());
-                edges.push(var scratch, CtEdge { caller: function, next: previous });
+                if callee > 0 and callee < limit {
+                    let previous = edge_heads.get_or_panic(callee);
+                    edge_heads[callee] = edges.len();
+                    edges.push(var scratch, CtEdge { caller: function, next: previous });
+                }
             }
             continue;
         }
@@ -213,29 +337,35 @@ fn seed_secret_roots(var scratch: mem::Region, module: Module, var state: CtStat
                 let instr_node = module.instrs.at(instr.node);
                 if instr_node.op == Op::CtSecret {
                     record_secret_mod(var scratch, var state, node.module);
-                    if !reached.contains(name_id(node.name)) {
-                        let _ = reached.put(var scratch, name_id(node.name), true);
+                    if self_id > 0 and self_id < limit and !state.reaches_secret.get_or_panic(self_id) {
+                        state.reaches_secret[self_id] = true;
                         pending.push(var scratch, function);
                     }
                 }
                 if instr_node.op == Op::Call and is_empty(instr_node.extern_abi) {
                     let callee = name_id(instr_node.operand);
-                    let previous = edge_heads.get(callee) orelse -1;
-                    let _ = edge_heads.put(var scratch, callee, edges.len());
-                    edges.push(var scratch, CtEdge { caller: function, next: previous });
+                    if callee > 0 and callee < limit {
+                        let previous = edge_heads.get_or_panic(callee);
+                        edge_heads[callee] = edges.len();
+                        edges.push(var scratch, CtEdge { caller: function, next: previous });
+                    }
                 }
             }
         }
     }
+    if pending.len() == 0 {
+        return;
+    }
     var head = 0;
     while pending.get(head) |function| {
         head = head + 1;
-        var edge = edge_heads.get(name_id(module.function_name(function))) orelse -1;
+        let fid = name_id(module.function_name(function));
+        var edge = if fid > 0 and fid < limit { edge_heads.get_or_panic(fid) } else { -1 };
         while edges.get(edge) |item| {
             edge = item.next;
             let caller = name_id(module.function_name(item.caller));
-            if !reached.contains(caller) {
-                let _ = reached.put(var scratch, caller, true);
+            if caller > 0 and caller < limit and !state.reaches_secret.get_or_panic(caller) {
+                state.reaches_secret[caller] = true;
                 pending.push(var scratch, item.caller);
             }
         }
@@ -243,8 +373,9 @@ fn seed_secret_roots(var scratch: mem::Region, module: Module, var state: CtStat
     index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        if reached.contains(name_id(module.function_name(function))) {
-            let _ = context_for(var scratch, var state, function, name_id(module.function_name(function)), 0, 0, -1);
+        let fid = name_id(module.function_name(function));
+        if fid > 0 and fid < limit and state.reaches_secret.get_or_panic(fid) {
+            let _ = context_for(var scratch, var state, function, fid, 0, 0, -1);
         }
     }
     return;
@@ -324,104 +455,116 @@ fn add_dependent(var scratch: mem::Region, var state: CtState in scratch, callee
 fn analyze_context(var scratch: mem::Region, module: Module, var state: CtState in scratch, context: i64) -> ?CtViolation {
     let entry = state.contexts.get_or_panic(context);
     let node = module.function_nodes.at(entry.function.node);
+    state.ctx_gen = state.ctx_gen + 1;
+    state.taint_epoch = state.taint_epoch + 1;
+    let ctx_gen = state.ctx_gen;
     var failed = false;
     var failed_span = ast::zero_span();
     var failed_reason = CtReason::Branch;
-    var returns_secret = false;
-    var returns_scalars = false;
-    var writes: u64 = 0;
-    var scalar_writes: u64 = 0;
-    var touched_secret = false;
-    region run_r(scratch) {
-        var run = CtRun {
-            tainted: map::new<i64, bool>(var run_r),
-            scalars: map::new<i64, bool>(var run_r),
-            written: map::new<i64, bool>(var run_r),
-            written_scalars: map::new<i64, bool>(var run_r),
-            parts: map::new<i64, CtPart>(var run_r),
-            defs: map::new<i64, Instr>(var run_r),
-            changed: false,
-            returns_secret: false,
-            returns_scalars: false
-        };
-        var param_index = 0;
-        while node.params.get(param_index) |param| {
+    var run = CtRun {
+        ctx_gen: ctx_gen,
+        taint_count: 0,
+        scalar_count: 0,
+        changed: false,
+        returns_secret: false,
+        returns_scalars: false
+    };
+    var param_index = 0;
+    while node.params.get(param_index) |param| {
+        let pid = name_id(param.name);
+        if pid > 0 and pid < state.tainted_gen.len() {
             if param_index < 64 and ((entry.mask >> cast<u64>(param_index)) & 1) == 1 {
-                let _ = run.tainted.put(var run_r, name_id(param.name), true);
+                if state.tainted_gen.get_or_panic(pid) != ctx_gen {
+                    state.tainted_gen[pid] = ctx_gen;
+                    run.taint_count = run.taint_count + 1;
+                }
             }
             if param_index < 64 and ((entry.scalars >> cast<u64>(param_index)) & 1) == 1 {
-                let _ = run.scalars.put(var run_r, name_id(param.name), true);
+                if state.scalars_gen.get_or_panic(pid) != ctx_gen {
+                    state.scalars_gen[pid] = ctx_gen;
+                    run.scalar_count = run.scalar_count + 1;
+                }
             }
-            param_index = param_index + 1;
         }
-        var block_index = 0;
+        param_index = param_index + 1;
+    }
+    var block_index = 0;
+    while node.blocks.get(block_index) |block| {
+        block_index = block_index + 1;
+        let block_node = module.blocks.at(block.node);
+        var instr_index = 0;
+        while block_node.instrs.get(instr_index) |instr| {
+            instr_index = instr_index + 1;
+            let instr_node = module.instrs.at(instr.node);
+            let result = instr_node.result;
+            if !is_empty(result.name) {
+                let rid = name_id(result.name);
+                if rid > 0 and rid < state.def_gen.len() {
+                    state.def_gen[rid] = ctx_gen;
+                    state.def_instr[rid] = instr;
+                    if instr_node.op == Op::FieldAddr or instr_node.op == Op::FieldRef or instr_node.op == Op::Field {
+                        state.part_val[rid] = ct_part_to_u8(part_of(module, state, result.type_name));
+                    } else {
+                        state.part_val[rid] = 0;
+                    }
+                }
+            }
+        }
+    }
+    while !failed {
+        run.changed = false;
+        block_index = 0;
         while node.blocks.get(block_index) |block| {
             block_index = block_index + 1;
             let block_node = module.blocks.at(block.node);
             var instr_index = 0;
             while block_node.instrs.get(instr_index) |instr| {
                 instr_index = instr_index + 1;
-                let instr_node = module.instrs.at(instr.node);
-                let result = instr_node.result;
-                if !is_empty(result.name) {
-                    let _ = run.defs.put(var run_r, name_id(result.name), instr);
-                    if instr_node.op == Op::FieldAddr or instr_node.op == Op::FieldRef or instr_node.op == Op::Field {
-                        let part = part_of(var run_r, module, result.type_name);
-                        let _ = run.parts.put(var run_r, name_id(result.name), part);
-                    }
-                }
-            }
-        }
-        while !failed {
-            run.changed = false;
-            block_index = 0;
-            while node.blocks.get(block_index) |block| {
-                block_index = block_index + 1;
-                let block_node = module.blocks.at(block.node);
-                var instr_index = 0;
-                while block_node.instrs.get(instr_index) |instr| {
-                    instr_index = instr_index + 1;
-                    if visit_instr(var scratch, var run_r, module, var state, var run, context, instr) |reason| {
-                        failed = true;
-                        failed_span = module.instrs.at(instr.node).span;
-                        failed_reason = reason;
-                        break;
-                    }
-                }
-                if failed {
-                    break;
-                }
-                let term = block_node.terminator;
-                if term.op == TermOp::Branch and is_tainted(run, term.cond) {
+                if visit_instr(var scratch, module, var state, var run, context, instr) |reason| {
                     failed = true;
-                    failed_span = term.span;
-                    failed_reason = CtReason::Branch;
+                    failed_span = module.instrs.at(instr.node).span;
+                    failed_reason = reason;
                     break;
                 }
-                if term.op == TermOp::Return and !is_empty(term.value.name) and memory_tainted(module, run, term.value, 8) {
-                    run.returns_secret = true;
-                }
-                if term.op == TermOp::Return and !is_empty(term.value.name) and scalars_tainted(module, run, term.value, 8) {
-                    run.returns_scalars = true;
-                }
             }
-            if !run.changed {
+            if failed {
                 break;
             }
+            let term = block_node.terminator;
+            if term.op == TermOp::Branch and is_tainted(state, run, term.cond) {
+                failed = true;
+                failed_span = term.span;
+                failed_reason = CtReason::Branch;
+                break;
+            }
+            if term.op == TermOp::Return and !is_empty(term.value.name) and memory_tainted(module, var state, run, term.value, 8) {
+                run.returns_secret = true;
+            }
+            if term.op == TermOp::Return and !is_empty(term.value.name) and scalars_tainted(module, var state, run, term.value, 8) {
+                run.returns_scalars = true;
+            }
         }
-        returns_secret = run.returns_secret;
-        returns_scalars = run.returns_scalars;
-        touched_secret = run.tainted.len() > 0 or run.scalars.len() > 0;
-        param_index = 0;
-        while node.params.get(param_index) |param| {
-            if param_index < 64 and carries_memory(module, param.type_name) and run.written.contains(name_id(param.name)) {
+        if !run.changed {
+            break;
+        }
+    }
+    let returns_secret = run.returns_secret;
+    let returns_scalars = run.returns_scalars;
+    let touched_secret = run.taint_count > 0 or run.scalar_count > 0;
+    var writes: u64 = 0;
+    var scalar_writes: u64 = 0;
+    param_index = 0;
+    while node.params.get(param_index) |param| {
+        let pid = name_id(param.name);
+        if param_index < 64 and pid > 0 and pid < state.written_gen.len() and carries_memory(module, param.type_name) {
+            if state.written_gen.get_or_panic(pid) == ctx_gen {
                 writes = writes | (cast<u64>(1) << cast<u64>(param_index));
             }
-            if param_index < 64 and carries_memory(module, param.type_name) and run.written_scalars.contains(name_id(param.name)) {
+            if state.written_scalars_gen.get_or_panic(pid) == ctx_gen {
                 scalar_writes = scalar_writes | (cast<u64>(1) << cast<u64>(param_index));
             }
-            param_index = param_index + 1;
         }
+        param_index = param_index + 1;
     }
     if touched_secret {
         record_secret_mod(var scratch, var state, node.module);
@@ -448,35 +591,34 @@ fn analyze_context(var scratch: mem::Region, module: Module, var state: CtState 
 
 fn visit_instr(
     var scratch: mem::Region,
-    var run_r: mem::Region,
     module: Module,
     var state: CtState in scratch,
-    var run: CtRun in run_r,
+    var run: CtRun,
     context: i64,
     instr: Instr
 ) -> ?CtReason {
     let node = module.instrs.at(instr.node);
-    if sink_reason(module, run, node) |reason| {
+    if sink_reason(module, var state, run, node) |reason| {
         return reason;
     }
     match op_traits(node.op).ct {
         DeclassifyMarker => return null,
         SecretMarker => {
-            mark_all(var run_r, var run, node.result);
+            mark_all(var state, var run, node.result);
             if node.args.get(0) |source| {
                 if carries_memory(module, source.type_name) {
-                    taint_memory(var run_r, module, var run, source, 8, false, true);
+                    taint_memory(module, var state, var run, source, 8, false, true);
                 }
             }
             return null;
         },
         FieldAddress => {
             let base = node.args.get(0) orelse return null;
-            let part = part_at(run, node.result);
-            if part != CtPart::Contents and scalars_tainted(module, run, base, 8) {
-                mark_all(var run_r, var run, node.result);
-            } else if part != CtPart::Scalars and memory_tainted(module, run, base, 8) {
-                mark(var run_r, var run, node.result);
+            let part = part_at(state, run, node.result);
+            if part != CtPart::Contents and scalars_tainted(module, var state, run, base, 8) {
+                mark_all(var state, var run, node.result);
+            } else if part != CtPart::Scalars and memory_tainted(module, var state, run, base, 8) {
+                mark(var state, var run, node.result);
             }
             return null;
         },
@@ -485,112 +627,113 @@ fn visit_instr(
             if carries_memory(module, source.type_name) and module.names.is_integer_type(node.result.type_name) {
                 return null;
             }
-            if is_pointer_to_reference_cast(module, node) and memory_tainted(module, run, source, 8) {
-                mark_all(var run_r, var run, node.result);
+            if is_pointer_to_reference_cast(module, node) and memory_tainted(module, var state, run, source, 8) {
+                mark_all(var state, var run, node.result);
                 return null;
             }
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
-        FieldRead => return visit_field(var run_r, module, var run, node),
-        ScalarTagRead => return visit_scalar_tag(var run_r, module, var run, node),
+        FieldRead => return visit_field(module, var state, var run, node),
+        ScalarTagRead => return visit_scalar_tag(module, var state, var run, node),
         PublicLengthRead => return null,
         DirectCall => {
             if is_empty(node.extern_abi) {
-                if state.functions.get(name_id(node.operand)) |callee| {
+                let callee_id = name_id(node.operand);
+                if ct_function_by_id(module, state, callee_id) |callee| {
                     if has_body(module, callee) {
-                        return visit_call(var scratch, var run_r, module, var state, var run, context, node, callee);
+                        return visit_call(var scratch, module, var state, var run, context, node, callee);
                     }
                 }
-                if module.stubbed_ct_callees.contains(name_id(node.operand)) and
-                    (any_memory_tainted(module, run, node) or any_arg_scalars_tainted(module, run, node)) {
+                if module.stubbed_ct_callees.contains(callee_id) and
+                    (any_memory_tainted(module, var state, run, node) or any_arg_scalars_tainted(module, var state, run, node)) {
                     state.hit_stubbed_callee = true;
                 }
             }
-            if any_memory_tainted(module, run, node) {
-                mark_all(var run_r, var run, node.result);
+            if any_memory_tainted(module, var state, run, node) {
+                mark_all(var state, var run, node.result);
                 var arg_index = 0;
                 while node.args.get(arg_index) |arg| {
                     arg_index = arg_index + 1;
                     if carries_memory(module, arg.type_name) {
-                        taint_memory(var run_r, module, var run, arg, 8, true, true);
+                        taint_memory(module, var state, var run, arg, 8, true, true);
                     }
                 }
             }
             return null;
         },
         IndirectCall => return null,
-        StoreScalarToArg0 => return visit_store(var run_r, module, var run, node, true),
-        StoreToArg0 => return visit_store(var run_r, module, var run, node, false),
-        IndexedStoreArg1 => return visit_store(var run_r, module, var run, node, false),
-        VectorStoreIndexed => return visit_store(var run_r, module, var run, node, false),
-        LoadFromArg0 => return visit_load(var run_r, module, var run, node),
-        IndexedLoadArg1 => return visit_load(var run_r, module, var run, node),
-        VectorLoadIndexed => return visit_load(var run_r, module, var run, node),
-        AtomicReadModify => return visit_atomic_rmw(var run_r, module, var run, node),
+        StoreScalarToArg0 => return visit_store(module, var state, var run, node, true),
+        StoreToArg0 => return visit_store(module, var state, var run, node, false),
+        IndexedStoreArg1 => return visit_store(module, var state, var run, node, false),
+        VectorStoreIndexed => return visit_store(module, var state, var run, node, false),
+        LoadFromArg0 => return visit_load(module, var state, var run, node),
+        IndexedLoadArg1 => return visit_load(module, var state, var run, node),
+        VectorLoadIndexed => return visit_load(module, var state, var run, node),
+        AtomicReadModify => return visit_atomic_rmw(module, var state, var run, node),
         PropagateValue => {
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
         BinaryOp => {
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
         UnaryOp => {
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
         FloatOp => {
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
         BitZeroCount => {
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
         SecretCompare => {
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
         IndexedArg1 => {
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
         IndexedArg1To2 => {
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
         IndexedRangeArg1 => {
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
         IndexedTableArg0 => {
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
         NoSecretFlow => {
-            propagate_inputs(var run_r, module, var run, node);
+            propagate_inputs(module, var state, var run, node);
             return null;
         },
     }
 }
 
-fn propagate_inputs(var run_r: mem::Region, module: Module, var run: CtRun in run_r, node: InstrNode) -> void {
-    if any_input_tainted(run, node) {
-        mark(var run_r, var run, node.result);
-        if !plain_scalar(module, node.result.type_name) and any_input_scalars(module, run, node) {
-            mark_scalars(var run_r, var run, node.result);
+fn propagate_inputs(module: Module, var state: CtState, var run: CtRun, node: InstrNode) -> void {
+    if any_input_tainted(state, run, node) {
+        mark(var state, var run, node.result);
+        if !plain_scalar(module, state, node.result.type_name) and any_input_scalars(module, var state, run, node) {
+            mark_scalars(var state, var run, node.result);
         }
     }
     return;
 }
 
-fn visit_store(var run_r: mem::Region, module: Module, var run: CtRun in run_r, node: InstrNode, scalar_cell: bool) -> ?CtReason {
+fn visit_store(module: Module, var state: CtState, var run: CtRun, node: InstrNode, scalar_cell: bool) -> ?CtReason {
     var arg_index = 1;
     var stored = false;
     while node.args.get(arg_index) |arg| {
         arg_index = arg_index + 1;
-        if memory_tainted(module, run, arg, 8) {
+        if memory_tainted(module, var state, run, arg, 8) {
             stored = true;
         }
     }
@@ -603,7 +746,7 @@ fn visit_store(var run_r: mem::Region, module: Module, var run: CtRun in run_r, 
                         if holds_scalars(module, stored_val.type_name) {
                             writes_scalars = true;
                         } else if node.op != Op::FieldRefSet and !module.names.is_buffer_type(stored_val.type_name) and
-                            scalars_tainted(module, run, stored_val, 8) {
+                            scalars_tainted(module, var state, run, stored_val, 8) {
                             writes_scalars = true;
                         }
                     }
@@ -611,9 +754,9 @@ fn visit_store(var run_r: mem::Region, module: Module, var run: CtRun in run_r, 
             }
         }
         if node.args.get(0) |target| {
-            taint_memory(var run_r, module, var run, target, 8, true, writes_scalars);
+            taint_memory(module, var state, var run, target, 8, true, writes_scalars);
         }
-        mark(var run_r, var run, node.result);
+        mark(var state, var run, node.result);
     }
     return null;
 }
@@ -638,43 +781,43 @@ fn optional_inner_type(module: Module, type_name: Name) -> ?Name {
     return null;
 }
 
-fn optional_public_tag_load(module: Module, run: CtRun, node: InstrNode) -> bool {
+fn optional_public_tag_load(module: Module, var state: CtState, run: CtRun, node: InstrNode) -> bool {
     if node.op != Op::ArrayGet and node.op != Op::ArrayPop and node.op != Op::MapGet {
         return false;
     }
     if node.args.get(1) |key| {
-        if memory_tainted(module, run, key, 8) or scalars_tainted(module, run, key, 8) {
+        if memory_tainted(module, var state, run, key, 8) or scalars_tainted(module, var state, run, key, 8) {
             return false;
         }
     }
     let elem = optional_inner_type(module, node.result.type_name) orelse return false;
-    return plain_scalar(module, elem) or module.names.is_buffer_type(elem);
+    return plain_scalar(module, state, elem) or module.names.is_buffer_type(elem);
 }
 
-fn visit_load(var run_r: mem::Region, module: Module, var run: CtRun in run_r, node: InstrNode) -> ?CtReason {
+fn visit_load(module: Module, var state: CtState, var run: CtRun, node: InstrNode) -> ?CtReason {
     if node.args.get(0) |source| {
-        let mem_tainted = memory_tainted(module, run, source, 8);
+        let mem_tainted = memory_tainted(module, var state, run, source, 8);
         if mem_tainted {
-            mark(var run_r, var run, node.result);
+            mark(var state, var run, node.result);
         }
-        if !plain_scalar(module, node.result.type_name) and
-            (scalars_tainted(module, run, source, 8) or
-            (mem_tainted and loads_from_contents(module, node, source) and !optional_public_tag_load(module, run, node))) {
-            mark_scalars(var run_r, var run, node.result);
+        if !plain_scalar(module, state, node.result.type_name) and
+            (scalars_tainted(module, var state, run, source, 8) or
+            (mem_tainted and loads_from_contents(module, node, source) and !optional_public_tag_load(module, var state, run, node))) {
+            mark_scalars(var state, var run, node.result);
         }
         return null;
     }
-    propagate_inputs(var run_r, module, var run, node);
+    propagate_inputs(module, var state, var run, node);
     return null;
 }
 
-fn visit_atomic_rmw(var run_r: mem::Region, module: Module, var run: CtRun in run_r, node: InstrNode) -> ?CtReason {
+fn visit_atomic_rmw(module: Module, var state: CtState, var run: CtRun, node: InstrNode) -> ?CtReason {
     var arg_index = 1;
     var stored = false;
     var stored_scalars = false;
     while node.args.get(arg_index) |arg| {
         arg_index = arg_index + 1;
-        if memory_tainted(module, run, arg, 8) {
+        if memory_tainted(module, var state, run, arg, 8) {
             stored = true;
             if holds_scalars(module, arg.type_name) {
                 stored_scalars = true;
@@ -683,69 +826,69 @@ fn visit_atomic_rmw(var run_r: mem::Region, module: Module, var run: CtRun in ru
     }
     if stored {
         if node.args.get(0) |target| {
-            taint_memory(var run_r, module, var run, target, 8, true, stored_scalars);
+            taint_memory(module, var state, var run, target, 8, true, stored_scalars);
         }
-        mark(var run_r, var run, node.result);
-        if !plain_scalar(module, node.result.type_name) {
-            mark_scalars(var run_r, var run, node.result);
+        mark(var state, var run, node.result);
+        if !plain_scalar(module, state, node.result.type_name) {
+            mark_scalars(var state, var run, node.result);
         }
     }
     if node.args.get(0) |source| {
-        if memory_tainted(module, run, source, 8) {
-            mark(var run_r, var run, node.result);
+        if memory_tainted(module, var state, run, source, 8) {
+            mark(var state, var run, node.result);
         }
-        if !plain_scalar(module, node.result.type_name) and scalars_tainted(module, run, source, 8) {
-            mark_scalars(var run_r, var run, node.result);
+        if !plain_scalar(module, state, node.result.type_name) and scalars_tainted(module, var state, run, source, 8) {
+            mark_scalars(var state, var run, node.result);
         }
     }
     return null;
 }
 
-fn visit_scalar_tag(var run_r: mem::Region, module: Module, var run: CtRun in run_r, node: InstrNode) -> ?CtReason {
+fn visit_scalar_tag(module: Module, var state: CtState, var run: CtRun, node: InstrNode) -> ?CtReason {
     let base = node.args.get(0) orelse return null;
-    if scalars_tainted(module, run, base, 8) {
-        mark(var run_r, var run, node.result);
+    if scalars_tainted(module, var state, run, base, 8) {
+        mark(var state, var run, node.result);
     }
     return null;
 }
 
-fn visit_field(var run_r: mem::Region, module: Module, var run: CtRun in run_r, node: InstrNode) -> ?CtReason {
+fn visit_field(module: Module, var state: CtState, var run: CtRun, node: InstrNode) -> ?CtReason {
     let base = node.args.get(0) orelse return null;
-    let part = part_at(run, node.result);
+    let part = part_at(state, run, node.result);
     if part == CtPart::Scalars {
-        if scalars_tainted(module, run, base, 8) {
-            mark(var run_r, var run, node.result);
+        if scalars_tainted(module, var state, run, base, 8) {
+            mark(var state, var run, node.result);
         }
         return null;
     }
-    if memory_tainted(module, run, base, 8) {
-        mark(var run_r, var run, node.result);
+    if memory_tainted(module, var state, run, base, 8) {
+        mark(var state, var run, node.result);
     }
-    if part == CtPart::Nested and scalars_tainted(module, run, base, 8) {
-        mark_all(var run_r, var run, node.result);
+    if part == CtPart::Nested and scalars_tainted(module, var state, run, base, 8) {
+        mark_all(var state, var run, node.result);
     }
     return null;
 }
 
-fn any_input_scalars(module: Module, run: CtRun, node: InstrNode) -> bool {
+fn any_input_scalars(module: Module, var state: CtState, run: CtRun, node: InstrNode) -> bool {
     var index = 0;
     while node.args.get(index) |arg| {
         index = index + 1;
-        if scalars_tainted(module, run, arg, 0) {
+        if scalars_tainted(module, var state, run, arg, 0) {
             return true;
         }
     }
     index = 0;
     while node.fields.get(index) |field| {
         index = index + 1;
-        if scalars_tainted(module, run, field.value, 0) {
+        if scalars_tainted(module, var state, run, field.value, 0) {
             return true;
         }
     }
     index = 0;
     while node.incoming.get(index) |incoming| {
         index = index + 1;
-        if scalars_tainted(module, run, incoming.value, 0) {
+        if scalars_tainted(module, var state, run, incoming.value, 0) {
             return true;
         }
     }
@@ -765,63 +908,72 @@ fn has_body(module: Module, function: Function) -> bool {
 
 fn visit_call(
     var scratch: mem::Region,
-    var run_r: mem::Region,
     module: Module,
     var state: CtState in scratch,
-    var run: CtRun in run_r,
+    var run: CtRun,
     context: i64,
     node: InstrNode,
     callee: Function
 ) -> ?CtReason {
     var mask: u64 = 0;
     var scalars: u64 = 0;
-    var arg_index = 0;
-    while node.args.get(arg_index) |arg| {
-        if arg_index < 64 and memory_tainted(module, run, arg, 8) {
-            mask = mask | (cast<u64>(1) << cast<u64>(arg_index));
+    if run.taint_count > 0 or run.scalar_count > 0 {
+        var arg_index = 0;
+        while node.args.get(arg_index) |arg| {
+            if arg_index < 64 and memory_tainted(module, var state, run, arg, 8) {
+                mask = mask | (cast<u64>(1) << cast<u64>(arg_index));
+            }
+            if arg_index < 64 and !plain_scalar(module, state, arg.type_name) and scalars_tainted(module, var state, run, arg, 8) {
+                scalars = scalars | (cast<u64>(1) << cast<u64>(arg_index));
+            }
+            arg_index = arg_index + 1;
         }
-        if arg_index < 64 and !plain_scalar(module, arg.type_name) and scalars_tainted(module, run, arg, 8) {
-            scalars = scalars | (cast<u64>(1) << cast<u64>(arg_index));
-        }
-        arg_index = arg_index + 1;
     }
-    let target = context_for(var scratch, var state, callee, name_id(node.operand), mask, scalars, context);
+    let callee_id = name_id(node.operand);
+    if mask == 0 and scalars == 0 and
+        (callee_id <= 0 or callee_id >= state.reaches_secret.len() or !state.reaches_secret.get_or_panic(callee_id)) {
+        return null;
+    }
+    let target = context_for(var scratch, var state, callee, callee_id, mask, scalars, context);
     add_dependent(var scratch, var state, target, context);
     let summary = state.contexts.get_or_panic(target);
     if summary.returns_secret {
-        mark(var run_r, var run, node.result);
+        mark(var state, var run, node.result);
     }
     if summary.returns_scalars {
-        mark_all(var run_r, var run, node.result);
+        mark_all(var state, var run, node.result);
     }
-    arg_index = 0;
+    var arg_index = 0;
     while node.args.get(arg_index) |arg| {
         if arg_index < 64 and ((summary.writes >> cast<u64>(arg_index)) & 1) == 1 {
-            taint_memory(var run_r, module, var run, arg, 8, true, false);
+            taint_memory(module, var state, var run, arg, 8, true, false);
         }
         if arg_index < 64 and ((summary.scalar_writes >> cast<u64>(arg_index)) & 1) == 1 {
-            taint_memory(var run_r, module, var run, arg, 8, true, true);
+            taint_memory(module, var state, var run, arg, 8, true, true);
         }
         arg_index = arg_index + 1;
     }
     return null;
 }
 
-fn sink_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason {
+fn sink_reason(module: Module, var state: CtState, run: CtRun, node: InstrNode) -> ?CtReason {
+    if run.taint_count == 0 and run.scalar_count == 0 {
+        return null;
+    }
     match op_traits(node.op).ct {
         BinaryOp => {
             let left = node.args.get(0) orelse return null;
             let right = node.args.get(1) orelse return null;
-            if module.names.is_float_type(left.type_name) and (is_tainted(run, left) or is_tainted(run, right)) {
+            if module.names.is_float_type(left.type_name) and (is_tainted(state, run, left) or is_tainted(state, run, right)) {
                 return CtReason::Float;
             }
             if module.names.is(node.operand, "/") or module.names.is(node.operand, "%") {
-                if is_tainted(run, left) or is_tainted(run, right) {
+                if is_tainted(state, run, left) or is_tainted(state, run, right) {
                     return CtReason::Division;
                 }
             }
             if module.names.is(node.operand, "<<") or module.names.is(node.operand, ">>") {
-                if is_tainted(run, right) {
+                if is_tainted(state, run, right) {
                     return CtReason::Shift;
                 }
             }
@@ -829,14 +981,14 @@ fn sink_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason {
         },
         UnaryOp => {
             let operand = node.args.get(0) orelse return null;
-            if module.names.is_float_type(operand.type_name) and is_tainted(run, operand) {
+            if module.names.is_float_type(operand.type_name) and is_tainted(state, run, operand) {
                 return CtReason::Float;
             }
             return null;
         },
         CastOp => {
             let source = node.args.get(0) orelse return null;
-            if !is_tainted(run, source) {
+            if !is_tainted(state, run, source) {
                 return null;
             }
             if module.names.is_float_type(source.type_name) or module.names.is_float_type(node.result.type_name) {
@@ -848,52 +1000,52 @@ fn sink_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason {
             }
             return null;
         },
-        FloatOp => return float_reason(run, node),
+        FloatOp => return float_reason(state, run, node),
         BitZeroCount => {
-            if any_input_tainted(run, node) {
+            if any_input_tainted(state, run, node) {
                 return CtReason::Zeros;
             }
             return null;
         },
         SecretCompare => {
-            if any_memory_tainted(module, run, node) {
+            if any_memory_tainted(module, var state, run, node) {
                 return CtReason::Compare;
             }
             return null;
         },
         IndirectCall => {
             let callee = node.args.get(0) orelse return null;
-            if is_tainted(run, callee) {
+            if is_tainted(state, run, callee) {
                 return CtReason::Indirect;
             }
             var arg_index = 1;
             while node.args.get(arg_index) |arg| {
                 arg_index = arg_index + 1;
-                if memory_tainted(module, run, arg, 8) or scalars_tainted(module, run, arg, 8) {
+                if memory_tainted(module, var state, run, arg, 8) or scalars_tainted(module, var state, run, arg, 8) {
                     return CtReason::IndirectArg;
                 }
             }
             return null;
         },
         DirectCall => {
-            if module.names.is(node.extern_abi, "c") and any_memory_tainted(module, run, node) {
+            if module.names.is(node.extern_abi, "c") and any_memory_tainted(module, var state, run, node) {
                 return CtReason::Foreign;
             }
             return null;
         },
-        IndexedTableArg0 => return index_reason(module, run, node, 0, 64),
-        IndexedArg1 => return index_reason(module, run, node, 1, 2),
-        IndexedArg1To2 => return index_reason(module, run, node, 1, 3),
-        IndexedLoadArg1 => return index_reason(module, run, node, 1, 2),
+        IndexedTableArg0 => return index_reason(module, var state, run, node, 0, 64),
+        IndexedArg1 => return index_reason(module, var state, run, node, 1, 2),
+        IndexedArg1To2 => return index_reason(module, var state, run, node, 1, 3),
+        IndexedLoadArg1 => return index_reason(module, var state, run, node, 1, 2),
         IndexedStoreArg1 => {
             if node.op == Op::MapInsert or node.op == Op::MapReplace {
-                return index_reason(module, run, node, 1, 3);
+                return index_reason(module, var state, run, node, 1, 3);
             }
-            return index_reason(module, run, node, 1, 2);
+            return index_reason(module, var state, run, node, 1, 2);
         },
-        IndexedRangeArg1 => return index_reason(module, run, node, 1, 64),
-        VectorLoadIndexed => return scalar_index_reason(module, run, node),
-        VectorStoreIndexed => return scalar_index_reason(module, run, node),
+        IndexedRangeArg1 => return index_reason(module, var state, run, node, 1, 64),
+        VectorLoadIndexed => return scalar_index_reason(module, state, run, node),
+        VectorStoreIndexed => return scalar_index_reason(module, state, run, node),
         PropagateValue => return null,
         SecretMarker => return null,
         DeclassifyMarker => return null,
@@ -909,18 +1061,18 @@ fn sink_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason {
     }
 }
 
-fn float_reason(run: CtRun, node: InstrNode) -> ?CtReason {
-    if any_input_tainted(run, node) {
+fn float_reason(state: CtState, run: CtRun, node: InstrNode) -> ?CtReason {
+    if any_input_tainted(state, run, node) {
         return CtReason::Float;
     }
     return null;
 }
 
-fn index_reason(module: Module, run: CtRun, node: InstrNode, first: i64, end: i64) -> ?CtReason {
+fn index_reason(module: Module, var state: CtState, run: CtRun, node: InstrNode, first: i64, end: i64) -> ?CtReason {
     var index = first;
     while index < end {
         let arg = node.args.get(index) orelse return null;
-        if memory_tainted(module, run, arg, 8) {
+        if memory_tainted(module, var state, run, arg, 8) {
             return CtReason::Address;
         }
         index = index + 1;
@@ -928,11 +1080,11 @@ fn index_reason(module: Module, run: CtRun, node: InstrNode, first: i64, end: i6
     return null;
 }
 
-fn scalar_index_reason(module: Module, run: CtRun, node: InstrNode) -> ?CtReason {
+fn scalar_index_reason(module: Module, state: CtState, run: CtRun, node: InstrNode) -> ?CtReason {
     var index = 1;
     while node.args.get(index) |arg| {
         index = index + 1;
-        if module.names.is_integer_type(arg.type_name) and is_tainted(run, arg) {
+        if module.names.is_integer_type(arg.type_name) and is_tainted(state, run, arg) {
             return CtReason::Address;
         }
     }
@@ -996,9 +1148,9 @@ fn is_pointer_to_reference_cast(module: Module, node: InstrNode) -> bool {
         !is_buffer_reference(module, node.result.type_name);
 }
 
-fn part_of(var run_r: mem::Region, module: Module, type_name: Name) -> CtPart {
-    let text = module.names.copy_in(var run_r, type_name);
-    let bytes = text.as_bytes();
+fn part_of(module: Module, state: CtState, type_name: Name) -> CtPart {
+    let retained = name_text(module.names, type_name);
+    let bytes = retained.as_bytes();
     var start = 0;
     if mem::starts_with(bytes, "&var ") {
         start = 5;
@@ -1010,7 +1162,7 @@ fn part_of(var run_r: mem::Region, module: Module, type_name: Name) -> CtPart {
         return CtPart::Contents;
     }
     let name = module.names.lookup(target) orelse return CtPart::Nested;
-    if plain_scalar(module, name) {
+    if plain_scalar(module, state, name) {
         return CtPart::Scalars;
     }
     if carries_memory(module, name) {
@@ -1019,9 +1171,18 @@ fn part_of(var run_r: mem::Region, module: Module, type_name: Name) -> CtPart {
     return CtPart::Nested;
 }
 
-fn plain_scalar(module: Module, type_name: Name) -> bool {
-    return module.names.is_integer_type(type_name) or module.names.is_float_type(type_name) or module.names.is(type_name, "bool") or
-        module.has_enum_or_error_set(type_name);
+fn plain_scalar(module: Module, state: CtState, type_name: Name) -> bool {
+    if module.names.is_integer_type(type_name) or module.names.is_float_type(type_name) or module.names.is(type_name, "bool") {
+        return true;
+    }
+    let id = name_id(type_name);
+    if id <= 0 {
+        return false;
+    }
+    if id < state.enum_or_err.len() {
+        return state.enum_or_err.get_or_panic(id);
+    }
+    return module.has_enum_or_error_set(type_name);
 }
 
 fn holds_scalars(module: Module, type_name: Name) -> bool {
@@ -1033,203 +1194,331 @@ fn carries_memory(module: Module, type_name: Name) -> bool {
         module.names.is_pointer_value(type_name);
 }
 
-fn is_tainted(run: CtRun, value: Value) -> bool {
-    return !is_empty(value.name) and run.tainted.contains(name_id(value.name));
+fn is_tainted(state: CtState, run: CtRun, value: Value) -> bool {
+    if run.taint_count == 0 or is_empty(value.name) {
+        return false;
+    }
+    let id = name_id(value.name);
+    return id > 0 and id < state.tainted_gen.len() and state.tainted_gen.get_or_panic(id) == run.ctx_gen;
 }
 
-fn any_input_tainted(run: CtRun, node: InstrNode) -> bool {
+fn is_scalar_tainted(state: CtState, run: CtRun, id: i64) -> bool {
+    return run.scalar_count > 0 and id > 0 and id < state.scalars_gen.len() and state.scalars_gen.get_or_panic(id) == run.ctx_gen;
+}
+
+fn any_input_tainted(state: CtState, run: CtRun, node: InstrNode) -> bool {
+    if run.taint_count == 0 {
+        return false;
+    }
     var index = 0;
     while node.args.get(index) |arg| {
         index = index + 1;
-        if is_tainted(run, arg) {
+        if is_tainted(state, run, arg) {
             return true;
         }
     }
     index = 0;
     while node.fields.get(index) |field| {
         index = index + 1;
-        if is_tainted(run, field.value) {
+        if is_tainted(state, run, field.value) {
             return true;
         }
     }
     index = 0;
     while node.incoming.get(index) |incoming| {
         index = index + 1;
-        if is_tainted(run, incoming.value) {
+        if is_tainted(state, run, incoming.value) {
             return true;
         }
     }
     return false;
 }
 
-fn any_memory_tainted(module: Module, run: CtRun, node: InstrNode) -> bool {
+fn any_memory_tainted(module: Module, var state: CtState, run: CtRun, node: InstrNode) -> bool {
+    if run.taint_count == 0 and run.scalar_count == 0 {
+        return false;
+    }
     var index = 0;
     while node.args.get(index) |arg| {
         index = index + 1;
-        if memory_tainted(module, run, arg, 8) {
+        if memory_tainted(module, var state, run, arg, 8) {
             return true;
         }
     }
     return false;
 }
 
-fn any_arg_scalars_tainted(module: Module, run: CtRun, node: InstrNode) -> bool {
+fn any_arg_scalars_tainted(module: Module, var state: CtState, run: CtRun, node: InstrNode) -> bool {
+    if run.taint_count == 0 and run.scalar_count == 0 {
+        return false;
+    }
     var index = 0;
     while node.args.get(index) |arg| {
         index = index + 1;
-        if scalars_tainted(module, run, arg, 8) {
+        if scalars_tainted(module, var state, run, arg, 8) {
             return true;
         }
     }
     return false;
 }
 
-fn memory_tainted(module: Module, run: CtRun, value: Value, depth: i64) -> bool {
-    if is_tainted(run, value) {
+fn memory_tainted(module: Module, var state: CtState, run: CtRun, value: Value, depth: i64) -> bool {
+    if run.taint_count == 0 and run.scalar_count == 0 {
+        return false;
+    }
+    var hit_cycle = false;
+    return memory_tainted_rec(module, var state, run, value, depth, var hit_cycle);
+}
+
+fn memory_tainted_rec(
+    module: Module,
+    var state: CtState,
+    run: CtRun,
+    value: Value,
+    depth: i64,
+    var hit_cycle: bool
+) -> bool {
+    if is_tainted(state, run, value) {
         return true;
     }
-    if depth == 0 or is_empty(value.name) or plain_scalar(module, value.type_name) {
+    if depth == 0 or is_empty(value.name) or plain_scalar(module, state, value.type_name) {
         return false;
     }
-    let def = run.defs.get(name_id(value.name)) orelse return false;
+    let id = name_id(value.name);
+    if id <= 0 or id >= state.def_gen.len() or state.def_gen.get_or_panic(id) != run.ctx_gen {
+        return false;
+    }
+    let def = state.def_instr.get_or_panic(id) orelse return false;
+    if state.mem_false_epoch.get_or_panic(id) == state.taint_epoch and cast<i64>(state.mem_false_depth.get_or_panic(id)) >= depth {
+        return false;
+    }
+    let prev_act = cast<i64>(state.mem_active.get_or_panic(id));
+    if prev_act >= depth {
+        hit_cycle = true;
+        return false;
+    }
     let node = module.instrs.at(def.node);
     if node.op == Op::CtDeclassify {
+        state.mem_false_epoch[id] = state.taint_epoch;
+        state.mem_false_depth[id] = cast<u8>(depth);
         return false;
     }
+    state.mem_active[id] = cast<u8>(depth);
+    var sub_cycle = false;
+    var found = false;
     if node.op == Op::Phi {
         var index = 0;
         while node.incoming.get(index) |incoming| {
             index = index + 1;
-            if memory_tainted(module, run, incoming.value, depth - 1) {
-                return true;
+            if memory_tainted_rec(module, var state, run, incoming.value, depth - 1, var sub_cycle) {
+                found = true;
+                break;
             }
         }
-        return false;
-    }
-    if node.op == Op::FieldAddr and part_at(run, value) == CtPart::Scalars {
+    } else if node.op == Op::FieldAddr and part_at(state, run, value) == CtPart::Scalars {
         if node.args.get(0) |base| {
-            return scalars_tainted(module, run, base, depth - 1);
+            found = scalars_tainted_rec(module, var state, run, base, depth - 1, var sub_cycle);
+        }
+    } else if derives_memory(node.op) {
+        if node.args.get(0) |base| {
+            found = memory_tainted_rec(module, var state, run, base, depth - 1, var sub_cycle);
         }
     }
-    if derives_memory(node.op) {
-        if node.args.get(0) |base| {
-            return memory_tainted(module, run, base, depth - 1);
+    state.mem_active[id] = cast<u8>(prev_act);
+    if found {
+        return true;
+    }
+    if sub_cycle {
+        hit_cycle = true;
+    } else {
+        if state.mem_false_epoch.get_or_panic(id) != state.taint_epoch {
+            state.mem_false_epoch[id] = state.taint_epoch;
+            state.mem_false_depth[id] = cast<u8>(depth);
+        } else if cast<i64>(state.mem_false_depth.get_or_panic(id)) < depth {
+            state.mem_false_depth[id] = cast<u8>(depth);
         }
     }
     return false;
 }
 
-fn scalars_tainted(module: Module, run: CtRun, value: Value, depth: i64) -> bool {
+fn scalars_tainted(module: Module, var state: CtState, run: CtRun, value: Value, depth: i64) -> bool {
+    if run.taint_count == 0 and run.scalar_count == 0 {
+        return false;
+    }
+    var hit_cycle = false;
+    return scalars_tainted_rec(module, var state, run, value, depth, var hit_cycle);
+}
+
+fn scalars_tainted_rec(
+    module: Module,
+    var state: CtState,
+    run: CtRun,
+    value: Value,
+    depth: i64,
+    var hit_cycle: bool
+) -> bool {
     if is_empty(value.name) {
         return false;
     }
-    if run.scalars.contains(name_id(value.name)) {
+    let id = name_id(value.name);
+    if is_scalar_tainted(state, run, id) {
         return true;
     }
-    if plain_scalar(module, value.type_name) {
-        return is_tainted(run, value);
+    if plain_scalar(module, state, value.type_name) {
+        return is_tainted(state, run, value);
     }
     if depth == 0 {
         return false;
     }
-    let def = run.defs.get(name_id(value.name)) orelse return false;
-    let node = module.instrs.at(def.node);
-    if node.op == Op::CtDeclassify {
+    if id <= 0 or id >= state.def_gen.len() or state.def_gen.get_or_panic(id) != run.ctx_gen {
         return false;
     }
+    let def = state.def_instr.get_or_panic(id) orelse return false;
+    if state.scal_false_epoch.get_or_panic(id) == state.taint_epoch and cast<i64>(state.scal_false_depth.get_or_panic(id)) >= depth {
+        return false;
+    }
+    let prev_act = cast<i64>(state.scal_active.get_or_panic(id));
+    if prev_act >= depth {
+        hit_cycle = true;
+        return false;
+    }
+    let node = module.instrs.at(def.node);
+    if node.op == Op::CtDeclassify {
+        state.scal_false_epoch[id] = state.taint_epoch;
+        state.scal_false_depth[id] = cast<u8>(depth);
+        return false;
+    }
+    state.scal_active[id] = cast<u8>(depth);
+    var sub_cycle = false;
+    var found = false;
     if node.op == Op::Phi {
         var index = 0;
         while node.incoming.get(index) |incoming| {
             index = index + 1;
-            if scalars_tainted(module, run, incoming.value, depth - 1) {
-                return true;
+            if scalars_tainted_rec(module, var state, run, incoming.value, depth - 1, var sub_cycle) {
+                found = true;
+                break;
             }
         }
-        return false;
-    }
-    let base = node.args.get(0) orelse return false;
-    if is_pointer_to_reference_cast(module, node) {
-        return memory_tainted(module, run, base, depth - 1);
-    }
-    if node.op == Op::FieldAddr and part_at(run, value) == CtPart::Contents {
-        if is_buffer_reference(module, value.type_name) {
-            return scalars_tainted(module, run, base, depth - 1);
+    } else if node.args.get(0) |base| {
+        if is_pointer_to_reference_cast(module, node) {
+            found = memory_tainted_rec(module, var state, run, base, depth - 1, var sub_cycle);
+        } else if node.op == Op::FieldAddr and part_at(state, run, value) == CtPart::Contents {
+            if is_buffer_reference(module, value.type_name) {
+                found = scalars_tainted_rec(module, var state, run, base, depth - 1, var sub_cycle);
+            } else {
+                found = memory_tainted_rec(module, var state, run, base, depth - 1, var sub_cycle);
+            }
+        } else if node.op == Op::FieldAddr or same_object(node.op) or view_object(node.op) {
+            found = scalars_tainted_rec(module, var state, run, base, depth - 1, var sub_cycle);
+        } else if inner_object(node.op) {
+            found = memory_tainted_rec(module, var state, run, base, depth - 1, var sub_cycle);
         }
-        return memory_tainted(module, run, base, depth - 1);
     }
-    if node.op == Op::FieldAddr or same_object(node.op) or view_object(node.op) {
-        return scalars_tainted(module, run, base, depth - 1);
+    state.scal_active[id] = cast<u8>(prev_act);
+    if found {
+        return true;
     }
-    if inner_object(node.op) {
-        return memory_tainted(module, run, base, depth - 1);
+    if sub_cycle {
+        hit_cycle = true;
+    } else {
+        if state.scal_false_epoch.get_or_panic(id) != state.taint_epoch {
+            state.scal_false_epoch[id] = state.taint_epoch;
+            state.scal_false_depth[id] = cast<u8>(depth);
+        } else if cast<i64>(state.scal_false_depth.get_or_panic(id)) < depth {
+            state.scal_false_depth[id] = cast<u8>(depth);
+        }
     }
     return false;
 }
 
-fn part_at(run: CtRun, value: Value) -> CtPart {
+fn part_at(state: CtState, run: CtRun, value: Value) -> CtPart {
     if is_empty(value.name) {
         return CtPart::Nested;
     }
-    return run.parts.get(name_id(value.name)) orelse CtPart::Nested;
+    let id = name_id(value.name);
+    if id <= 0 or id >= state.def_gen.len() or state.def_gen.get_or_panic(id) != run.ctx_gen {
+        return CtPart::Nested;
+    }
+    return u8_to_ct_part(state.part_val.get_or_panic(id));
 }
 
-fn mark_all(var run_r: mem::Region, var run: CtRun in run_r, value: Value) -> void {
-    mark(var run_r, var run, value);
-    mark_scalars(var run_r, var run, value);
+fn mark_all(var state: CtState, var run: CtRun, value: Value) -> void {
+    mark(var state, var run, value);
+    mark_scalars(var state, var run, value);
     return;
 }
 
-fn mark_scalars(var run_r: mem::Region, var run: CtRun in run_r, value: Value) -> void {
-    if is_empty(value.name) or run.scalars.contains(name_id(value.name)) {
+fn mark_scalars(var state: CtState, var run: CtRun, value: Value) -> void {
+    if is_empty(value.name) {
         return;
     }
-    let _ = run.scalars.put(var run_r, name_id(value.name), true);
+    let id = name_id(value.name);
+    if id <= 0 or id >= state.scalars_gen.len() or state.scalars_gen.get_or_panic(id) == run.ctx_gen {
+        return;
+    }
+    state.scalars_gen[id] = run.ctx_gen;
+    run.scalar_count = run.scalar_count + 1;
+    state.taint_epoch = state.taint_epoch + 1;
     run.changed = true;
     return;
 }
 
-fn mark(var run_r: mem::Region, var run: CtRun in run_r, value: Value) -> void {
-    if is_empty(value.name) or run.tainted.contains(name_id(value.name)) {
+fn mark(var state: CtState, var run: CtRun, value: Value) -> void {
+    if is_empty(value.name) {
         return;
     }
-    let _ = run.tainted.put(var run_r, name_id(value.name), true);
+    let id = name_id(value.name);
+    if id <= 0 or id >= state.tainted_gen.len() or state.tainted_gen.get_or_panic(id) == run.ctx_gen {
+        return;
+    }
+    state.tainted_gen[id] = run.ctx_gen;
+    run.taint_count = run.taint_count + 1;
+    state.taint_epoch = state.taint_epoch + 1;
     run.changed = true;
     return;
 }
 
 fn taint_memory(
-    var run_r: mem::Region,
     module: Module,
-    var run: CtRun in run_r,
+    var state: CtState,
+    var run: CtRun,
     value: Value,
     depth: i64,
     store: bool,
     scalars: bool
 ) -> void {
-    mark(var run_r, var run, value);
+    mark(var state, var run, value);
     if scalars {
-        mark_scalars(var run_r, var run, value);
+        mark_scalars(var state, var run, value);
     }
     if is_empty(value.name) {
         return;
     }
+    let id = name_id(value.name);
+    if id <= 0 or id >= state.written_gen.len() {
+        return;
+    }
     if store {
-        let _ = run.written.put(var run_r, name_id(value.name), true);
+        state.written_gen[id] = run.ctx_gen;
         if scalars {
-            let _ = run.written_scalars.put(var run_r, name_id(value.name), true);
+            state.written_scalars_gen[id] = run.ctx_gen;
         }
     }
     if depth == 0 {
         return;
     }
-    let def = run.defs.get(name_id(value.name)) orelse return;
+    if state.def_gen.get_or_panic(id) != run.ctx_gen {
+        return;
+    }
+    let def = state.def_instr.get_or_panic(id) orelse return;
     let node = module.instrs.at(def.node);
     if node.op == Op::Phi {
         var index = 0;
         while node.incoming.get(index) |incoming| {
             index = index + 1;
-            if needs_taint(run, incoming.value, store, scalars) {
-                taint_memory(var run_r, module, var run, incoming.value, depth - 1, store, scalars);
+            if needs_taint(state, run, incoming.value, store, scalars) {
+                taint_memory(module, var state, var run, incoming.value, depth - 1, store, scalars);
             }
         }
         return;
@@ -1240,7 +1529,7 @@ fn taint_memory(
     }
     var base_scalars = false;
     if node.op == Op::FieldAddr {
-        base_scalars = match part_at(run, value) {
+        base_scalars = match part_at(state, run, value) {
             Contents => false,
             Scalars => true,
             Nested => scalars,
@@ -1253,21 +1542,24 @@ fn taint_memory(
     } else if !inner_object(node.op) and !view_object(node.op) {
         return;
     }
-    if needs_taint(run, base, store, base_scalars) {
-        taint_memory(var run_r, module, var run, base, depth - 1, store, base_scalars);
+    if needs_taint(state, run, base, store, base_scalars) {
+        taint_memory(module, var state, var run, base, depth - 1, store, base_scalars);
     }
     return;
 }
 
-fn needs_taint(run: CtRun, value: Value, store: bool, scalars: bool) -> bool {
+fn needs_taint(state: CtState, run: CtRun, value: Value, store: bool, scalars: bool) -> bool {
     if is_empty(value.name) {
         return false;
     }
     let id = name_id(value.name);
-    if !run.tainted.contains(id) or (scalars and !run.scalars.contains(id)) {
+    if id <= 0 or id >= state.tainted_gen.len() {
+        return false;
+    }
+    if state.tainted_gen.get_or_panic(id) != run.ctx_gen or (scalars and state.scalars_gen.get_or_panic(id) != run.ctx_gen) {
         return true;
     }
-    return store and (!run.written.contains(id) or (scalars and !run.written_scalars.contains(id)));
+    return store and (state.written_gen.get_or_panic(id) != run.ctx_gen or (scalars and state.written_scalars_gen.get_or_panic(id) != run.ctx_gen));
 }
 
 fn violation_diagnostic(var r: mem::Region, module: Module, state: CtState, violation: CtViolation) -> diagnostic::Diagnostic {

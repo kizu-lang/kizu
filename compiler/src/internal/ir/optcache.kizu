@@ -1501,16 +1501,20 @@ fn opt_run_fn_direct(
     return dst_module.functions.get_or_panic(dst_module.functions.len() - 1);
 }
 
-fn opt_serialize_module_shard(
-    var cache_r: mem::Region,
-    var scratch_r: mem::Region,
+fn opt_serialize_module_shard_into(
+    var out_r: mem::Region,
+    var pool_r: mem::Region,
     mod_name_bytes: []u8,
     ctx_digest: []u8,
     out_module: Module,
-    fn_indices: array::Array<i64>,
+    all_fn_indices: array::Array<i64>,
+    fn_start: i64,
+    fn_len: i64,
     stage_a_keys: array::Array<string::String>,
     stage_b_keys: array::Array<string::String>,
     final_digests: array::Array<string::String>,
+    use_local_digests: bool,
+    local_digests: []u8,
     threaded_flags: array::Array<bool>,
     pure_cand_flags: array::Array<bool>,
     call_callees: array::Array<Name>,
@@ -1522,72 +1526,77 @@ fn opt_serialize_module_shard(
     rfs: array::Array<ReturnFieldFact>,
     rf_starts: array::Array<i64>,
     rf_lens: array::Array<i64>,
-    var out: string::String in cache_r
+    var pool: NamePoolEncoder in pool_r,
+    var entries: string::String in pool_r,
+    var fn_body: string::String in pool_r,
+    var body: string::String in pool_r,
+    var out: string::String in out_r
 ) -> void {
-    region ser_r(scratch_r) {
-        var pool = new_name_pool_encoder(var ser_r);
-        var entries = string::new(var ser_r);
-        put_varint(var ser_r, var entries, fn_indices.len());
-        var fn_body = string::new(var ser_r);
-        for 0..fn_indices.len() |i| {
-            let fi = fn_indices.get_or_panic(i);
-            let function = out_module.functions.get_or_panic(fi);
-            let fnode = out_module.function_nodes.at(function.node);
-            put_name(var ser_r, var pool, var entries, fnode.name);
-            if stage_a_keys.at(fi) |sak| {
-                let b = sak.as_bytes();
-                entries.append_bytes(var ser_r, b);
-            }
-            if stage_b_keys.at(fi) |sbk| {
-                let b = sbk.as_bytes();
-                entries.append_bytes(var ser_r, b);
-            }
-            if final_digests.at(fi) |fd| {
-                let b = fd.as_bytes();
-                entries.append_bytes(var ser_r, b);
-            }
-            var flags = 0;
-            if threaded_flags.get_or_panic(fi) { flags = flags | 1; }
-            if pure_cand_flags.get_or_panic(fi) { flags = flags | 2; }
-            if out_module.unsafe_functions.contains(name_id(fnode.name)) { flags = flags | 4; }
-            put_varint(var ser_r, var entries, flags);
-            let cs = call_starts.get_or_panic(fi);
-            let cl = call_lens.get_or_panic(fi);
-            put_varint(var ser_r, var entries, cl);
-            for 0..cl |ci| {
-                put_name(var ser_r, var pool, var entries, call_callees.get_or_panic(cs + ci));
-            }
-            let rs = ref_starts.get_or_panic(fi);
-            let rl = ref_lens.get_or_panic(fi);
-            put_varint(var ser_r, var entries, rl);
-            for 0..rl |ri| {
-                put_name(var ser_r, var pool, var entries, ref_callees.get_or_panic(rs + ri));
-            }
-            let rfs_s = rf_starts.get_or_panic(fi);
-            let rfs_l = rf_lens.get_or_panic(fi);
-            put_varint(var ser_r, var entries, rfs_l);
-            for 0..rfs_l |rfi| {
-                let rf = rfs.get_or_panic(rfs_s + rfi);
-                put_name(var ser_r, var pool, var entries, rf.field);
-                put_name(var ser_r, var pool, var entries, rf.field_type);
-                put_varint(var ser_r, var entries, rf.facts.first);
-                put_varint(var ser_r, var entries, rf.facts.second);
-            }
-            fn_body.clear();
-            encode_function_body(var ser_r, out_module, function, var pool, var fn_body);
-            let body_bytes = fn_body.as_bytes();
-            put_varint(var ser_r, var entries, mem::len(body_bytes));
-            entries.append_bytes(var ser_r, body_bytes);
+    pool.reset();
+    entries.clear();
+    body.clear();
+    put_varint(var pool_r, var entries, fn_len);
+    for 0..fn_len |i| {
+        let fi = all_fn_indices.get_or_panic(fn_start + i);
+        let function = out_module.functions.get_or_panic(fi);
+        let fnode = out_module.function_nodes.at(function.node);
+        put_name(var pool_r, var pool, var entries, fnode.name);
+        if stage_a_keys.at(fi) |sak| {
+            let b = sak.as_bytes();
+            entries.append_bytes(var pool_r, b);
         }
-        var body = string::from_bytes(var ser_r, opt_shard_header());
-        append_bytes_len(var ser_r, var body, mod_name_bytes);
-        append_bytes_len(var ser_r, var body, ctx_digest);
-        encode_name_pool(var ser_r, out_module, pool, var body);
-        body.append_string(var ser_r, entries);
-        let body_bytes = body.as_bytes();
-        out.append_bytes(var cache_r, body_bytes);
-        sha256::append_fast_hex_digest_in(var cache_r, body_bytes, var out);
+        if stage_b_keys.at(fi) |sbk| {
+            let b = sbk.as_bytes();
+            entries.append_bytes(var pool_r, b);
+        }
+        if use_local_digests {
+            let dstart = i * 64;
+            entries.append_bytes(var pool_r, local_digests[dstart..dstart + 64]);
+        } else if final_digests.at(fi) |fd| {
+            let b = fd.as_bytes();
+            entries.append_bytes(var pool_r, b);
+        }
+        var flags = 0;
+        if threaded_flags.get_or_panic(fi) { flags = flags | 1; }
+        if pure_cand_flags.get_or_panic(fi) { flags = flags | 2; }
+        if out_module.unsafe_functions.contains(name_id(fnode.name)) { flags = flags | 4; }
+        put_varint(var pool_r, var entries, flags);
+        let cs = call_starts.get_or_panic(fi);
+        let cl = call_lens.get_or_panic(fi);
+        put_varint(var pool_r, var entries, cl);
+        for 0..cl |ci| {
+            put_name(var pool_r, var pool, var entries, call_callees.get_or_panic(cs + ci));
+        }
+        let rs = ref_starts.get_or_panic(fi);
+        let rl = ref_lens.get_or_panic(fi);
+        put_varint(var pool_r, var entries, rl);
+        for 0..rl |ri| {
+            put_name(var pool_r, var pool, var entries, ref_callees.get_or_panic(rs + ri));
+        }
+        let rfs_s = rf_starts.get_or_panic(fi);
+        let rfs_l = rf_lens.get_or_panic(fi);
+        put_varint(var pool_r, var entries, rfs_l);
+        for 0..rfs_l |rfi| {
+            let rf = rfs.get_or_panic(rfs_s + rfi);
+            put_name(var pool_r, var pool, var entries, rf.field);
+            put_name(var pool_r, var pool, var entries, rf.field_type);
+            put_varint(var pool_r, var entries, rf.facts.first);
+            put_varint(var pool_r, var entries, rf.facts.second);
+        }
+        fn_body.clear();
+        encode_function_body(var pool_r, out_module, function, var pool, var fn_body);
+        let body_bytes = fn_body.as_bytes();
+        put_varint(var pool_r, var entries, mem::len(body_bytes));
+        entries.append_bytes(var pool_r, body_bytes);
     }
+    body.append_bytes(var pool_r, opt_shard_header());
+    append_bytes_len(var pool_r, var body, mod_name_bytes);
+    append_bytes_len(var pool_r, var body, ctx_digest);
+    encode_name_pool(var pool_r, out_module, pool, var body);
+    body.append_string(var pool_r, entries);
+    let body_bytes = body.as_bytes();
+    out.append_bytes(var out_r, body_bytes);
+    sha256::append_fast_hex_digest_in(var out_r, body_bytes, var out);
     return;
 }
 
@@ -2178,6 +2187,9 @@ pub fn optcache_stage_b(
             io, var out_r, sa.module, var out_module, empty_remap, sa.pure,
             var cache.threaded_flags, target, level, arm64, true, var pool
         );
+        for 0..cache.skip_verify.len() |fi| {
+            cache.skip_verify[fi] = true;
+        }
         return;
     }
 }
@@ -2201,13 +2213,24 @@ pub fn optcache_finish_and_verify(
                 var out_dig_sc = new_fn_digest_scratch(var fin_r, out_module.names.id_limit());
                 for 0..count |fi| {
                     let ofn = out_module.functions.get_or_panic(fi);
-                    var fdig = string::new(var fin_r);
-                    function_ir_digest_fast(var fin_r, out_module, ofn, var out_dig_sc, var fdig);
-                    with fdig.as_bytes() |fdig_bytes| {
-                        let fd_out = string::from_bytes(var out_r, fdig_bytes);
-                        let _ = out_module.cached_ir_digests.put(var out_r, name_id(out_module.function_name(ofn)), move fd_out);
-                        let fd_cache = string::from_bytes(var cache_r, fdig_bytes);
-                        cache.final_digests.push(var cache_r, move fd_cache);
+                    let fid = name_id(out_module.function_name(ofn));
+                    var copied = false;
+                    if out_module.cached_ir_digests.at(fid) |existing| {
+                        if existing.len() == 64 {
+                            let fd_cache = string::from_bytes(var cache_r, existing.as_bytes());
+                            cache.final_digests.push(var cache_r, move fd_cache);
+                            copied = true;
+                        }
+                    }
+                    if !copied {
+                        var fdig = string::new(var fin_r);
+                        function_ir_digest_fast(var fin_r, out_module, ofn, var out_dig_sc, var fdig);
+                        with fdig.as_bytes() |fdig_bytes| {
+                            let fd_out = string::from_bytes(var out_r, fdig_bytes);
+                            let _ = out_module.cached_ir_digests.put(var out_r, fid, move fd_out);
+                            let fd_cache = string::from_bytes(var cache_r, fdig_bytes);
+                            cache.final_digests.push(var cache_r, move fd_cache);
+                        }
                     }
                 }
             }
@@ -2250,7 +2273,7 @@ pub fn optcache_finish_and_verify(
                         if cache.shard_by_mod.get(mb) |old_si| {
                             if cache.shards.at(old_si) |old_shard| {
                                 if mod_fn_lists.at(mi) |flist| {
-                                    if old_shard.entries.len() != flist.len() {
+                                    if old_shard.entries.len() < flist.len() {
                                         mod_dirty[mi] = true;
                                     }
                                 }
@@ -2268,6 +2291,10 @@ pub fn optcache_finish_and_verify(
             }
             if any_dirty {
                 let ctx_bytes = cache.context_digest.as_bytes();
+                var ser_pool = new_name_pool_encoder_sized(var fin_r, out_module.names.id_limit());
+                var entries_buf = string::new(var fin_r);
+                var fn_body_buf = string::new(var fin_r);
+                var body_buf = string::new(var fin_r);
                 for 0..mod_names.len() |mi| {
                     if !mod_dirty.get_or_panic(mi) {
                         continue;
@@ -2276,14 +2303,16 @@ pub fn optcache_finish_and_verify(
                         if mod_fn_lists.at(mi) |flist| {
                             let mb = mstr.as_bytes();
                             var payload = string::new(var cache_r);
-                            opt_serialize_module_shard(
-                                var cache_r, var fin_r, mb, ctx_bytes, out_module, flist,
+                            opt_serialize_module_shard_into(
+                                var cache_r, var fin_r, mb, ctx_bytes, out_module,
+                                flist, 0, flist.len(),
                                 cache.stage_a_keys, cache.stage_b_keys, cache.final_digests,
+                                false, "",
                                 cache.threaded_flags, cache.pure_cand_flags,
                                 cache.call_callees, cache.call_starts, cache.call_lens,
                                 cache.ref_callees, cache.ref_starts, cache.ref_lens,
                                 cache.rfs, cache.rf_starts, cache.rf_lens,
-                                var payload
+                                var ser_pool, var entries_buf, var fn_body_buf, var body_buf, var payload
                             );
                             let mb_copy = string::from_bytes(var cache_r, mb);
                             cache.dirty_mod_names.push(var cache_r, move mb_copy);
