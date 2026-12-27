@@ -450,6 +450,140 @@ test "Wasm raw pointer projections preserve adjacent data and check bounds" {
     }
 }
 
+test "Wasm raw pointer aliases see every write in order" {
+    region r(mem::page_backing()) {
+        let source =
+            \\struct Count {
+            \\    value: i64,
+            \\}
+            \\
+            \\struct Mark {
+            \\    position: i64,
+            \\}
+            \\
+            \\struct Pair {
+            \\    left: i64,
+            \\    right: i64,
+            \\}
+            \\
+            \\fn sum_reads(var count: Count, observed: ptr<const Count>, limit: i64) -> i64 {
+            \\    if limit < 0 { return sum_reads(var count, observed, 0); }
+            \\    var total: i64 = 0;
+            \\    for 0..limit |i| {
+            \\        count.value = count.value + i;
+            \\        total = total + unsafe observed.*.value;
+            \\    }
+            \\    return total;
+            \\}
+            \\
+            \\fn count_writes(var count: Count, target: ptr<Mark>, limit: i64) -> i64 {
+            \\    if limit < 0 { return count_writes(var count, target, 0); }
+            \\    for 0..limit |i| {
+            \\        count.value = count.value + i;
+            \\        unsafe target.*.position = (unsafe target.*.position) * 2;
+            \\    }
+            \\    return count.value;
+            \\}
+            \\
+            \\fn reread_borrow(var count: Count, target: ptr<Mark>, scale: i64) -> i64 {
+            \\    if scale < 0 { return reread_borrow(var count, target, 0); }
+            \\    let before = count.value;
+            \\    unsafe target.*.position = before + 1;
+            \\    return before * scale + count.value;
+            \\}
+            \\
+            \\fn reread_view(var count: Count, target: ptr<Mark>, scale: i64) -> i64 {
+            \\    if scale < 0 { return reread_view(var count, target, 0); }
+            \\    let view = unsafe mut_view_from_ptr(target, 1);
+            \\    var result: i64 = 0;
+            \\    with view[0] |var mark| {
+            \\        let before = mark.position;
+            \\        count.value = before + 1;
+            \\        result = before * scale + mark.position;
+            \\    }
+            \\    return result;
+            \\}
+            \\
+            \\export "browser" fn run(addr: usize, step: i64, amount: i64) -> i64 {
+            \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Count>>(addr), 1);
+            \\    let target = unsafe ptr_from_int<ptr<Mark>>(addr);
+            \\    var result: i64 = 0;
+            \\    with view[0] |var count| {
+            \\        if step == 0 {
+            \\            result = sum_reads(var count, unsafe ptr_from_int<ptr<const Count>>(addr), amount);
+            \\        } else if step == 1 {
+            \\            result = count_writes(var count, target, amount);
+            \\        } else if step == 2 {
+            \\            result = reread_borrow(var count, target, amount);
+            \\        } else {
+            \\            result = reread_view(var count, target, amount);
+            \\        }
+            \\    }
+            \\    return result;
+            \\}
+            \\
+            \\export "browser" fn reread_shifted(source: usize, target: usize) -> i64 {
+            \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Pair>>(source), 1);
+            \\    let other = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Pair>>(target), 1);
+            \\    var result: i64 = 0;
+            \\    with view[0] |var pair| {
+            \\        with other[0] |var shifted| {
+            \\            let before = pair.right;
+            \\            shifted.left = before + 1;
+            \\            result = before * 100 + pair.right;
+            \\        }
+            \\    }
+            \\    return result;
+            \\}
+            \\
+            \\export "browser" fn store_pairs(first: usize, second: usize, at: i64, change: bool) -> void {
+            \\    let lower = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Pair>>(first), 1);
+            \\    let upper = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Pair>>(second), 1);
+            \\    var low = lower[at];
+            \\    var high = upper[at];
+            \\    if change {
+            \\        low.right = low.right + 10;
+            \\        high.right = high.right + 100;
+            \\    }
+            \\    lower[at] = low;
+            \\    upper[at] = high;
+            \\}
+            \\
+            \\export "browser" fn keep_copy(addr: usize) -> i64 {
+            \\    let pair = unsafe ptr_from_int<ptr<Pair>>(addr);
+            \\    let copied = unsafe pair.*;
+            \\    unsafe pair.*.left = 40;
+            \\    unsafe pair.*.right = 50;
+            \\    return copied.left * 10 + copied.right;
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\const addr = ex.memory.grow(1) * 65536;
+            \\const cells = new BigInt64Array(ex.memory.buffer, addr, 3);
+            \\const steps = [[1n, 4n, 14n], [1n, 3n, 16n], [7n, 100n, 708n], [7n, 100n, 708n]];
+            \\steps.forEach(([start, amount, expected], step) => {
+            \\    cells[0] = start;
+            \\    assert.equal(ex.run(addr, BigInt(step), amount), expected);
+            \\});
+            \\cells.set([1n, 7n, 3n]);
+            \\assert.equal(ex.reread_shifted(addr, addr + 8), 708n);
+            \\assert.deepEqual([...cells], [1n, 8n, 3n]);
+            \\cells.set([1n, 2n, 3n]);
+            \\ex.store_pairs(addr, addr + 8, 0n, true);
+            \\assert.deepEqual([...cells], [1n, 2n, 103n]);
+            \\cells.set([3n, 4n, 5n]);
+            \\assert.equal(ex.keep_copy(addr), 34n);
+            \\assert.deepEqual([...cells], [40n, 50n, 5n]);
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}
+
 test "WASM constrained scalar browser exports and signed division avoid double evaluation" {
     region r(mem::page_backing()) {
         let io = io::blocking();
