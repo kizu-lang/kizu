@@ -1,0 +1,753 @@
+import compiler::internal::ast;
+import compiler::internal::constrained;
+import compiler::internal::ownership;
+import compiler::internal::sha256;
+import compiler::internal::stdmath;
+import compiler::internal::stdtarget;
+import std::arena;
+import std::array;
+import std::float;
+import std::map;
+import std::mem;
+import std::string;
+
+pub struct ConstData {
+    pub name: Name,
+    pub align: i64,
+    pub start: i64,
+    pub len: i64,
+}
+
+struct ConstDataExprCacheEntry {
+    node: arena::Handle<ast::ExpressionNode>,
+    sym: Name,
+}
+
+struct ConstLayout {
+    size: i64,
+    align: i64,
+}
+
+fn clone_const_data_index(var r: mem::Region, entries: array::Array<ConstData>) -> map::Map<i64, i64> {
+    var index = map::new<i64, i64>(var r);
+    for 0..entries.len() |i| {
+        let entry = entries.get_or_panic(i);
+        let _ = index.put(var r, name_id(entry.name), i);
+    }
+    return move index;
+}
+
+pub fn (self: Module) const_data_slice(entry: ConstData) -> []u8 {
+    let all = self.const_data_bytes.as_slice();
+    return all[entry.start..entry.start + entry.len];
+}
+
+pub fn (self: Module) find_const_data(name: Name) -> ?ConstData {
+    let index = self.const_data_by_name.get(name_id(name)) orelse return null;
+    return self.const_data.get(index);
+}
+
+pub fn (var self: Module) intern_const_data(var r: mem::Region, align: i64, bytes: []u8) -> Name {
+    region scratch(r) {
+        var input = string::new(var scratch);
+        var a = align;
+        for 0..8 |_i| {
+            input.append_byte(var scratch, cast<u8>(a & 255));
+            a = a >> 8;
+        }
+        var n = mem::len(bytes);
+        for 0..8 |_i| {
+            input.append_byte(var scratch, cast<u8>(n & 255));
+            n = n >> 8;
+        }
+        input.append_bytes(var scratch, bytes);
+        var hex = string::new(var scratch);
+        let input_bytes = input.as_bytes();
+        sha256::append_fast_hex_digest_in(var scratch, input_bytes, var hex);
+        let hex_bytes = hex.as_bytes();
+        var sym = string::from_bytes(var scratch, "Lkz_ro.");
+        let take = if mem::len(hex_bytes) >= 32 { 32 } else { mem::len(hex_bytes) };
+        sym.append_bytes(var scratch, hex_bytes[0..take]);
+        let sym_bytes = sym.as_bytes();
+        let sym_name = self.names.intern(var r, sym_bytes);
+        return self.intern_const_data_named(var r, sym_name, align, bytes);
+    }
+}
+
+pub fn (var self: Module) intern_const_data_named(var r: mem::Region, sym_name: Name, align: i64, bytes: []u8) -> Name {
+    let id = name_id(sym_name);
+    if self.const_data_by_name.get(id) |existing_idx| {
+        if self.const_data.get(existing_idx) |existing| {
+            if existing.align == align and mem::equal_bytes(self.const_data_slice(existing), bytes) {
+                return existing.name;
+            }
+        }
+        var suffix: i64 = 1;
+        region scratch(r) {
+            while true {
+                var alt = string::new(var scratch);
+                self.names.append_to_in(var scratch, var alt, sym_name);
+                alt.append_byte(var scratch, '_');
+                append_i64_decimal(var scratch, var alt, suffix);
+                let alt_bytes = alt.as_bytes();
+                let alt_name = self.names.intern(var r, alt_bytes);
+                let alt_id = name_id(alt_name);
+                if self.const_data_by_name.get(alt_id) |alt_idx| {
+                    if self.const_data.get(alt_idx) |existing| {
+                        if existing.align == align and mem::equal_bytes(self.const_data_slice(existing), bytes) {
+                            return existing.name;
+                        }
+                    }
+                    suffix = suffix + 1;
+                    continue;
+                }
+                return self.append_const_data_entry(var r, alt_name, align, bytes);
+            }
+        }
+    }
+    return self.append_const_data_entry(var r, sym_name, align, bytes);
+}
+
+fn (var self: Module) append_const_data_entry(var r: mem::Region, sym_name: Name, align: i64, bytes: []u8) -> Name {
+    let start = self.const_data_bytes.len();
+    let length = mem::len(bytes);
+    for 0..length |i| {
+        self.const_data_bytes.push(var r, bytes[i]);
+    }
+    let idx = self.const_data.len();
+    self.const_data.push(var r, ConstData {
+        name: sym_name,
+        align: align,
+        start: start,
+        len: length
+    });
+    let _ = self.const_data_by_name.put(var r, name_id(sym_name), idx);
+    return sym_name;
+}
+
+fn append_i64_decimal(var r: mem::Region, var out: string::String, value: i64) -> void {
+    var v = value;
+    if v == 0 {
+        out.append_byte(var r, '0');
+        return;
+    }
+    var digits = [24]u8{};
+    var count = 0;
+    while v > 0 {
+        digits[count] = cast<u8>(48 + (v % 10));
+        count = count + 1;
+        v = v / 10;
+    }
+    while count > 0 {
+        count = count - 1;
+        out.append_byte(var r, digits[count]);
+    }
+    return;
+}
+
+fn const_align_up(value: i64, align: i64) -> i64 {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        return value;
+    }
+    return value + (align - rem);
+}
+
+fn const_enum_size(tag_count: i64) -> i64 {
+    if tag_count <= 256 {
+        return 1;
+    }
+    if tag_count <= 65536 {
+        return 2;
+    }
+    return 4;
+}
+
+fn const_pad_zeros(var r: mem::Region, var out: array::Array<u8>, count: i64) -> void {
+    for 0..count |_i| {
+        out.push(var r, 0);
+    }
+    return;
+}
+
+fn const_push_le(var r: mem::Region, var out: array::Array<u8>, bits: u64, width_bytes: i64) -> void {
+    var v = bits;
+    for 0..width_bytes |_i| {
+        out.push(var r, cast<u8>(v & 255));
+        v = v >> 8;
+    }
+    return;
+}
+
+fn (var self: Lowerer) const_type_layout(var r: mem::Region, tree: ast::Ast, type_name: Name, depth: i64) -> ?ConstLayout {
+    if depth > 32 or is_empty(type_name) {
+        return null;
+    }
+    region scratch(r) {
+        let copied = self.module.names.copy_in(var scratch, type_name);
+        let bytes = copied.as_bytes();
+        if mem::equal_bytes(bytes, "bool") or mem::equal_bytes(bytes, "u8") or mem::equal_bytes(bytes, "i8") {
+            return ConstLayout { size: 1, align: 1 };
+        }
+        if mem::equal_bytes(bytes, "u16") or mem::equal_bytes(bytes, "i16") {
+            return ConstLayout { size: 2, align: 2 };
+        }
+        if mem::equal_bytes(bytes, "u32") or mem::equal_bytes(bytes, "i32") or mem::equal_bytes(bytes, "f32") {
+            return ConstLayout { size: 4, align: 4 };
+        }
+        if mem::equal_bytes(bytes, "u64") or mem::equal_bytes(bytes, "i64") or mem::equal_bytes(bytes, "f64") {
+            return ConstLayout { size: 8, align: 8 };
+        }
+        if mem::equal_bytes(bytes, "usize") or mem::equal_bytes(bytes, "isize") {
+            let width = stdtarget::pointer_width(self.target) / 8;
+            return ConstLayout { size: width, align: width };
+        }
+        if self.module.enums.at(bytes) |declared| {
+            let size = const_enum_size(declared.tags.len());
+            return ConstLayout { size: size, align: size };
+        }
+        if self.module.names.is_buffer_type(type_name) {
+            let length = inline_buffer_count(bytes) orelse return null;
+            if length <= 0 {
+                return null;
+            }
+            let elem = self.module.names.buffer_elem(var r, type_name);
+            let inner = self.const_type_layout(var r, tree, elem, depth + 1) orelse return null;
+            if inner.size <= 0 or length > 67108864 / inner.size {
+                return null;
+            }
+            return ConstLayout { size: length * inner.size, align: inner.align };
+        }
+        self.ensure_struct_instance(var r, tree, type_name);
+        if self.module.contains_atomic_cell(var r, type_name) {
+            return null;
+        }
+        var field_types = array::new<Name>(var scratch);
+        var found_struct = false;
+        if self.module.structs.at(bytes) |declared| {
+            found_struct = true;
+            var idx = 0;
+            while declared.fields.get(idx) |field| {
+                idx = idx + 1;
+                field_types.push(var scratch, field.type_name);
+            }
+        }
+        if found_struct {
+            var size: i64 = 0;
+            var align: i64 = 1;
+            var idx = 0;
+            while field_types.get(idx) |ft| {
+                idx = idx + 1;
+                if self.module.names.is_void_type(ft) {
+                    continue;
+                }
+                let inner = self.const_type_layout(var r, tree, ft, depth + 1) orelse return null;
+                size = const_align_up(size, inner.align) + inner.size;
+                if inner.align > align {
+                    align = inner.align;
+                }
+            }
+            let total = const_align_up(size, align);
+            if total <= 0 {
+                return null;
+            }
+            return ConstLayout { size: total, align: align };
+        }
+    }
+    return null;
+}
+
+fn (var self: Lowerer) const_aggregate_target_type(
+    var r: mem::Region, tree: ast::Ast, expression: ast::Expression
+) -> ?Name {
+    var current = expression;
+    while true {
+        match tree.expressions.at(current.node) {
+            Comptime(inner) => {
+                current = inner.expr;
+            },
+            Cast(cast) => {
+                if !cast.contextual {
+                    return null;
+                }
+                let rendered = self.intern_type(var r, tree, cast.target_type);
+                let resolved = self.resolve_bound_type(var r, rendered);
+                if self.module.names.is_buffer_type(resolved) {
+                    return resolved;
+                }
+                self.ensure_struct_instance(var r, tree, resolved);
+                let text = name_text(self.module.names, resolved);
+                let text_bytes = text.as_bytes();
+                if self.module.structs.contains(text_bytes) {
+                    return resolved;
+                }
+                return null;
+            },
+            BufferLiteral(_) => {
+                return self.buffer_literal_type(var r, tree, current);
+            },
+            StructLiteral(literal) => {
+                let raw = self.text_name(var r, tree, literal.type_name);
+                let resolved = self.resolve_bound_type(var r, raw);
+                if is_empty(resolved) {
+                    return null;
+                }
+                return resolved;
+            },
+            _ => return null,
+        }
+    }
+    return null;
+}
+
+fn (var self: Lowerer) buffer_literal_type(
+    var r: mem::Region, tree: ast::Ast, expression: ast::Expression
+) -> ?Name {
+    var len_node: ?ast::Text = null;
+    var elem_node: ?ast::Text = null;
+    match tree.expressions.at(expression.node) {
+        BufferLiteral(literal) => {
+            len_node = literal.len;
+            elem_node = literal.elem;
+        },
+        _ => return null,
+    }
+    let len_ref = len_node orelse return null;
+    let elem_ref = elem_node orelse return null;
+    region scratch(r) {
+        var type_text = string::new(var scratch);
+        with tree.texts |texts| {
+            type_text.append_byte(var scratch, '[');
+            let len_text = texts.at(len_ref.node);
+            let len_bytes = len_text.as_bytes();
+            type_text.append_bytes(var scratch, len_bytes);
+            type_text.append_byte(var scratch, ']');
+            let elem_text = texts.at(elem_ref.node);
+            let elem_bytes = elem_text.as_bytes();
+            type_text.append_bytes(var scratch, elem_bytes);
+        }
+        let type_bytes = type_text.as_bytes();
+        let written = self.name(var r, type_bytes);
+        return self.resolve_bound_type(var r, written);
+    }
+}
+
+fn is_const_aggregate_shape(tree: ast::Ast, expression: ast::Expression, allow_struct: bool) -> bool {
+    var current = expression;
+    while true {
+        match tree.expressions.at(current.node) {
+            Comptime(inner) => {
+                current = inner.expr;
+            },
+            Cast(cast) => {
+                if !cast.contextual {
+                    return false;
+                }
+                current = cast.value;
+            },
+            BufferLiteral(_) => return true,
+            StructLiteral(_) => return allow_struct,
+            _ => return false,
+        }
+    }
+    return false;
+}
+
+fn buffer_literal_is_empty(tree: ast::Ast, expression: ast::Expression) -> bool {
+    var current = expression;
+    while true {
+        match tree.expressions.at(current.node) {
+            Comptime(inner) => {
+                current = inner.expr;
+            },
+            Cast(cast) => {
+                if !cast.contextual {
+                    return false;
+                }
+                current = cast.value;
+            },
+            BufferLiteral(literal) => return literal.elements.len() == 0,
+            _ => return false,
+        }
+    }
+    return false;
+}
+
+fn (var self: Lowerer) const_bool_readonly(
+    var r: mem::Region,
+    tree: ast::Ast,
+    expression: ast::Expression,
+    var out: bool
+) -> bool {
+    if ownership::comptime_expr(tree, expression) |inner| {
+        return self.const_bool_readonly(var r, tree, inner.expr, var out);
+    }
+    if ownership::bool_expr(tree, expression) |literal| {
+        out = literal.value;
+        return true;
+    }
+    if ownership::ident_expr(tree, expression) |ident| {
+        let name = self.text_name(var r, tree, ident.name);
+        return self.static_bool(name, var out);
+    }
+    if ownership::prefix_expr(tree, expression) |prefix| {
+        var value = false;
+        let ok = self.const_bool_readonly(var r, tree, prefix.right, var value);
+        out = !value;
+        return ok and text_is(tree, prefix.operator, "!");
+    }
+    if ownership::binary_expr(tree, expression) |binary| {
+        if text_is(tree, binary.operator, "and") or text_is(tree, binary.operator, "or") {
+            var left = false;
+            var right = false;
+            if !self.const_bool_readonly(var r, tree, binary.left, var left) {
+                return false;
+            }
+            if !self.const_bool_readonly(var r, tree, binary.right, var right) {
+                return false;
+            }
+            out = if text_is(tree, binary.operator, "and") { left and right } else { left or right };
+            return true;
+        }
+        if self.const_typed_int(var r, tree, binary.left) |left| {
+            if self.const_typed_int(var r, tree, binary.right) |right| {
+                let operand = self.text_name(var r, tree, binary.operator);
+                let kind = const_integer_kind(left, right);
+                out = fold_comparison_typed(self.module, operand, norm_int(left.value, kind), norm_int(right.value, kind), kind.signed) orelse return false;
+                return true;
+            }
+        }
+        let left_float = self.const_typed_float(var r, tree, binary.left) orelse return false;
+        let right_float = self.const_typed_float(var r, tree, binary.right) orelse return false;
+        let single = if left_float.typed { left_float.single } else { right_float.single };
+        let lhs = if single { cast<f64>(cast<f32>(left_float.value)) } else { left_float.value };
+        let rhs = if single { cast<f64>(cast<f32>(right_float.value)) } else { right_float.value };
+        let retained = tree.texts.at(binary.operator.node);
+        let op_bytes = retained.as_bytes();
+        let compared = stdmath::compare(op_bytes, lhs, rhs) orelse return false;
+        out = compared;
+        return true;
+    }
+    return false;
+}
+
+fn (var self: Lowerer in r) append_const_value(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    tree: ast::Ast,
+    expression: ast::Expression,
+    want_type: Name,
+    var out: array::Array<u8> in scratch,
+    depth: i64
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let copied = self.module.names.copy_in(var scratch, want_type);
+    let bytes = copied.as_bytes();
+    if mem::equal_bytes(bytes, "bool") {
+        var truth = false;
+        let bare = self.const_unwrap_matching_cast(var r, tree, expression, want_type);
+        if !self.const_bool_readonly(var r, tree, bare, var truth) {
+            return false;
+        }
+        out.push(var scratch, if truth { 1 } else { 0 });
+        return true;
+    }
+    if mem::equal_bytes(bytes, "f32") or mem::equal_bytes(bytes, "f64") {
+        let single = mem::equal_bytes(bytes, "f32");
+        var number = 0.0;
+        if self.const_typed_float(var r, tree, expression) |cf| {
+            number = cf.value;
+        } else if self.const_typed_int(var r, tree, expression) |ci| {
+            number = const_integer_to_float(ci, single);
+        } else {
+            return false;
+        }
+        if single {
+            const_push_le(var scratch, var out, cast<u64>(float::bits_f32(cast<f32>(number))), 4);
+        } else {
+            const_push_le(var scratch, var out, float::bits(number), 8);
+        }
+        return true;
+    }
+    if self.const_integer_domain(want_type) |domain| {
+        let integer = self.const_typed_int(var r, tree, expression) orelse return false;
+        let kind = IntKind { bits: domain.width, signed: domain.kind == constrained::NumericKind::Signed };
+        let normalized = norm_int(integer.value, kind);
+        const_push_le(var scratch, var out, cast<u64>(normalized), domain.width / 8);
+        return true;
+    }
+    var enum_tag_size: i64 = 0;
+    if self.module.enums.at(bytes) |declared| {
+        enum_tag_size = const_enum_size(declared.tags.len());
+    }
+    if enum_tag_size > 0 {
+        let bare = self.const_unwrap_matching_cast(var r, tree, expression, want_type);
+        let field = ownership::field_expr(tree, bare) orelse return false;
+        if !field.namespace {
+            return false;
+        }
+        let enum_name = self.enum_name_for_expr(var r, tree, field.receiver) orelse return false;
+        if !same_name(enum_name, want_type) {
+            return false;
+        }
+        let tag = self.text_name(var r, tree, field.name);
+        let index = self.module.enum_tag(enum_name, tag) orelse return false;
+        const_push_le(var scratch, var out, cast<u64>(index), enum_tag_size);
+        return true;
+    }
+    if self.module.names.is_buffer_type(want_type) {
+        let length = inline_buffer_count(bytes) orelse return false;
+        let elem_type = self.module.names.buffer_elem(var r, want_type);
+        let elem_layout = self.const_type_layout(var r, tree, elem_type, depth + 1) orelse return false;
+        let bare = self.const_unwrap_matching_cast(var r, tree, expression, want_type);
+        var elements = array::new<ast::Expression>(var scratch);
+        var is_buf = false;
+        match tree.expressions.at(bare.node) {
+            BufferLiteral(literal) => {
+                is_buf = true;
+                var idx = 0;
+                while literal.elements.get(idx) |el| {
+                    idx = idx + 1;
+                    elements.push(var scratch, el);
+                }
+            },
+            _ => {},
+        }
+        if !is_buf or elements.len() > length {
+            return false;
+        }
+        let start = out.len();
+        var idx = 0;
+        while elements.get(idx) |el| {
+            idx = idx + 1;
+            let elem_start = out.len();
+            if !self.append_const_value(var r, var scratch, tree, el, elem_type, var out, depth + 1) {
+                return false;
+            }
+            if out.len() - elem_start != elem_layout.size {
+                return false;
+            }
+        }
+        let remaining = length - elements.len();
+        if remaining > 0 {
+            const_pad_zeros(var scratch, var out, remaining * elem_layout.size);
+        }
+        return out.len() - start == length * elem_layout.size;
+    }
+    var field_names = array::new<Name>(var scratch);
+    var field_types = array::new<Name>(var scratch);
+    var found_struct = false;
+    if self.module.structs.at(bytes) |declared| {
+        found_struct = true;
+        var idx = 0;
+        while declared.fields.get(idx) |field| {
+            idx = idx + 1;
+            field_names.push(var scratch, field.name);
+            field_types.push(var scratch, field.type_name);
+        }
+    }
+    if found_struct {
+        let layout = self.const_type_layout(var r, tree, want_type, depth) orelse return false;
+        let bare = self.const_unwrap_matching_cast(var r, tree, expression, want_type);
+        var lit_names = array::new<Name>(var scratch);
+        var lit_vals = array::new<ast::Expression>(var scratch);
+        var is_struct = false;
+        match tree.expressions.at(bare.node) {
+            StructLiteral(literal) => {
+                is_struct = true;
+                var fi = 0;
+                while literal.fields.get(fi) |finit| {
+                    fi = fi + 1;
+                    lit_names.push(var scratch, self.text_name(var r, tree, finit.name));
+                    lit_vals.push(var scratch, finit.value);
+                }
+            },
+            _ => {},
+        }
+        if !is_struct {
+            return false;
+        }
+        let base = out.len();
+        var offset: i64 = 0;
+        var idx = 0;
+        while field_names.get(idx) |fname| {
+            let ftype = field_types.get_or_panic(idx);
+            idx = idx + 1;
+            if self.module.names.is_void_type(ftype) {
+                continue;
+            }
+            let flayout = self.const_type_layout(var r, tree, ftype, depth + 1) orelse return false;
+            let aligned = const_align_up(offset, flayout.align);
+            if aligned > offset {
+                const_pad_zeros(var scratch, var out, aligned - offset);
+                offset = aligned;
+            }
+            var found_val: ?ast::Expression = null;
+            var li = 0;
+            while lit_names.get(li) |lname| {
+                if same_name(lname, fname) {
+                    found_val = lit_vals.get_or_panic(li);
+                    break;
+                }
+                li = li + 1;
+            }
+            let fexpr = found_val orelse return false;
+            let fstart = out.len();
+            if !self.append_const_value(var r, var scratch, tree, fexpr, ftype, var out, depth + 1) {
+                return false;
+            }
+            if out.len() - fstart != flayout.size {
+                return false;
+            }
+            offset = offset + flayout.size;
+        }
+        if layout.size > offset {
+            const_pad_zeros(var scratch, var out, layout.size - offset);
+        }
+        return out.len() - base == layout.size;
+    }
+    return false;
+}
+
+fn (var self: Lowerer) const_unwrap_matching_cast(
+    var r: mem::Region,
+    tree: ast::Ast,
+    expression: ast::Expression,
+    want_type: Name
+) -> ast::Expression {
+    var current = expression;
+    while true {
+        match tree.expressions.at(current.node) {
+            Comptime(inner) => {
+                current = inner.expr;
+            },
+            Cast(cast) => {
+                if !cast.contextual {
+                    return current;
+                }
+                let rendered = self.intern_type(var r, tree, cast.target_type);
+                let resolved = self.resolve_bound_type(var r, rendered);
+                if same_name(resolved, want_type) {
+                    current = cast.value;
+                } else {
+                    return current;
+                }
+            },
+            _ => return current,
+        }
+    }
+    return current;
+}
+
+fn (var self: Lowerer) enum_name_for_expr(var r: mem::Region, tree: ast::Ast, receiver: ast::Expression) -> ?Name {
+    let rendered = self.expression_name(var r, tree, receiver);
+    let resolved = self.resolve_bound_type(var r, rendered);
+    let text = name_text(self.module.names, resolved);
+    let text_bytes = text.as_bytes();
+    if self.module.enums.contains(text_bytes) {
+        return resolved;
+    }
+    return null;
+}
+
+fn (self: Lowerer) lookup_const_expr_cache(node: arena::Handle<ast::ExpressionNode>) -> ?Name {
+    var i = 0;
+    while self.const_data_expr_cache.get(i) |entry| {
+        i = i + 1;
+        if entry.node == node {
+            return entry.sym;
+        }
+    }
+    return null;
+}
+
+fn (var self: Lowerer) resolve_const_aggregate_symbol(
+    var r: mem::Region,
+    tree: ast::Ast,
+    expression: ast::Expression,
+    allow_struct: bool
+) -> ?Name {
+    if !is_const_aggregate_shape(tree, expression, allow_struct) {
+        return null;
+    }
+    let can_cache = !self.has_type_bindings;
+    if can_cache {
+        if self.lookup_const_expr_cache(expression.node) |cached| {
+            if is_empty(cached) {
+                return null;
+            }
+            return cached;
+        }
+    }
+    var target_type = empty_name();
+    if self.const_aggregate_target_type(var r, tree, expression) |found_type| {
+        target_type = found_type;
+    } else {
+        if can_cache {
+            self.const_data_expr_cache.push(var r, ConstDataExprCacheEntry { node: expression.node, sym: empty_name() });
+        }
+        return null;
+    }
+    var layout = ConstLayout { size: 0, align: 1 };
+    if self.const_type_layout(var r, tree, target_type, 0) |found_layout| {
+        layout = found_layout;
+    } else {
+        if can_cache {
+            self.const_data_expr_cache.push(var r, ConstDataExprCacheEntry { node: expression.node, sym: empty_name() });
+        }
+        return null;
+    }
+    if buffer_literal_is_empty(tree, expression) and layout.size > 4096 {
+        if can_cache {
+            self.const_data_expr_cache.push(var r, ConstDataExprCacheEntry { node: expression.node, sym: empty_name() });
+        }
+        return null;
+    }
+    region scratch(r) {
+        var bytes = array::with_capacity<u8>(var scratch, layout.size);
+        if !self.append_const_value(var r, var scratch, tree, expression, target_type, var bytes, 0) or
+            bytes.len() != layout.size {
+            if can_cache {
+                self.const_data_expr_cache.push(var r, ConstDataExprCacheEntry { node: expression.node, sym: empty_name() });
+            }
+            return null;
+        }
+        let raw_bytes = bytes.as_slice();
+        let sym = self.module.intern_const_data(var r, layout.align, raw_bytes);
+        if can_cache {
+            self.const_data_expr_cache.push(var r, ConstDataExprCacheEntry { node: expression.node, sym: sym });
+        }
+        return sym;
+    }
+}
+
+fn (var self: Lowerer) can_lower_const_aggregate_addr(
+    var r: mem::Region,
+    tree: ast::Ast,
+    expression: ast::Expression,
+    allow_struct: bool
+) -> bool {
+    if self.resolve_const_aggregate_symbol(var r, tree, expression, allow_struct) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn (var self: Lowerer) try_lower_const_aggregate_addr(
+    var r: mem::Region,
+    tree: ast::Ast,
+    expression: ast::Expression,
+    allow_struct: bool
+) -> ?Value {
+    let sym = self.resolve_const_aggregate_symbol(var r, tree, expression, allow_struct) orelse return null;
+    let target_type = self.const_aggregate_target_type(var r, tree, expression) orelse return null;
+    let ref_type = self.module.names.prefixed(var r, "&", target_type);
+    let result = self.next(var r, ref_type);
+    let _ = self.module.emit_instr0(var r, self.block, result, Op::ConstAddr, empty_name(), sym);
+    return result;
+}
