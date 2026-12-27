@@ -4,7 +4,6 @@ import compiler::internal::parallel;
 import compiler::internal::stdtarget;
 import std::arena;
 import std::array;
-import std::io;
 import std::map;
 import std::mem;
 import std::string;
@@ -144,6 +143,7 @@ pub struct SharedIrMeta {
     level: OptLevel,
     arm64: bool,
     stage_b: bool,
+    compute_final_digest: bool,
 }
 
 pub struct BatchIrCtx {
@@ -181,6 +181,8 @@ struct IrFnRecord {
     cpu: stdtarget::Cpu,
     new_names_start: i64,
     new_names_len: i64,
+    final_digest_start: i64,
+    final_digest_len: i64,
 }
 
 struct WorkerIrState {
@@ -198,6 +200,7 @@ struct WorkerIrState {
     cleanups: array::Array<FlatCleanup>,
     cleanup_args: array::Array<Value>,
     cleanup_params: array::Array<Param>,
+    final_digests: array::Array<u8>,
     verify_error: array::Array<u8>,
     verify_error_pos: i64,
 }
@@ -218,6 +221,7 @@ fn new_worker_ir_state(allocator: Allocator) -> WorkerIrState {
         cleanups: array::new_alloc<FlatCleanup>(allocator),
         cleanup_args: array::new_alloc<Value>(allocator),
         cleanup_params: array::new_alloc<Param>(allocator),
+        final_digests: array::new_alloc<u8>(allocator),
         verify_error: array::new_alloc<u8>(allocator),
         verify_error_pos: -1
     };
@@ -238,6 +242,7 @@ fn (var self: WorkerIrState) clear(allocator: Allocator) -> void {
     self.cleanups.clear(allocator);
     self.cleanup_args.clear(allocator);
     self.cleanup_params.clear(allocator);
+    self.final_digests.clear(allocator);
     self.verify_error.clear(allocator);
     self.verify_error_pos = -1;
     return;
@@ -258,6 +263,7 @@ fn (move self: WorkerIrState) free_buffers(allocator: Allocator) -> void {
     self.cleanups.deinit(allocator);
     self.cleanup_args.deinit(allocator);
     self.cleanup_params.deinit(allocator);
+    self.final_digests.deinit(allocator);
     self.verify_error.deinit(allocator);
     return;
 }
@@ -384,7 +390,8 @@ fn build_ir_meta(
     level: OptLevel,
     arm64: bool,
     stage_b: bool,
-    compute_read_only: bool
+    compute_read_only: bool,
+    compute_final_digest: bool
 ) -> SharedIrMeta {
     let limit = module.names.id_limit();
     var name_bytes = array::new<u8>(var r);
@@ -572,7 +579,8 @@ fn build_ir_meta(
         target: target,
         level: level,
         arm64: arm64,
-        stage_b: stage_b
+        stage_b: stage_b,
+        compute_final_digest: compute_final_digest
     };
 }
 
@@ -581,7 +589,7 @@ pub fn build_direct_ir_meta(var r: mem::Region, module: Module) -> SharedIrMeta 
     let empty_threaded = array::new<bool>(var r);
     return build_ir_meta(
         var r, module, empty_pure, empty_threaded,
-        stdtarget::host(), OptLevel::None, false, false, false
+        stdtarget::host(), OptLevel::None, false, false, false, false
     );
 }
 
@@ -1410,6 +1418,8 @@ fn dehydrate_fn_into_state(
     batch_pos: i64,
     fn_index: i64,
     was_threaded: bool,
+    final_digest_start: i64,
+    final_digest_len: i64,
     module: Module,
     function: Function,
     local_to_global: array::Array<Name>,
@@ -1557,7 +1567,9 @@ fn dehydrate_fn_into_state(
         instance: fnode.instance,
         cpu: fnode.cpu,
         new_names_start: new_names_base,
-        new_names_len: state.new_name_starts.len() - new_names_base
+        new_names_len: state.new_name_starts.len() - new_names_base,
+        final_digest_start: final_digest_start,
+        final_digest_len: final_digest_len
     };
     state.records.push_alloc(page, rec) catch return parallel::RunError::Failed;
     return;
@@ -1569,9 +1581,12 @@ fn record_worker_verify_error(batch_pos: i64, failed: diagnostic::Diagnostic, va
     }
     let page = mem::page_allocator();
     state.verify_error.clear(page);
-    let prefix = "ir verify error: ";
-    if state.verify_error.push_bytes_alloc(page, prefix) {} else |_| {}
-    if state.verify_error.push_bytes_alloc(page, failed.message.as_bytes()) {} else |_| {}
+    let msg = failed.message.as_bytes();
+    if !mem::starts_with(msg, "ir verify error:") {
+        let prefix = "ir verify error: ";
+        if state.verify_error.push_bytes_alloc(page, prefix) {} else |_| {}
+    }
+    if state.verify_error.push_bytes_alloc(page, msg) {} else |_| {}
     state.verify_error_pos = batch_pos;
     return;
 }
@@ -1593,7 +1608,7 @@ fn run_ir_opt_with_hydrator(
         ) |failed| {
             record_worker_verify_error(batch_pos, failed, var state);
         }
-        return dehydrate_fn_into_state(batch_pos, fn_index, was_threaded, h.module, function, h.local_to_global, var state);
+        return dehydrate_fn_into_state(batch_pos, fn_index, was_threaded, 0, 0, h.module, function, h.local_to_global, var state);
     }
     let function = hydrate_step_into(var r, ctx, batch_pos, true, false, var h);
     let was_threaded = ctx.meta.threaded_flags.get(fn_index) orelse false;
@@ -1602,8 +1617,31 @@ fn run_ir_opt_with_hydrator(
         var h.verifier
     ) |failed| {
         record_worker_verify_error(batch_pos, failed, var state);
+    } else {
+        h.verifier.ensure_module_capacity(var r, h.module);
+        h.verifier.check_types = true;
+        if h.verifier.verify_function(var r, h.module, function) {
+            if h.verifier.failed.pop() |diag| {
+                record_worker_verify_error(batch_pos, diag, var state);
+            }
+        }
+        h.verifier.check_types = false;
     }
-    return dehydrate_fn_into_state(batch_pos, fn_index, was_threaded, h.module, function, h.local_to_global, var state);
+    var dig_start: i64 = 0;
+    var dig_len: i64 = 0;
+    if ctx.meta.compute_final_digest {
+        let page = mem::page_allocator();
+        dig_start = state.final_digests.len();
+        region dig_r(r) {
+            var dig_sc = new_fn_digest_scratch(var dig_r, h.module.names.id_limit());
+            var dig_str = string::new(var dig_r);
+            function_ir_digest_fast(var dig_r, h.module, function, var dig_sc, var dig_str);
+            let dig_bytes = dig_str.as_bytes();
+            dig_len = mem::len(dig_bytes);
+            state.final_digests.push_bytes_alloc(page, dig_bytes) catch return parallel::RunError::Failed;
+        }
+    }
+    return dehydrate_fn_into_state(batch_pos, fn_index, was_threaded, dig_start, dig_len, h.module, function, h.local_to_global, var state);
 }
 
 fn is_small_batch_ir_fn(ctx: BatchIrCtx, batch_pos: i64) -> bool {
@@ -1684,6 +1722,7 @@ fn append_batch_ir_states(
     var dst_instrs: arena::Arena<InstrNode> in out_r,
     var dst_cleanup_args: array::Array<Value> in out_r,
     var dst_cleanup_params: array::Array<Param> in out_r,
+    var dst_cached_digests: map::Map<i64, string::String> in out_r,
     base_remap: array::Array<Name>,
     batch_len: i64,
     states: array::Array<WorkerIrState>,
@@ -1817,8 +1856,9 @@ fn append_batch_ir_states(
                         let bhandle = dst_blocks.add(var out_r, move bnode);
                         fn_blocks.push(var out_r, Block { node: bhandle });
                     }
+                    let merged_fn_name = decode_merged_name(rec.name, base_remap, remapped);
                     let fnode = FunctionNode {
-                        name: decode_merged_name(rec.name, base_remap, remapped),
+                        name: merged_fn_name,
                         params: move fn_params,
                         return_type: decode_merged_name(rec.return_type, base_remap, remapped),
                         blocks: move fn_blocks,
@@ -1834,6 +1874,12 @@ fn append_batch_ir_states(
                     };
                     let fhandle = dst_function_nodes.add(var out_r, move fnode);
                     dst_functions.push(var out_r, Function { node: fhandle });
+                    if rec.final_digest_len == 64 {
+                        let fd_all = state.final_digests.as_bytes();
+                        let fd_slice = fd_all[rec.final_digest_start..rec.final_digest_start + 64];
+                        let fd_str = string::from_bytes(var out_r, fd_slice);
+                        let _ = dst_cached_digests.put(var out_r, name_id(merged_fn_name), move fd_str);
+                    }
                 }
             }
         }
@@ -1998,31 +2044,6 @@ fn first_worker_verify_error(var r: mem::Region, states: array::Array<WorkerIrSt
     return null;
 }
 
-fn run_ir_stage_into(
-    io: Io,
-    var out_r: mem::Region,
-    src_module: Module,
-    var dst_module: Module in out_r,
-    base_remap: array::Array<Name>,
-    pure: map::Map<i64, bool>,
-    var threaded_flags: array::Array<bool> in _,
-    target: stdtarget::Target,
-    level: OptLevel,
-    arm64: bool,
-    stage_b: bool,
-    var pool: parallel::BuildPool in _
-) -> void {
-    if run_ir_stage_into_checked(
-        io, var out_r, src_module, var dst_module, base_remap, pure,
-        var threaded_flags, target, level, arm64, stage_b, var pool
-    ) |failed| {
-        if io::write_stderr_line(io, failed.message.as_bytes()) {} else |_| {}
-        var trap = array::new<i64>(var out_r);
-        let _ = trap.get_or_panic(0);
-    }
-    return;
-}
-
 fn run_ir_stage_into_checked(
     io: Io,
     var out_r: mem::Region,
@@ -2035,6 +2056,7 @@ fn run_ir_stage_into_checked(
     level: OptLevel,
     arm64: bool,
     stage_b: bool,
+    compute_final_digest: bool,
     var pool: parallel::BuildPool in _
 ) -> ?diagnostic::Diagnostic {
     let count = src_module.functions.len();
@@ -2050,7 +2072,7 @@ fn run_ir_stage_into_checked(
     var new_cleanup_params = array::new<Param>(var out_r);
     region meta_r(mem::page_backing()) {
         let meta = build_ir_meta(
-            var meta_r, src_module, pure, threaded_flags, target, level, arm64, stage_b, !stage_b
+            var meta_r, src_module, pure, threaded_flags, target, level, arm64, stage_b, !stage_b, compute_final_digest
         );
         var ctx = new_batch_ir_ctx(var meta_r, move meta);
         var start = 0;
@@ -2068,6 +2090,7 @@ fn run_ir_stage_into_checked(
             append_batch_ir_states(
                 var out_r, var dst_module.names, var new_functions, var new_function_nodes,
                 var new_blocks, var new_instrs, var new_cleanup_args, var new_cleanup_params,
+                var dst_module.cached_ir_digests,
                 base_remap, end - start, states, var threaded_flags
             );
             start = end;
@@ -2147,7 +2170,7 @@ pub fn optimize_at_level_with_pool(
             let empty_pure = map::new<i64, bool>(var stage_a_r);
             if run_ir_stage_into_checked(
                 io, var stage_a_r, module, var stage_a_module, empty_remap, empty_pure,
-                var threaded_flags, target, level, arm64, false, var pool
+                var threaded_flags, target, level, arm64, false, false, var pool
             ) |failed| {
                 return failed.clone(var r);
             }
@@ -2170,7 +2193,7 @@ pub fn optimize_at_level_with_pool(
             }
             if run_ir_stage_into_checked(
                 io, var r, stage_a_module, var module, base_remap, pure,
-                var threaded_flags, target, level, arm64, true, var pool
+                var threaded_flags, target, level, arm64, true, false, var pool
             ) |failed| {
                 return move failed;
             }
@@ -2180,6 +2203,7 @@ pub fn optimize_at_level_with_pool(
             var fp = array::new<u64>(var post_verify_r);
             var dirty = array::new<Function>(var post_verify_r);
             var verify = PassVerify::ChangedOnly;
+            var needs_full_final = false;
             if !stdtarget::is_native(target) and target != stdtarget::Target::FreestandingArm64 {
                 let is_wasm = target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser;
                 let vectorize = is_wasm;
@@ -2190,6 +2214,7 @@ pub fn optimize_at_level_with_pool(
                 ) |failed| {
                     return move failed;
                 }
+                needs_full_final = true;
             }
             if target == stdtarget::Target::GpuSpirv or target == stdtarget::Target::GpuMetal or target == stdtarget::Target::GpuPtx {
                 snapshot_fingerprints(var post_verify_r, module, var fp);
@@ -2202,6 +2227,7 @@ pub fn optimize_at_level_with_pool(
                 if verify_fingerprinted_pass(var r, var post_verify_r, var verifier, module, var verify, "dead_code_eliminate", fp, var dirty) |failed| {
                     return move failed;
                 }
+                needs_full_final = true;
             }
             if recursive_indices.len() > 0 {
                 var rebuilt_recursive = array::with_capacity<Function>(var r, recursive_indices.len());
@@ -2217,7 +2243,10 @@ pub fn optimize_at_level_with_pool(
             if verify_constant_time_in_region(var r, var module) |failed| {
                 return move failed;
             }
-            return verifier.verify_all_final(var r, var post_verify_r, module);
+            if needs_full_final {
+                return verifier.verify_all_final(var r, var post_verify_r, module);
+            }
+            return null;
         }
     }
 }
