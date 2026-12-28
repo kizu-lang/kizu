@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -102,6 +103,16 @@ fn guarded_walk(limit: i64, step: i64, seed: i64, a: i64, b: i64, c: i64, d: i64
     return total;
 }
 
+export "c" fn divide_after_load(count: i64, offset: i64, divisor: i64) -> i64 {
+    let values = [2]i64{ 15, 37 };
+    var result = 0;
+    for 0..count |i| {
+        let n = values[i + offset];
+        result = result + n / divisor + n % divisor;
+    }
+    return result;
+}
+
 export "c" fn guarded_entry(limit: i64, step: i64, seed: i64, trigger: i64) -> i64 {
     return guarded_walk(limit, step, seed, 11, 13, trigger, 23);
 }
@@ -111,7 +122,11 @@ export "c" fn guarded_entry(limit: i64, step: i64, seed: i64, trigger: i64) -> i
 
 C_SOURCE = """\
 #include <assert.h>
+#include <signal.h>
 #include <stdint.h>
+#include <stdlib.h>
+
+extern int64_t divide_after_load(int64_t, int64_t, int64_t);
 
 extern int64_t count_strided(int64_t, int64_t);
 extern int64_t count_flags(int64_t, int64_t, uint8_t);
@@ -123,7 +138,23 @@ int64_t weight(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f,
     return 17*a + 13*b + 11*c + 7*d + 5*e + 3*f + 2*g + h;
 }
 
-int main(void) {
+static void record_signal(int code) {
+    _Exit(code);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        signal(SIGFPE, record_signal);
+        signal(SIGILL, record_signal);
+        signal(SIGABRT, record_signal);
+#ifdef SIGTRAP
+        signal(SIGTRAP, record_signal);
+#endif
+        divide_after_load(1, argc == 2 ? 0 : 2, 0);
+        return 0;
+    }
+    assert(divide_after_load(0, 2, 0) == 0);
+    assert(divide_after_load(2, 0, 7) == 10);
     const int64_t rotated = 1 + 3 + 3*4 + 5*5 + 7*6 + 11*7 + 13*8 + 17*9 + 19*2;
     const int64_t indirect = 1 + 2*2 + 3*3 + 4*4 + 5*5 + 6*6 + 7*7 + 8*8;
     assert(exercise(1, 2, 3, 4, 5, 6, 7, 8) ==
@@ -158,6 +189,7 @@ def verify(compiler):
         kizu_source.write_text(KIZU_SOURCE, encoding="utf-8")
         c_source = work / "driver.c"
         c_source.write_text(C_SOURCE, encoding="utf-8")
+        division_signal = None
         for flags in ([], ["--opt"], ["-g"]):
             obj = work / "abi.o"
             binary = work / "driver"
@@ -171,6 +203,15 @@ def verify(compiler):
                 check=True,
             )
             subprocess.run([binary], check=True)
+            if os.name == "posix":
+                fault = subprocess.run([binary, "zero"], capture_output=True)
+                if division_signal is None:
+                    division_signal = fault.returncode
+                if fault.returncode not in (signal.SIGFPE, signal.SIGTRAP, signal.SIGILL) or fault.returncode != division_signal:
+                    raise AssertionError((flags, division_signal, fault.returncode, fault.stderr))
+                bounds = subprocess.run([binary, "zero", "bounds"], capture_output=True)
+                if bounds.returncode != signal.SIGABRT or b"index is 2, length is 2" not in bounds.stderr:
+                    raise AssertionError((flags, bounds.returncode, bounds.stderr))
 
 
 if __name__ == "__main__":

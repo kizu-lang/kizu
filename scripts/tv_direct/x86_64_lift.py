@@ -469,7 +469,7 @@ def decode_vex(d, c):
         if op == 0xF6 and pp == 3:
             return finish(d, make(d, "mulx", (reg(reg_field, size), reg(vvvv, size), m), size))
         if op == 0xF7:
-            name = {1: "sarx", 2: "shrx", 3: "shlx", 0: "bextr"}[pp]
+            name = {1: "shlx", 2: "sarx", 3: "shrx", 0: "bextr"}[pp]
             if name == "bextr":
                 raise Undecodable("bextr")
             return finish(d, make(d, name, (reg(reg_field, size), m, reg(vvvv, size)), size))
