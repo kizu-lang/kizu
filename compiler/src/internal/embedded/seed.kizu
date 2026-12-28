@@ -1,0 +1,153 @@
+import compiler::internal::ast;
+import compiler::internal::direct;
+import compiler::internal::ir;
+import compiler::internal::native;
+import compiler::internal::ownership;
+import compiler::internal::parallel;
+import compiler::internal::project;
+import compiler::internal::source;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import std::array;
+import std::mem;
+import std::string;
+
+struct SeedPack {
+    index: string::String,
+    chunks: array::Array<string::String>,
+    sizes: array::Array<i64>,
+    bytes: i64,
+}
+
+fn collect_seed(
+    io: Io,
+    var r: mem::Region,
+    var mod_r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    machine: native::Machine,
+    key: []u8,
+    path: []u8,
+    var module: ir::Module in mod_r,
+    var pack: SeedPack in r
+) -> Error!bool {
+    region scratch(mod_r) {
+        ir::borrow_call_inputs(var mod_r, var module);
+        var roots = array::new<string::String>(var scratch);
+        for 0..module.functions.len() |i| {
+            let node = module.function_nodes.at(module.functions.get_or_panic(i).node);
+            let module_name = ir::name_text(module.names, node.module);
+            if direct::core_seed_module(module_name.as_bytes()) {
+                let function_name = ir::name_text(module.names, node.name);
+                let name = string::from_bytes(var scratch, function_name.as_bytes());
+                roots.push(var scratch, move name);
+            }
+        }
+        if roots.len() == 0 {
+            return true;
+        }
+        ir::keep_target_reachable_functions_in_region(var mod_r, var module, roots, "c");
+        let _ = ir::compute_pre_opt_icf_in_region(var mod_r, var module);
+        var cg = direct::new_cg_cache(var scratch);
+        cg.enabled = true;
+        cg.generating_seed = true;
+        cg.seed_key.append_bytes(var scratch, key);
+        region emit_r(scratch) {
+            var object = string::new(var emit_r);
+            if direct::emit_object_with_cgcache(
+                io, var emit_r, var scratch, var mod_r, var pool, var module,
+                machine.arch, machine.format, machine.cpu, var cg, var object
+            ) |problem| {
+                let sources = source::new(var scratch);
+                return failed(io, var scratch, sources, problem);
+            }
+        }
+        for 0..cg.dirty_shard_count() |i| {
+            region one(scratch) {
+                var name = string::new(var one);
+                var raw = string::new(var one);
+                if !cg.serialize_dirty_shard(var one, i, var name, var raw) {
+                    return generation_error(io, "error: cannot serialize std codegen shard");
+                }
+                let frame = try compress_chunk(io, var one, path, raw.as_bytes());
+                if frame.len() == 0 {
+                    return generation_error(io, "error: zstd failed to compress std codegen shard");
+                }
+                var entry = string::new(var one);
+                project::pack_put_bytes(var one, var entry, name.as_bytes());
+                entry.append_string(var one, cg.context_digest);
+                let size = 24 + frame.len() + entry.len();
+                if pack.bytes + size > direct::cg_seed_limit() {
+                    continue;
+                }
+                pack.bytes = pack.bytes + size;
+                pack.index.append_string(var r, entry);
+                let copy = string::from_bytes(var r, frame.as_bytes());
+                pack.chunks.push(var r, move copy);
+                pack.sizes.push(var r, raw.len());
+            }
+        }
+    }
+    return true;
+}
+
+fn build_cg_pack(
+    io: Io,
+    var r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    lib_dir: []u8,
+    target: stdtarget::Target,
+    machine: native::Machine,
+    codes: project::StdErrorCodes,
+    key: []u8,
+    path: []u8,
+    var module: ir::Module,
+    var out: string::String
+) -> Error!bool {
+    region pack_r(r) {
+        var pack = SeedPack {
+            index: string::new(var pack_r),
+            chunks: array::new<string::String>(var pack_r),
+            sizes: array::new<i64>(var pack_r),
+            bytes: 80
+        };
+        for 0..2 |profile| {
+            region one(pack_r) {
+                var loader = project::new_loader(io, var one, lib_dir);
+                var tree = ast::new(var one);
+                let text = if profile == 0 {
+                    "fn main() { print(\"\"); print(false); }"
+                } else {
+                    "fn main() { print(\"\"); print(false); print(0); print(cast<i8>(0)); print(cast<i16>(0)); print(cast<i32>(0)); print(cast<isize>(0)); print(cast<u8>(0)); print(cast<u16>(0)); print(cast<u32>(0)); print(cast<u64>(0)); print(cast<usize>(0)); }"
+                };
+                let loaded = try loader.load_source(var one, var tree, "prelude.kizu", text);
+                match loaded {
+                    Error(problem) => return failed(io, var one, loader.sources, problem),
+                    Program(program) => {
+                        if types::check_for_target_in_region(var one, var tree, program, target, machine.cpu) |problem| {
+                            return failed(io, var one, loader.sources, problem);
+                        }
+                        var checker = ownership::new_checker_for_target(var one, tree, program, target, machine.cpu);
+                        if checker.check_program(var one, var tree, program) |problem| {
+                            return failed(io, var one, loader.sources, problem);
+                        }
+                        var lowerer = ir::new_lowerer_for_target(var one, tree, program, checker, target, machine.cpu);
+                        if lowerer.lower(var one, var tree, program, codes, loader.sources) |problem| {
+                            return failed(io, var one, loader.sources, problem);
+                        }
+                        if !try collect_seed(io, var pack_r, var one, var pool, machine, key, path, var lowerer.module, var pack) {
+                            return false;
+                        }
+                    },
+                }
+            }
+        }
+        if !try collect_seed(io, var pack_r, var r, var pool, machine, key, path, var module, var pack) {
+            return false;
+        }
+        if pack.chunks.len() == 0 {
+            return generation_error(io, "error: no std codegen shards fit in the pack");
+        }
+        project::pack_build_container(var r, "KZCGPK01", pack.index.as_bytes(), pack.chunks, pack.sizes, var out);
+    }
+    return true;
+}

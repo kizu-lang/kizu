@@ -1,0 +1,140 @@
+import compiler::internal::ir;
+import compiler::internal::project;
+import compiler::internal::stdtarget;
+import std::array;
+import std::compress;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn seed_digest(var r: mem::Region, module: ir::Module, selector: Selector, identity: []u8) -> string::String {
+    var digest = string::new(var r);
+    cg_compute_context_digest(
+        var r, identity, Arch::Arm64, Format::MachO, stdtarget::Cpu::Baseline, false, false,
+        true, selector, module, var digest
+    );
+    return move digest;
+}
+
+test "std seed depends on the verified tree, ABI and module flags" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        var selector = new_selector(var r, Arch::Arm64);
+        let original = seed_digest(var r, module, selector, "tree");
+        let changed = seed_digest(var r, module, selector, "edit");
+        let expected = original.as_bytes();
+        testing::expect(!mem::equal_bytes(expected, changed.as_bytes()));
+        module.has_atomic_cells = true;
+        let atomic = seed_digest(var r, module, selector, "tree");
+        testing::expect(!mem::equal_bytes(expected, atomic.as_bytes()));
+        module.has_atomic_cells = false;
+        module.has_constrained_types = true;
+        let constrained = seed_digest(var r, module, selector, "tree");
+        testing::expect(!mem::equal_bytes(expected, constrained.as_bytes()));
+        module.has_constrained_types = false;
+        selector.stacks_variadics = !selector.stacks_variadics;
+        let abi = seed_digest(var r, module, selector, "tree");
+        testing::expect(!mem::equal_bytes(expected, abi.as_bytes()));
+    }
+}
+
+test "std seed rejects user types in nested arguments, results and direct callees" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let scalar = module.names.intern(var r, "i64");
+        let local = module.names.intern(var r, "User");
+        let nested = module.names.intern(var r, "&var std::array::Array<app::User>");
+        let standard = module.names.intern(var r, "std::mem::Error!?std::array::Array<[]u8>");
+        testing::expect(ir::is_seed_type(module, standard));
+        testing::expect(!ir::is_seed_type(module, nested));
+        testing::expect(!ir::is_seed_type(module, local));
+        let name = module.names.intern(var r, "std::array");
+        let caller = ifc_add_function(var r, var module, "std::array::count", scalar);
+        let callee = ifc_add_function(var r, var module, "std::array::item", scalar);
+        let target = module.function_name(callee);
+        let entry = module.names.intern(var r, "entry");
+        let block = module.add_block(var r, caller, entry);
+        let value = ifc_val(var r, var module, "%item", scalar);
+        let call = module.emit_instr0(var r, block, value, ir::Op::Call, target, ir::empty_name());
+        var selector = new_selector(var r, Arch::Arm64);
+        selector.index_functions(var r, module);
+        testing::expect(!seed_eligible(module, selector, 0));
+        if module.function_nodes.at_mut(caller.node) |node| {
+            node.module = name;
+        }
+        testing::expect(seed_eligible(module, selector, 0));
+        if module.instrs.at_mut(call.node) |node| {
+            node.result.type_name = local;
+        }
+        testing::expect(!seed_eligible(module, selector, 0));
+        if module.instrs.at_mut(call.node) |node| {
+            node.result.type_name = scalar;
+        }
+        if module.function_nodes.at_mut(caller.node) |node| {
+            node.return_type = nested;
+        }
+        testing::expect(!seed_eligible(module, selector, 0));
+        if module.function_nodes.at_mut(caller.node) |node| {
+            node.return_type = scalar;
+        }
+        let _ = ifc_add_param(var r, var module, callee, "%user", local);
+        testing::expect(!seed_eligible(module, selector, 0));
+        let _ = ifc_add_param(var r, var module, caller, "%users", nested);
+        testing::expect(!seed_signature(module, module.function_nodes.at(caller.node)));
+    }
+}
+
+fn sample_seed(var r: mem::Region, context: []u8, damaged: bool) -> string::String {
+    var cg = new_cg_cache(var r);
+    cg.enabled = true;
+    cg.context_digest.append_bytes(var r, context);
+    let index = cg.ensure_out_module(var r, "std::fmt");
+    cg.out_mod_dirty[index] = true;
+    var module_name = string::new(var r);
+    var body = string::new(var r);
+    testing::expect(cg.serialize_dirty_shard(var r, 0, var module_name, var body));
+    var manifest = string::new(var r);
+    var frames = array::new<string::String>(var r);
+    var lengths = array::new<i64>(var r);
+    let valid = body.as_bytes();
+    let count = if damaged { 2 } else { 1 };
+    for 0..count |i| {
+        project::pack_put_bytes(var r, var manifest, module_name.as_bytes());
+        manifest.append_bytes(var r, context);
+        let raw = if i == 0 { valid } else { "damaged" };
+        let frame = compress::zstd_compress(var r, raw);
+        frames.push(var r, move frame);
+        lengths.push(var r, mem::len(raw));
+    }
+    var pack = string::new(var r);
+    project::pack_build_container(var r, "KZCGPK01", manifest.as_bytes(), frames, lengths, var pack);
+    return move pack;
+}
+
+test "std seed installs only complete, matching shards for loaded modules" {
+    region r(mem::page_backing()) {
+        var cg = new_cg_cache(var r);
+        var module = ir::new_module(var r);
+        let context = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sample = sample_seed(var r, context, false);
+        let bytes = sample.as_bytes();
+        cg.seed_context.append_bytes(var r, context);
+        cg.load_seed(var r, module, bytes);
+        testing::expect_equal<i64>(0, cg.shards.len());
+        let _ = module.names.intern(var r, "std::fmt");
+        let invalid = sample_seed(var r, context, true);
+        cg.load_seed(var r, module, invalid.as_bytes());
+        cg.load_seed(var r, module, bytes[0..mem::len(bytes) - 1]);
+        cg.load_seed(var r, module, "");
+        testing::expect_equal<i64>(0, cg.shards.len());
+        cg.seed_context.clear();
+        cg.seed_context.append_bytes(var r, "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        cg.load_seed(var r, module, bytes);
+        testing::expect_equal<i64>(0, cg.shards.len());
+        cg.seed_context.clear();
+        cg.seed_context.append_bytes(var r, context);
+        cg.load_seed(var r, module, bytes);
+        testing::expect_equal<i64>(1, cg.shards.len());
+        testing::expect(!cg.shard_by_mod.contains("std::fmt"));
+    }
+}

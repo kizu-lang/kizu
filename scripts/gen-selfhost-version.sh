@@ -15,7 +15,7 @@ root="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 path="$root/compiler/src/internal/version/version_source.kizu"
 embedded="$root/compiler/src/internal/embedded"
 mkdir -p "$embedded"
-for file in std_pack.bin std_ir_host.bin; do
+for file in std_pack.bin std_ir_host.bin runtime_host.bin cg_seed_host.bin; do
   if [ ! -e "$embedded/$file" ]; then
     staging="$(mktemp "$embedded/$file.XXXXXX")"
     chmod 644 "$staging"

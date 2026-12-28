@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,9 @@ import tempfile
 def main(kizu, tmp):
     root = Path(__file__).resolve().parents[2]
     source = root / "examples" / "hello.kizu"
-    lib = tmp / "lib"
+    lib = tmp / "lib" / "kizu"
+    runtime = tmp / "compiler" / "runtime"
+    shutil.copytree(root / "compiler" / "runtime", runtime)
     std = lib / "std"
     shutil.copytree(root / "lib" / "kizu" / "std", std)
     trace = tmp / "trace"
@@ -46,22 +49,60 @@ def main(kizu, tmp):
         assert not log, (args, log)
         return result
 
+    def native(*args, runtime_slot=None, seed=False, **options):
+        result, log = invoke(*args, **options)
+        slots = [line for line in log.splitlines() if line.startswith("KZRT0001 ")]
+        assert slots == ([f"KZRT0001 {runtime_slot}"] if runtime_slot else []), (args, log)
+        hits = [int(line.split("=")[1]) for line in log.splitlines() if line.startswith("KZCGPK01 hits=")]
+        assert (len(hits) == 1 and hits[0] > 0) if seed else not hits, (args, log)
+        return result
+
     if len(sys.argv) > 2:
         regen = tmp / "regen"
         miss("cache", "embed-gen", "--lib-dir", lib, "--out", regen)
-        for name, magic, limit in [("std_pack.bin", b"KZESPK01", 320), ("std_ir_host.bin", b"KZIRPK01", 550)]:
+        for name, magic, limit in [
+            ("std_pack.bin", b"KZESPK01", 320),
+            ("std_ir_host.bin", b"KZIRPK01", 550),
+            ("runtime_host.bin", b"KZRT0001", 110),
+            ("cg_seed_host.bin", b"KZCGPK01", 144),
+        ]:
             data = (regen / name).read_bytes()
             assert data.startswith(magic) and len(data) <= limit * 1024
             assert data == (Path(sys.argv[2]) / name).read_bytes(), name
+        runtime_pack = (regen / "runtime_host.bin").read_bytes()
+        assert struct.unpack_from("<I", runtime_pack, 12)[0] == 2
+        table = struct.unpack_from("<Q", runtime_pack, 40)[0]
+        for slot, flags in enumerate([[], ["--opt"]]):
+            off, size, raw_size = struct.unpack_from("<QQQ", runtime_pack, table + 24 * slot)
+            blob = subprocess.check_output(["zstd", "-qdc"], input=runtime_pack[off:off + size])
+            assert len(blob) == raw_size
+            cache = tmp / f"runtime-{slot}"
+            args = ["build", "--target", "native", *flags, "-o", "app", source]
+            native(*args, cache=cache, runtime_slot=("none", "speed")[slot], seed=not slot)
+            assert any(path.read_bytes() == blob for path in cache.glob("*.out")), flags
+            miss(*args, cache=cache)
+            changed_source = tmp / "changed.kizu"
+            changed_source.write_text('fn main() { print("changed"); }\n')
+            native(*args[:-1], changed_source, cache=cache, seed=not slot)
+            cold = tmp / f"plain-{slot}"
+            miss(*args, cache=cold, disabled=True)
+            assert any(path.read_bytes() == blob for path in cold.glob("*.out")), flags
+            if slot == 0:
+                shards = [path.read_bytes().split(b"\n", 3)[2] for path in cache.glob("cg-v1/*/*.v1")]
+                assert shards and b"std::fmt" not in shards, shards
         mini = tmp / "minimal" / "std"
         sync = mini / "src" / "sync"
         sync.mkdir(parents=True)
         shutil.copyfile(std / "kizu.toml", mini / "kizu.toml")
         (sync / "atomic.kizu").write_text(
+            'pub error Error { Invalid, }\n'
             'pub extern "atomic" fn spin_loop_hint() -> void\n'
             'pub fn value() -> i64 { return 3; }\n'
         )
-        miss("cache", "embed-gen", "--lib-dir", mini.parent, "--out", tmp / "minimal-packs")
+        mini_packs = tmp / "minimal-packs"
+        miss("cache", "embed-gen", "--lib-dir", mini.parent, "--out", mini_packs)
+        for name in ["runtime_host.bin", "cg_seed_host.bin"]:
+            assert (mini_packs / name).read_bytes() == b"", name
         (sync / "atomic.kizu").write_text(
             'pub fn value() -> i64 { return false; }\n'
             'test "unrelated" {}\n'
@@ -69,6 +110,40 @@ def main(kizu, tmp):
         failure = miss("cache", "embed-gen", "--lib-dir", mini.parent, "--out", tmp / "invalid", success=False)
         assert b"type error" in failure.stderr, failure.stderr
     miss("check", "--lib-dir", tmp / "missing", source, success=False)
+    native("run", source, runtime_slot="none", seed=True)
+    native("run", "--opt", source, runtime_slot="speed")
+    native("run", "--opt=size", source)
+    native("run", "-g", source)
+    miss("run", source, disabled=True)
+    sample = tmp / "sample.kizu"
+    sample.write_text('test "sample" { print("ok"); }\n')
+    native("test", sample, runtime_slot="none", seed=True)
+    native("test", "--opt=speed", sample, runtime_slot="speed")
+    native("test", "--opt=size", sample)
+    native("test", "-g", sample)
+    native("test", "--cpu", "native", sample)
+    miss("test", sample, disabled=True)
+    tour = root / "examples" / "tour" / "basics.kizu"
+    native("run", "--cpu", "baseline", tour, runtime_slot="none", seed=True)
+    for file in [runtime / "core.kizu", runtime / "windows.kizu"]:
+        original = file.read_bytes()
+        stamp = file.stat()
+        changed = original.replace(b"    ", b"   \t", 1)
+        assert changed != original
+        file.write_bytes(changed)
+        os.utime(file, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        native("run", source)
+        native("run", "--opt", source)
+        native("test", sample)
+        file.write_bytes(original)
+        native("run", source, runtime_slot="none", seed=True)
+    added_runtime = runtime / "added.kizu"
+    added_runtime.write_bytes(b"\n")
+    native("run", source)
+    added_runtime.unlink()
+    (runtime / "core.kizu").rename(tmp / "core.kizu")
+    native("run", source)
+    (tmp / "core.kizu").rename(runtime / "core.kizu")
     warm = tmp / "warm"
     hit("check", source, cache=warm)
     hit("check", "--cpu", "baseline", source)
@@ -159,6 +234,10 @@ fn main() {
     miss("build", "--target", "wasm32-wasi", "--emit", "wasm", "-o", "app.wasm", source)
     cpu = "aarch64-dotprod" if platform.machine().lower() in {"arm64", "aarch64"} else "x86-64-v3"
     miss("check", "--cpu", cpu, source)
+    miss("build", "--target", "native", "--cpu", cpu, "-o", "cpu", source)
+    miss("build", "--target", "native", "--cpu", "native", "-o", "local", source)
+    for triple in ["x86_64-unknown-linux-musl", "arm64-apple-ios17.0", "x86_64-w64-mingw32"]:
+        miss("build", "--target", "native", "--triple", triple, "--emit", "unit-obj", "-o", "cross.o", source)
     for file in [std / "src" / "fmt" / "fmt.kizu", std / "src" / "unicode" / "ccc.bin", std / "README.md"]:
         original = file.read_bytes()
         changed = bytearray(original)
@@ -170,7 +249,8 @@ fn main() {
         file.write_bytes(changed)
         os.utime(file, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         miss("check", source, cache=warm)
-        miss("build", "--target", "native", "--emit", "unit-obj", "-o", "changed.o", source)
+        miss("build", "--target", "native", "-o", "changed", source)
+        miss("test", sample)
         file.write_bytes(original)
         hit("check", source)
     duration = tmp / "duration.kizu"
@@ -207,7 +287,7 @@ fn main() {
     manifest.unlink()
     failure = miss("check", source, success=False)
     assert b"kizu.toml" in failure.stderr
-    print("embedded std: interface, IR, unit objects, overrides, source hashes and target fallback ok")
+    print("embedded caches: std, IR, runtime, codegen, source hashes and target fallback ok")
 
 
 if __name__ == "__main__":

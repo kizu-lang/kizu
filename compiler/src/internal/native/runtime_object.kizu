@@ -7,14 +7,17 @@ import compiler::internal::ir;
 import compiler::internal::ownership;
 import compiler::internal::parallel;
 import compiler::internal::project;
+import compiler::internal::sha256;
 import compiler::internal::stdfmt;
 import compiler::internal::stdtarget;
 import compiler::internal::types;
 import std::array;
+import std::compress;
 import std::fs;
 import std::map;
 import std::mem;
 import std::path;
+import std::process;
 import std::string;
 
 pub struct Machine {
@@ -23,14 +26,26 @@ pub struct Machine {
     pub cpu: stdtarget::Cpu,
 }
 
+enum RuntimeInput {
+    Constants,
+    Source,
+    Inventory,
+}
+
 struct RuntimeSource {
-    building: bool,
+    mode: RuntimeInput,
     text: string::String,
     used: array::Array<string::String>,
 }
 
-fn (var self: RuntimeSource) add(var r: mem::Region, bytes: []u8) -> void {
-    if self.building {
+fn (var self: RuntimeSource) add(var r: mem::Region, name: []u8, bytes: []u8) -> void {
+    if self.mode == RuntimeInput::Inventory {
+        project::pack_put_bytes(var r, var self.text, name);
+        let digest = sha256::blake3_bytes(bytes);
+        self.text.append_bytes(var r, digest.as_bytes());
+        return;
+    }
+    if self.mode == RuntimeInput::Source {
         self.text.append_bytes(var r, bytes);
         return;
     }
@@ -75,36 +90,39 @@ fn runtime_uses_constant(used: array::Array<string::String>, spelling: []u8) -> 
     return false;
 }
 
-fn new_runtime_source(var r: mem::Region, building: bool) -> RuntimeSource {
+fn new_runtime_source(var r: mem::Region, mode: RuntimeInput) -> RuntimeSource {
     return RuntimeSource {
-        building: building,
+        mode: mode,
         text: string::new(var r),
         used: array::new<string::String>(var r)
     };
 }
 
 fn direct_runtime_body(var r: mem::Region, options: Options, machine: Machine, var source: RuntimeSource) -> void {
-    source.add(var r, @embed_file("runtime/core.kizu"));
-    source.add(var r, @embed_file("runtime/os.kizu"));
-    source.add(var r, @embed_file("runtime/fs.kizu"));
-    source.add(var r, @embed_file("runtime/spawn.kizu"));
-    source.add(var r, @embed_file("runtime/net.kizu"));
-    source.add(var r, @embed_file("runtime/net_udp.kizu"));
-    source.add(var r, @embed_file("runtime/net_poller.kizu"));
-    source.add(var r, @embed_file("runtime/net_child.kizu"));
-    source.add(var r, @embed_file("runtime/concurrency.kizu"));
-    source.add(var r, @embed_file("runtime/tasks.kizu"));
-    source.add(var r, @embed_file("runtime/thread_pool.kizu"));
-    source.add(var r, @embed_file("runtime/thread_spawn.kizu"));
+    source.add(var r, "core.kizu", @embed_file("runtime/core.kizu"));
+    source.add(var r, "os.kizu", @embed_file("runtime/os.kizu"));
+    source.add(var r, "fs.kizu", @embed_file("runtime/fs.kizu"));
+    source.add(var r, "spawn.kizu", @embed_file("runtime/spawn.kizu"));
+    source.add(var r, "net.kizu", @embed_file("runtime/net.kizu"));
+    source.add(var r, "net_udp.kizu", @embed_file("runtime/net_udp.kizu"));
+    source.add(var r, "net_poller.kizu", @embed_file("runtime/net_poller.kizu"));
+    source.add(var r, "net_child.kizu", @embed_file("runtime/net_child.kizu"));
+    source.add(var r, "concurrency.kizu", @embed_file("runtime/concurrency.kizu"));
+    source.add(var r, "tasks.kizu", @embed_file("runtime/tasks.kizu"));
+    source.add(var r, "thread_pool.kizu", @embed_file("runtime/thread_pool.kizu"));
+    source.add(var r, "thread_spawn.kizu", @embed_file("runtime/thread_spawn.kizu"));
     append_runtime_offset(var r, var source, "poll_fd_bytes", if machine.format == direct::Format::Coff { 16 } else { 8 });
     append_runtime_offset(var r, var source, "context_is_arm", if machine.arch == direct::Arch::Arm64 { 1 } else { 0 });
     append_runtime_offset(var r, var source, "context_is_windows", if machine.format == direct::Format::Coff { 1 } else { 0 });
-    if stdtarget::evaluate(options.target, options.resolved_cpu, stdtarget::Predicate::IsDarwin) {
-        source.add(var r, @embed_file("runtime/darwin.kizu"));
+    let darwin = stdtarget::evaluate(options.target, options.resolved_cpu, stdtarget::Predicate::IsDarwin);
+    let windows = stdtarget::is_windows(options.target);
+    let inventory = source.mode == RuntimeInput::Inventory;
+    if darwin or inventory {
+        source.add(var r, "darwin.kizu", @embed_file("runtime/darwin.kizu"));
         append_runtime_offset(var r, var source, "errno_name_too_long", 63);
         append_runtime_offset(var r, var source, "sysconf_page_size", 29);
         append_runtime_offset(var r, var source, "sysconf_cpu_count", 58);
-        source.add(var r, @embed_file("runtime/net_darwin.kizu"));
+        source.add(var r, "net_darwin.kizu", @embed_file("runtime/net_darwin.kizu"));
         append_runtime_offset(var r, var source, "stat_device_bytes", 4);
         append_runtime_offset(var r, var source, "stat_atime_offset", if machine.arch == direct::Arch::Arm64 { 32 } else { 24 });
         if machine.arch == direct::Arch::Arm64 {
@@ -122,19 +140,21 @@ fn direct_runtime_body(var r: mem::Region, options: Options, machine: Machine, v
             append_runtime_offset(var r, var source, "stat_inode_offset", 4);
             append_runtime_offset(var r, var source, "stat_inode_bytes", 4);
         }
-    } else if stdtarget::is_windows(options.target) {
-        source.add(var r, @embed_file("runtime/windows.kizu"));
-        source.add(var r, @embed_file("runtime/concurrency_windows.kizu"));
-        source.add(var r, @embed_file("runtime/console_windows.kizu"));
-        source.add(var r, @embed_file("runtime/net_windows.kizu"));
-        source.add(var r, @embed_file("runtime/net_child_windows.kizu"));
-    } else {
-        source.add(var r, @embed_file("runtime/linux.kizu"));
+    }
+    if windows or inventory {
+        source.add(var r, "windows.kizu", @embed_file("runtime/windows.kizu"));
+        source.add(var r, "concurrency_windows.kizu", @embed_file("runtime/concurrency_windows.kizu"));
+        source.add(var r, "console_windows.kizu", @embed_file("runtime/console_windows.kizu"));
+        source.add(var r, "net_windows.kizu", @embed_file("runtime/net_windows.kizu"));
+        source.add(var r, "net_child_windows.kizu", @embed_file("runtime/net_child_windows.kizu"));
+    }
+    if (!darwin and !windows) or inventory {
+        source.add(var r, "linux.kizu", @embed_file("runtime/linux.kizu"));
         append_runtime_offset(var r, var source, "errno_name_too_long", 36);
         append_runtime_offset(var r, var source, "sysconf_page_size", 30);
         append_runtime_offset(var r, var source, "stat_atime_offset", 72);
         append_runtime_offset(var r, var source, "sysconf_cpu_count", 84);
-        source.add(var r, @embed_file("runtime/net_linux.kizu"));
+        source.add(var r, "net_linux.kizu", @embed_file("runtime/net_linux.kizu"));
         if machine.arch == direct::Arch::Amd64 {
             append_runtime_offset(var r, var source, "stat_mode_offset", 24);
             append_runtime_offset(var r, var source, "poller_event_size", 12);
@@ -143,12 +163,12 @@ fn direct_runtime_body(var r: mem::Region, options: Options, machine: Machine, v
             append_runtime_offset(var r, var source, "poller_event_size", 16);
         }
     }
-    if !stdtarget::is_windows(options.target) {
-        source.add(var r, @embed_file("runtime/posix.kizu"));
-        source.add(var r, @embed_file("runtime/concurrency_posix.kizu"));
-        source.add(var r, @embed_file("runtime/net_posix.kizu"));
-        source.add(var r, @embed_file("runtime/net_poller_posix.kizu"));
-        source.add(var r, @embed_file("runtime/net_child_posix.kizu"));
+    if !windows or inventory {
+        source.add(var r, "posix.kizu", @embed_file("runtime/posix.kizu"));
+        source.add(var r, "concurrency_posix.kizu", @embed_file("runtime/concurrency_posix.kizu"));
+        source.add(var r, "net_posix.kizu", @embed_file("runtime/net_posix.kizu"));
+        source.add(var r, "net_poller_posix.kizu", @embed_file("runtime/net_poller_posix.kizu"));
+        source.add(var r, "net_child_posix.kizu", @embed_file("runtime/net_child_posix.kizu"));
     }
     return;
 }
@@ -171,7 +191,7 @@ fn direct_runtime_constants(
     var out: string::String
 ) -> void {
     region scratch(r) {
-        var scan = new_runtime_source(var scratch, false);
+        var scan = new_runtime_source(var scratch, RuntimeInput::Constants);
         direct_runtime_body(var scratch, options, machine, var scan);
         error_set_constants(var r, sets, scan.used, var out);
     }
@@ -179,14 +199,14 @@ fn direct_runtime_constants(
 }
 
 fn direct_runtime_source(var r: mem::Region, options: Options, machine: Machine, constants: []u8) -> string::String {
-    var source = new_runtime_source(var r, true);
+    var source = new_runtime_source(var r, RuntimeInput::Source);
     source.text.append_bytes(var r, constants);
     direct_runtime_body(var r, options, machine, var source);
     return move source.text;
 }
 
 fn append_runtime_offset(var r: mem::Region, var source: RuntimeSource, name: []u8, offset: i64) -> void {
-    if !source.building {
+    if source.mode != RuntimeInput::Source {
         return;
     }
     source.text.append_bytes(var r, "const ");
@@ -284,6 +304,124 @@ fn append_error_sets_identity(
     return;
 }
 
+pub fn runtime_inputs(
+    io: Io,
+    var r: mem::Region,
+    lib_dir: []u8,
+    options: Options,
+    machine: Machine,
+    codes: project::StdErrorCodes,
+    var out: string::String
+) -> bool {
+    region scratch(r) {
+        var inventory = new_runtime_source(var scratch, RuntimeInput::Inventory);
+        direct_runtime_body(var scratch, options, machine, var inventory);
+        let files = inventory.text.as_bytes();
+        let path = fsutil::path_join(var scratch, lib_dir, "../../compiler/runtime");
+        let root = path.as_bytes();
+        if fs::exists(io, root) catch return false {
+            let entries = fs::read_dir(io, var scratch, root) catch return false;
+            var remaining = 0;
+            var i = 0;
+            while entries.at(i) |entry| {
+                i = i + 1;
+                if fsutil::has_suffix(entry.name.as_bytes(), ".kizu") {
+                    remaining = remaining + 1;
+                }
+            }
+            var at = 0;
+            while at < mem::len(files) {
+                let name = project::pack_get_bytes(files, var at) orelse return false;
+                remaining = remaining - 1;
+                let file = fsutil::path_join(var scratch, root, files[name.start..name.end]);
+                let content = fsutil::read_file(io, var scratch, file.as_bytes(), mem::Limit::Bytes(16777216)) catch return false;
+                let actual = sha256::blake3_bytes(content.as_bytes());
+                if !mem::equal_bytes(actual.as_bytes(), files[at..at + 32]) {
+                    return false;
+                }
+                at = at + 32;
+            }
+            if remaining != 0 {
+                return false;
+            }
+        }
+        let source = direct_runtime_source(var scratch, options, machine, "");
+        let source_hash = sha256::blake3_bytes(source.as_bytes());
+        let inventory_hash = sha256::blake3_bytes(files);
+        var errors = string::new(var scratch);
+        append_error_sets_identity(var scratch, codes.sets, var errors);
+        let error_hash = sha256::blake3_bytes(errors.as_bytes());
+        out.append_bytes(var r, inventory_hash.as_bytes());
+        out.append_bytes(var r, source_hash.as_bytes());
+        out.append_bytes(var r, error_hash.as_bytes());
+    }
+    return true;
+}
+
+pub fn trace_embedded(io: Io, text: []u8) -> void {
+    if process::env("KIZU_EMBED_TRACE_FILE") |path| {
+        var file = fs::open_append(io, path) catch return;
+        defer file.deinit();
+        if file.write_all(io, text) {} else |_| {}
+    }
+    return;
+}
+
+pub fn runtime_pack_limit() -> i64 {
+    return 110 * 1024;
+}
+
+fn read_runtime_object(
+    var r: mem::Region,
+    bytes: []u8,
+    key: []u8,
+    opt: ir::OptLevel,
+    var out: string::String
+) -> bool {
+    if mem::len(key) == 0 or mem::len(bytes) > runtime_pack_limit() or opt == ir::OptLevel::Size {
+        return false;
+    }
+    region scratch(r) {
+        let header = project::pack_verify_header(var scratch, bytes, "KZRT0001") orelse return false;
+        if header.chunks.len() != 2 {
+            return false;
+        }
+        let manifest = project::pack_decode_manifest(var scratch, bytes, header) orelse return false;
+        if !mem::equal_bytes(key, manifest.as_bytes()) {
+            return false;
+        }
+        let slot = if opt == ir::OptLevel::Speed { 1 } else { 0 };
+        let chunk = header.chunks.get(slot) orelse return false;
+        let frame = bytes[chunk.off..chunk.off + chunk.clen];
+        let object = compress::zstd_decompress(var scratch, frame, mem::Limit::Bytes(chunk.ulen)) catch return false;
+        if object.len() == 0 or object.len() != chunk.ulen {
+            return false;
+        }
+        out.append_string(var r, object);
+    }
+    return true;
+}
+
+pub fn runtime_object(
+    io: Io,
+    var r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    options: Options,
+    machine: Machine,
+    sets: map::Map<[]u8, map::Map<[]u8, i64>>,
+    var out: string::String
+) -> Error!?diagnostic::Diagnostic {
+    let bytes = @embed_file("src/internal/embedded/runtime_host.bin");
+    if read_runtime_object(var r, bytes, options.embedded_key.as_bytes(), options.opt, var out) {
+        trace_embedded(io, if options.opt == ir::OptLevel::None { "KZRT0001 none\n" } else { "KZRT0001 speed\n" });
+        return null;
+    }
+    var constants = string::new(var r);
+    direct_runtime_constants(var r, options, machine, sets, var constants);
+    let source = direct_runtime_source(var r, options, machine, constants.as_bytes());
+    return compile_direct_runtime(io, var r, var pool, options, machine, source.as_bytes(), var out);
+}
+
 fn direct_runtime_object(
     io: Io,
     var r: mem::Region,
@@ -297,13 +435,8 @@ fn direct_runtime_object(
     var out_identity: string::String
 ) -> Error!?diagnostic::Diagnostic {
     if options.compiler.len() == 0 {
-        var constants = string::new(var r);
-        direct_runtime_constants(var r, options, machine, sets, var constants);
-        let constant_bytes = constants.as_bytes();
-        let source = direct_runtime_source(var r, options, machine, constant_bytes);
-        let bytes = source.as_bytes();
         var object = string::new(var r);
-        if try compile_direct_runtime(io, var r, var pool, options, machine, bytes, var object) |failed| {
+        if try runtime_object(io, var r, var pool, options, machine, sets, var object) |failed| {
             return move failed;
         }
         let file = fsutil::path_join(var r, dir, direct_runtime_filename(machine));
@@ -336,13 +469,8 @@ fn direct_runtime_object(
     match plan {
         Hit => {},
         Miss(pending) => {
-            var constants = string::new(var r);
-            direct_runtime_constants(var r, options, machine, sets, var constants);
-            let constant_bytes = constants.as_bytes();
-            let source = direct_runtime_source(var r, options, machine, constant_bytes);
-            let bytes = source.as_bytes();
             var object = string::new(var r);
-            if try compile_direct_runtime(io, var r, var pool, options, machine, bytes, var object) |failed| {
+            if try runtime_object(io, var r, var pool, options, machine, sets, var object) |failed| {
                 try cache.discard_artifact(io, var r, pending);
                 return move failed;
             }

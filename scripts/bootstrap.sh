@@ -187,6 +187,7 @@ check_direct_bootstrap() {
   (cd "$staged" && KIZU_EMBED_TRACE_FILE="$trace" "$harness" bootstrap "$direct_stage2" "$@")
   if [ "$variant" = opt ]; then
     grep -Eq '^KZIRPK01 stitched=[1-9][0-9]* .*std::' "$trace"
+    grep -qx 'KZRT0001 speed' "$trace"
   else
     test ! -e "$trace"
   fi

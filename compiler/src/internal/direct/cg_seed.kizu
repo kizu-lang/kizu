@@ -1,0 +1,182 @@
+import compiler::internal::ir;
+import compiler::internal::project;
+import compiler::internal::stdtarget;
+import std::array;
+import std::compress;
+import std::mem;
+import std::string;
+
+pub fn cg_seed_limit() -> i64 {
+    return 144 * 1024;
+}
+
+pub fn core_seed_module(name: []u8) -> bool {
+    return mem::equal_bytes(name, "std") or mem::equal_bytes(name, "std::mem") or
+        mem::equal_bytes(name, "std::array") or mem::equal_bytes(name, "std::string") or
+        mem::equal_bytes(name, "std::fmt") or mem::equal_bytes(name, "std::io") or
+        mem::equal_bytes(name, "std::fs") or mem::equal_bytes(name, "std::path") or mem::equal_bytes(name, "std::time");
+}
+
+fn (var self: CgCache) load_seed(var r: mem::Region, module: ir::Module, bytes: []u8) -> void {
+    if mem::len(bytes) == 0 or mem::len(bytes) > cg_seed_limit() {
+        return;
+    }
+    region scratch(r) {
+        let header = project::pack_verify_header(var scratch, bytes, "KZCGPK01") orelse return;
+        let index = project::pack_decode_manifest(var scratch, bytes, header) orelse return;
+        let manifest = index.as_bytes();
+        var at = 0;
+        var selected = array::new<LoadedCgShard>(var r);
+        var check = string::new(var r);
+        for 0..header.chunks.len() |i| {
+            let name = project::pack_get_bytes(manifest, var at) orelse return;
+            let mod_name = manifest[name.start..name.end];
+            if !core_seed_module(mod_name) or at + 64 > mem::len(manifest) {
+                return;
+            }
+            let context = manifest[at..at + 64];
+            at = at + 64;
+            if !mem::equal_bytes(context, self.seed_context.as_bytes()) {
+                continue;
+            }
+            let _ = module.names.lookup(mod_name) orelse continue;
+            let chunk = header.chunks.get_or_panic(i);
+            let frame = bytes[chunk.off..chunk.off + chunk.clen];
+            let raw = compress::zstd_decompress(var scratch, frame, mem::Limit::Bytes(chunk.ulen)) catch return;
+            if raw.len() != chunk.ulen {
+                return;
+            }
+            let shard = cg_parse_shard(var r, raw.as_bytes(), context, var check) orelse return;
+            if !mem::equal_bytes(shard.module_name.as_bytes(), mod_name) {
+                return;
+            }
+            selected.push(var r, move shard);
+        }
+        if at != mem::len(manifest) {
+            return;
+        }
+        while selected.pop() |shard| {
+            self.index_shard(var r, move shard, true);
+        }
+    }
+    return;
+}
+
+fn seed_signature(module: ir::Module, node: ir::FunctionNode) -> bool {
+    if !module.names.is_std_prefix(node.name) or !ir::is_seed_type(module, node.return_type) {
+        return false;
+    }
+    for 0..node.params.len() |i| {
+        if !ir::is_seed_type(module, node.params.get_or_panic(i).type_name) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn seed_callee(module: ir::Module, selector: Selector, name: ir::Name) -> bool {
+    if selector.callee(module, name) |callee| {
+        return seed_signature(module, module.function_nodes.at(callee.node));
+    }
+    return true;
+}
+
+fn seed_eligible(module: ir::Module, selector: Selector, fn_index: i64) -> bool {
+    let function = module.functions.get_or_panic(fn_index);
+    let node = module.function_nodes.at(function.node);
+    let mod_name = ir::name_text(module.names, node.module);
+    if !core_seed_module(mod_name.as_bytes()) or
+        !seed_signature(module, node) or node.cpu != stdtarget::Cpu::Baseline or !ir::is_empty(node.export_abi) {
+        return false;
+    }
+    if module.lazy_info_of(node.name) |_| {
+        return false;
+    }
+    for 0..node.blocks.len() |bi| {
+        let block = module.blocks.at(node.blocks.get_or_panic(bi).node);
+        for 0..block.instrs.len() |ii| {
+            let inst = module.instrs.at(block.instrs.get_or_panic(ii).node);
+            if !ir::is_seed_type(module, inst.result.type_name) or !seed_callee(module, selector, inst.operand) {
+                return false;
+            }
+            for 0..inst.args.len() |ai| {
+                if !ir::is_seed_type(module, inst.args.get_or_panic(ai).type_name) {
+                    return false;
+                }
+            }
+            for 0..inst.call_params.len() |pi| {
+                if !ir::is_seed_type(module, inst.call_params.get_or_panic(pi).type_name) {
+                    return false;
+                }
+            }
+            for 0..inst.cleanups.len() |ci| {
+                let cleanup = inst.cleanups.get_or_panic(ci);
+                if !seed_callee(module, selector, cleanup.operand) {
+                    return false;
+                }
+                for 0..cleanup.params_len |pi| {
+                    if !ir::is_seed_type(module, module.cleanup_params.get_or_panic(cleanup.params_start + pi).type_name) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn (self: CgCache) seed_candidate(module: ir::Module, fn_index: i64) -> bool {
+    if self.first_seed == self.shards.len() {
+        return false;
+    }
+    let name = module.function_name(module.functions.get_or_panic(fn_index));
+    if !module.names.is_std_prefix(name) {
+        return false;
+    }
+    let text = ir::name_text(module.names, name);
+    let index = self.fn_lookup_shard.get(text.as_bytes()) orelse return false;
+    return index >= self.first_seed;
+}
+
+fn cg_try_seed(
+    var mem_r: mem::Region,
+    var cg_r: mem::Region,
+    var sc_r: mem::Region,
+    module: ir::Module,
+    fn_index: i64,
+    inliner: Inliner,
+    var sc: CgScratch in sc_r,
+    var payload: string::String in sc_r,
+    var input: string::String in sc_r,
+    var selector: Selector in mem_r,
+    var out: Out in mem_r,
+    var cg: CgCache in cg_r
+) -> bool {
+    if !seed_eligible(module, selector, fn_index) {
+        return false;
+    }
+    let node = module.function_nodes.at(module.functions.get_or_panic(fn_index).node);
+    let name = ir::name_text(module.names, node.name);
+    let mod_name = ir::name_text(module.names, node.module);
+    let symbol = selector.function_symbol(var mem_r, module, node.name);
+    input.clear();
+    cg_fn_input_digest_fast(
+        var sc_r, cg.seed_context.as_bytes(), module, selector, fn_index,
+        inliner.is_recursive(symbol), true, var sc, var input
+    );
+    var shard = -1;
+    var entry = -1;
+    if !cg.check_loaded_hit_fast(var sc_r, name.as_bytes(), input.as_bytes(), var sc, var shard, var entry) {
+        return false;
+    }
+    if cg.shards.at(shard) |loaded| {
+        if !mem::equal_bytes(loaded.module_name.as_bytes(), mod_name.as_bytes()) {
+            return false;
+        }
+    }
+    return cg_stitch_loaded_entry_fast(
+        var mem_r, var cg_r, var sc_r, shard, entry, fn_index, stdtarget::Cpu::Baseline,
+        symbol, empty_sym(), empty_sym(), empty_sym(), mod_name.as_bytes(),
+        module, var payload, var sc, var selector, var out, var cg
+    );
+}
