@@ -26,6 +26,7 @@
             pkgs.python3
             pkgs.wasmtime
             pkgs.z3
+            pkgs.zstd
           ];
 
           # `kizu` reads std from the library tree next to the binary it was

@@ -1367,6 +1367,10 @@ fn (var self: Lowerer in tree_r) lower_call_args_as(var r: mem::Region, var tree
     return false;
 }
 
+fn shared_borrow_depth_limit() -> i64 {
+    return 4;
+}
+
 fn (var self: Lowerer) call_arg_allows_direct_shared_borrow(
     var r: mem::Region,
     tree: ast::Ast,
@@ -1388,7 +1392,7 @@ fn (var self: Lowerer) call_arg_allows_direct_shared_borrow(
     if !is_pure_plain_data(self.module, elem_type) {
         return false;
     }
-    if !self.ast_callee_is_safe_for_borrow(var r, tree, sig, true, 4) {
+    if !self.ast_callee_is_safe_for_borrow(var r, tree, sig, true, shared_borrow_depth_limit()) {
         return false;
     }
     let self_param_index = index + params.offset;
@@ -1507,7 +1511,7 @@ fn borrow_name_in_list(list: array::Array<i64>, name: Name) -> bool {
     return false;
 }
 
-fn (self: Lowerer) safe_borrow_callee_body(sig: SignatureHandle) -> ?ast::Block {
+fn (self: Lowerer) safe_borrow_callee(sig: SignatureHandle) -> ?FactsHandle {
     let sig_node = self.signature_nodes.at(sig.node);
     if !sig_node.has_decl or sig_node.c_abi or sig_node.requires_unsafe {
         return null;
@@ -1523,7 +1527,44 @@ fn (self: Lowerer) safe_borrow_callee_body(sig: SignatureHandle) -> ?ast::Block 
             return null;
         }
     }
-    return decl.body;
+    return sig_node.decl;
+}
+
+fn (var self: Lowerer) required_borrow_depth(
+    var r: mem::Region, tree: ast::Ast, sig: SignatureHandle, allow_mut_params: bool
+) -> i64 {
+    for 1..shared_borrow_depth_limit() + 1 |depth| {
+        if self.ast_callee_is_safe_for_borrow(var r, tree, sig, allow_mut_params, depth) {
+            return depth;
+        }
+    }
+    return 0;
+}
+
+pub fn (var self: Lowerer) fragment_borrow_depths(var r: mem::Region, tree: ast::Ast) -> array::Array<i64> {
+    var depths = array::new<i64>(var r);
+    for 0..self.recorded_fn_fragments.len() |i| {
+        let record = self.recorded_fn_fragments.get_or_panic(i);
+        var encoded = 0;
+        if self.signature_named(record.fn_name) |sig| {
+            let shared = self.required_borrow_depth(var r, tree, sig, true);
+            let read_only = self.required_borrow_depth(var r, tree, sig, false);
+            encoded = shared | (read_only << 4);
+        }
+        depths.push(var r, encoded);
+    }
+    return move depths;
+}
+
+fn (self: Lowerer) embedded_borrow_is_safe(handle: FactsHandle, allow_mut_params: bool, depth: i64) -> bool {
+    let decl = self.decl_facts.at(handle.node);
+    if decl.static_params.len() != 0 or !self.module.names.is_std_prefix(decl.name) {
+        return false;
+    }
+    let name = name_text(self.module.names, decl.name);
+    let encoded = self.std_borrow_depths.get(name.as_bytes()) orelse return false;
+    let required = if allow_mut_params { encoded & 15 } else { encoded >> 4 };
+    return required > 0 and depth >= required;
 }
 
 fn (self: Lowerer) sig_param_type_named(sig: SignatureHandle, name: Name) -> Name {
@@ -1641,7 +1682,8 @@ fn (var self: Lowerer) ast_callee_is_safe_for_borrow(
     if depth <= 0 {
         return false;
     }
-    let body = self.safe_borrow_callee_body(sig) orelse return false;
+    let handle = self.safe_borrow_callee(sig) orelse return false;
+    let body = self.decl_facts.at(handle.node).body orelse return self.embedded_borrow_is_safe(handle, allow_mut_params, depth);
     let count = self.signature_param_count(sig);
     var pi = 0;
     while pi < count {

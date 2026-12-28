@@ -4,6 +4,7 @@ import compiler::internal::buildplan;
 import compiler::internal::cimport;
 import compiler::internal::diagnostic;
 import compiler::internal::direct;
+import compiler::internal::embedded;
 import compiler::internal::fmt;
 import compiler::internal::fsutil;
 import compiler::internal::ir;
@@ -157,6 +158,9 @@ fn main() -> CliError!process::ExitStatus {
             return exit_of(code);
         }
         if mem::equal_bytes(command, "cache") {
+            if mem::equal_bytes(target, "embed-gen") {
+                return exit_of(try embed_command(io, var r, libraries.dir, args));
+            }
             let code = try cache_command(io, var r, target, next, count);
             return exit_of(code);
         }
@@ -798,15 +802,12 @@ fn check_target(
     let session = try open_check_session(io, var r, libraries, file, target_key, cpu_key);
     var compiler = string::new(var r);
     session.copy_compiler(var r, var compiler);
-    if compiler.len() == 0 {
-        resolve_compiler_digest_best_effort(io, var r, var compiler);
-    }
-    let compiler_bytes = compiler.as_bytes();
     let had_hints = session.has_hints();
+    let can_embed = embedded::eligible(build_target, cpu, target_key, cpu_key);
     if had_hints {
         region attempt_r(r) {
             var trace_mode = 0;
-            let warm = try check_attempt(io, var attempt_r, var pool, libraries, file, build_target, cpu, target_key, cpu_key, compiler_bytes, session, true, var trace_mode);
+            let warm = try check_attempt(io, var attempt_r, var pool, libraries, file, build_target, cpu, target_key, cpu_key, compiler.as_bytes(), session, true, can_embed, var trace_mode);
             if warm >= 0 {
                 if trace_mode == 1 {
                     write_check_trace(io, "warm-noop\n");
@@ -820,7 +821,19 @@ fn check_target(
         }
     }
     var cold_mode = 0;
-    let cold = try check_attempt(io, var r, var pool, libraries, file, build_target, cpu, target_key, cpu_key, compiler_bytes, session, false, var cold_mode);
+    if can_embed {
+        region attempt_r(r) {
+            let hit = try check_attempt(io, var attempt_r, var pool, libraries, file, build_target, cpu, target_key, cpu_key, compiler.as_bytes(), session, false, true, var cold_mode);
+            if hit >= 0 {
+                write_check_trace(io, if had_hints { "cold-fallback\n" } else { "cold\n" });
+                return hit;
+            }
+        }
+    }
+    if compiler.len() == 0 {
+        resolve_compiler_digest_best_effort(io, var r, var compiler);
+    }
+    let cold = try check_attempt(io, var r, var pool, libraries, file, build_target, cpu, target_key, cpu_key, compiler.as_bytes(), session, false, false, var cold_mode);
     if had_hints {
         write_check_trace(io, "cold-fallback\n");
     } else {
@@ -959,6 +972,7 @@ fn check_attempt(
     compiler: []u8,
     session: modcache::CheckSession,
     use_hints: bool,
+    use_embedded: bool,
     var trace_mode: i64
 ) -> CliError!i64 {
     trace_mode = 0;
@@ -966,7 +980,12 @@ fn check_attempt(
     var loader = project::loader_with_libraries(io, var r, libraries);
     session.install(var r, var loader);
     var std_cached = false;
-    if modcache::load_std_iface_cache(io, var r, compiler, target_key, cpu_key, libraries.dir, use_hints) |std_hint| {
+    if use_embedded {
+        if !embedded::install(io, var r, var pool, libraries.dir, build_target, false, var loader) {
+            return 0 - 1;
+        }
+        std_cached = true;
+    } else if modcache::load_std_iface_cache(io, var r, compiler, target_key, cpu_key, libraries.dir, use_hints) |std_hint| {
         loader.install_std_hint(move std_hint);
         std_cached = true;
     }
@@ -979,6 +998,7 @@ fn check_attempt(
     var package_name = string::new(var r);
     let loaded = try load_target_with_pool(io, var r, var loader, var tree, var pool, file, var package_name, false);
     let speculative = loader.stubbed_module_count() > 0 or (use_hints and std_cached);
+    let retryable = speculative or use_embedded;
     if use_hints {
         trace_mode = if loader.tracking.check_closure_only { 2 } else { 3 };
     }
@@ -986,7 +1006,7 @@ fn check_attempt(
         Error(failed) => {
             let exact_load_err = loader.tracking.check_closure_only and
                 (loader.tracking.error_in_dirty or (loader.tracking.closure_exact and session.matches_inputs(var r, loader)));
-            if speculative and !exact_load_err {
+            if retryable and !exact_load_err {
                 return 0 - 1;
             }
             try report(io, var r, loader.sources, failed);
@@ -996,7 +1016,7 @@ fn check_attempt(
             let codes = try loader.std_error_codes(var r);
             match codes {
                 Error(failed) => {
-                    if speculative {
+                    if retryable {
                         return 0 - 1;
                     }
                     try report(io, var r, loader.sources, failed);
@@ -1023,7 +1043,7 @@ fn check_attempt(
                         try io::write_stdout_line(io, "check: ok");
                         return 0;
                     }
-                    let exact_err = !speculative or (loader.tracking.check_closure_only and loader.tracking.closure_exact);
+                    let exact_err = !retryable or (loader.tracking.check_closure_only and loader.tracking.closure_exact);
                     if types::check_for_target_in_region(var r, var tree, program, build_target, cpu) |failed| {
                         if !exact_err {
                             return 0 - 1;
@@ -1033,18 +1053,18 @@ fn check_attempt(
                     }
                     var checker = ownership::new_checker_for_target(var r, tree, program, build_target, cpu);
                     if checker.check_program(var r, var tree, program) |failed| {
-                        if speculative {
+                        if retryable {
                             return 0 - 1;
                         }
                         try report(io, var r, loader.sources, failed);
                         return 1;
                     }
                     var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, build_target, cpu);
-                    if speculative {
+                    if retryable {
                         lowerer.skip_stubbed_functions = true;
                     }
                     if lowerer.lower(var r, var tree, program, std_errors, loader.sources) |failed| {
-                        if speculative and (lowerer.module.ct_hit_stubbed_callee or lowerer.fragment_stitch_failed or !exact_err) {
+                        if retryable and (lowerer.module.ct_hit_stubbed_callee or lowerer.fragment_stitch_failed or !exact_err) {
                             return 0 - 1;
                         }
                         let located = locate_constant_time_failure_mode(
@@ -1053,7 +1073,7 @@ fn check_attempt(
                         try report(io, var r, loader.sources, located);
                         return 1;
                     }
-                    if speculative and (lowerer.module.ct_hit_stubbed_callee or lowerer.fragment_stitch_failed) {
+                    if retryable and (lowerer.module.ct_hit_stubbed_callee or lowerer.fragment_stitch_failed) {
                         return 0 - 1;
                     }
                     let dirty_escaped = record_ct_module_flags(var r, var loader, lowerer.module);
@@ -1073,6 +1093,7 @@ fn check_attempt(
                     if !session.commit(io, var r, loader, speculative) {
                         return 0 - 1;
                     }
+                    embedded::trace(io, var r, loader, null);
                     try io::write_stdout_line(io, "check: ok");
                     return 0;
                 },
@@ -1469,6 +1490,44 @@ fn usage(io: Io) -> CliError!void {
     try io::write_stderr_line(io, "       enums and integer #defines of one header, without running a C preprocessor; link libraries");
     try io::write_stderr_line(io, "       stay with the Kizu source (@link_library)");
     return io::write_stderr_line(io, "usage: kizu version");
+}
+
+fn embed_command(io: Io, var r: mem::Region, lib_dir: []u8, args: array::Array<[]u8>) -> CliError!i64 {
+    var out = string::new(var r);
+    var triple = string::new(var r);
+    var index = 2;
+    while args.get(index) |flag| {
+        if args.get(index + 1) |value| {
+            if starts_with_dash(value) or mem::len(value) == 0 {
+                return 2;
+            }
+            if mem::equal_bytes(flag, "--out") and out.len() == 0 {
+                out.append_bytes(var r, value);
+            } else if mem::equal_bytes(flag, "--triple") and triple.len() == 0 {
+                triple.append_bytes(var r, value);
+            } else {
+                return 2;
+            }
+        } else {
+            return 2;
+        }
+        index = index + 2;
+    }
+    if out.len() == 0 or mem::len(lib_dir) == 0 {
+        try io::write_stderr_line(io, "usage: kizu cache embed-gen --lib-dir <dir> [--triple <triple>] --out <dir>");
+        return 2;
+    }
+    var target = stdtarget::host();
+    if native::target_for(var r, triple.as_bytes(), var target) |problem| {
+        let sources = source::new(var r);
+        try report(io, var r, sources, problem);
+        return 1;
+    }
+    if !try embedded::generate(io, var r, lib_dir, target, out.as_bytes()) {
+        try io::write_stderr_line(io, "error: cannot generate embedded std caches");
+        return 1;
+    }
+    return 0;
 }
 
 fn cache_command(io: Io, var r: mem::Region, action: []u8, next: i64, count: i64) -> CliError!i64 {
@@ -2513,23 +2572,33 @@ fn lower_target_frontend(
     let session = try open_check_session(io, var out_r, libraries, target, target_key, cpu_key);
     var compiler = string::new(var out_r);
     session.copy_compiler(var out_r, var compiler);
-    if compiler.len() == 0 {
-        resolve_compiler_digest_best_effort(io, var out_r, var compiler);
-    }
-    let compiler_bytes = compiler.as_bytes();
+    let can_embed = embedded::eligible(build_target, cpu, target_key, cpu_key);
     if session.has_hints() {
         let warm = try lower_target_frontend_attempt(
             io, var out_r, var pool, libraries, target, opt, output, build_target, cpu,
-            target_key, cpu_key, compiler_bytes, session, true
+            target_key, cpu_key, compiler.as_bytes(), session, true, can_embed
         );
         match warm {
             Retry => {},
             _ => return move warm,
         }
     }
+    if can_embed {
+        let packed = try lower_target_frontend_attempt(
+            io, var out_r, var pool, libraries, target, opt, output, build_target, cpu,
+            target_key, cpu_key, compiler.as_bytes(), session, false, true
+        );
+        match packed {
+            Retry => {},
+            _ => return move packed,
+        }
+    }
+    if compiler.len() == 0 {
+        resolve_compiler_digest_best_effort(io, var out_r, var compiler);
+    }
     return lower_target_frontend_attempt(
         io, var out_r, var pool, libraries, target, opt, output, build_target, cpu,
-        target_key, cpu_key, compiler_bytes, session, false
+        target_key, cpu_key, compiler.as_bytes(), session, false, false
     );
 }
 
@@ -2547,7 +2616,8 @@ fn lower_target_frontend_attempt(
     cpu_key: []u8,
     compiler: []u8,
     session: modcache::CheckSession,
-    use_hints: bool
+    use_hints: bool,
+    use_embedded: bool
 ) -> CliError!TargetLowering in out_r {
     region frontend_r(out_r) {
         var tree = ast::new(var frontend_r);
@@ -2556,7 +2626,12 @@ fn lower_target_frontend_attempt(
             session.install(var frontend_r, var loader);
         }
         var std_cached = false;
-        if modcache::load_std_iface_cache(io, var frontend_r, compiler, target_key, cpu_key, libraries.dir, use_hints) |std_hint| {
+        if use_embedded {
+            if !embedded::install(io, var frontend_r, var pool, libraries.dir, build_target, !use_hints, var loader) {
+                return TargetLowering::Retry;
+            }
+            std_cached = true;
+        } else if modcache::load_std_iface_cache(io, var frontend_r, compiler, target_key, cpu_key, libraries.dir, use_hints) |std_hint| {
             loader.install_std_hint(move std_hint);
             std_cached = true;
         }
@@ -2576,7 +2651,7 @@ fn lower_target_frontend_attempt(
         );
         match loaded {
             Error(failed) => {
-                if use_hints {
+                if use_hints or use_embedded {
                     return TargetLowering::Retry;
                 }
                 try report(io, var frontend_r, loader.sources, failed);
@@ -2586,7 +2661,7 @@ fn lower_target_frontend_attempt(
                 let codes = try loader.std_error_codes(var frontend_r);
                 match codes {
                     Error(failed) => {
-                        if use_hints {
+                        if use_hints or use_embedded {
                             return TargetLowering::Retry;
                         }
                         try report(io, var frontend_r, loader.sources, failed);
@@ -2599,7 +2674,7 @@ fn lower_target_frontend_attempt(
                         if types::check_for_target_in_region(
                             var frontend_r, var tree, program, build_target, cpu
                         ) |failed| {
-                            if use_hints {
+                            if use_hints or use_embedded {
                                 return TargetLowering::Retry;
                             }
                             try report(io, var frontend_r, loader.sources, failed);
@@ -2609,7 +2684,7 @@ fn lower_target_frontend_attempt(
                             var frontend_r, tree, program, build_target, cpu
                         );
                         if checker.check_program(var frontend_r, var tree, program) |failed| {
-                            if use_hints {
+                            if use_hints or use_embedded {
                                 return TargetLowering::Retry;
                             }
                             try report(io, var frontend_r, loader.sources, failed);
@@ -2628,11 +2703,14 @@ fn lower_target_frontend_attempt(
                                 return TargetLowering::Retry;
                             }
                         }
+                        if !embedded::install_ir(var frontend_r, loader, var lowerer) {
+                            return TargetLowering::Retry;
+                        }
                         if session.enabled {
                             modcache::prepare_fragment_recording(var frontend_r, loader, !use_hints, var lowerer);
                         }
                         if lowerer.lower(var frontend_r, var tree, program, std_errors, loader.sources) |failed| {
-                            if use_hints {
+                            if use_hints or use_embedded {
                                 return TargetLowering::Retry;
                             }
                             let located = locate_constant_time_failure(var frontend_r, var tree, program, checker, build_target, cpu, std_errors, loader.sources, move failed);
@@ -2656,6 +2734,7 @@ fn lower_target_frontend_attempt(
                         if !std_cached and !use_hints {
                             modcache::save_std_iface_cache(io, var frontend_r, compiler, target_key, cpu_key, libraries.dir, loader, std_errors);
                         }
+                        embedded::trace(io, var frontend_r, loader, lowerer.module.cached_ir_digests.len());
                         if output == Output::Check and opt == ir::OptLevel::None {
                             if package_name.len() > 0 {
                                 var entry = string::new(var frontend_r);
@@ -2979,6 +3058,17 @@ fn load_one_file(
     var tree: ast::Ast,
     target: []u8
 ) -> CliError!project::LoadResult {
+    if loader.uses_embedded_std() {
+        if loader.load_single_file(var r, var tree, target) |program| {
+            return move program;
+        } else |err| {
+            let retried = read_source_file(io, var r, target);
+            match retried {
+                Failed(message) => return load_read_failure(var r, message),
+                Text(_) => return err,
+            }
+        }
+    }
     let read = read_source_file(io, var r, target);
     match read {
         Failed(message) => {
@@ -4227,14 +4317,11 @@ fn lower_native(
             let session = try open_check_session(io, var session_r, libraries, target, target_key, cpu_key);
             var compiler = string::new(var session_r);
             session.copy_compiler(var session_r, var compiler);
-            if compiler.len() == 0 {
-                resolve_compiler_digest_best_effort(io, var session_r, var compiler);
-            }
-            let compiler_bytes = compiler.as_bytes();
+            let can_embed = embedded::eligible(build_target, options.resolved_cpu, target_key, cpu_key);
             if session.has_hints() {
                 let warm = try lower_native_warm_attempt(
                     io, var out_r, var ir_r, var pool, libraries, var inputs, target,
-                    var options, build_target, target_key, cpu_key, compiler_bytes, session,
+                    var options, build_target, target_key, cpu_key, compiler.as_bytes(), session, can_embed,
                     var std_errors_out, var meta_out
                 );
                 match warm {
@@ -4243,9 +4330,24 @@ fn lower_native(
                     Retry => {},
                 }
             }
+            if can_embed {
+                let packed = try lower_native_attempt(
+                    io, var out_r, var ir_r, var pool, libraries, var inputs, target,
+                    var options, build_target, target_key, cpu_key, compiler.as_bytes(), session, true,
+                    var std_errors_out, var meta_out
+                );
+                match packed {
+                    Failed(code) => return NativeLowering::Failed(code),
+                    Ready(ready) => return NativeLowering::Ready(move ready),
+                    Retry => {},
+                }
+            }
+            if compiler.len() == 0 {
+                resolve_compiler_digest_best_effort(io, var session_r, var compiler);
+            }
             let cold = try lower_native_attempt(
                 io, var out_r, var ir_r, var pool, libraries, var inputs, target,
-                var options, build_target, target_key, cpu_key, compiler_bytes, session, false,
+                var options, build_target, target_key, cpu_key, compiler.as_bytes(), session, false,
                 var std_errors_out, var meta_out
             );
             match cold {
@@ -4335,6 +4437,7 @@ fn lower_native_warm_attempt(
     cpu_key: []u8,
     compiler: []u8,
     session: modcache::CheckSession,
+    use_embedded: bool,
     var std_errors_out: array::Array<project::StdErrorCodes> in out_r,
     var meta_out: array::Array<NativeMeta> in out_r
 ) -> CliError!NativeLoweringAttempt in ir_r {
@@ -4343,7 +4446,11 @@ fn lower_native_warm_attempt(
     if session.enabled {
         session.install(var ir_r, var loader);
     }
-    if modcache::load_std_iface_cache(io, var ir_r, compiler, target_key, cpu_key, libraries.dir, true) |std_hint| {
+    if use_embedded {
+        if !embedded::install(io, var ir_r, var pool, libraries.dir, build_target, false, var loader) {
+            return NativeLoweringAttempt::Retry;
+        }
+    } else if modcache::load_std_iface_cache(io, var ir_r, compiler, target_key, cpu_key, libraries.dir, true) |std_hint| {
         loader.install_std_hint(move std_hint);
     }
     session.install_hints(var ir_r, var loader);
@@ -4377,6 +4484,9 @@ fn lower_native_warm_attempt(
                     if !modcache::load_module_ir_fragments(io, var ir_r, session, gbytes, loader, var lowerer) {
                         return NativeLoweringAttempt::Retry;
                     }
+                    if !embedded::install_ir(var ir_r, loader, var lowerer) {
+                        return NativeLoweringAttempt::Retry;
+                    }
                     if session.enabled {
                         modcache::prepare_fragment_recording(var ir_r, loader, false, var lowerer);
                     }
@@ -4393,6 +4503,7 @@ fn lower_native_warm_attempt(
                         }
                         modcache::save_module_ir_fragments(io, var ir_r, session, gbytes, loader, false, lowerer);
                     }
+                    embedded::trace(io, var ir_r, loader, lowerer.module.cached_ir_digests.len());
                     let os = stdtarget::os_name(options.target);
                     loader.append_package_search(var out_r, os, var options.library_search, var options.framework_search);
                     inputs.copy_from(var out_r, loader.inputs);
@@ -4428,7 +4539,7 @@ fn lower_native_attempt(
     cpu_key: []u8,
     compiler: []u8,
     session: modcache::CheckSession,
-    use_hints: bool,
+    use_embedded: bool,
     var std_errors_out: array::Array<project::StdErrorCodes> in out_r,
     var meta_out: array::Array<NativeMeta> in out_r
 ) -> CliError!NativeLoweringAttempt in ir_r {
@@ -4439,19 +4550,21 @@ fn lower_native_attempt(
             session.install(var frontend_r, var loader);
         }
         var std_cached = false;
-        if modcache::load_std_iface_cache(io, var frontend_r, compiler, target_key, cpu_key, libraries.dir, use_hints) |std_hint| {
+        if use_embedded {
+            if !embedded::install(io, var frontend_r, var pool, libraries.dir, build_target, true, var loader) {
+                return NativeLoweringAttempt::Retry;
+            }
+            std_cached = true;
+        } else if modcache::load_std_iface_cache(io, var frontend_r, compiler, target_key, cpu_key, libraries.dir, false) |std_hint| {
             loader.install_std_hint(move std_hint);
             std_cached = true;
-        }
-        if use_hints {
-            session.install_hints(var frontend_r, var loader);
         }
         var tree = ast::new(var frontend_r);
         var package_name = string::new(var frontend_r);
         let loaded = try load_target_with_pool(io, var frontend_r, var loader, var tree, var pool, target, var package_name, false);
         match loaded {
             Error(failed) => {
-                if use_hints {
+                if use_embedded {
                     return NativeLoweringAttempt::Retry;
                 }
                 try report(io, var frontend_r, loader.sources, failed);
@@ -4461,18 +4574,15 @@ fn lower_native_attempt(
                 let codes = try loader.std_error_codes(var frontend_r);
                 match codes {
                     Error(failed) => {
-                        if use_hints {
+                        if use_embedded {
                             return NativeLoweringAttempt::Retry;
                         }
                         try report(io, var frontend_r, loader.sources, failed);
                         return NativeLoweringAttempt::Failed(1);
                     },
                     Codes(std_errors) => {
-                        if use_hints and !session.matches_global(var frontend_r, loader) {
-                            return NativeLoweringAttempt::Retry;
-                        }
                         if types::check_for_target_in_region(var frontend_r, var tree, program, build_target, options.resolved_cpu) |failed| {
-                            if use_hints {
+                            if use_embedded {
                                 return NativeLoweringAttempt::Retry;
                             }
                             try report(io, var frontend_r, loader.sources, failed);
@@ -4480,28 +4590,21 @@ fn lower_native_attempt(
                         }
                         var checker = ownership::new_checker_for_target(var frontend_r, tree, program, build_target, options.resolved_cpu);
                         if checker.check_program(var frontend_r, var tree, program) |failed| {
-                            if use_hints {
+                            if use_embedded {
                                 return NativeLoweringAttempt::Retry;
                             }
                             try report(io, var frontend_r, loader.sources, failed);
                             return NativeLoweringAttempt::Failed(1);
                         }
                         var lowerer = ir::new_lowerer_for_target(var frontend_r, tree, program, checker, build_target, options.resolved_cpu);
-                        var global_digest = string::new(var frontend_r);
-                        if use_hints {
-                            if !session.copy_recorded_global(var frontend_r, var global_digest) {
-                                return NativeLoweringAttempt::Retry;
-                            }
-                            let gbytes = global_digest.as_bytes();
-                            if !modcache::load_module_ir_fragments(io, var frontend_r, session, gbytes, loader, var lowerer) {
-                                return NativeLoweringAttempt::Retry;
-                            }
+                        if !embedded::install_ir(var frontend_r, loader, var lowerer) {
+                            return NativeLoweringAttempt::Retry;
                         }
                         if session.enabled {
-                            modcache::prepare_fragment_recording(var frontend_r, loader, !use_hints, var lowerer);
+                            modcache::prepare_fragment_recording(var frontend_r, loader, true, var lowerer);
                         }
                         if lowerer.lower(var frontend_r, var tree, program, std_errors, loader.sources) |failed| {
-                            if use_hints {
+                            if use_embedded {
                                 return NativeLoweringAttempt::Retry;
                             }
                             let located = locate_constant_time_failure(var frontend_r, var tree, program, checker, build_target, options.resolved_cpu, std_errors, loader.sources, move failed);
@@ -4513,18 +4616,18 @@ fn lower_native_attempt(
                         }
                         if session.enabled {
                             let _ = record_ct_module_flags(var frontend_r, var loader, lowerer.module);
-                            if !use_hints {
-                                let _ = session.compute_global(var frontend_r, loader, var global_digest);
-                            }
-                            if !session.commit(io, var frontend_r, loader, use_hints) {
+                            var global_digest = string::new(var frontend_r);
+                            let _ = session.compute_global(var frontend_r, loader, var global_digest);
+                            if !session.commit(io, var frontend_r, loader, false) {
                                 return NativeLoweringAttempt::Retry;
                             }
                             let gbytes = global_digest.as_bytes();
-                            modcache::save_module_ir_fragments(io, var frontend_r, session, gbytes, loader, !use_hints, lowerer);
+                            modcache::save_module_ir_fragments(io, var frontend_r, session, gbytes, loader, true, lowerer);
                         }
-                        if !std_cached and !use_hints {
+                        if !std_cached {
                             modcache::save_std_iface_cache(io, var frontend_r, compiler, target_key, cpu_key, libraries.dir, loader, std_errors);
                         }
+                        embedded::trace(io, var frontend_r, loader, lowerer.module.cached_ir_digests.len());
                         let os = stdtarget::os_name(options.target);
                         loader.append_package_search(var out_r, os, var options.library_search, var options.framework_search);
                         inputs.copy_from(var out_r, loader.inputs);

@@ -100,12 +100,22 @@ build_stage1() {
   echo "stage1: $("$stage1" version)"
 }
 
+prepare_stage2() {
+  mkdir -p "$1/compiler"
+  cp compiler/kizu.toml "$1/compiler/"
+  cp -R compiler/src compiler/runtime "$1/compiler/"
+  "$stage1" cache embed-gen --lib-dir "$KIZU_LIB_DIR" --out "$1/compiler/src/internal/embedded"
+}
+
 if [ "$mode" != full ]; then
   build_stage1
   if [ "$mode" = stage1 ]; then exit 0; fi
   if [ "$mode" = stage2-opt ]; then
     mkdir -p "$(dirname "$stage2_opt")"
-    "$stage1" build --target native --opt -o "$stage2_opt" compiler
+    staged="$(mktemp -d "${TMPDIR:-/tmp}/kizu-stage2.XXXXXX")"
+    trap 'rm -rf "$staged"' EXIT
+    prepare_stage2 "$staged"
+    (cd "$staged" && "$stage1" build --target native --opt -o "$stage2_opt" compiler)
     echo "stage2-opt: $("$stage2_opt" version)"
     exit 0
   fi
@@ -159,6 +169,8 @@ stage1_bootstrap_lane() {
   export KIZU_LIB_DIR="$root/lib/kizu"
   export TMPDIR="$lanes/stage1-bootstrap.tmp"
   mkdir -p "$TMPDIR"
+  staged="$TMPDIR/selfhost"
+  prepare_stage2 "$staged"
   check_direct_bootstrap opt --opt
   check_direct_bootstrap debug -g
 }
@@ -169,13 +181,20 @@ check_direct_bootstrap() {
   direct_stage2="$root/target/seed/stage2-direct-$variant/bin/kizu"
   mkdir -p "$(dirname "$direct_stage2")"
   echo "direct $variant: stage2 build from stage1"
-  "$stage1" build --target native "$@" -o "$direct_stage2" compiler
+  (cd "$staged" && "$stage1" build --target native "$@" -o "$direct_stage2" compiler)
   echo "direct $variant: stage3 build from stage2"
-  "$harness" bootstrap "$direct_stage2" "$@"
+  trace="$TMPDIR/embedded-$variant.trace"
+  (cd "$staged" && KIZU_EMBED_TRACE_FILE="$trace" "$harness" bootstrap "$direct_stage2" "$@")
+  if [ "$variant" = opt ]; then
+    grep -Eq '^KZIRPK01 stitched=[1-9][0-9]* .*std::' "$trace"
+  else
+    test ! -e "$trace"
+  fi
   "$direct_stage2" test compiler
   "$direct_stage2" test lib/kizu/std
   "$harness" behavior "$direct_stage2"
   if [ "$variant" = opt ]; then
+    python3 compiler/tests/check_embedded.py "$direct_stage2" "$staged/compiler/src/internal/embedded"
     KIZU="$direct_stage2" "$direct_stage2" test --opt tests/behavior
     KIZU="$direct_stage2" "$direct_stage2" test --opt=size tests/behavior
     node scripts/check-wasm-compiler.mjs "$direct_stage2" --opt

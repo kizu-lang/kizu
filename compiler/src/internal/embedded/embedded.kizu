@@ -1,0 +1,172 @@
+import compiler::internal::ir;
+import compiler::internal::modcache;
+import compiler::internal::parallel;
+import compiler::internal::project;
+import compiler::internal::stdfmt;
+import compiler::internal::stdtarget;
+import std::compress;
+import std::fs;
+import std::mem;
+import std::process;
+import std::string;
+
+fn triple_for(target: stdtarget::Target) -> []u8 {
+    return match target {
+        NativeDarwin => "x86_64-apple-darwin",
+        NativeDarwinArm64 => "aarch64-apple-darwin",
+        NativeLinux => "x86_64-unknown-linux-gnu",
+        NativeLinuxArm64 => "aarch64-unknown-linux-gnu",
+        NativeWindows => "x86_64-w64-windows-gnu",
+        NativeWindowsArm64 => "aarch64-w64-windows-gnu",
+        _ => "",
+    };
+}
+
+fn interface_bytes() -> []u8 {
+    return @embed_file("src/internal/embedded/std_pack.bin");
+}
+
+fn ir_bytes() -> []u8 {
+    return @embed_file("src/internal/embedded/std_ir_host.bin");
+}
+
+pub fn eligible(target: stdtarget::Target, cpu: stdtarget::Cpu, target_key: []u8, cpu_key: []u8) -> bool {
+    if mem::len(interface_bytes()) == 0 or mem::len(ir_bytes()) == 0 or
+        cpu != stdtarget::Cpu::Baseline or !stdtarget::is_native(target) or target != stdtarget::host() {
+        return false;
+    }
+    if !mem::equal_bytes(target_key, "native") and !mem::equal_bytes(target_key, triple_for(target)) {
+        return false;
+    }
+    if mem::len(cpu_key) != 0 and !mem::equal_bytes(cpu_key, "baseline") {
+        return false;
+    }
+    if process::env("KIZU_NO_EMBED_CACHE") |value| {
+        if mem::equal_bytes(value, "1") {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn read_index(
+    var r: mem::Region,
+    bytes: []u8,
+    target: stdtarget::Target,
+    digest: []u8,
+    var hint: project::StdDiskHint
+) -> bool {
+    if mem::len(bytes) > 550 * 1024 {
+        return false;
+    }
+    let header = project::pack_verify_header(var r, bytes, "KZIRPK01") orelse return false;
+    let data = project::pack_decode_manifest(var r, bytes, header) orelse return false;
+    let body = data.as_bytes();
+    var at = 0;
+    let triple = project::pack_get_bytes(body, var at) orelse return false;
+    let cpu = project::pack_get_bytes(body, var at) orelse return false;
+    if !mem::equal_bytes(body[triple.start..triple.end], triple_for(target)) or
+        !mem::equal_bytes(body[cpu.start..cpu.end], stdtarget::cpu_name(stdtarget::Cpu::Baseline)) or
+        at + 32 > mem::len(body) or !mem::equal_bytes(body[at..at + 32], digest) {
+        return false;
+    }
+    at = at + 32;
+    for 0..header.chunks.len() |index| {
+        let name = project::pack_get_bytes(body, var at) orelse return false;
+        let path = body[name.start..name.end];
+        if !hint.deps.contains(path) {
+            return false;
+        }
+        let depths = project::pack_get_bytes(body, var at) orelse return false;
+        let entry = project::StdIrChunk {
+            index: index,
+            borrow_depths: string::from_bytes(var r, body[depths.start..depths.end])
+        };
+        if hint.ir_modules.put(var r, path, move entry) |_| {
+            return false;
+        }
+    }
+    if at != mem::len(body) or header.chunks.len() == 0 {
+        return false;
+    }
+    hint.ir_header = move header;
+    return true;
+}
+
+pub fn install(
+    io: Io,
+    var r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    lib_dir: []u8,
+    target: stdtarget::Target,
+    require_ir: bool,
+    var loader: project::Loader
+) -> bool {
+    if !loader.accepts_embedded_std() {
+        return false;
+    }
+    var digest = string::new(var r);
+    var hint = modcache::load_embedded_std_pack(io, var r, var pool, lib_dir, interface_bytes(), var digest) orelse return false;
+    if !read_index(var r, ir_bytes(), target, digest.as_bytes(), var hint) {
+        return false;
+    }
+    if require_ir {
+        hint.retain_source_dependencies(var r);
+    }
+    loader.install_std_hint(move hint);
+    return true;
+}
+
+pub fn install_ir(var r: mem::Region, loader: project::Loader, var lowerer: ir::Lowerer) -> bool {
+    if loader.std_hint.ir_header |header| {
+        let bytes = ir_bytes();
+        region scratch(r) {
+            let paths = loader.loaded_std_modules(var scratch);
+            var i = 0;
+            while paths.at(i) |item| {
+                i = i + 1;
+                let name = item.as_bytes();
+                if loader.std_hint.ir_modules.at(name) |entry| {
+                    let chunk = header.chunks.get(entry.index) orelse return false;
+                    let slice = bytes[chunk.off..chunk.off + chunk.clen];
+                    region one(scratch) {
+                        let raw = compress::zstd_decompress(var one, slice, mem::Limit::Bytes(chunk.ulen)) catch return false;
+                        if raw.len() != chunk.ulen or !lowerer.install_embedded_fragment(var r, name, raw.as_bytes(), entry.borrow_depths.as_bytes()) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+pub fn trace(io: Io, var r: mem::Region, loader: project::Loader, stitched: ?i64) -> void {
+    if !loader.uses_embedded_std() {
+        return;
+    }
+    if process::env("KIZU_EMBED_TRACE_FILE") |path| {
+        region scratch(r) {
+            var text = string::from_bytes(var scratch, "KZESPK01 chunks=");
+            stdfmt::append_i64(var scratch, var text, loader.std_hint.decoded_chunks.len());
+            text.append_byte(var scratch, '\n');
+            if stitched |count| {
+                text.append_bytes(var scratch, "KZIRPK01 stitched=");
+                stdfmt::append_i64(var scratch, var text, count);
+                let paths = loader.loaded_std_modules(var scratch);
+                var i = 0;
+                while paths.at(i) |item| {
+                    i = i + 1;
+                    if loader.std_hint.ir_modules.contains(item.as_bytes()) {
+                        text.append_byte(var scratch, ' ');
+                        text.append_string(var scratch, item);
+                    }
+                }
+                text.append_byte(var scratch, '\n');
+            }
+            if fs::write_file(io, path, text.as_bytes()) {} else |_| {}
+        }
+    }
+    return;
+}

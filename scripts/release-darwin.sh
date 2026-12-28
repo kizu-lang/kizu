@@ -62,6 +62,7 @@ scripts/gen-selfhost-version.sh
 name="kizu-$tag-darwin-arm64"
 prefix="dist/$name"
 mkdir -p "$prefix/bin" "$prefix/lib"
+target/seed/stage1/bin/kizu cache embed-gen --lib-dir lib/kizu --out compiler/src/internal/embedded
 target/seed/stage1/bin/kizu build --target native --opt -o "$prefix/bin/kizu" compiler
 cp -R lib/kizu "$prefix/lib/kizu"
 if grep -rqF "$HOME" "$prefix"; then
