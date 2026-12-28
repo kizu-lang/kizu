@@ -174,6 +174,14 @@ fn (var self: Selector) select_vector_new(var mem_r: mem::Region, module: ir::Mo
         self.set_val(var mem_r, node.result.name, res);
         return null;
     }
+    if module.names.is(node.result.type_name, "f64x2") {
+        let a = self.reg(var mem_r, module, first) orelse return self.fail_op(var mem_r, module, node);
+        let b = self.reg(var mem_r, module, node.args.get_or_panic(1)) orelse return self.fail_op(var mem_r, module, node);
+        let dst = self.func.new_vector(var mem_r);
+        self.float_op(var mem_r, MOp::PackF64, 0, 16, dst, a, b);
+        self.set_val(var mem_r, node.result.name, vector_val(dst));
+        return null;
+    }
     let shape = self.shapes.of(module, node.result.type_name);
     let address = self.new_slot(var mem_r, shape);
     var index = 0;
@@ -462,10 +470,12 @@ fn (var self: Selector) select_vector_binary(var mem_r: mem::Region, module: ir:
         self.set_val(var mem_r, node.result.name, vector_val(vd));
         return null;
     }
-    if !float and (result.size == 16 or result.size == 32 or result.size == 64) and op != MOp::Mul {
+    if !float and (result.size == 16 or result.size == 32 or result.size == 64) and (op != MOp::Mul or size == 2 or size == 4) {
         var pkind = packed_add();
         if op == MOp::Sub {
             pkind = packed_sub();
+        } else if op == MOp::Mul {
+            pkind = packed_mul();
         } else if op == MOp::And {
             pkind = packed_and();
         } else if op == MOp::Orr {
@@ -547,6 +557,11 @@ fn (var self: Selector) select_vector_binary(var mem_r: mem::Region, module: ir:
     return null;
 }
 
+fn (var self: Selector) unary_mask(var mem_r: mem::Region, negate: bool, bytes: i64) -> i64 {
+    if negate { return self.emit_packed_zero(var mem_r, bytes); }
+    return self.entry_packed_splat(var mem_r, 0 - 1, 1, bytes);
+}
+
 fn (var self: Selector) select_vector_unary(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let source = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
     let lane = vector_lane(module, node.result.type_name) orelse return self.fail_op(var mem_r, module, node);
@@ -620,46 +635,48 @@ fn (var self: Selector) select_vector_unary(var mem_r: mem::Region, module: ir::
         self.set_val(var mem_r, node.result.name, vector_val(dst));
         return null;
     }
-    if is_not and (result.size == 16 or result.size == 32 or result.size == 64) {
+    if result.size == 16 or result.size == 32 or result.size == 64 {
+        let kind = if is_neg { packed_sub() } else { packed_xor() };
+        let elem = lane.shape.size;
         if result.size == 64 and !self.has_zmm() {
             if self.has_ymm() {
                 let pair = self.vector_pair(var mem_r, module, source, 32) orelse return self.fail_op(var mem_r, module, node);
-                let ones = self.entry_packed_splat(var mem_r, 0 - 1, 1, 32);
+                let mask = self.unary_mask(var mem_r, is_neg, 32);
                 let d_lo = self.func.new_ymm(var mem_r);
                 let d_hi = self.func.new_ymm(var mem_r);
-                self.emit_packed_ibin(var mem_r, packed_xor(), 1, 32, d_lo, pair.lo, ones);
-                self.emit_packed_ibin(var mem_r, packed_xor(), 1, 32, d_hi, pair.hi, ones);
+                self.emit_packed_ibin(var mem_r, kind, elem, 32, d_lo, mask, pair.lo);
+                self.emit_packed_ibin(var mem_r, kind, elem, 32, d_hi, mask, pair.hi);
                 self.set_val(var mem_r, node.result.name, vector_pair_val(d_lo, d_hi));
                 return null;
             }
             let quad = self.vector_quad(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
-            let ones = self.entry_packed_splat(var mem_r, 0 - 1, 1, 16);
+            let mask = self.unary_mask(var mem_r, is_neg, 16);
             let d0 = self.func.new_vector(var mem_r);
             let d1 = self.func.new_vector(var mem_r);
             let d2 = self.func.new_vector(var mem_r);
             let d3 = self.func.new_vector(var mem_r);
-            self.emit_packed_ibin(var mem_r, packed_xor(), 1, 16, d0, quad.q0, ones);
-            self.emit_packed_ibin(var mem_r, packed_xor(), 1, 16, d1, quad.q1, ones);
-            self.emit_packed_ibin(var mem_r, packed_xor(), 1, 16, d2, quad.q2, ones);
-            self.emit_packed_ibin(var mem_r, packed_xor(), 1, 16, d3, quad.q3, ones);
+            self.emit_packed_ibin(var mem_r, kind, elem, 16, d0, mask, quad.q0);
+            self.emit_packed_ibin(var mem_r, kind, elem, 16, d1, mask, quad.q1);
+            self.emit_packed_ibin(var mem_r, kind, elem, 16, d2, mask, quad.q2);
+            self.emit_packed_ibin(var mem_r, kind, elem, 16, d3, mask, quad.q3);
             self.set_val(var mem_r, node.result.name, vector_quad_val(d0, d1, d2, d3));
             return null;
         }
         if result.size == 32 and !self.has_ymm() {
             let pair = self.vector_pair(var mem_r, module, source, 16) orelse return self.fail_op(var mem_r, module, node);
-            let ones = self.entry_packed_splat(var mem_r, 0 - 1, 1, 16);
+            let mask = self.unary_mask(var mem_r, is_neg, 16);
             let d_lo = self.func.new_vector(var mem_r);
             let d_hi = self.func.new_vector(var mem_r);
-            self.emit_packed_ibin(var mem_r, packed_xor(), 1, 16, d_lo, pair.lo, ones);
-            self.emit_packed_ibin(var mem_r, packed_xor(), 1, 16, d_hi, pair.hi, ones);
+            self.emit_packed_ibin(var mem_r, kind, elem, 16, d_lo, mask, pair.lo);
+            self.emit_packed_ibin(var mem_r, kind, elem, 16, d_hi, mask, pair.hi);
             self.set_val(var mem_r, node.result.name, vector_pair_val(d_lo, d_hi));
             return null;
         }
         let vbytes = result.size;
         let src = self.vector_reg(var mem_r, module, source, vbytes) orelse return self.fail_op(var mem_r, module, node);
-        let ones = self.entry_packed_splat(var mem_r, 0 - 1, 1, vbytes);
+        let mask = self.unary_mask(var mem_r, is_neg, vbytes);
         let dst = self.new_ivec_reg(var mem_r, vbytes);
-        self.emit_packed_ibin(var mem_r, packed_xor(), 1, vbytes, dst, src, ones);
+        self.emit_packed_ibin(var mem_r, kind, elem, vbytes, dst, mask, src);
         self.set_val(var mem_r, node.result.name, vector_val(dst));
         return null;
     }
@@ -774,6 +791,98 @@ fn (var self: Selector) select_vector_sqrt(var mem_r: mem::Region, module: ir::M
     return null;
 }
 
+fn (var self: Selector) bind_integer_reduce(
+    var mem_r: mem::Region, result: ir::Name, src: i64, lane: Shape, bytes: i64, kind: i64
+) -> void {
+    let dst = self.func.new_vreg();
+    var red = blank(MOp::PackedReduce);
+    red.rd = dst;
+    red.rn = src;
+    red.imm = kind;
+    red.width = lane.size;
+    red.vec = bytes;
+    red.signed = lane.signed;
+    self.inst(var mem_r, red);
+    self.set_val(var mem_r, result, reg_val(dst));
+    return;
+}
+
+fn (var self: Selector) select_lane_sink(
+    var mem_r: mem::Region, module: ir::Module, block: ir::BlockNode, start: i64, first: ir::InstrNode
+) -> ?i64 {
+    if !module.names.is(first.immediate, "0") { return null; }
+    let vector = first.args.get(0) orelse return null;
+    let lane = vector_lane(module, vector.type_name) orelse return null;
+    let count = lane.count;
+    if (count != 2 and count != 4) or vector_bytes_of(module, vector.type_name) != 16 {
+        return null;
+    }
+    let next = block.instrs.get(start + count) orelse return null;
+    let sink = module.instrs.at(next.node);
+    if sink.op != ir::Op::StructNew and (sink.op != ir::Op::Binary or lane.shape.class == Class::Float) {
+        return null;
+    }
+    var lanes = [4]ir::Value { first.result, first.result, first.result, first.result };
+    for 0..count |i| {
+        let extract = module.instrs.at(block.instrs.get_or_panic(start + i).node);
+        if extract.op != ir::Op::VectorLane or extract.cleanups.len() != 0 or !ir::same_value(extract.args.get_or_panic(0), vector) or
+            self.uses(extract.result.name) != 1 or self.cleanup_uses(extract.result.name) != 0 {
+            return null;
+        }
+        let text = ir::name_text(module.names, extract.immediate);
+        if (parse_integer(text.as_bytes()) orelse -1) != i { return null; }
+        lanes[i] = extract.result;
+    }
+    if sink.op == ir::Op::StructNew {
+        let shape = self.shapes.of(module, sink.result.type_name);
+        if shape.class != Class::Aggregate or shape.size != 16 or sink.fields.len() != count or sink.cleanups.len() != 0 {
+            return null;
+        }
+        let text = ir::name_text(module.names, sink.result.type_name);
+        let bytes = text.as_bytes();
+        for 0..count |i| {
+            let field = sink.fields.get_or_panic(i);
+            let place = self.shapes.field_offset(module, bytes, field.name) orelse return null;
+            if place.offset != i * lane.shape.size or place.shape.size != lane.shape.size or !ir::same_value(field.value, lanes[i]) {
+                return null;
+            }
+        }
+        let src = self.vector_reg(var mem_r, module, vector, 16) orelse return null;
+        let dest = self.build_dest(var mem_r, module, sink.result.name) orelse return null;
+        self.emit_packed_store(var mem_r, src, dest.base, dest.offset, 16);
+        self.finish_build(var mem_r, sink.result.name, dest);
+        self.set_def(var mem_r, sink.result.name, next);
+        return start + count + 1;
+    }
+    let end = start + 2 * count - 1;
+    if end > block.instrs.len() { return null; }
+    var acc = first.result;
+    var operand = ir::empty_name();
+    var kind = 0;
+    for 1..count |i| {
+        let binary = module.instrs.at(block.instrs.get_or_panic(start + count + i - 1).node);
+        if binary.op != ir::Op::Binary or binary.cleanups.len() != 0 or !ir::same_name(binary.result.type_name, first.result.type_name) or
+            !ir::same_value(binary.args.get_or_panic(0), acc) or !ir::same_value(binary.args.get_or_panic(1), lanes[i]) {
+            return null;
+        }
+        if i == 1 {
+            operand = binary.operand;
+            if module.names.is(operand, "^") { kind = 1; }
+            else if module.names.is(operand, "&") { kind = 2; }
+            else if module.names.is(operand, "|") { kind = 3; }
+            else { return null; }
+        } else if !ir::same_name(operand, binary.operand) {
+            return null;
+        }
+        acc = binary.result;
+        if i + 1 < count and (self.uses(acc.name) != 1 or self.cleanup_uses(acc.name) != 0) { return null; }
+    }
+    let src = self.vector_reg(var mem_r, module, vector, 16) orelse return null;
+    self.bind_integer_reduce(var mem_r, acc.name, src, lane.shape, 16, kind);
+    self.set_def(var mem_r, acc.name, block.instrs.get_or_panic(end - 1));
+    return end;
+}
+
 fn (var self: Selector) select_vector_reduce_add(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let source = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
     let lane = vector_lane(module, source.type_name) orelse return self.fail_op(var mem_r, module, node);
@@ -818,16 +927,7 @@ fn (var self: Selector) select_vector_reduce_add(var mem_r: mem::Region, module:
             vec_src = self.vector_reg(var mem_r, module, source, 16) orelse return self.fail_op(var mem_r, module, node);
             red_bytes = 16;
         }
-        let dst = self.func.new_vreg();
-        var red = blank(MOp::PackedReduce);
-        red.rd = dst;
-        red.rn = vec_src;
-        red.imm = 0;
-        red.width = elem;
-        red.vec = red_bytes;
-        red.signed = lane.shape.signed;
-        self.inst(var mem_r, red);
-        self.set_val(var mem_r, node.result.name, reg_val(dst));
+        self.bind_integer_reduce(var mem_r, node.result.name, vec_src, lane.shape, red_bytes, 0);
         return null;
     }
     if vbytes == 64 and !self.has_zmm() {

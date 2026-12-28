@@ -1,0 +1,338 @@
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::string;
+import std::testing;
+
+enum SlpBarrier {
+    None,
+    Read,
+    Write,
+    Check,
+    Unsafe,
+    Secret,
+    Division,
+    Atomic,
+    Fma,
+    Shared,
+    LongBlock,
+    Deep,
+    Mask,
+}
+
+fn slp_test_kernel(var r: mem::Region, barrier: SlpBarrier) -> Module {
+    var module = caller_module(var r, "void");
+    let function = module.functions.get_or_panic(0);
+    let block = entry_block(module);
+    let slice = if barrier == SlpBarrier::Mask { "[]i32" } else { "[]f32" };
+    let scalar = if barrier == SlpBarrier::Mask { "i32" } else { "f32" };
+    let src = field_test_value(var r, var module, "%src", slice);
+    let dst = field_test_value(var r, var module, "%dst", slice);
+    let gain = field_test_value(var r, var module, "%gain", scalar);
+    field_test_param(var r, var module, function, src);
+    field_test_param(var r, var module, function, dst);
+    field_test_param(var r, var module, function, gain);
+    let size = field_test_value(var r, var module, "%len", "i64");
+    let _ = module.emit_instr1(var r, block, size, Op::SliceLen, empty_name(), empty_name(), src);
+    let nothing = Value { name: empty_name(), type_name: module.names.intern(var r, "void") };
+    let mul = module.names.intern(var r, "*");
+    let add = module.names.intern(var r, "+");
+    var indices = empty_bases();
+    var values = empty_bases();
+    var names = VecEmitter { val_prefix: module.names.intern(var r, "%srcval"), blk_prefix: empty_name(), next: 0 };
+    if barrier == SlpBarrier::LongBlock {
+        for 0..512 |_| {
+            let pad = names.fresh(var r, var module, size.type_name);
+            let _ = module.emit_instr1(var r, block, pad, Op::SliceLen, empty_name(), empty_name(), src);
+        }
+    }
+    for 0..4 |i| {
+        let index = names.fresh(var r, var module, size.type_name);
+        let literal = module.names.intern_i64(var r, i);
+        let _ = module.emit_instr0(var r, block, index, Op::Const, empty_name(), literal);
+        indices[i] = index;
+        let tag = names.fresh(var r, var module, size.type_name);
+        let text = module.names.copy_in(var r, tag.name);
+        bounds_test_emit_check(var r, var module, block, index, size, text.as_bytes());
+        if i == 2 and barrier == SlpBarrier::Write {
+            let _ = module.emit_instr3(var r, block, nothing, Op::SliceStore, empty_name(), empty_name(), src, indices[0], gain);
+        }
+        if i == 2 and barrier == SlpBarrier::Atomic {
+            let ordering = module.names.intern(var r, "seq_cst");
+            let _ = module.emit_instr0(var r, block, nothing, Op::AtomicFence, ordering, empty_name());
+        }
+        let a = names.fresh(var r, var module, gain.type_name);
+        let product = names.fresh(var r, var module, gain.type_name);
+        let b = names.fresh(var r, var module, gain.type_name);
+        let _ = module.emit_instr2(var r, block, a, Op::SliceIndex, empty_name(), empty_name(), src, index);
+        if barrier == SlpBarrier::Mask {
+            let amount = names.fresh(var r, var module, gain.type_name);
+            let mask = names.fresh(var r, var module, gain.type_name);
+            let inverted = names.fresh(var r, var module, gain.type_name);
+            let other = names.fresh(var r, var module, gain.type_name);
+            let k = module.names.intern_i64(var r, 31);
+            let shift = module.names.intern(var r, ">>");
+            let complement = module.names.intern(var r, "~");
+            let pick = module.names.intern(var r, "&");
+            let combine = module.names.intern(var r, "|");
+            let _ = module.emit_instr0(var r, block, amount, Op::Const, empty_name(), k);
+            let _ = module.emit_instr2(var r, block, mask, Op::Binary, shift, empty_name(), a, amount);
+            let _ = module.emit_instr1(var r, block, inverted, Op::Unary, complement, empty_name(), mask);
+            let _ = module.emit_instr2(var r, block, product, Op::Binary, pick, empty_name(), a, mask);
+            let _ = module.emit_instr2(var r, block, other, Op::Binary, pick, empty_name(), inverted, gain);
+            let _ = module.emit_instr2(var r, block, b, Op::Binary, combine, empty_name(), other, product);
+        } else if barrier == SlpBarrier::Fma {
+            let _ = module.emit_instr3(var r, block, b, Op::FloatFma, empty_name(), empty_name(), a, gain, gain);
+        } else {
+            let _ = module.emit_instr2(var r, block, product, Op::Binary, mul, empty_name(), a, gain);
+            let rhs = if barrier == SlpBarrier::Shared { product } else { gain };
+            let _ = module.emit_instr2(var r, block, b, Op::Binary, add, empty_name(), product, rhs);
+        }
+        values[i] = b;
+        if barrier == SlpBarrier::Deep {
+            for 0..11 |_| {
+                let next = names.fresh(var r, var module, gain.type_name);
+                let _ = module.emit_instr2(var r, block, next, Op::Binary, add, empty_name(), values[i], gain);
+                values[i] = next;
+            }
+        }
+    }
+    var observed = empty_value();
+    for 0..4 |i| {
+        if i == 1 and barrier == SlpBarrier::Check {
+            bounds_test_emit_check(var r, var module, block, indices[3], size, "%check");
+        }
+        if i == 1 and barrier == SlpBarrier::Division {
+            let result = names.fresh(var r, var module, size.type_name);
+            let div = module.names.intern(var r, "/");
+            let _ = module.emit_instr2(var r, block, result, Op::Binary, div, empty_name(), indices[3], size);
+        }
+        if i == 1 and barrier == SlpBarrier::Read {
+            let read = names.fresh(var r, var module, gain.type_name);
+            let _ = module.emit_instr2(var r, block, read, Op::SliceIndex, empty_name(), empty_name(), dst, indices[0]);
+            observed = read;
+        }
+        let _ = module.emit_instr3(var r, block, nothing, Op::SliceStore, empty_name(), empty_name(), dst, indices[i], values[i]);
+    }
+    if barrier == SlpBarrier::Read {
+        let _ = module.emit_instr3(var r, block, nothing, Op::SliceStore, empty_name(), empty_name(), dst, indices[3], observed);
+    }
+    if barrier == SlpBarrier::Unsafe {
+        let function_name = module.function_name(function);
+        let _ = module.unsafe_functions.put(var r, name_id(function_name), true);
+    }
+    module.has_ct_secrets = barrier == SlpBarrier::Secret;
+    module.set_terminator(block, return_terminator(nothing));
+    return move module;
+}
+
+test "SLP packs a four-channel update on native and Wasm only at speed" {
+    for 0..3 |i| {
+        region r(mem::page_backing()) {
+            var module = slp_test_kernel(var r, SlpBarrier::None);
+            let target = if i == 1 { stdtarget::Target::WasmWasi } else { stdtarget::Target::NativeDarwinArm64 };
+            let level = if i == 2 { OptLevel::Size } else { OptLevel::Speed };
+            if optimize_verifying_each_pass(var r, var module, target, level, false) |_| {
+                testing::fail("invalid SLP result");
+            }
+            let function = module.functions.get_or_panic(0);
+            let count = if level == OptLevel::Speed { 1 } else { 0 };
+            testing::expect_equal<i64>(count, bounds_test_count_op(module, function, Op::VectorStore));
+            testing::expect_equal<i64>(count, bounds_test_count_op(module, function, Op::VectorLoad));
+            testing::expect_equal<i64>(count, bounds_test_count_op(module, function, Op::VectorNew));
+            testing::expect_equal<i64>(4 - count * 4, bounds_test_count_op(module, function, Op::SliceIndex));
+        }
+    }
+}
+
+test "SLP keeps every lane check ahead of the first wide load" {
+    region r(mem::page_backing()) {
+        var module = slp_test_kernel(var r, SlpBarrier::None);
+        let function = module.functions.get_or_panic(0);
+        module.set_opt_level(OptLevel::Speed);
+        testing::expect(vectorize_slp_in(var r, var module, function, true));
+        if verify_in_region(var r, module) |_| { testing::fail("invalid SLP load schedule"); }
+        let block = entry_block(module);
+        var checks = 0;
+        var loads = 0;
+        var stores = 0;
+        var i = 0;
+        while block_instr_at(module, block, i) |instr| {
+            i = i + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::CondFail { checks = checks + 1; }
+            if node.op == Op::VectorLoad {
+                testing::expect_equal<i64>(4, checks);
+                loads = loads + 1;
+            }
+            if node.op == Op::VectorStore {
+                testing::expect_equal<i64>(1, loads);
+                stores = stores + 1;
+            }
+            if node.op == Op::VectorNew {
+                testing::expect_equal<i64>(4, node.args.len());
+                for 1..4 |lane| {
+                    testing::expect(same_value(node.args.get_or_panic(0), node.args.get_or_panic(lane)));
+                }
+            }
+        }
+        testing::expect_equal<i64>(1, stores);
+    }
+}
+
+test "SLP rejects intervening reads writes traps unsafe functions and secret modules" {
+    let cases = [9]SlpBarrier{
+        SlpBarrier::Read, SlpBarrier::Write, SlpBarrier::Check, SlpBarrier::Unsafe,
+        SlpBarrier::Secret, SlpBarrier::Division, SlpBarrier::Atomic, SlpBarrier::LongBlock, SlpBarrier::Deep
+    };
+    for 0..9 |i| {
+        region r(mem::page_backing()) {
+            var module = slp_test_kernel(var r, cases[i]);
+            let function = module.functions.get_or_panic(0);
+            module.set_opt_level(OptLevel::Speed);
+            testing::expect(!vectorize_slp_in(var r, var module, function, true));
+            testing::expect(!module_has_op(module, function, Op::VectorLoad));
+            testing::expect(!module_has_op(module, function, Op::VectorStore));
+        }
+    }
+}
+
+test "SLP reuses shared products without reassociation or contraction" {
+    region r(mem::page_backing()) {
+        var module = slp_test_kernel(var r, SlpBarrier::Shared);
+        let function = module.functions.get_or_panic(0);
+        module.set_opt_level(OptLevel::Speed);
+        testing::expect(vectorize_slp_in(var r, var module, function, true));
+        if verify_in_region(var r, module) |_| { testing::fail("invalid shared SLP product"); }
+        testing::expect_equal<i64>(1, bounds_test_count_op(module, function, Op::VectorLoad));
+        testing::expect_equal<i64>(1, bounds_test_count_op(module, function, Op::VectorNew));
+        testing::expect_equal<i64>(0, bounds_test_count_op(module, function, Op::FloatFma));
+    }
+}
+
+test "SLP preserves explicit FMA and requires a supported native CPU" {
+    for 0..4 |i| {
+        region r(mem::page_backing()) {
+            var module = slp_test_kernel(var r, SlpBarrier::Fma);
+            let function = module.functions.get_or_panic(0);
+            module.set_opt_level(OptLevel::Speed);
+            if i == 1 {
+                if module.function_nodes.at_mut(function.node) |node| { node.cpu = stdtarget::Cpu::X86_64V3; }
+            }
+            var target = stdtarget::Target::NativeLinux;
+            if i == 2 { target = stdtarget::Target::NativeLinuxArm64; }
+            if i == 3 { target = stdtarget::Target::GpuMetal; }
+            let expected = i == 1 or i == 2;
+            testing::expect(vectorize_native_slp(var r, var module, function, target, false) == expected);
+            testing::expect_equal<i64>(if expected { 1 } else { 4 }, bounds_test_count_op(module, function, Op::FloatFma));
+            if verify_in_region(var r, module) |_| { testing::fail("invalid SLP FMA"); }
+        }
+    }
+}
+
+fn slp_test_reduction(var r: mem::Region, ty: []u8, op: []u8, term_op: []u8) -> Module {
+    var module = caller_module(var r, ty);
+    let function = module.functions.get_or_panic(0);
+    let block = entry_block(module);
+    let scalar = module.names.intern(var r, ty);
+    let slice = module.names.prefixed(var r, "[]", scalar);
+    let a = Value { name: module.names.intern(var r, "%a"), type_name: slice };
+    let b = Value { name: module.names.intern(var r, "%b"), type_name: slice };
+    field_test_param(var r, var module, function, a);
+    field_test_param(var r, var module, function, b);
+    let index_ty = module.names.intern(var r, "i64");
+    let term = module.names.intern(var r, term_op);
+    let combine = module.names.intern(var r, op);
+    var names = VecEmitter { val_prefix: module.names.intern(var r, "%v"), blk_prefix: empty_name(), next: 0 };
+    var result = empty_value();
+    for 0..slp_width(module, scalar) |i| {
+        let index = names.fresh(var r, var module, index_ty);
+        let literal = module.names.intern_i64(var r, i);
+        let _ = module.emit_instr0(var r, block, index, Op::Const, empty_name(), literal);
+        let x = names.fresh(var r, var module, scalar);
+        let y = names.fresh(var r, var module, scalar);
+        let z = names.fresh(var r, var module, scalar);
+        let _ = module.emit_instr2(var r, block, x, Op::SliceIndex, empty_name(), empty_name(), a, index);
+        let _ = module.emit_instr2(var r, block, y, Op::SliceIndex, empty_name(), empty_name(), b, index);
+        let _ = module.emit_instr2(var r, block, z, Op::Binary, term, empty_name(), x, y);
+        if i == 0 {
+            result = z;
+        } else {
+            let acc = names.fresh(var r, var module, scalar);
+            let _ = module.emit_instr2(var r, block, acc, Op::Binary, combine, empty_name(), result, z);
+            result = acc;
+        }
+    }
+    module.set_terminator(block, return_terminator(result));
+    module.set_opt_level(OptLevel::Speed);
+    return move module;
+}
+
+fn slp_expect_reduction(ty: []u8, op: []u8, term: []u8, expected: bool) -> void {
+    region r(mem::page_backing()) {
+        var module = slp_test_reduction(var r, ty, op, term);
+        let function = module.functions.get_or_panic(0);
+        testing::expect(vectorize_slp_in(var r, var module, function, true) == expected);
+        if verify_in_region(var r, module) |_| { testing::fail("invalid SLP reduction"); }
+        testing::expect_equal<i64>(if expected { 2 } else { 0 }, bounds_test_count_op(module, function, Op::VectorLoad));
+        testing::expect(module_has_op(module, function, Op::VectorReduceAdd) == (expected and mem::equal_bytes(op, "+")));
+    }
+    return;
+}
+
+test "SLP only reduces associative integers and excludes packed 64-bit products" {
+    slp_expect_reduction("i32", "+", "*", true);
+    slp_expect_reduction("u32", "^", "+", true);
+    slp_expect_reduction("i32", "|", "&", true);
+    slp_expect_reduction("u64", "&", "^", true);
+    slp_expect_reduction("i64", "+", "-", true);
+    slp_expect_reduction("i32", "-", "*", false);
+    slp_expect_reduction("f32", "+", "*", false);
+    slp_expect_reduction("f64", "+", "-", false);
+    slp_expect_reduction("i64", "+", "*", false);
+    slp_expect_reduction("u64", "+", "*", false);
+}
+
+test "SLP emits a signed compare and a canonical three-argument select" {
+    region r(mem::page_backing()) {
+        var module = slp_test_kernel(var r, SlpBarrier::Mask);
+        let function = module.functions.get_or_panic(0);
+        module.set_opt_level(OptLevel::Speed);
+        testing::expect(vectorize_slp_in(var r, var module, function, false));
+        if verify_in_region(var r, module) |_| { testing::fail("invalid SLP select"); }
+        testing::expect(module_has_op_operand(module, function, Op::VectorCompare, "<"));
+        testing::expect_equal<i64>(1, bounds_test_count_op(module, function, Op::VectorCompare));
+        testing::expect_equal<i64>(1, bounds_test_count_op(module, function, Op::VectorSelect));
+        let block = entry_block(module);
+        for 0..block_instr_count(module, block) |i| {
+            let node = module.instrs.at(slp_instr(module, block, i).node);
+            if node.op == Op::VectorSelect {
+                testing::expect(is_empty(node.operand));
+                testing::expect_equal<i64>(3, node.args.len());
+            }
+            if node.op == Op::VectorNew { testing::expect_equal<i64>(4, node.args.len()); }
+        }
+    }
+}
+
+test "SLP invalidates cached stage B code when the secret flag changes" {
+    region r(mem::page_backing()) {
+        var module = slp_test_kernel(var r, SlpBarrier::None);
+        let flags = array::new<bool>(var r);
+        let callees = array::new<Name>(var r);
+        let facts = array::new<ReturnFieldFact>(var r);
+        var offsets = array::new<i64>(var r);
+        offsets.push(var r, 0);
+        var buf = string::new(var r);
+        var plain = string::new(var r);
+        var secret = string::new(var r);
+        opt_compute_stage_b_key(
+            var r, "same", module, module.names, 0, false, flags, offsets, callees, 0, 0, facts, offsets, offsets, var buf, var plain
+        );
+        module.has_ct_secrets = true;
+        opt_compute_stage_b_key(
+            var r, "same", module, module.names, 0, false, flags, offsets, callees, 0, 0, facts, offsets, offsets, var buf, var secret
+        );
+        testing::expect(!mem::equal_bytes(plain.as_bytes(), secret.as_bytes()));
+    }
+}

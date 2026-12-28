@@ -1,0 +1,758 @@
+import compiler::internal::stdtarget;
+import std::array;
+import std::map;
+import std::mem;
+
+struct SlpAccess {
+    base: Value,
+    index: Value,
+    buffer: bool,
+}
+
+fn slp_empty_access() -> SlpAccess {
+    return SlpAccess { base: empty_value(), index: empty_value(), buffer: false };
+}
+
+struct SlpSeed {
+    access: SlpAccess,
+    op: Op,
+    lanes: [4]Value,
+    count: i64,
+    stores: [4]i64,
+    sink: i64,
+}
+
+struct SlpNode {
+    access: SlpAccess,
+    lanes: [4]Value,
+    op: Op,
+    operand: Name,
+    args: [3]i64,
+    arity: i64,
+    pos: i64,
+    users: i64,
+    result: Value,
+}
+
+struct SlpPlan {
+    nodes: array::Array<SlpNode>,
+    count: i64,
+    savings: i64,
+    has_load: bool,
+    has_pack: bool,
+    depth: i64,
+}
+
+struct SlpSlot {
+    before: array::Array<Instr>,
+    skip: bool,
+    claimed: bool,
+}
+
+struct SlpBlock {
+    block: Block,
+    positions: map::Map<i64, i64>,
+    slots: array::Array<SlpSlot>,
+    allow_fma: bool,
+}
+
+fn slp_instr(module: Module, block: Block, pos: i64) -> Instr {
+    let held = module.blocks.at(block.node);
+    return held.instrs.get_or_panic(pos);
+}
+
+fn slp_width(module: Module, scalar: Name) -> i64 {
+    if module.names.is(scalar, "f32") or module.names.is(scalar, "i32") or module.names.is(scalar, "u32") {
+        return 4;
+    }
+    if module.names.is(scalar, "f64") or module.names.is(scalar, "i64") or module.names.is(scalar, "u64") {
+        return 2;
+    }
+    return 0;
+}
+
+fn slp_reduction_op(module: Module, node: InstrNode) -> bool {
+    return node.op == Op::Binary and module.names.is_integer_type(node.result.type_name) and
+        (module.names.is(node.operand, "+") or module.names.is(node.operand, "^") or
+        module.names.is(node.operand, "|") or module.names.is(node.operand, "&"));
+}
+
+fn slp_candidate(module: Module, block: Block) -> bool {
+    let held = module.blocks.at(block.node);
+    if held.instrs.len() > 512 or held.instrs.len() < 3 {
+        return false;
+    }
+    var stores = 0;
+    var loads = 0;
+    var reductions = 0;
+    var index = 0;
+    while held.instrs.get(index) |instr| {
+        index = index + 1;
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::SliceStore or node.op == Op::RefStore {
+            stores = stores + 1;
+            if stores >= 2 { return true; }
+        } else if node.op == Op::StructNew and (node.fields.len() == 2 or node.fields.len() == 4) {
+            if slp_width(module, node.fields.get_or_panic(0).value.type_name) == node.fields.len() {
+                return true;
+            }
+        } else if node.op == Op::SliceIndex or node.op == Op::RefLoad {
+            loads = loads + 1;
+        } else if slp_reduction_op(module, node) {
+            reductions = reductions + 1;
+            if loads >= 2 or reductions >= 3 { return true; }
+        }
+    }
+    return false;
+}
+
+fn slp_access(module: Module, defs: map::Map<i64, Instr>, node: InstrNode, scalar: Name) -> ?SlpAccess {
+    if node.cleanups.len() != 0 {
+        return null;
+    }
+    let arg = node.args.get(0) orelse return null;
+    if node.op == Op::SliceIndex or node.op == Op::SliceStore {
+        let elem = vec_slice_elem_type(module, arg.type_name) orelse return null;
+        if !same_name(elem, scalar) {
+            return null;
+        }
+        return SlpAccess { base: arg, index: node.args.get_or_panic(1), buffer: false };
+    }
+    if node.op != Op::RefLoad and node.op != Op::RefStore {
+        return null;
+    }
+    let addr = defs.get(name_id(arg.name)) orelse return null;
+    let address = module.instrs.at(addr.node);
+    if address.op != Op::BufferAddr or address.args.len() != 2 {
+        return null;
+    }
+    let base = address.args.get_or_panic(0);
+    if !module.names.is_reference_type(base.type_name) {
+        return null;
+    }
+    let elem = vec_buffer_elem_type(module, base.type_name) orelse return null;
+    if !same_name(elem, scalar) {
+        return null;
+    }
+    return SlpAccess { base: base, index: address.args.get_or_panic(1), buffer: true };
+}
+
+fn slp_consecutive(
+    module: Module, defs: map::Map<i64, Instr>, first: SlpAccess, access: SlpAccess, lane: i64
+) -> bool {
+    if first.buffer != access.buffer or !same_value(first.base, access.base) {
+        return false;
+    }
+    if constant_value(module, first.index, defs) |start| {
+        let next = constant_value(module, access.index, defs) orelse return false;
+        return start >= 0 and next > start and next - start == lane;
+    }
+    let next = positive_constant_offset(module, defs, access.index) orelse return false;
+    if same_value(next.base, first.index) {
+        return next.offset == lane;
+    }
+    let start = positive_constant_offset(module, defs, first.index) orelse return false;
+    return same_value(next.base, start.base) and next.offset - start.offset == lane;
+}
+
+fn slp_pure(module: Module, node: InstrNode) -> bool {
+    return node.cleanups.len() == 0 and is_pure_op(node.op) and !integer_division(module, node) and
+        !op_traits(node.op).keep_alive_without_uses;
+}
+
+fn slp_store_seed(module: Module, defs: map::Map<i64, Instr>, work: SlpBlock, start: i64) -> ?SlpSeed {
+    let held = module.blocks.at(work.block.node);
+    let node = module.instrs.at(held.instrs.get_or_panic(start).node);
+    let value = node.args.get_or_panic(node.args.len() - 1);
+    let count = slp_width(module, value.type_name);
+    if count == 0 or start + count > held.instrs.len() {
+        return null;
+    }
+    let first = slp_access(module, defs, node, value.type_name) orelse return null;
+    var seed = SlpSeed { access: first, op: node.op, lanes: empty_bases(), count: count, stores: [4]i64{}, sink: start };
+    seed.stores[0] = start;
+    seed.lanes[0] = value;
+    var lane = 1;
+    var pos = start + 1;
+    while held.instrs.get(pos) |instr| {
+        let next = module.instrs.at(instr.node);
+        if next.op == node.op {
+            let access = slp_access(module, defs, next, value.type_name) orelse return null;
+            if !slp_consecutive(module, defs, first, access, lane) {
+                return null;
+            }
+            seed.lanes[lane] = next.args.get_or_panic(next.args.len() - 1);
+            seed.stores[lane] = pos;
+            if lane + 1 == count {
+                seed.sink = pos;
+                return seed;
+            }
+            lane = lane + 1;
+        } else if !slp_pure(module, next) or op_traits(next.op).mem != MemEffect::None {
+            return null;
+        }
+        pos = pos + 1;
+    }
+    return null;
+}
+
+fn slp_struct_seed(module: Module, node: InstrNode, pos: i64) -> ?SlpSeed {
+    let count = node.fields.len();
+    if count != 2 and count != 4 {
+        return null;
+    }
+    let scalar = node.fields.get_or_panic(0).value.type_name;
+    if slp_width(module, scalar) != count {
+        return null;
+    }
+    var seed = SlpSeed { access: slp_empty_access(), op: Op::StructNew, lanes: empty_bases(), count: count, stores: [4]i64{}, sink: pos };
+    for 0..count |i| {
+        seed.lanes[i] = node.fields.get_or_panic(i).value;
+    }
+    return seed;
+}
+
+fn slp_reduction_seed(
+    module: Module, work: SlpBlock, uses: map::Map<i64, i64>, node: InstrNode, pos: i64
+) -> ?SlpSeed {
+    let count = slp_width(module, node.result.type_name);
+    if count == 0 or !slp_reduction_op(module, node) {
+        return null;
+    }
+    var seed = SlpSeed { access: slp_empty_access(), op: Op::Binary, lanes: empty_bases(), count: count, stores: [4]i64{}, sink: pos };
+    seed.lanes[0] = node.args.get_or_panic(0);
+    seed.lanes[1] = node.args.get_or_panic(1);
+    var filled = 2;
+    var split: [4]i64 = [4]i64{};
+    while filled < count {
+        var best = -1;
+        var depth = 3;
+        for 0..filled |i| {
+            let id = name_id(seed.lanes[i].name);
+            let def = work.positions.get(id) orelse continue;
+            if split[i] >= depth or (uses.get(id) orelse 0) != 1 {
+                continue;
+            }
+            let child = module.instrs.at(slp_instr(module, work.block, def).node);
+            if child.op == Op::Binary and same_name(child.operand, node.operand) and
+                same_name(child.result.type_name, node.result.type_name) and child.cleanups.len() == 0 {
+                best = i;
+                depth = split[i];
+            }
+        }
+        if best < 0 { return null; }
+        let def = work.positions.get(name_id(seed.lanes[best].name)) orelse return null;
+        let child = module.instrs.at(slp_instr(module, work.block, def).node);
+        var j = filled;
+        while j > best + 1 {
+            seed.lanes[j] = seed.lanes[j - 1];
+            split[j] = split[j - 1];
+            j = j - 1;
+        }
+        seed.lanes[best] = child.args.get_or_panic(0);
+        seed.lanes[best + 1] = child.args.get_or_panic(1);
+        split[best] = depth + 1;
+        split[best + 1] = depth + 1;
+        filled = filled + 1;
+    }
+    return seed;
+}
+
+fn slp_supported(module: Module, node: InstrNode, allow_fma: bool) -> bool {
+    let scalar = node.result.type_name;
+    let floating = module.names.is_float_type(scalar);
+    let op = node.operand;
+    if node.op == Op::Binary {
+        if module.names.is(op, "+") or module.names.is(op, "-") {
+            return true;
+        }
+        if module.names.is(op, "*") {
+            return floating or slp_width(module, scalar) == 4;
+        }
+        if floating { return module.names.is(op, "/"); }
+        return module.names.is(op, "&") or module.names.is(op, "|") or module.names.is(op, "^");
+    }
+    if node.op == Op::Unary {
+        return module.names.is(op, "-") or (!floating and module.names.is(op, "~"));
+    }
+    return floating and (node.op == Op::FloatSqrt or (node.op == Op::FloatFma and allow_fma));
+}
+
+fn slp_contiguous_load(
+    module: Module, defs: map::Map<i64, Instr>, lanes: [4]Value, count: i64, first: SlpAccess
+) -> bool {
+    for 1..count |i| {
+        let def = defs.get(name_id(lanes[i].name)) orelse return false;
+        let access = slp_access(module, defs, module.instrs.at(def.node), lanes[i].type_name) orelse return false;
+        if !slp_consecutive(module, defs, first, access, i) { return false; }
+    }
+    return true;
+}
+
+fn slp_clear_window(module: Module, block: Block, lo: i64, hi: i64) -> bool {
+    for lo..hi |pos| {
+        let instr = slp_instr(module, block, pos);
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::CondFail and node.cleanups.len() == 0 {
+            continue;
+        }
+        if !slp_pure(module, node) { return false; }
+    }
+    return true;
+}
+
+fn slp_is_sign_mask(module: Module, defs: map::Map<i64, Instr>, lanes: [4]Value, operand: Name) -> bool {
+    if !module.names.is(lanes[0].type_name, "i32") or !module.names.is(operand, ">>") {
+        return false;
+    }
+    for 0..4 |lane| {
+        let def = defs.get(name_id(lanes[lane].name)) orelse return false;
+        let shift = module.instrs.at(def.node);
+        let rhs = shift.args.get_or_panic(1);
+        if (vec_const_i64(module, defs, rhs) orelse -1) != 31 { return false; }
+    }
+    return true;
+}
+
+fn slp_match_select(module: Module, plan: SlpPlan, var item: SlpNode) -> void {
+    if item.op != Op::Binary or !module.names.is(item.operand, "|") { return; }
+    for 0..2 |side| {
+        let yes = plan.nodes.get_or_panic(item.args[side]);
+        let no = plan.nodes.get_or_panic(item.args[1 - side]);
+        if yes.op != Op::Binary or !module.names.is(yes.operand, "&") or
+            no.op != Op::Binary or !module.names.is(no.operand, "&") { return; }
+        for 0..2 |i| {
+            let mask = plan.nodes.get_or_panic(yes.args[i]);
+            if mask.op != Op::VectorCompare { continue; }
+            for 0..2 |j| {
+                let inverse = plan.nodes.get_or_panic(no.args[j]);
+                if inverse.op == Op::Unary and module.names.is(inverse.operand, "~") and inverse.args[0] == yes.args[i] {
+                    item.op = Op::VectorSelect;
+                    item.operand = empty_name();
+                    item.arity = 3;
+                    item.args = [3]i64{ yes.args[i], yes.args[1 - i], no.args[1 - j] };
+                    return;
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn slp_build(
+    var scratch: mem::Region, module: Module, work: SlpBlock, defs: map::Map<i64, Instr>,
+    var plan: SlpPlan in scratch, lanes: [4]Value, sink: i64, depth: i64
+) -> ?i64 {
+    if depth > 12 or plan.nodes.len() >= 64 {
+        return null;
+    }
+    let count = plan.count;
+    let scalar = lanes[0].type_name;
+    var uniform = true;
+    for 1..count |i| {
+        if !same_name(scalar, lanes[i].type_name) {
+            return null;
+        }
+        if !vec_same_value_or_const(module, defs, lanes[0], lanes[i]) {
+            uniform = false;
+        }
+    }
+    for 0..plan.nodes.len() |i| {
+        let prev = plan.nodes.get_or_panic(i);
+        var equal = true;
+        for 0..count |lane| {
+            if !same_value(prev.lanes[lane], lanes[lane]) {
+                equal = false;
+                break;
+            }
+        }
+        if equal {
+            if plan.nodes.at_mut(i) |item| {
+                item.users = item.users + 1;
+                if item.op == Op::VectorNew and sink < item.pos { item.pos = sink; }
+            }
+            return i;
+        }
+    }
+    var item = SlpNode {
+        access: slp_empty_access(), lanes: lanes, op: Op::VectorNew, operand: empty_name(), args: [3]i64{}, arity: count,
+        pos: sink, users: 1, result: empty_value()
+    };
+    if uniform {
+        for 1..count |i| { item.lanes[i] = lanes[0]; }
+        plan.savings = plan.savings - 1;
+    } else {
+        var lo = sink;
+        var hi = -1;
+        var matched = true;
+        var first_op = Op::Const;
+        var operand = empty_name();
+        var arity = 0;
+        for 0..count |i| {
+            let id = name_id(lanes[i].name);
+            let pos = work.positions.get(id) orelse -1;
+            if pos < 0 {
+                matched = false;
+                break;
+            }
+            if pos >= sink { return null; }
+            if pos < lo { lo = pos; }
+            if pos > hi { hi = pos; }
+            if work.slots.at(pos) |slot| {
+                if slot.claimed { return null; }
+            }
+            let def = defs.get(id) orelse return null;
+            let node = module.instrs.at(def.node);
+            if i == 0 {
+                first_op = node.op;
+                operand = node.operand;
+                arity = node.args.len();
+            }
+            if node.op != first_op or !same_name(node.operand, operand) or node.args.len() != arity or node.cleanups.len() != 0 {
+                matched = false;
+                break;
+            }
+            for 0..i |j| {
+                if same_name(lanes[i].name, lanes[j].name) { matched = false; }
+            }
+        }
+        if matched and (first_op == Op::SliceIndex or first_op == Op::RefLoad) {
+            let def = defs.get(name_id(lanes[0].name)) orelse return null;
+            let first = slp_access(module, defs, module.instrs.at(def.node), scalar) orelse return null;
+            if !slp_clear_window(module, work.block, lo, hi) { return null; }
+            if slp_contiguous_load(module, defs, lanes, count, first) {
+                item.op = Op::VectorLoad;
+                item.access = first;
+                item.pos = hi;
+                plan.has_load = true;
+                plan.savings = plan.savings + count - 1;
+            }
+        } else if matched and (first_op == Op::Binary or first_op == Op::Unary or first_op == Op::FloatSqrt or first_op == Op::FloatFma) {
+            let def = defs.get(name_id(lanes[0].name)) orelse return null;
+            if first_op == Op::Binary and slp_is_sign_mask(module, defs, lanes, operand) {
+                item.op = Op::VectorCompare;
+                item.arity = 1;
+                plan.savings = plan.savings - 1;
+            } else {
+                if !slp_supported(module, module.instrs.at(def.node), work.allow_fma) or arity > 3 {
+                    return null;
+                }
+                item.op = first_op;
+                item.operand = operand;
+                item.arity = arity;
+            }
+            if !slp_clear_window(module, work.block, lo, hi) { return null; }
+            item.pos = hi;
+            for 0..item.arity |arg| {
+                var group = empty_bases();
+                for 0..count |lane| {
+                    let src = defs.get(name_id(lanes[lane].name)) orelse return null;
+                    let input_node = module.instrs.at(src.node);
+                    let input = input_node.args.get_or_panic(arg);
+                    if !same_name(input.type_name, scalar) { return null; }
+                    group[lane] = input;
+                }
+                let child = slp_build(var scratch, module, work, defs, var plan, group, hi, depth + 1) orelse return null;
+                item.args[arg] = child;
+            }
+            slp_match_select(module, plan, var item);
+            if depth + 1 > plan.depth { plan.depth = depth + 1; }
+            plan.savings = plan.savings + count - 1;
+        }
+        if item.op == Op::VectorNew {
+            plan.has_pack = true;
+            let cost = if module.names.is(scalar, "f64") { 1 } else { 5 };
+            plan.savings = plan.savings - cost;
+        }
+    }
+    let id = plan.nodes.len();
+    plan.nodes.push(var scratch, item);
+    return id;
+}
+
+fn slp_profitable(plan: SlpPlan, uses: map::Map<i64, i64>) -> bool {
+    if plan.savings < 3 or (plan.has_pack and !plan.has_load and plan.depth < 2) {
+        return false;
+    }
+    for 0..plan.nodes.len() |index| {
+        let item = plan.nodes.get_or_panic(index);
+        if item.op != Op::VectorNew {
+            for 0..plan.count |lane| {
+                if (uses.get(name_id(item.lanes[lane].name)) orelse 0) != item.users {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn slp_seed(
+    module: Module, work: SlpBlock, defs: map::Map<i64, Instr>, uses: map::Map<i64, i64>, pos: i64, reduce: bool
+) -> ?SlpSeed {
+    if work.slots.at(pos) |slot| {
+        if slot.skip or slot.claimed { return null; }
+    }
+    let instr = slp_instr(module, work.block, pos);
+    let node = module.instrs.at(instr.node);
+    if node.cleanups.len() != 0 { return null; }
+    if reduce {
+        if node.op != Op::Binary { return null; }
+        return slp_reduction_seed(module, work, uses, node, pos);
+    }
+    if node.op == Op::StructNew {
+        return slp_struct_seed(module, node, pos);
+    }
+    if node.op == Op::SliceStore or node.op == Op::RefStore {
+        return slp_store_seed(module, defs, work, pos);
+    }
+    return null;
+}
+
+fn vectorize_slp_block(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, block: Block, defs: map::Map<i64, Instr>,
+    uses: map::Map<i64, i64>, allow_fma: bool, var emitter: VecEmitter
+) -> bool {
+    let n = block_instr_count(module, block);
+    var work = SlpBlock {
+        block: block,
+        positions: map::new<i64, i64>(var scratch),
+        slots: array::with_capacity<SlpSlot>(var scratch, n),
+        allow_fma: allow_fma
+    };
+    for 0..n |pos| {
+        let instr = slp_instr(module, block, pos);
+        let result = module.instr_result(instr);
+        if !is_empty(result.name) {
+            let _ = work.positions.put(var scratch, name_id(result.name), pos);
+        }
+        let slot = SlpSlot { before: array::new<Instr>(var scratch), skip: false, claimed: false };
+        work.slots.push(var scratch, move slot);
+    }
+    var changed = false;
+    var plan = SlpPlan {
+        nodes: array::new<SlpNode>(var scratch), count: 0, savings: 0, has_load: false, has_pack: false, depth: 0
+    };
+    for 0..2 |pass| {
+        for 0..n |i| {
+            let pos = if pass == 0 { i } else { n - 1 - i };
+            let seed = slp_seed(module, work, defs, uses, pos, pass != 0) orelse continue;
+            while plan.nodes.pop() |_| {}
+            plan.count = seed.count;
+            plan.has_load = false;
+            plan.has_pack = false;
+            plan.depth = 0;
+            plan.savings = if seed.op == Op::StructNew { 0 - seed.count } else if seed.op == Op::Binary { seed.count - 2 } else { seed.count - 1 };
+            let _ = slp_build(var scratch, module, work, defs, var plan, seed.lanes, seed.sink, 0) orelse continue;
+            if !slp_profitable(plan, uses) { continue; }
+            slp_emit_plan(var r, var scratch, var module, var work, var emitter, var plan, seed);
+            changed = true;
+        }
+    }
+    if changed {
+        var instrs = array::with_capacity<Instr>(var scratch, n);
+        for 0..n |pos| {
+            if work.slots.at(pos) |slot| {
+                for 0..slot.before.len() |j| {
+                    instrs.push(var scratch, slot.before.get_or_panic(j));
+                }
+                if !slot.skip {
+                    instrs.push(var scratch, slp_instr(module, block, pos));
+                }
+            }
+        }
+        set_block_instrs(var r, var module, block, instrs);
+    }
+    return changed;
+}
+
+fn vectorize_slp_in(
+    var r: mem::Region, var module: Module, function: Function, allow_fma: bool
+) -> bool {
+    if !module.optimize_for_speed or module.has_ct_secrets {
+        return false;
+    }
+    let n = function_block_count(module, function);
+    var first = 0;
+    while first < n {
+        let block = function_block_at(module, function, first) orelse return false;
+        if slp_candidate(module, block) { break; }
+        first = first + 1;
+    }
+    if first == n { return false; }
+    region scratch(r) {
+        let raw = raw_access(var scratch, module, function);
+        if raw.has_unsafe { return false; }
+        let defs = instr_definitions(var scratch, module, function);
+        var uses = map::new<i64, i64>(var scratch);
+        collect_value_use_counts(var scratch, module, function, var uses);
+        var emitter = VecEmitter { val_prefix: module.names.intern(var r, "%slp"), blk_prefix: empty_name(), next: 0 };
+        var changed = false;
+        for first..n |bi| {
+            let block = function_block_at(module, function, bi) orelse continue;
+            if bi != first and !slp_candidate(module, block) { continue; }
+            region block_r(scratch) {
+                if vectorize_slp_block(var r, var block_r, var module, block, defs, uses, allow_fma, var emitter) {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            var used = empty_live_values(var scratch);
+            dead_code_eliminate_in(var r, var scratch, var module, function, var used);
+        }
+        return changed;
+    }
+}
+
+fn vectorize_native_slp(
+    var r: mem::Region, var module: Module, function: Function, target: stdtarget::Target, arm64: bool
+) -> bool {
+    if !stdtarget::is_native(target) and target != stdtarget::Target::FreestandingArm64 {
+        return false;
+    }
+    let cpu = module.function_nodes.at(function.node).cpu;
+    let fma = arm64 or stdtarget::is_arm64(target) or stdtarget::is_x86_64_v3(cpu);
+    return vectorize_slp_in(var r, var module, function, fma);
+}
+
+fn slp_insert(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, var work: SlpBlock in scratch,
+    pos: i64, move node: InstrNode in r
+) -> void {
+    var located = move node;
+    let original = slp_instr(module, work.block, pos);
+    located.span = module.instrs.at(original.node).span;
+    let instr = Instr { node: module.instrs.add(var r, move located) };
+    if work.slots.at_mut(pos) |slot| {
+        slot.before.push(var scratch, instr);
+    }
+    return;
+}
+
+fn slp_view(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, var work: SlpBlock in scratch,
+    var emitter: VecEmitter, pos: i64, access: SlpAccess, scalar: Name
+) -> Value {
+    if !access.buffer { return access.base; }
+    let view = module.names.prefixed(var r, "[]", scalar);
+    let result = emitter.fresh(var r, var module, view);
+    var node = blank_instr_in(var r, result, Op::BufferAsBytes, empty_name(), empty_name());
+    node.args.push(var r, access.base);
+    slp_insert(var r, var scratch, var module, var work, pos, move node);
+    return result;
+}
+
+fn slp_emit_sink(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, var work: SlpBlock in scratch,
+    var emitter: VecEmitter, seed: SlpSeed, vector: Value
+) -> void {
+    let scalar = seed.lanes[0].type_name;
+    let instr = slp_instr(module, work.block, seed.sink);
+    let result = module.instr_result(instr);
+    if seed.op == Op::SliceStore or seed.op == Op::RefStore {
+        let access = seed.access;
+        let view = slp_view(var r, var scratch, var module, var work, var emitter, seed.sink, access, scalar);
+        var store = blank_instr_in(var r, result, Op::VectorStore, empty_name(), empty_name());
+        store.args.push(var r, view);
+        store.args.push(var r, access.index);
+        store.args.push(var r, vector);
+        slp_insert(var r, var scratch, var module, var work, seed.sink, move store);
+        for 0..seed.count |lane| {
+            if work.slots.at_mut(seed.stores[lane]) |slot| { slot.skip = true; }
+        }
+        return;
+    }
+    let operand = module.instrs.at(instr.node).operand;
+    if seed.op == Op::Binary {
+        if work.slots.at_mut(seed.sink) |slot| { slot.skip = true; }
+        if module.names.is(operand, "+") {
+            var reduce = blank_instr_in(var r, result, Op::VectorReduceAdd, empty_name(), empty_name());
+            reduce.args.push(var r, vector);
+            slp_insert(var r, var scratch, var module, var work, seed.sink, move reduce);
+            return;
+        }
+    }
+    var lanes = empty_bases();
+    for 0..seed.count |i| {
+        lanes[i] = emitter.fresh(var r, var module, scalar);
+        let index = module.names.intern_i64(var r, i);
+        var extract = blank_instr_in(var r, lanes[i], Op::VectorLane, empty_name(), index);
+        extract.args.push(var r, vector);
+        slp_insert(var r, var scratch, var module, var work, seed.sink, move extract);
+    }
+    if seed.op == Op::StructNew {
+        if module.instrs.at_mut(instr.node) |node| {
+            for 0..seed.count |i| {
+                var field = node.fields.get_or_panic(i);
+                field.value = lanes[i];
+                node.fields[i] = field;
+            }
+        }
+        return;
+    }
+    var acc = lanes[0];
+    for 1..seed.count |i| {
+        let next = if i + 1 == seed.count { result } else { emitter.fresh(var r, var module, scalar) };
+        var binary = blank_instr_in(var r, next, Op::Binary, operand, empty_name());
+        binary.args.push(var r, acc);
+        binary.args.push(var r, lanes[i]);
+        slp_insert(var r, var scratch, var module, var work, seed.sink, move binary);
+        acc = next;
+    }
+    return;
+}
+
+fn slp_emit_plan(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, var work: SlpBlock in scratch,
+    var emitter: VecEmitter, var plan: SlpPlan in scratch, seed: SlpSeed
+) -> void {
+    let scalar = seed.lanes[0].type_name;
+    let suffix = if seed.count == 4 { "x4" } else { "x2" };
+    let vector = module.names.wrapped(var r, "", scalar, suffix);
+    var last = empty_value();
+    for 0..plan.nodes.len() |i| {
+        let item = plan.nodes.get_or_panic(i);
+        last = emitter.fresh(var r, var module, vector);
+        var node = blank_instr_in(var r, last, item.op, item.operand, empty_name());
+        if item.op == Op::VectorLoad {
+            let access = item.access;
+            let view = slp_view(var r, var scratch, var module, var work, var emitter, item.pos, access, scalar);
+            node.args.push(var r, view);
+            node.args.push(var r, access.index);
+        } else if item.op == Op::VectorNew {
+            for 0..seed.count |lane| {
+                node.args.push(var r, item.lanes[lane]);
+            }
+        } else {
+            for 0..item.arity |arg| {
+                node.args.push(var r, plan.nodes.get_or_panic(item.args[arg]).result);
+            }
+            if item.op == Op::VectorCompare {
+                let zero = emitter.fresh(var r, var module, scalar);
+                let value = module.names.intern_i64(var r, 0);
+                let literal = blank_instr_in(var r, zero, Op::Const, empty_name(), value);
+                slp_insert(var r, var scratch, var module, var work, item.pos, move literal);
+                let zeros = emitter.fresh(var r, var module, vector);
+                var splat = blank_instr_in(var r, zeros, Op::VectorNew, empty_name(), empty_name());
+                for 0..seed.count |_| { splat.args.push(var r, zero); }
+                slp_insert(var r, var scratch, var module, var work, item.pos, move splat);
+                node.operand = module.names.intern(var r, "<");
+                node.args.push(var r, zeros);
+            } else if item.op == Op::VectorSelect {
+                node.immediate = module.names.intern(var r, "mask");
+            }
+        }
+        if item.op != Op::VectorNew {
+            for 0..seed.count |lane| {
+                if work.positions.get(name_id(item.lanes[lane].name)) |pos| {
+                    if work.slots.at_mut(pos) |slot| { slot.claimed = true; }
+                }
+            }
+        }
+        slp_insert(var r, var scratch, var module, var work, item.pos, move node);
+        if plan.nodes.at_mut(i) |out| { out.result = last; }
+    }
+    slp_emit_sink(var r, var scratch, var module, var work, var emitter, seed, last);
+    return;
+}

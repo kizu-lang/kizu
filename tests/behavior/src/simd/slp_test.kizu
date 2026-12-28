@@ -1,0 +1,140 @@
+import std::float;
+import std::simd;
+import std::testing;
+
+fn update_lanes(a: [4]f32, b: [4]f32, c: [4]f32, var dst: [4]f32) -> void {
+    let x = a[0] * b[0] + c[0];
+    let y = a[1] * b[1] + c[1];
+    let z = a[2] * b[2] + c[2];
+    let w = a[3] * b[3] + c[3];
+    dst[0] = x;
+    dst[1] = y;
+    dst[2] = z;
+    dst[3] = w;
+    return;
+}
+
+fn fused_lanes(a: [4]f32, b: [4]f32, c: [4]f32, var dst: [4]f32) -> void {
+    let x = simd::fma_f32(a[0], b[0], c[0]);
+    let y = simd::fma_f32(a[1], b[1], c[1]);
+    let z = simd::fma_f32(a[2], b[2], c[2]);
+    let w = simd::fma_f32(a[3], b[3], c[3]);
+    dst[0] = x;
+    dst[1] = y;
+    dst[2] = z;
+    dst[3] = w;
+    return;
+}
+
+fn left_sum(a: [4]f32) -> f32 {
+    return a[0] + a[1] + a[2] + a[3];
+}
+
+fn update_pair(a: [2]f64, b: [2]f64, var dst: [2]f64) -> void {
+    let x = -(a[0] / b[0]);
+    let y = -(a[1] / b[1]);
+    dst[0] = x;
+    dst[1] = y;
+    return;
+}
+
+fn mixed_pair(a: f64, b: f64) -> f64x2 {
+    return f64x2 { b, a };
+}
+
+test "SLP preserves separate rounding, explicit FMA, negative zero and reduction order" {
+    let negative_zero = float::from_bits_f32(0x80000000);
+    let a = [4]f32{ 4097.0, negative_zero, negative_zero, 1.5 };
+    let b = [4]f32{ 4097.0, 2.0, -2.0, 0.5 };
+    let c = [4]f32{ -16785408.0, negative_zero, negative_zero, 0.125 };
+    var result = [4]f32{};
+    update_lanes(a, b, c, var result);
+    testing::expect_equal<u32>(0, float::bits_f32(result[0]));
+    testing::expect_equal<u32>(0x80000000, float::bits_f32(result[1]));
+    testing::expect_equal<u32>(0, float::bits_f32(result[2]));
+    testing::expect_equal<f32>(0.875, result[3]);
+    fused_lanes(a, b, c, var result);
+    testing::expect_equal<f32>(1.0, result[0]);
+    testing::expect_equal<u32>(0x80000000, float::bits_f32(result[1]));
+    testing::expect_equal<u32>(0, float::bits_f32(result[2]));
+    testing::expect_equal<f32>(0.875, result[3]);
+    let values = [4]f32{ 33554432.0, 1.0, -33554432.0, 1.0 };
+    testing::expect_equal<f32>(1.0, left_sum(values));
+    var pair = [2]f64{};
+    update_pair([2]f64{ 0.0, -7.5 }, [2]f64{ 2.0, 3.0 }, var pair);
+    let packed = mixed_pair(pair[0], pair[1]);
+    testing::expect_equal<f64>(2.5, packed[0]);
+    testing::expect_equal<u64>(0x8000000000000000, float::bits(packed[1]));
+}
+
+fn combine_lanes(a: [4]i32, b: [4]i32) -> i32 {
+    return (a[0] * b[0] ^ a[1] * b[1]) ^ (a[2] * b[2] ^ a[3] * b[3]);
+}
+
+fn dot_pair(a: [2]u64, b: [2]u64) -> u64 {
+    return a[0] * b[0] + a[1] * b[1];
+}
+
+test "SLP handles wrapping products and keeps full-width 64-bit multiplication" {
+    let a = [4]i32{ -2147483648, 0x40000000, 3, -4 };
+    let b = [4]i32{ 2, 4, -5, -7 };
+    testing::expect_equal<i32>(-19, combine_lanes(a, b));
+    let x = [2]u64{ 0x100000002, 3 };
+    let y = [2]u64{ 4, 0x200000001 };
+    testing::expect_equal<u64>(0xa0000000b, dot_pair(x, y));
+    let p = i16x8 { -32768, 1, -2, 32767, 3, 400, -500, 1000 };
+    let q = i16x8 { -1, -2, 3, 2, 7, 200, -2, -99 };
+    let product = -(p * q);
+    testing::expect_equal<i16>(-32768, product[0]);
+    testing::expect_equal<i16>(2, product[3]);
+    testing::expect_equal<i16>(-14464, product[5]);
+    testing::expect_equal<i16>(-1000, product[6]);
+    testing::expect_equal<i16>(-32072, product[7]);
+}
+
+fn wide_products(a: []i32, b: []i32, var dst: []i32) -> void {
+    let x = simd::load_i32x16(a, 0);
+    let y = simd::load_i32x16(b, 0);
+    simd::store_i32x16(var dst, 0, -(x * y));
+    return;
+}
+
+test "SLP Direct uses every lane of a wide product with negation" {
+    var a = [16]i32{};
+    var b = [16]i32{};
+    var out = [16]i32{};
+    for 0..16 |i| {
+        a[i] = cast<i32>(i * 117799 - 1200000);
+        b[i] = cast<i32>(i * 313131 + 19);
+    }
+    wide_products(a.as_slice(), b.as_slice(), var out.as_mut_slice());
+    for 0..16 |i| {
+        testing::expect_equal<i32>(-(a[i] * b[i]), out[i]);
+    }
+}
+
+struct SlpPoint {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+fn transform_point(m: [16]f32, p: SlpPoint) -> SlpPoint {
+    return SlpPoint {
+        x: m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12] * p.w,
+        y: m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13] * p.w,
+        z: m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14] * p.w,
+        w: m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15] * p.w
+    };
+}
+
+test "SLP preserves the field order of a four-component matrix transform" {
+    let m = [16]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0 };
+    let p = SlpPoint { x: 1.0, y: -2.0, z: 0.25, w: 4.0 };
+    let q = transform_point(m, p);
+    testing::expect_equal<f32>(45.25, q.x);
+    testing::expect_equal<f32>(48.5, q.y);
+    testing::expect_equal<f32>(51.75, q.z);
+    testing::expect_equal<f32>(55.0, q.w);
+}
