@@ -26,6 +26,7 @@ struct FieldFact {
     strct: Name,
     field: Name,
     value: Value,
+    raw: bool,
     known: bool,
 }
 
@@ -56,7 +57,7 @@ fn (self: FieldFacts) get(key: i64) -> ?Value {
     return entry.value;
 }
 
-fn (var self: FieldFacts) set(var r: mem::Region, key: i64, strct: Name, field: Name, value: Value) -> void {
+fn (var self: FieldFacts) set(var r: mem::Region, key: i64, strct: Name, field: Name, value: Value, raw: bool) -> void {
     if self.slots.get(key) |slot| {
         var was_known = false;
         if self.entries.at_mut(slot) |entry| {
@@ -70,7 +71,7 @@ fn (var self: FieldFacts) set(var r: mem::Region, key: i64, strct: Name, field: 
         return;
     }
     let slot = self.entries.len();
-    self.entries.push(var r, FieldFact { key: key, strct: strct, field: field, value: value, known: true });
+    self.entries.push(var r, FieldFact { key: key, strct: strct, field: field, value: value, raw: raw, known: true });
     let _ = self.slots.put(var r, key, slot);
     self.live.push(var r, slot);
     return;
@@ -90,14 +91,14 @@ fn (var self: FieldFacts) forget_all() -> void {
     return;
 }
 
-fn (var self: FieldFacts) forget_field(strct: Name, field: Name) -> void {
+fn (var self: FieldFacts) forget_written(strct: Name, field: Name) -> void {
     var write = 0;
     var read = 0;
     while self.live.get(read) |slot| {
         read = read + 1;
         var forgotten = false;
         if self.entries.at_mut(slot) |entry| {
-            if same_name(entry.strct, strct) and same_name(entry.field, field) {
+            if entry.raw or is_empty(entry.strct) or (same_name(entry.strct, strct) and same_name(entry.field, field)) {
                 entry.known = false;
                 forgotten = true;
             }
@@ -118,7 +119,7 @@ fn (var self: FieldFacts) copy_from(var r: mem::Region, from: FieldFacts) -> voi
     while from.live.get(index) |slot| {
         index = index + 1;
         let entry = from.entries.get_or_panic(slot);
-        self.set(var r, entry.key, entry.strct, entry.field, entry.value);
+        self.set(var r, entry.key, entry.strct, entry.field, entry.value, entry.raw);
     }
     return;
 }
@@ -140,6 +141,7 @@ fn forward_field_loads_in(var r: mem::Region, var module: Module, function: Func
         let preds = block_predecessors(var scratch, module, function, blocks);
         let order = reverse_postorder(var scratch, module, function, blocks);
         let tree = build_dominator_tree_from_order(var scratch, blocks.len(), order, preds);
+        let raw = raw_access(var scratch, module, function);
         var keys = FieldKeys { pairs: map::new<i64, i64>(var scratch) };
         var ends = map::new<i64, FieldFacts>(var scratch);
         var replacements = map::new<i64, Value>(var scratch);
@@ -149,7 +151,7 @@ fn forward_field_loads_in(var r: mem::Region, var module: Module, function: Func
             if index > 0 {
                 let idom = order.get_or_panic(tree.idom.get_or_panic(index));
                 if ends.at(idom) |from| {
-                    inherit_facts(var r, var scratch, var module, blocks, preds, position, idom, from, var facts);
+                    inherit_facts(var r, var scratch, var module, raw, blocks, preds, position, idom, from, var facts);
                 }
             }
             index = index + 1;
@@ -157,7 +159,7 @@ fn forward_field_loads_in(var r: mem::Region, var module: Module, function: Func
             var instr_index = 0;
             while block_instr_at(module, block, instr_index) |instr| {
                 instr_index = instr_index + 1;
-                forward_instr(var r, var scratch, var module, var keys, instr, var facts, var replacements);
+                forward_instr(var r, var scratch, var module, raw, var keys, instr, var facts, var replacements);
             }
             if ends.put(var scratch, position, move facts) |_| {}
         }
@@ -172,6 +174,7 @@ fn inherit_facts(
     var mod_r: mem::Region,
     var r: mem::Region,
     var module: Module in mod_r,
+    raw: RawAccess,
     blocks: BlockIndex,
     preds: array::Array<array::Array<i64>>,
     position: i64,
@@ -208,7 +211,7 @@ fn inherit_facts(
             var instr_index = 0;
             while block_instr_at(module, blocks.block_at(block), instr_index) |instr| {
                 instr_index = instr_index + 1;
-                forget_writes(var mod_r, var r, var module, instr, var facts);
+                forget_writes(var mod_r, var r, var module, raw, instr, var facts);
                 if facts.count() == 0 {
                     return;
                 }
@@ -297,6 +300,7 @@ fn forward_instr(
     var mod_r: mem::Region,
     var r: mem::Region,
     var module: Module in mod_r,
+    raw: RawAccess,
     var keys: FieldKeys in r,
     instr: Instr,
     var facts: FieldFacts in r,
@@ -304,7 +308,7 @@ fn forward_instr(
 ) -> void {
     let op = module.instr_op(instr);
     if op != Op::FieldRef and op != Op::FieldRefSet and op != Op::SliceIndex {
-        return forget_writes(var mod_r, var r, var module, instr, var facts);
+        return forget_writes(var mod_r, var r, var module, raw, instr, var facts);
     }
     let shape = field_shape(module, instr);
     if op == Op::SliceIndex and shape.count == 2 and is_forward_scalar(module, shape.result.type_name) {
@@ -315,18 +319,19 @@ fn forward_instr(
         if facts.get(key) |known| {
             let _ = replacements.put(var r, name_id(shape.result.name), known);
         } else {
-            facts.set(var r, key, slice_key, slice_key, shape.result);
+            facts.set(var r, key, slice_key, slice_key, shape.result, raw.contains(shape.reference));
         }
         return;
     }
     let access = field_access(var mod_r, var module, shape);
     match access.kind {
         Write => {
-            forget_writes(var mod_r, var r, var module, instr, var facts);
+            forget_writes(var mod_r, var r, var module, raw, instr, var facts);
             let strct = module.names.deref_type(var mod_r, access.reference.type_name);
             if is_forward_scalar(module, access.stored.type_name) {
                 let key = keys.key(var r, access.reference.name, strct, access.field);
-                facts.set(var r, key, strct, access.field, resolve_replacement(replacements, access.stored));
+                let stored = resolve_replacement(replacements, access.stored);
+                facts.set(var r, key, strct, access.field, stored, raw.contains(access.reference));
             }
             return;
         },
@@ -342,15 +347,22 @@ fn forward_instr(
                     return;
                 }
             }
-            facts.set(var r, key, strct, access.field, access.result);
+            facts.set(var r, key, strct, access.field, access.result, raw.contains(access.reference));
             return;
         },
         Other => {},
     }
-    return forget_writes(var mod_r, var r, var module, instr, var facts);
+    return forget_writes(var mod_r, var r, var module, raw, instr, var facts);
 }
 
-fn forget_writes(var mod_r: mem::Region, var _facts_r: mem::Region, var module: Module in mod_r, instr: Instr, var facts: FieldFacts in _facts_r) -> void {
+fn forget_writes(
+    var mod_r: mem::Region,
+    var _facts_r: mem::Region,
+    var module: Module in mod_r,
+    raw: RawAccess,
+    instr: Instr,
+    var facts: FieldFacts in _facts_r
+) -> void {
     if facts.count() == 0 {
         return;
     }
@@ -358,13 +370,12 @@ fn forget_writes(var mod_r: mem::Region, var _facts_r: mem::Region, var module: 
     let node = module.instrs.at(instr.node);
     if op == Op::FieldRefSet and node.args.len() == 2 {
         let shape = field_shape(module, instr);
-        if !is_forward_scalar(module, shape.stored.type_name) {
+        if raw.contains(shape.reference) or !is_forward_scalar(module, shape.stored.type_name) {
             facts.forget_all();
             return;
         }
         let strct = module.names.deref_type(var mod_r, shape.reference.type_name);
-        facts.forget_field(strct, shape.operand);
-        facts.forget_field(empty_name(), empty_name());
+        facts.forget_written(strct, shape.operand);
         return;
     }
     if op != Op::CondFail and !is_pure_op(op) {

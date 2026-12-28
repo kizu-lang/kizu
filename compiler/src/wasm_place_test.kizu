@@ -323,6 +323,794 @@ fn wasm_place_append_hex_byte(var r: mem::Region, var out: string::String, byte:
     return;
 }
 
+fn run_browser_module(
+    io: Io, var r: mem::Region, node: []u8, module: ir::Module, script: []u8
+) -> process::Error!void {
+    var encoded = string::new(var r);
+    if wasm::emit_browser_binary_in_region(var r, module, var encoded) |failed| {
+        testing::fail(failed.message.as_bytes());
+        return;
+    }
+    var hex = string::new(var r);
+    let bytes = encoded.as_bytes();
+    var idx = 0;
+    while idx < mem::len(bytes) {
+        wasm_place_append_hex_byte(var r, var hex, bytes[idx]);
+        idx = idx + 1;
+    }
+    var argv = array::new<string::String>(var r);
+    let exec_path = string::from_bytes(var r, node);
+    argv.push(var r, move exec_path);
+    let eval_flag = string::from_bytes(var r, "-e");
+    argv.push(var r, move eval_flag);
+    let script_arg = string::from_bytes(var r, script);
+    argv.push(var r, move script_arg);
+    argv.push(var r, move hex);
+    let child = try process::run(io, var r, argv);
+    testing::expect_equal<i64>(0, child.status);
+    return;
+}
+
+fn check_browser_program(var r: mem::Region, source: []u8, script: []u8) -> TestError!void {
+    let io = io::blocking();
+    let node = try runtime_mbt_find_node(io, var r);
+    if node.len() == 0 {
+        try io::write_stderr_line(io, "wasm browser regressions: node is required; not run");
+    }
+    let target = stdtarget::Target::WasmBrowser;
+    var lowered = try lower_test_ir(io, var r, source, target);
+    keep_target_program(var r, var lowered, "browser");
+    if ir::verify_in_region(var r, lowered) |failed| {
+        return testing::fail(failed.message.as_bytes());
+    }
+    let levels = [3]ir::OptLevel { ir::OptLevel::None, ir::OptLevel::Speed, ir::OptLevel::Size };
+    for 0..3 |i| {
+        region case_r(r) {
+            var module = lowered.clone_into(var case_r);
+            if ir::optimize_verifying_each_pass(var case_r, var module, target, levels[i], false) |failed| {
+                return testing::fail(failed.message.as_bytes());
+            }
+            keep_target_program(var case_r, var module, "browser");
+            if node.len() > 0 {
+                try run_browser_module(io, var case_r, node.as_bytes(), module, script);
+            }
+        }
+    }
+    return;
+}
+
+test "Wasm switch conditions survive a skipped use before string selection" {
+    region r(mem::page_backing()) {
+        let source =
+            \\fn label(slot: i64) -> []u8 {
+            \\    if slot == 0 { return "Alpha"; }
+            \\    if slot == 1 { return "Beta"; }
+            \\    if slot == 2 { return "Gamma"; }
+            \\    return "";
+            \\}
+            \\
+            \\export "browser" fn choose(slot: i64, check: bool) -> i64 {
+            \\    let number = if slot == 0 { 11 } else if slot == 1 { 22 } else if slot == 2 { 33 } else { 0 };
+            \\    if check {
+            \\        if slot == 0 { return -1; }
+            \\    }
+            \\    print(label(slot));
+            \\    return number;
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\let output = '';
+            \\function write(stream, ptr, len) {
+            \\    output += Buffer.from(ex.memory.buffer, ptr, len).toString();
+            \\    return 0;
+            \\}
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write}}).exports;
+            \\assert.equal(ex.choose(0n, true), -1n);
+            \\assert.deepEqual([0n, 1n, 2n, 3n].map(i => ex.choose(i, false)), [11n, 22n, 33n, 0n]);
+            \\assert.equal(ex.choose(1n, true), 22n);
+            \\assert.equal(output, 'Alpha\nBeta\nGamma\n\nBeta\n');
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}
+
+test "Wasm raw pointer projections preserve adjacent data and check bounds" {
+    region r(mem::page_backing()) {
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\const cells = 1 + 5 * 65536;
+            \\assert.ok(ex.memory.buffer.byteLength < cells * 4);
+            \\const addr = ex.memory.grow(21) * 65536;
+            \\const table = new Uint32Array(ex.memory.buffer, addr, cells);
+            \\table[0] = 42;
+            \\table[1] = 123;
+            \\for (const k of [0, 97, 65535]) {
+            \\    const row = 1 + 3 * 65536 + k;
+            \\    const value = 1 + 4 * 65536 + k;
+            \\    table[row] = 81 + k;
+            \\    table[value] = 91 + k;
+            \\    assert.equal(ex.read_at(addr, BigInt(k)), 91 + k);
+            \\    ex.write_at(addr, BigInt(k), 101 + k);
+            \\    assert.equal(table[value], 101 + k);
+            \\    const tag = table[0];
+            \\    assert.equal(ex.exchange(addr, BigInt(k)), tag);
+            \\    assert.equal(table[0], 81 + k);
+            \\    assert.equal(table[row], tag);
+            \\    assert.equal(table[1], 123);
+            \\}
+            \\for (const k of [-1n, 65536n, 4294967296n]) {
+            \\    assert.throws(() => ex.read_at(addr, k), WebAssembly.RuntimeError);
+            \\    assert.throws(() => ex.write_at(addr, k, 0), WebAssembly.RuntimeError);
+            \\    assert.throws(() => ex.exchange(addr, k), WebAssembly.RuntimeError);
+            \\}
+        ;
+        let source = pointer_projection_source(var r, "browser");
+        try check_browser_program(var r, source.as_bytes(), script);
+    }
+}
+
+test "Wasm raw pointer aliases see every write in order" {
+    region r(mem::page_backing()) {
+        let source =
+            \\struct Count {
+            \\    value: i64,
+            \\}
+            \\
+            \\struct Mark {
+            \\    position: i64,
+            \\}
+            \\
+            \\struct Pair {
+            \\    left: i64,
+            \\    right: i64,
+            \\}
+            \\
+            \\struct Cells {
+            \\    first: [1]i64,
+            \\    second: i64,
+            \\}
+            \\
+            \\fn sum_reads(var count: Count, observed: ptr<const Count>, limit: i64) -> i64 {
+            \\    if limit < 0 { return sum_reads(var count, observed, 0); }
+            \\    var total: i64 = 0;
+            \\    for 0..limit |i| {
+            \\        count.value = count.value + i;
+            \\        total = total + unsafe observed.*.value;
+            \\    }
+            \\    return total;
+            \\}
+            \\
+            \\fn count_writes(var count: Count, target: ptr<Mark>, limit: i64) -> i64 {
+            \\    if limit < 0 { return count_writes(var count, target, 0); }
+            \\    for 0..limit |i| {
+            \\        count.value = count.value + i;
+            \\        unsafe target.*.position = (unsafe target.*.position) * 2;
+            \\    }
+            \\    return count.value;
+            \\}
+            \\
+            \\fn reread_borrow(var count: Count, target: ptr<Mark>, scale: i64) -> i64 {
+            \\    if scale < 0 { return reread_borrow(var count, target, 0); }
+            \\    let before = count.value;
+            \\    unsafe target.*.position = before + 1;
+            \\    return before * scale + count.value;
+            \\}
+            \\
+            \\fn reread_view(var count: Count, target: ptr<Mark>, scale: i64) -> i64 {
+            \\    if scale < 0 { return reread_view(var count, target, 0); }
+            \\    let view = unsafe mut_view_from_ptr(target, 1);
+            \\    var result: i64 = 0;
+            \\    with view[0] |var mark| {
+            \\        let before = mark.position;
+            \\        count.value = before + 1;
+            \\        result = before * scale + mark.position;
+            \\    }
+            \\    return result;
+            \\}
+            \\
+            \\export "browser" fn run(addr: usize, step: i64, amount: i64) -> i64 {
+            \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Count>>(addr), 1);
+            \\    let target = unsafe ptr_from_int<ptr<Mark>>(addr);
+            \\    var result: i64 = 0;
+            \\    with view[0] |var count| {
+            \\        if step == 0 {
+            \\            result = sum_reads(var count, unsafe ptr_from_int<ptr<const Count>>(addr), amount);
+            \\        } else if step == 1 {
+            \\            result = count_writes(var count, target, amount);
+            \\        } else if step == 2 {
+            \\            result = reread_borrow(var count, target, amount);
+            \\        } else {
+            \\            result = reread_view(var count, target, amount);
+            \\        }
+            \\    }
+            \\    return result;
+            \\}
+            \\
+            \\export "browser" fn reread_shifted(source: usize, target: usize) -> i64 {
+            \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Pair>>(source), 1);
+            \\    let other = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Pair>>(target), 1);
+            \\    var result: i64 = 0;
+            \\    with view[0] |var pair| {
+            \\        with other[0] |var shifted| {
+            \\            let before = pair.right;
+            \\            shifted.left = before + 1;
+            \\            result = before * 100 + pair.right;
+            \\        }
+            \\    }
+            \\    return result;
+            \\}
+            \\
+            \\export "browser" fn store_pairs(first: usize, second: usize, at: i64, change: bool) -> void {
+            \\    let lower = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Pair>>(first), 1);
+            \\    let upper = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Pair>>(second), 1);
+            \\    var low = lower[at];
+            \\    var high = upper[at];
+            \\    if change {
+            \\        low.right = low.right + 10;
+            \\        high.right = high.right + 100;
+            \\    }
+            \\    lower[at] = low;
+            \\    upper[at] = high;
+            \\}
+            \\
+            \\fn second_after_write(cells: Cells, var pair: Pair) -> i64 {
+            \\    pair.right = 50;
+            \\    return cells.second;
+            \\}
+            \\
+            \\export "browser" fn keep_argument(addr: usize) -> i64 {
+            \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Cells>>(addr), 1);
+            \\    let pairs = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Pair>>(addr), 1);
+            \\    with pairs[0] |var pair| {
+            \\        let element = second_after_write(view[0], var pair);
+            \\        pair.right = 8;
+            \\        with view[0] |var cells| {
+            \\            return element * 100 + second_after_write(cells, var pair);
+            \\        }
+            \\    }
+            \\}
+            \\
+            \\fn pass_pointed_element(var pair: Pair, source: ptr<const Cells>, at: i64) -> i64 {
+            \\    if at < 0 { return pass_pointed_element(var pair, source, 0); }
+            \\    let view = unsafe view_from_ptr(source, 1);
+            \\    let before = view[at].second;
+            \\    return second_after_write(view[at], var pair) * 100 + before;
+            \\}
+            \\
+            \\fn pass_viewed_element(view: []Cells, target: ptr<Pair>, at: i64) -> i64 {
+            \\    if at < 0 { return pass_viewed_element(view, target, 0); }
+            \\    let pairs = unsafe mut_view_from_ptr(target, 1);
+            \\    let before = view[at].second;
+            \\    with pairs[at] |var pair| {
+            \\        return second_after_write(view[at], var pair) * 100 + before;
+            \\    }
+            \\}
+            \\
+            \\export "browser" fn keep_element(addr: usize, viewed: bool) -> i64 {
+            \\    let source = unsafe ptr_from_int<ptr<const Cells>>(addr);
+            \\    let target = unsafe ptr_from_int<ptr<Pair>>(addr);
+            \\    if viewed {
+            \\        let view = unsafe view_from_ptr(source, 1);
+            \\        return pass_viewed_element(view, target, 0);
+            \\    }
+            \\    let pairs = unsafe mut_view_from_ptr(target, 1);
+            \\    with pairs[0] |var pair| {
+            \\        return pass_pointed_element(var pair, source, 0);
+            \\    }
+            \\}
+            \\
+            \\export "browser" fn keep_copy(addr: usize) -> i64 {
+            \\    let pair = unsafe ptr_from_int<ptr<Pair>>(addr);
+            \\    let copied = unsafe pair.*;
+            \\    unsafe pair.*.left = 40;
+            \\    unsafe pair.*.right = 50;
+            \\    return copied.left * 10 + copied.right;
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\const addr = ex.memory.grow(1) * 65536;
+            \\const cells = new BigInt64Array(ex.memory.buffer, addr, 3);
+            \\const steps = [[1n, 4n, 14n], [1n, 3n, 16n], [7n, 100n, 708n], [7n, 100n, 708n]];
+            \\steps.forEach(([start, amount, expected], step) => {
+            \\    cells[0] = start;
+            \\    assert.equal(ex.run(addr, BigInt(step), amount), expected);
+            \\});
+            \\cells.set([1n, 7n, 3n]);
+            \\assert.equal(ex.reread_shifted(addr, addr + 8), 708n);
+            \\assert.deepEqual([...cells], [1n, 8n, 3n]);
+            \\cells.set([1n, 2n, 3n]);
+            \\ex.store_pairs(addr, addr + 8, 0n, true);
+            \\assert.deepEqual([...cells], [1n, 2n, 103n]);
+            \\cells.set([1n, 7n, 3n]);
+            \\assert.equal(ex.keep_argument(addr), 708n);
+            \\assert.deepEqual([...cells], [1n, 50n, 3n]);
+            \\for (const viewed of [false, true]) {
+            \\    cells.set([1n, 7n, 3n]);
+            \\    assert.equal(ex.keep_element(addr, viewed), 707n);
+            \\    assert.deepEqual([...cells], [1n, 50n, 3n]);
+            \\}
+            \\cells.set([3n, 4n, 5n]);
+            \\assert.equal(ex.keep_copy(addr), 34n);
+            \\assert.deepEqual([...cells], [40n, 50n, 5n]);
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}
+
+test "Wasm code passes a struct behind a pointer in place when the callee writes elsewhere" {
+    region r(mem::page_backing()) {
+        let source =
+            \\struct Sheet {
+            \\    cells: [196608]i64,
+            \\    used: i64,
+            \\}
+            \\
+            \\struct Total {
+            \\    sums: [1]i64,
+            \\}
+            \\
+            \\struct Last {
+            \\    value: i64,
+            \\}
+            \\
+            \\struct Book {
+            \\    sheet: Sheet,
+            \\    total: Total,
+            \\}
+            \\
+            \\fn note_last(sheet: Sheet, var last: Last) -> void {
+            \\    last.value = last.value * 10 + sheet.cells[sheet.used - 1];
+            \\}
+            \\
+            \\fn add_last(sheet: Sheet, var total: Total) -> void {
+            \\    total.sums[0] = total.sums[0] * 10 + sheet.cells[sheet.used - 1];
+            \\}
+            \\
+            \\fn (var self: Total) add_first(sheet: Sheet) -> void {
+            \\    self.sums[0] = self.sums[0] * 10 + sheet.cells[0];
+            \\}
+            \\
+            \\export "browser" fn sum_last(addr: usize, start: i64) -> i64 {
+            \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Book>>(addr), 1);
+            \\    var last = Last { value: start };
+            \\    with view[0] |var book| {
+            \\        note_last(book.sheet, var last);
+            \\        book.sheet.used = book.sheet.used - 1;
+            \\        note_last(book.sheet, var last);
+            \\        add_last(book.sheet, var book.total);
+            \\        book.total.add_first(book.sheet);
+            \\    }
+            \\    return last.value;
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\const cells = 3 * 65536;
+            \\assert.ok(ex.memory.buffer.byteLength < cells * 8);
+            \\const addr = ex.memory.grow(25) * 65536;
+            \\const book = new BigInt64Array(ex.memory.buffer, addr, cells + 2);
+            \\book.set([4n, 5n, 6n]);
+            \\book.set([3n, 1n], cells);
+            \\assert.equal(ex.sum_last(addr, 7n), 765n);
+            \\assert.deepEqual([...book.subarray(cells)], [2n, 154n]);
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}
+
+test "Wasm code passes one local in place to a method of another" {
+    region r(mem::page_backing()) {
+        let source =
+            \\struct Sheet {
+            \\    cells: [196608]i64,
+            \\    used: i64,
+            \\}
+            \\
+            \\struct Tally {
+            \\    sums: [196608]i64,
+            \\    used: i64,
+            \\}
+            \\
+            \\fn (var self: Tally) add(sheet: Sheet) -> void {
+            \\    self.sums[sheet.used] = self.sums[sheet.used] + sheet.cells[sheet.used];
+            \\    self.used = self.used + 1;
+            \\}
+            \\
+            \\export "browser" fn add_twice(addr: usize, at: i64) -> i64 {
+            \\    let source = unsafe ptr_from_int<ptr<const i64>>(addr);
+            \\    var sheet = Sheet { cells: [196608]i64{}, used: at };
+            \\    var tally = Tally { sums: [196608]i64{}, used: 0 };
+            \\    sheet.cells[at] = unsafe source.*;
+            \\    tally.add(sheet);
+            \\    sheet.cells[at] = 5;
+            \\    tally.add(sheet);
+            \\    return tally.sums[at] * 10 + tally.used;
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\const local = 3 * 65536 * 8;
+            \\assert.ok(ex.memory.buffer.byteLength < local * 3);
+            \\const addr = ex.memory.grow(1) * 65536;
+            \\new BigInt64Array(ex.memory.buffer, addr, 1)[0] = 7n;
+            \\assert.equal(ex.add_twice(addr, 2n), 122n);
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}
+
+test "Wasm code reads an array header again after a write reaches it" {
+    region r(mem::page_backing()) {
+        let source =
+            \\import std::array;
+            \\import std::mem;
+            \\
+            \\fn count_up(var r: mem::Region, start: i64, limit: i64) -> array::Array<i64> {
+            \\    var items = array::new<i64>(var r);
+            \\    for start..limit |i| { items.push(var r, i); }
+            \\    return move items;
+            \\}
+            \\
+            \\fn overlay(var words: array::Array<i64>) -> ptr<array::Array<i64>> {
+            \\    let cells = words.as_mut_slice();
+            \\    return unsafe cast<ptr<array::Array<i64>>>(mut_ptr_of(cells));
+            \\}
+            \\
+            \\fn measure_pointed(var words: array::Array<i64>, header: ptr<array::Array<i64>>, limit: i64) -> i64 {
+            \\    if limit < 0 { return measure_pointed(var words, header, 0); }
+            \\    let view = unsafe mut_view_from_ptr(header, 1);
+            \\    var total: i64 = 0;
+            \\    with view[0] |var items| {
+            \\        for 0..limit |i| {
+            \\            total = total * 10 + items.len();
+            \\            words.set(1, i);
+            \\        }
+            \\    }
+            \\    return total;
+            \\}
+            \\
+            \\fn measure_borrowed(var items: array::Array<i64>, row: ptr<array::Array<i64>>, limit: i64) -> i64 {
+            \\    if limit < 0 { return measure_borrowed(var items, row, 0); }
+            \\    let view = unsafe mut_view_from_ptr(row, 1);
+            \\    var total: i64 = 0;
+            \\    with view[0] |var words| {
+            \\        for 0..limit |i| {
+            \\            total = total * 10 + items.len();
+            \\            words.set(1, i);
+            \\        }
+            \\    }
+            \\    return total;
+            \\}
+            \\
+            \\fn measure_around(var words: array::Array<i64>, header: ptr<array::Array<i64>>, scale: i64) -> i64 {
+            \\    if scale < 0 { return measure_around(var words, header, 0); }
+            \\    let view = unsafe mut_view_from_ptr(header, 1);
+            \\    var result: i64 = 0;
+            \\    with view[0] |var items| {
+            \\        result = items.len() * scale;
+            \\        words.set(1, 1);
+            \\        result = result + items.len();
+            \\    }
+            \\    return result;
+            \\}
+            \\
+            \\fn sum_shrinking(var words: array::Array<i64>, header: ptr<array::Array<i64>>, limit: i64) -> i64 {
+            \\    if limit < 0 { return sum_shrinking(var words, header, 0); }
+            \\    let view = unsafe mut_view_from_ptr(header, 1);
+            \\    var total: i64 = 0;
+            \\    with view[0] |var items| {
+            \\        for 0..limit |i| {
+            \\            total = total + items.get_or_panic(i);
+            \\            words.set(1, 1);
+            \\        }
+            \\    }
+            \\    return total;
+            \\}
+            \\
+            \\export "browser" fn run(addr: usize, step: i64, amount: i64) -> i64 {
+            \\    region r(mem::page_backing()) {
+            \\        let row = unsafe ptr_from_int<ptr<array::Array<i64>>>(addr);
+            \\        unsafe row.* = count_up(var r, 0, 16);
+            \\        let view = unsafe mut_view_from_ptr(row, 1);
+            \\        var result: i64 = 0;
+            \\        with view[0] |var words| {
+            \\            let header = overlay(var words);
+            \\            unsafe header.* = count_up(var r, 70, 73);
+            \\            if step == 0 {
+            \\                result = measure_pointed(var words, header, amount);
+            \\            } else if step == 1 {
+            \\                let place = unsafe mut_view_from_ptr(header, 1);
+            \\                with place[0] |var items| { result = measure_borrowed(var items, row, amount); }
+            \\            } else if step == 2 {
+            \\                result = measure_around(var words, header, amount);
+            \\            } else {
+            \\                result = sum_shrinking(var words, header, amount);
+            \\            }
+            \\        }
+            \\        return result;
+            \\    }
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\const addr = ex.memory.grow(1) * 65536;
+            \\assert.equal(ex.run(addr, 0n, 4n), 3012n);
+            \\assert.equal(ex.run(addr, 1n, 4n), 3012n);
+            \\assert.equal(ex.run(addr, 2n, 10n), 31n);
+            \\assert.equal(ex.run(addr, 3n, 1n), 70n);
+            \\assert.throws(() => ex.run(addr, 3n, 3n), WebAssembly.RuntimeError);
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}
+
+test "Wasm code reads an array header again after a write through moved words reaches it" {
+    region r(mem::page_backing()) {
+        let source =
+            \\import std::array;
+            \\import std::mem;
+            \\
+            \\fn count_up(var r: mem::Region, start: i64, limit: i64) -> array::Array<i64> {
+            \\    var items = array::new<i64>(var r);
+            \\    for start..limit |i| { items.push(var r, i); }
+            \\    return move items;
+            \\}
+            \\
+            \\fn overlay(var words: array::Array<i64>) -> ptr<array::Array<i64>> {
+            \\    let cells = words.as_mut_slice();
+            \\    return unsafe cast<ptr<array::Array<i64>>>(mut_ptr_of(cells));
+            \\}
+            \\
+            \\fn measure_past_moved_words(
+            \\    var shelf: array::Array<array::Array<i64>>,
+            \\    var items: array::Array<i64>,
+            \\    row: ptr<array::Array<i64>>,
+            \\    limit: i64
+            \\) -> i64 {
+            \\    if limit < 0 { return measure_past_moved_words(var shelf, var items, row, 0); }
+            \\    let _ = shelf.replace(0, unsafe ptr_read(row));
+            \\    var total: i64 = 0;
+            \\    if shelf.at_mut(0) |words| {
+            \\        for 0..limit |i| {
+            \\            total = total * 10 + items.len();
+            \\            words.set(1, i);
+            \\        }
+            \\    }
+            \\    return total;
+            \\}
+            \\
+            \\export "browser" fn run(addr: usize, amount: i64) -> i64 {
+            \\    region r(mem::page_backing()) {
+            \\        let row = unsafe ptr_from_int<ptr<array::Array<i64>>>(addr);
+            \\        unsafe row.* = count_up(var r, 0, 16);
+            \\        let view = unsafe mut_view_from_ptr(row, 1);
+            \\        var result: i64 = 0;
+            \\        with view[0] |var words| {
+            \\            let header = overlay(var words);
+            \\            unsafe header.* = count_up(var r, 70, 73);
+            \\            var shelf = array::new<array::Array<i64>>(var r);
+            \\            let empty = array::new<i64>(var r);
+            \\            shelf.push(var r, move empty);
+            \\            let place = unsafe mut_view_from_ptr(header, 1);
+            \\            with place[0] |var items| { result = measure_past_moved_words(var shelf, var items, row, amount); }
+            \\        }
+            \\        return result;
+            \\    }
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\assert.equal(ex.run(ex.memory.grow(1) * 65536, 4n), 3012n);
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}
+
+fn check_words_at_address(var r: mem::Region, measure: []u8) -> TestError!void {
+    var source = string::from_bytes(var r,
+        \\import std::array;
+        \\import std::mem;
+        \\
+        \\fn count_up(var r: mem::Region, start: i64, limit: i64) -> array::Array<i64> {
+        \\    var items = array::new<i64>(var r);
+        \\    for start..limit |i| { items.push(var r, i); }
+        \\    return move items;
+        \\}
+        \\
+        \\fn overlay(var words: array::Array<i64>) -> ptr<array::Array<i64>> {
+        \\    let cells = words.as_mut_slice();
+        \\    return unsafe cast<ptr<array::Array<i64>>>(mut_ptr_of(cells));
+        \\}
+        \\
+        \\unsafe fn words_at(address: usize) -> array::Array<i64> {
+        \\    if address == 0 { return unsafe words_at(1); }
+        \\    return unsafe ptr_read(unsafe ptr_from_int<ptr<array::Array<i64>>>(address));
+        \\}
+        \\
+        \\unsafe fn keep_words(address: usize, move words: array::Array<i64>) -> void {
+        \\    if address == 0 {
+        \\        unsafe keep_words(1, move words);
+        \\        return;
+        \\    }
+        \\    unsafe (unsafe ptr_from_int<ptr<array::Array<i64>>>(address)).* = move words;
+        \\    return;
+        \\}
+        \\
+        \\
+    );
+    source.append_bytes(var r, measure);
+    source.append_bytes(var r,
+        \\
+        \\export "browser" fn run(address: usize, amount: i64) -> i64 {
+        \\    region r(mem::page_backing()) {
+        \\        let row = unsafe ptr_from_int<ptr<array::Array<i64>>>(address);
+        \\        unsafe row.* = count_up(var r, 0, 16);
+        \\        let view = unsafe mut_view_from_ptr(row, 1);
+        \\        var result: i64 = 0;
+        \\        with view[0] |var words| {
+        \\            let header = overlay(var words);
+        \\            unsafe header.* = count_up(var r, 70, 73);
+        \\            let place = unsafe mut_view_from_ptr(header, 1);
+        \\            with place[0] |var items| { result = measure(var items, address, amount); }
+        \\        }
+        \\        return result;
+        \\    }
+        \\}
+        \\
+        \\fn main() {}
+    );
+    let source_bytes = source.as_bytes();
+    let script =
+        \\const assert = require('node:assert/strict');
+        \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+        \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+        \\assert.equal(ex.run(ex.memory.grow(1) * 65536, 4n), 3012n);
+    ;
+    try check_browser_program(var r, source_bytes, script);
+    return;
+}
+
+test "Wasm code reads an array header again after a write through words at a numeric address reaches it" {
+    region r(mem::page_backing()) {
+        try check_words_at_address(var r,
+            \\fn measure(var items: array::Array<i64>, address: usize, limit: i64) -> i64 {
+            \\    if limit < 0 { return measure(var items, address, 0); }
+            \\    var words = unsafe words_at(address);
+            \\    var total: i64 = 0;
+            \\    for 0..limit |i| {
+            \\        total = total * 10 + items.len();
+            \\        words.set(1, i);
+            \\    }
+            \\    unsafe keep_words(address, move words);
+            \\    return total;
+            \\}
+            \\
+        );
+    }
+}
+
+test "Wasm code of a recursive function reads an array header again after a write reaches it" {
+    region r(mem::page_backing()) {
+        try check_words_at_address(var r,
+            \\fn descend(
+            \\    var items: array::Array<i64>, address: usize, limit: i64, first: i64, second: i64, third: i64, fourth: i64, depth: i64
+            \\) -> i64 {
+            \\    if depth > 0 {
+            \\        return descend(var items, address, limit, first, second, third, fourth, depth - 1) + first - second + third - fourth;
+            \\    }
+            \\    var words = unsafe words_at(address);
+            \\    var total: i64 = 0;
+            \\    for 0..limit |i| {
+            \\        total = total * 10 + items.len();
+            \\        words.set(1, i);
+            \\    }
+            \\    unsafe keep_words(address, move words);
+            \\    return total;
+            \\}
+            \\
+            \\fn measure(var items: array::Array<i64>, address: usize, limit: i64) -> i64 {
+            \\    return descend(var items, address, limit, 5, 4, 7, 6, limit - 2) - 4;
+            \\}
+            \\
+        );
+    }
+}
+
+test "Wasm code checks every index again after a one-word write shortens the array" {
+    region r(mem::page_backing()) {
+        let source =
+            \\import std::array;
+            \\import std::mem;
+            \\
+            \\fn count_up(var r: mem::Region, start: i64, limit: i64) -> array::Array<i64> {
+            \\    var items = array::new<i64>(var r);
+            \\    for start..limit |i| { items.push(var r, i); }
+            \\    return move items;
+            \\}
+            \\
+            \\fn read_past_word(place: ptr<array::Array<i64>>, var length: i64, limit: i64) -> i64 {
+            \\    if limit < 0 { return read_past_word(place, var length, 0); }
+            \\    let view = unsafe mut_view_from_ptr(place, 1);
+            \\    var total: i64 = 0;
+            \\    with view[0] |var items| {
+            \\        for 0..limit |i| {
+            \\            total = total * 10 + items.get_or_panic(i);
+            \\            length = 1;
+            \\        }
+            \\    }
+            \\    return total;
+            \\}
+            \\
+            \\fn read_past_pointed_word(var items: array::Array<i64>, word: ptr<i64>, limit: i64) -> i64 {
+            \\    if limit < 0 { return read_past_pointed_word(var items, word, 0); }
+            \\    let view = unsafe mut_view_from_ptr(word, 1);
+            \\    var total: i64 = 0;
+            \\    with view[0] |var length| {
+            \\        for 0..limit |i| {
+            \\            total = total * 10 + items.get_or_panic(i);
+            \\            length = 1;
+            \\        }
+            \\    }
+            \\    return total;
+            \\}
+            \\
+            \\export "browser" fn run(address: usize, pointed: bool, limit: i64) -> i64 {
+            \\    region r(mem::page_backing()) {
+            \\        let place = unsafe ptr_from_int<ptr<array::Array<i64>>>(address);
+            \\        unsafe place.* = count_up(var r, 3, 6);
+            \\        let word = unsafe ptr_offset(unsafe cast<ptr<i64>>(place), 1);
+            \\        if pointed {
+            \\            let view = unsafe mut_view_from_ptr(place, 1);
+            \\            with view[0] |var items| { return read_past_pointed_word(var items, word, limit); }
+            \\        }
+            \\        let words = unsafe mut_view_from_ptr(word, 1);
+            \\        with words[0] |var length| { return read_past_word(place, var length, limit); }
+            \\    }
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\const address = ex.memory.grow(1) * 65536;
+            \\for (const pointed of [0, 1]) {
+            \\    assert.equal(ex.run(address, pointed, 1n), 3n);
+            \\    assert.throws(() => ex.run(address, pointed, 3n), WebAssembly.RuntimeError);
+            \\}
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}
+
 test "WASM constrained scalar browser exports and signed division avoid double evaluation" {
     region r(mem::page_backing()) {
         let io = io::blocking();
@@ -420,19 +1208,6 @@ test "WASM constrained scalar browser exports and signed division avoid double e
                         lowerer.module.set_terminator(b_entry, ir::return_terminator(quot_val));
 
                         keep_target_program(var r, var lowerer.module, "browser");
-                        var encoded = string::new(var r);
-                        if wasm::emit_browser_binary_in_region(var r, lowerer.module, var encoded) |failed| {
-                            let text = failed.error_in(var r, loader.sources);
-                            testing::fail(text.as_bytes());
-                            return;
-                        }
-                        var hex = string::new(var r);
-                        let bytes = encoded.as_bytes();
-                        var idx = 0;
-                        while idx < mem::len(bytes) {
-                            wasm_place_append_hex_byte(var r, var hex, bytes[idx]);
-                            idx = idx + 1;
-                        }
                         let script =
                             \\const assert = require('node:assert/strict');
                             \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
@@ -445,17 +1220,7 @@ test "WASM constrained scalar browser exports and signed division avoid double e
                             \\assert.equal(ex.cdiv_once(65536, -2147483648), -2147483648);
                             \\assert.equal(dv.getInt32(65536, true), 1);
                         ;
-                        var argv = array::new<string::String>(var r);
-                        let exec_path = string::from_bytes(var r, node.as_bytes());
-                        argv.push(var r, move exec_path);
-                        let eval_flag = string::from_bytes(var r, "-e");
-                        argv.push(var r, move eval_flag);
-                        let script_arg = string::from_bytes(var r, script);
-                        argv.push(var r, move script_arg);
-                        let hex_arg = string::from_bytes(var r, hex.as_bytes());
-                        argv.push(var r, move hex_arg);
-                        let child = try process::run(io, var r, argv);
-                        testing::expect_equal<i64>(0, child.status);
+                        try run_browser_module(io, var r, node.as_bytes(), lowerer.module, script);
                     },
                 }
             },

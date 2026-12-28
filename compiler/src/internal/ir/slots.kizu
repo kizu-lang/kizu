@@ -17,6 +17,7 @@ fn (var self: Lowerer) mutably_borrowed_locals(var r: mem::Region, var tree: ast
     self.for_indexes.clear(mem::page_allocator());
     self.has_any_storage = false;
     self.fn_has_stmt_expr = false;
+    self.fn_has_unsafe = self.decl_facts.at(decl.node).requires_unsafe;
     if self.decl_body(decl) |body| {
         if self.collect_slots_stmt(var r, var tree, body.as_statement()) {
             return true;
@@ -524,6 +525,7 @@ fn (var self: Lowerer) collect_slots_expr(var r: mem::Region, var tree: ast::Ast
             return self.collect_slots_expr(var r, var tree, value);
         },
         Unsafe(e) => {
+            self.fn_has_unsafe = true;
             let value = e.value;
             return self.collect_slots_expr(var r, var tree, value);
         },
@@ -1090,19 +1092,10 @@ fn (var self: Lowerer) can_lower_place_address(
             return true;
         }
     }
-    match tree.expressions.at(expression.node) {
-        Deref(deref) => {
-            let receiver = self.assign_target_type(var r, tree, deref.receiver);
-            if self.raw_pointer_elem(var r, receiver) |elem| {
-                if !self.module.contains_atomic_cell(var r, elem) {
-                    return false;
-                }
-                let retained = name_text(self.module.names, receiver);
-                let spelling = retained.as_bytes();
-                return !require_mutable or !mem::starts_with(spelling, "ptr<const ");
-            }
-        },
-        _ => {},
+    if ownership::deref_expr(tree, expression) |deref| {
+        let receiver = self.assign_target_type(var r, tree, deref.receiver);
+        let _ = self.raw_pointer_elem(var r, receiver) orelse return false;
+        return !require_mutable or !self.module.names.starts_with(receiver, "ptr<const ");
     }
     if ownership::field_expr(tree, expression) |field| {
         if field.namespace {
@@ -1413,13 +1406,11 @@ fn (var self: Lowerer) call_arg_allows_direct_shared_borrow(
             if alias == ParamAlias::MayAlias {
                 return false;
             }
-            if alias == ParamAlias::OverlapCallerStorage {
-                var distinct = false;
-                if p_idx >= params.offset {
-                    if ownership::arg_at(tree, args, p_idx - params.offset) |other_arg| {
-                        distinct = self.distinct_fresh_local_slots(var r, tree, other, arg, other_arg);
-                    }
-                }
+            let pointed = self.fn_has_unsafe and other.passing == Passing::CallerStorage;
+            if alias == ParamAlias::OverlapCallerStorage or pointed {
+                let written = passed_expression(tree, params, args, p_idx) orelse return false;
+                let distinct = self.distinct_fresh_local_slots(var r, tree, other, arg, written) or
+                    (alias == ParamAlias::NoAlias and self.types_tell_apart(var r, tree, arg, written));
                 if !distinct {
                     return false;
                 }
@@ -1430,6 +1421,15 @@ fn (var self: Lowerer) call_arg_allows_direct_shared_borrow(
     return true;
 }
 
+fn passed_expression(
+    tree: ast::Ast, params: ParamsView, args: ast::ExpressionList, position: i64
+) -> ?ast::Expression {
+    if position < params.offset {
+        return params.receiver;
+    }
+    return ownership::arg_at(tree, args, position - params.offset);
+}
+
 fn (self: Lowerer) is_fresh_local_slot_value(value: Value) -> bool {
     if !self.is_mutable_reference_type(value.type_name) {
         return false;
@@ -1438,6 +1438,33 @@ fn (self: Lowerer) is_fresh_local_slot_value(value: Value) -> bool {
         return false;
     }
     return self.is_local_slot_value(value.name);
+}
+
+fn (var self: Lowerer) types_tell_apart(
+    var r: mem::Region, tree: ast::Ast, lent: ast::Expression, written: ast::Expression
+) -> bool {
+    if self.is_scalar_struct_local(var r, tree, written) {
+        return true;
+    }
+    let lent_root = ownership::ident_expr(tree, field_root(tree, lent)) orelse return false;
+    let written_root = ownership::ident_expr(tree, field_root(tree, written)) orelse return false;
+    return same_name(self.text_name(var r, tree, lent_root.name), self.text_name(var r, tree, written_root.name));
+}
+
+fn field_root(tree: ast::Ast, expression: ast::Expression) -> ast::Expression {
+    var root = borrow_target_expr(tree, expression);
+    while ownership::field_expr(tree, root) |field| {
+        root = field.receiver;
+    }
+    return root;
+}
+
+fn (var self: Lowerer) is_scalar_struct_local(var r: mem::Region, tree: ast::Ast, arg: ast::Expression) -> bool {
+    let ident = ownership::ident_expr(tree, borrow_target_expr(tree, arg)) orelse return false;
+    let name = self.text_name(var r, tree, ident.name);
+    let value = self.envs.get(self.env, name) orelse return false;
+    let held = self.deref_type(var r, value.type_name);
+    return self.is_fresh_local_slot_value(value) and is_small_scalar_struct(self.module, held);
 }
 
 fn (var self: Lowerer) distinct_fresh_local_slots(

@@ -567,6 +567,7 @@ fn (self: LoopCounters) floor_of(name: Name) -> i64 {
 
 struct BoundsWalker {
     function: Function,
+    raw: RawAccess,
     ptr_bits: i64,
     has_constrained: bool,
     defs: map::Map<i64, Instr>,
@@ -621,6 +622,7 @@ fn eliminate_bounds_checks_for(var r: mem::Region, var module: Module, function:
         let tree = build_dominator_tree_from_order(var scratch, blocks.len(), order, preds);
         let w = BoundsWalker {
             function: function,
+            raw: raw_access(var scratch, module, function),
             ptr_bits: ptr_bits,
             has_constrained: function_has_constrained(module, function),
             defs: move defs,
@@ -1611,7 +1613,7 @@ fn (self: BoundsWalker) paths_may_write_headers(var r: mem::Region, module: Modu
             var instr_index = 0;
             while block_instr_at(module, self.blocks.block_at(block), instr_index) |instr| {
                 instr_index = instr_index + 1;
-                if !leaves_headers(module.instr_op(instr)) {
+                if !leaves_headers(module, self.raw, instr) {
                     return true;
                 }
             }
@@ -1629,21 +1631,32 @@ fn (self: BoundsWalker) paths_may_write_headers(var r: mem::Region, module: Modu
     return false;
 }
 
-fn leaves_headers(op: Op) -> bool {
+fn leaves_headers(module: Module, raw: RawAccess, instr: Instr) -> bool {
+    let node = module.instrs.at(instr.node);
+    let op = node.op;
     let t = op_traits(op);
-    if t.mutates_container_header {
+    if t.mutates_container_header or raw.writes_header(module, instr) {
         return false;
     }
     return match t.mem {
         None => t.trap != TrapKind::Always or op == Op::PanicFail,
         Read => op != Op::ErrorTry and op != Op::ArenaAt and op != Op::ArenaAtMut,
-        Write => op == Op::ArraySet or op == Op::SliceStore or op == Op::VectorStore or
-            op == Op::FieldRefSet or op == Op::GpuCpAsync or op == Op::GpuStMatrix,
+        Write => op == Op::VectorStore or op == Op::GpuCpAsync or op == Op::GpuStMatrix or
+            op == Op::ArraySet or op == Op::SliceStore or (op == Op::FieldRefSet and !moves_header(module, node)),
         ReadWrite => op == Op::ArrayReplace or op == Op::ArraySwap,
         Barrier => op == Op::GpuBarrier or op == Op::GpuCpAsyncSync or op == Op::GpuPrefetch or
             op == Op::GpuGridDepControl or op == Op::GpuSimdReduceInt or op == Op::GpuLdMatrix or
             op == Op::GpuMbarrier,
     };
+}
+
+fn moves_header(module: Module, node: InstrNode) -> bool {
+    let moved = node.args.get_or_panic(node.args.len() - 1);
+    if is_forward_scalar(module, moved.type_name) {
+        return false;
+    }
+    let text = name_text(module.names, moved.type_name);
+    return holds_container(module, text.as_bytes());
 }
 
 fn (self: BoundsWalker) learn_counted_loop_exit_floors(
@@ -2204,7 +2217,6 @@ fn (self: BoundsWalker) visit(
         },
         ArraySet => {
             self.visit_array_check(var plan_r, var facts_r, module, counters, var plan, var facts, instr, key);
-            return;
         },
         ArrayAt => {
             self.visit_array_check(var plan_r, var facts_r, module, counters, var plan, var facts, instr, key);
@@ -2263,7 +2275,7 @@ fn (self: BoundsWalker) visit(
         },
         _ => {},
     }
-    if !leaves_headers(op) {
+    if !leaves_headers(module, self.raw, instr) {
         facts.forget_headers();
     }
     return;

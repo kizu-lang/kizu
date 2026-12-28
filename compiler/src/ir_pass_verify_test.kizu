@@ -1,4 +1,5 @@
 import compiler::internal::ast;
+import compiler::internal::direct;
 import compiler::internal::ir;
 import compiler::internal::ownership;
 import compiler::internal::parallel;
@@ -129,9 +130,8 @@ fn returned_void_call_source() -> []u8 {
     ;
 }
 
-fn verify_each_pass(
-    io: Io, var r: mem::Region, source: []u8, target: stdtarget::Target, level: ir::OptLevel, arm64: bool
-) -> CliError!void {
+fn lower_test_ir(io: Io, var r: mem::Region, source: []u8, target: stdtarget::Target) -> CliError!ir::Module {
+    let cpu = stdtarget::Cpu::Baseline;
     let cached = try project::load_std_cache(io, var r, "lib/kizu");
     match cached {
         Error(_) => testing::fail("could not load the std cache"),
@@ -145,30 +145,103 @@ fn verify_each_pass(
                     testing::fail(text.as_bytes());
                 },
                 Program(program) => {
-                    if types::check_in_region(var r, var tree, program) |failed| {
+                    if types::check_for_target_in_region(var r, var tree, program, target, cpu) |failed| {
                         let text = failed.error_in(var r, loader.sources);
                         testing::fail(text.as_bytes());
-                        return;
                     }
-                    var checker = ownership::new_checker(var r, tree, program);
+                    var checker = ownership::new_checker_for_target(var r, tree, program, target, cpu);
                     if checker.check_program(var r, var tree, program) |failed| {
                         let text = failed.error_in(var r, loader.sources);
                         testing::fail(text.as_bytes());
-                        return;
                     }
-                    var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                    var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, cpu);
                     if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |failed| {
                         let text = failed.error_in(var r, loader.sources);
                         testing::fail(text.as_bytes());
-                        return;
                     }
-                    if ir::optimize_verifying_each_pass(var r, var lowerer.module, target, level, arm64) |failed| {
-                        let text = failed.error_in(var r, loader.sources);
-                        testing::fail(text.as_bytes());
-                    }
+                    return move lowerer.module;
                 },
             }
         },
+    }
+    return ir::new_module(var r);
+}
+
+fn pointer_projection_source(var r: mem::Region, abi: []u8) -> string::String {
+    let source =
+        \\struct BigTable {
+        \\    tag: usize,
+        \\    rows: [4][65536]usize,
+        \\    values: [65536]usize,
+        \\}
+        \\
+        \\export "{abi}" fn read_at(addr: usize, k: i64) -> usize {
+        \\    let p = unsafe ptr_from_int<ptr<const BigTable>>(addr);
+        \\    return unsafe p.*.values[k];
+        \\}
+        \\
+        \\export "{abi}" fn write_at(addr: usize, k: i64, value: usize) -> void {
+        \\    let p = unsafe ptr_from_int<ptr<BigTable>>(addr);
+        \\    unsafe p.*.values[k] = value;
+        \\}
+        \\
+        \\export "{abi}" fn exchange(addr: usize, k: i64) -> usize {
+        \\    let p = unsafe ptr_from_int<ptr<BigTable>>(addr);
+        \\    let old = unsafe p.*.tag;
+        \\    unsafe p.*.tag = unsafe p.*.rows[3][k];
+        \\    unsafe p.*.rows[3][k] = old;
+        \\    return old;
+        \\}
+        \\
+        \\fn main() {}
+    ;
+    let parts = string::split(var r, source, "{abi}");
+    return string::join(var r, parts, abi);
+}
+
+fn expect_scalar_projection(var r: mem::Region, module: ir::Module, arch: direct::Arch, name: []u8) -> void {
+    let function = module.function_named(name) orelse return testing::fail("missing projection function");
+    testing::expect_equal<i64>(0, ir_fn_op_count(module, name, ir::Op::RefLoad, "BigTable"));
+    var sel = direct::new_selector(var r, arch);
+    sel.index_functions(var r, module);
+    if sel.select_function(var r, module, function) |failed| {
+        return testing::fail(failed.message.as_bytes());
+    }
+    sel.mark_cold_blocks();
+    testing::expect_equal<i64>(0, sel.func.slots.len());
+    testing::expect(!sel.func.returns_from_calls());
+}
+
+test "raw pointer projections need no aggregate storage or copying calls" {
+    region r(mem::page_backing()) {
+        let source = pointer_projection_source(var r, "c");
+        let targets = [2]stdtarget::Target { stdtarget::Target::NativeDarwinArm64, stdtarget::Target::NativeLinux };
+        let arches = [2]direct::Arch { direct::Arch::Arm64, direct::Arch::Amd64 };
+        for 0..2 |i| {
+            region case_r(r) {
+                let lowered = try lower_test_ir(io::blocking(), var case_r, source.as_bytes(), targets[i]);
+                let levels = [2]ir::OptLevel { ir::OptLevel::None, ir::OptLevel::Speed };
+                for 0..2 |j| {
+                    var module = lowered.clone_into(var case_r);
+                    let arm64 = arches[i] == direct::Arch::Arm64;
+                    if ir::optimize_verifying_each_pass(var case_r, var module, targets[i], levels[j], arm64) |failed| {
+                        return testing::fail(failed.message.as_bytes());
+                    }
+                    expect_scalar_projection(var case_r, module, arches[i], "read_at");
+                    expect_scalar_projection(var case_r, module, arches[i], "write_at");
+                    expect_scalar_projection(var case_r, module, arches[i], "exchange");
+                }
+            }
+        }
+    }
+}
+
+fn verify_each_pass(
+    io: Io, var r: mem::Region, source: []u8, target: stdtarget::Target, level: ir::OptLevel, arm64: bool
+) -> CliError!void {
+    var module = try lower_test_ir(io, var r, source, target);
+    if ir::optimize_verifying_each_pass(var r, var module, target, level, arm64) |failed| {
+        testing::fail(failed.message.as_bytes());
     }
     return;
 }
