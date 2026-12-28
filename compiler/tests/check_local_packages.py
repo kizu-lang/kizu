@@ -184,7 +184,7 @@ fn probe(move values: array::Array<methods::Owned>, allocator: Allocator) {
 import std::mem;
 fn probe(move value: methods::Owned, allocator: Allocator) -> mem::Error!void {
     let boxed = try mem::box<methods::Owned>(allocator, move value);
-    mem::leak<mem::Box<methods::Owned>>(move boxed);
+    unsafe mem::leak<mem::Box<methods::Owned>>(move boxed);
 }
 """)
     invoke("check", "--package", acl, source,
