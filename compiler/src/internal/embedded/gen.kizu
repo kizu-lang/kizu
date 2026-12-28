@@ -1,0 +1,257 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import compiler::internal::fsutil;
+import compiler::internal::ir;
+import compiler::internal::modcache;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::sha256;
+import compiler::internal::source;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import std::array;
+import std::fs;
+import std::io;
+import std::mem;
+import std::process;
+import std::sort;
+import std::string;
+
+pub error Error = io::Error or process::Error or project::Error;
+
+fn failed(io: Io, var r: mem::Region, sources: source::SourceMap, problem: diagnostic::Diagnostic) -> Error!bool {
+    let rendered = problem.cli_error_in(var r, sources);
+    try io::write_stderr_line(io, rendered.as_bytes());
+    return false;
+}
+
+fn generation_error(io: Io, message: []u8) -> Error!bool {
+    try io::write_stderr_line(io, message);
+    return false;
+}
+
+fn remove_scratch(io: Io, dir: []u8, file: []u8) -> void {
+    if fs::remove_file(io, file) {} else |_| {}
+    if fs::remove_dir(io, dir) {} else |_| {}
+    return;
+}
+
+fn append_argument(var r: mem::Region, var args: array::Array<string::String>, text: []u8) -> void {
+    let arg = string::from_bytes(var r, text);
+    args.push(var r, move arg);
+    return;
+}
+
+fn compress_ir(io: Io, var r: mem::Region, file: []u8, payload: []u8) -> Error!string::String {
+    try fs::write_file(io, file, payload);
+    var args = array::new<string::String>(var r);
+    append_argument(var r, var args, "zstd");
+    append_argument(var r, var args, "-q");
+    append_argument(var r, var args, "-19");
+    append_argument(var r, var args, "-T1");
+    append_argument(var r, var args, "-c");
+    append_argument(var r, var args, "--");
+    append_argument(var r, var args, file);
+    let result = try process::run(io, var r, args);
+    if result.status != 0 {
+        return string::new(var r);
+    }
+    return move result.stdout;
+}
+
+fn build_ir_pack(
+    io: Io,
+    var r: mem::Region,
+    target: stdtarget::Target,
+    tree: []u8,
+    graph: project::Graph,
+    lowerer: ir::Lowerer,
+    borrow_depths: array::Array<i64>,
+    var out: string::String
+) -> Error!bool {
+    let tmp = try fsutil::create_temp_dir(io, var r, "kizu-pack-");
+    let dir = tmp.as_bytes();
+    let file = fsutil::path_join(var r, dir, "fragment");
+    let file_path = file.as_bytes();
+    defer remove_scratch(io, dir, file_path);
+    var modules = array::new<string::String>(var r);
+    var index = 0;
+    while graph.modules.at(index) |entry| {
+        index = index + 1;
+        if entry.files.len() > 0 {
+            let name = string::from_bytes(var r, entry.path.as_bytes());
+            modules.push(var r, move name);
+        }
+    }
+    if sort::strings(var modules) {} else |_| {
+        return generation_error(io, "error: cannot sort std modules");
+    }
+    var body = string::new(var r);
+    project::pack_put_bytes(var r, var body, triple_for(target));
+    project::pack_put_bytes(var r, var body, stdtarget::cpu_name(stdtarget::Cpu::Baseline));
+    let digest = sha256::blake3_bytes(tree);
+    body.append_bytes(var r, digest.as_bytes());
+    var chunks = array::new<string::String>(var r);
+    var sizes = array::new<i64>(var r);
+    var summaries = array::new<string::String>(var r);
+    index = 0;
+    while modules.at(index) |entry| {
+        index = index + 1;
+        let name = entry.as_bytes();
+        region one(r) {
+            var payload = string::new(var one);
+            var depths = string::new(var r);
+            for 0..lowerer.recorded_fn_fragments.len() |i| {
+                let record = lowerer.recorded_fn_fragments.get_or_panic(i);
+                let module_name = ir::name_text(lowerer.module.names, record.module_name);
+                if mem::equal_bytes(name, module_name.as_bytes()) {
+                    depths.append_byte(var r, cast<u8>(borrow_depths.get_or_panic(i)));
+                }
+            }
+            summaries.push(var r, move depths);
+            ir::encode_module_fragment_payload(
+                var one, lowerer.module, lowerer.recorded_fn_fragments, lowerer.recorded_gen_reqs,
+                lowerer.recorded_type_insts, name, var payload
+            );
+            let compressed = try compress_ir(io, var one, file_path, payload.as_bytes());
+            if compressed.len() == 0 {
+                return generation_error(io, "error: zstd failed to compress an IR fragment");
+            }
+            let copy = string::from_bytes(var r, compressed.as_bytes());
+            chunks.push(var r, move copy);
+            sizes.push(var r, payload.len());
+        }
+    }
+    while chunks.len() > 0 {
+        var largest = 0;
+        var max_bytes = 0;
+        region scratch(r) {
+            var manifest = string::from_bytes(var scratch, body.as_bytes());
+            for 0..chunks.len() |i| {
+                if modules.at(i) |name| {
+                    project::pack_put_bytes(var scratch, var manifest, name.as_bytes());
+                }
+                if summaries.at(i) |depths| {
+                    project::pack_put_bytes(var scratch, var manifest, depths.as_bytes());
+                }
+                if chunks.at(i) |blob| {
+                    if blob.len() > max_bytes {
+                        max_bytes = blob.len();
+                        largest = i;
+                    }
+                }
+            }
+            out.clear();
+            project::pack_build_container(var r, "KZIRPK01", manifest.as_bytes(), chunks, sizes, var out);
+        }
+        if out.len() <= 550 * 1024 {
+            return true;
+        }
+        let _ = modules.remove(largest) catch return false;
+        let _ = chunks.remove(largest) catch return false;
+        let _ = sizes.remove(largest) catch return false;
+        let _ = summaries.remove(largest) catch return false;
+    }
+    return generation_error(io, "error: no std IR fragments fit in the pack");
+}
+
+fn production_program(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> ast::Program {
+    var out = ast::new_program(var r);
+    out.modules = program.modules.clone(var r);
+    var index = 0;
+    while program.declarations.get(index) |declaration| {
+        index = index + 1;
+        match tree.declarations.at(declaration.node) {
+            Test(_) => {},
+            _ => out.declarations.push(var r, declaration),
+        }
+    }
+    return move out;
+}
+
+fn lower_std(
+    io: Io,
+    var r: mem::Region,
+    target: stdtarget::Target,
+    inventory: []u8,
+    cache: project::StdCache,
+    loader: project::Loader,
+    var tree: ast::Ast,
+    program: ast::Program,
+    var out: string::String
+) -> Error!bool {
+    let cpu = stdtarget::Cpu::Baseline;
+    if types::check_for_target_in_region(var r, var tree, program, target, cpu) |problem| {
+        return failed(io, var r, loader.sources, problem);
+    }
+    var checker = ownership::new_checker_for_target(var r, tree, program, target, cpu);
+    if checker.check_program(var r, var tree, program) |problem| {
+        return failed(io, var r, loader.sources, problem);
+    }
+    var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, cpu);
+    lowerer.track_fragments = true;
+    var i = 0;
+    while cache.graph.modules.at(i) |entry| {
+        i = i + 1;
+        let _ = lowerer.fragment_root_modules.put(var r, entry.path.as_bytes(), true);
+    }
+    if lowerer.lower(var r, var tree, program, cache.error_codes, loader.sources) |problem| {
+        return failed(io, var r, loader.sources, problem);
+    }
+    if lowerer.fragment_stitch_failed {
+        return generation_error(io, "error: missing function body when lowering std");
+    }
+    if lowerer.recorded_fn_fragments.len() == 0 {
+        return generation_error(io, "error: no std IR functions recorded");
+    }
+    let depths = lowerer.fragment_borrow_depths(var r, tree);
+    return build_ir_pack(io, var r, target, inventory, cache.graph, lowerer, depths, var out);
+}
+
+pub fn generate(
+    io: Io,
+    var r: mem::Region,
+    lib_dir: []u8,
+    target: stdtarget::Target,
+    destination: []u8
+) -> Error!bool {
+    let inventory = modcache::std_tree_manifest(io, var r, lib_dir) orelse return generation_error(io, "error: cannot read the std tree");
+    var loader = project::new_loader(io, var r, lib_dir);
+    var tree = ast::new(var r);
+    var iface_pack = string::new(var r);
+    var ir_pack = string::new(var r);
+    let loaded = try project::load_std_cache(io, var r, lib_dir);
+    match loaded {
+        Error(problem) => return failed(io, var r, loader.sources, problem),
+        Cache(cache) => {
+            let result = try loader.load_std_package(var r, var tree, cache.graph, false);
+            match result {
+                Error(problem) => return failed(io, var r, loader.sources, problem),
+                Program(program) => {
+                    let library = production_program(var r, tree, program);
+                    if !try lower_std(io, var r, target, inventory.as_bytes(), cache, loader, var tree, library, var ir_pack) {
+                        return false;
+                    }
+                },
+            }
+            if !modcache::build_embedded_std_pack(io, var r, cache, inventory.as_bytes(), var iface_pack) {
+                return generation_error(io, "error: cannot encode the std interface");
+            }
+        },
+    }
+    if iface_pack.len() > 320 * 1024 or ir_pack.len() > 550 * 1024 {
+        try io::write_stderr_line(io, "error: embedded std pack exceeds its size budget");
+        return false;
+    }
+    let live = modcache::std_tree_manifest(io, var r, lib_dir) orelse return generation_error(io, "error: cannot read the std tree");
+    if !mem::equal_bytes(inventory.as_bytes(), live.as_bytes()) {
+        try io::write_stderr_line(io, "error: std changed during pack generation");
+        return false;
+    }
+    try fs::create_dir_all(io, destination);
+    let iface_path = fsutil::path_join(var r, destination, "std_pack.bin");
+    let ir_path = fsutil::path_join(var r, destination, "std_ir_host.bin");
+    try fs::write_file_atomic(io, var r, iface_path.as_bytes(), iface_pack.as_bytes());
+    try fs::write_file_atomic(io, var r, ir_path.as_bytes(), ir_pack.as_bytes());
+    return true;
+}

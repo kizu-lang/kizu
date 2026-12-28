@@ -13,6 +13,16 @@ set -eu
 
 root="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 path="$root/compiler/src/internal/version/version_source.kizu"
+embedded="$root/compiler/src/internal/embedded"
+mkdir -p "$embedded"
+for file in std_pack.bin std_ir_host.bin; do
+  if [ ! -e "$embedded/$file" ]; then
+    staging="$(mktemp "$embedded/$file.XXXXXX")"
+    chmod 644 "$staging"
+    ln "$staging" "$embedded/$file" 2>/dev/null || test -e "$embedded/$file"
+    rm -f "$staging"
+  fi
+done
 
 # A git hook runs with GIT_DIR set to the repository it was fired for, and
 # that would otherwise win over the directory the commands below run in.

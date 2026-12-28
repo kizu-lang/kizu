@@ -210,7 +210,7 @@ run_cmd() {
     for seed in "$warm_cache"/compiler-digest-*.v1 "$warm_cache"/darwin-sdk-*.v1; do
       [ -f "$seed" ] && cp "$seed" "$tmp/cache-cold/"
     done
-    KIZU_CACHE_DIR="$tmp/cache-cold" "$kizu" "$@" >"$out.stdout" 2>"$out.stderr"
+    KIZU_NO_EMBED_CACHE=1 KIZU_CACHE_DIR="$tmp/cache-cold" "$kizu" "$@" >"$out.stdout" 2>"$out.stderr"
   fi
   echo "$?" >"$out.code"
   set -e

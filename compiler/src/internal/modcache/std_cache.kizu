@@ -207,69 +207,95 @@ pub fn load_std_iface_cache(
         dir_paths.push(var r, move dpath);
         dir_digests.push(var r, move ddig);
     }
-    let mod_count = project::pack_get_uvarint(body, var at) orelse return null;
-    if mod_count < 0 or mod_count > 65536 or mod_count > (mem::len(body) - at) / 3 {
+    var hint = project::empty_std_disk_hint(var r);
+    hint.manifest_path = move mpath;
+    hint.manifest_digest = move mdigest;
+    hint.manifest_stamp = cur_mstamp;
+    hint.dir_paths = move dir_paths;
+    hint.dir_digests = move dir_digests;
+    if !decode_std_modules(io, var r, std_dir_bytes, body, at, header.chunks.len(), false, var hint) {
         return null;
+    }
+    hint.use_stripped = use_stripped;
+    hint.pack_bytes = move pack;
+    hint.pack_header = move header;
+    return move hint;
+}
+
+fn decode_std_modules(
+    io: Io,
+    var r: mem::Region,
+    std_dir_bytes: []u8,
+    body: []u8,
+    offset: i64,
+    chunk_count: i64,
+    embedded: bool,
+    var hint: project::StdDiskHint
+) -> bool {
+    let now_ms = time::unix_millis(io);
+    var at = offset;
+    let mod_count = project::pack_get_uvarint(body, var at) orelse return false;
+    if mod_count < 0 or mod_count > 65536 or mod_count > (mem::len(body) - at) / 3 {
+        return false;
     }
     var modules = array::with_capacity<project::Module>(var r, mod_count);
     var deps = map::new<[]u8, array::Array<string::String>>(var r);
-    var file_digests = map::new<[]u8, string::String>(var r);
-    var file_stamps = map::new<[]u8, buildcache::FileStamp>(var r);
     var file_chunks = map::new<[]u8, i64>(var r);
     var file_entries = map::new<[]u8, i64>(var r);
     var stripped_kept = map::new<[]u8, array::Array<i64>>(var r);
     for 0..mod_count |_mi| {
-        let mp_s = project::pack_get_bytes(body, var at) orelse return null;
+        let mp_s = project::pack_get_bytes(body, var at) orelse return false;
         let mod_path = body[mp_s.start..mp_s.end];
-        let dep_count = project::pack_get_uvarint(body, var at) orelse return null;
+        let dep_count = project::pack_get_uvarint(body, var at) orelse return false;
         if dep_count < 0 or dep_count > 65536 or dep_count > mem::len(body) - at {
-            return null;
+            return false;
         }
         var mod_deps = array::with_capacity<string::String>(var r, dep_count);
         for 0..dep_count |_dpi| {
-            let dp_s = project::pack_get_bytes(body, var at) orelse return null;
+            let dp_s = project::pack_get_bytes(body, var at) orelse return false;
             let dep_item = string::from_bytes(var r, body[dp_s.start..dp_s.end]);
             mod_deps.push(var r, move dep_item);
         }
         if deps.put(var r, mod_path, move mod_deps) |_| {}
-        let file_count = project::pack_get_uvarint(body, var at) orelse return null;
-        if file_count < 0 or file_count > 65536 or file_count > (mem::len(body) - at) / 40 {
-            return null;
+        let file_count = project::pack_get_uvarint(body, var at) orelse return false;
+        let min_entry = if embedded { 4 } else { 40 };
+        if file_count < 0 or file_count > 65536 or file_count > (mem::len(body) - at) / min_entry {
+            return false;
         }
         var mod_files = array::with_capacity<string::String>(var r, file_count);
         for 0..file_count |_fi| {
             var fdig = string::new(var r);
-            if !project::pack_get_hex32(var r, body, var at, var fdig) {
-                return null;
+            var fstamp = project::zero_file_stamp();
+            if !embedded {
+                if !project::pack_get_hex32(var r, body, var at, var fdig) {
+                    return false;
+                }
+                fstamp = project::pack_get_stamp(body, var at) orelse return false;
             }
-            let fstamp = project::pack_get_stamp(body, var at) orelse return null;
-            let frel_s = project::pack_get_bytes(body, var at) orelse return null;
+            let frel_s = project::pack_get_bytes(body, var at) orelse return false;
             let frel = body[frel_s.start..frel_s.end];
             if !is_safe_std_rel(frel) {
-                return null;
+                return false;
             }
-            let chunk_id = project::pack_get_uvarint(body, var at) orelse return null;
-            let entry_id = project::pack_get_uvarint(body, var at) orelse return null;
-            if chunk_id < 0 or chunk_id >= header.chunks.len() {
-                return null;
+            let chunk_id = project::pack_get_uvarint(body, var at) orelse return false;
+            let entry_id = project::pack_get_uvarint(body, var at) orelse return false;
+            if chunk_id < 0 or chunk_id >= chunk_count {
+                return false;
             }
             let fpath = project::pack_join_rel(var r, std_dir_bytes, frel);
-            var cur_fstamp = project::zero_file_stamp();
-            var fstamp_ok = false;
             with fpath.as_bytes() |fpath_bytes| {
-                if buildcache::stamp_file(io, var r, fpath_bytes) |cur| {
-                    if buildcache::stamps_equal(cur, fstamp) and buildcache::stamp_settled(cur, now_ms) {
-                        cur_fstamp = cur;
-                        fstamp_ok = true;
+                if embedded {
+                    if !hint.file_digests.contains(fpath_bytes) or entry_id >= project::std_pack_chunk_size() {
+                        return false;
                     }
+                } else {
+                    let cur = buildcache::stamp_file(io, var r, fpath_bytes) orelse return false;
+                    if !buildcache::stamps_equal(cur, fstamp) or !buildcache::stamp_settled(cur, now_ms) {
+                        return false;
+                    }
+                    if hint.file_digests.put(var r, fpath_bytes, move fdig) |_| {}
+                    if hint.file_stamps.put(var r, fpath_bytes, cur) |_| {}
                 }
-            }
-            if !fstamp_ok {
-                return null;
-            }
-            with fpath.as_bytes() |fpath_bytes| {
-                if file_digests.put(var r, fpath_bytes, move fdig) |_| {}
-                if file_stamps.put(var r, fpath_bytes, cur_fstamp) |_| {}
                 if file_chunks.put(var r, fpath_bytes, chunk_id) |_| {}
                 if file_entries.put(var r, fpath_bytes, entry_id) |_| {}
             }
@@ -283,59 +309,46 @@ pub fn load_std_iface_cache(
             test_files: move mod_test_files
         });
     }
-    let set_count = project::pack_get_uvarint(body, var at) orelse return null;
+    let set_count = project::pack_get_uvarint(body, var at) orelse return false;
     if set_count < 0 or set_count > 65536 or set_count > (mem::len(body) - at) / 2 {
-        return null;
+        return false;
     }
     var sets = map::new<[]u8, map::Map<[]u8, i64>>(var r);
     for 0..set_count |_si| {
-        let sn_s = project::pack_get_bytes(body, var at) orelse return null;
+        let sn_s = project::pack_get_bytes(body, var at) orelse return false;
         let sname = body[sn_s.start..sn_s.end];
-        let mcount = project::pack_get_uvarint(body, var at) orelse return null;
+        let mcount = project::pack_get_uvarint(body, var at) orelse return false;
         if mcount < 0 or mcount > 65536 or mcount > (mem::len(body) - at) / 2 {
-            return null;
+            return false;
         }
         var members = map::new<[]u8, i64>(var r);
         for 0..mcount |_mbi| {
-            let mb_s = project::pack_get_bytes(body, var at) orelse return null;
-            let mb_code = project::pack_get_uvarint(body, var at) orelse return null;
+            let mb_s = project::pack_get_bytes(body, var at) orelse return false;
+            let mb_code = project::pack_get_uvarint(body, var at) orelse return false;
             if mb_code < 1 {
-                return null;
+                return false;
             }
             if members.put(var r, body[mb_s.start..mb_s.end], mb_code) |_| {}
         }
         if sets.put(var r, sname, move members) |_| {}
     }
-    let base_code = project::pack_get_uvarint(body, var at) orelse return null;
+    let base_code = project::pack_get_uvarint(body, var at) orelse return false;
     if base_code < 1 or at != mem::len(body) {
-        return null;
+        return false;
     }
-    let graph = project::Graph {
+    hint.enabled = true;
+    hint.graph = project::Graph {
         package_name: string::from_bytes(var r, "std"),
         dependencies: array::new<manifest::Dependency>(var r),
         modules: move modules,
         root: string::from_bytes(var r, std_dir_bytes)
     };
-    return project::StdDiskHint {
-        enabled: true,
-        use_stripped: use_stripped,
-        graph: move graph,
-        manifest_path: move mpath,
-        manifest_digest: move mdigest,
-        manifest_stamp: cur_mstamp,
-        dir_paths: move dir_paths,
-        dir_digests: move dir_digests,
-        deps: move deps,
-        file_digests: move file_digests,
-        file_stamps: move file_stamps,
-        pack_bytes: move pack,
-        pack_header: move header,
-        file_chunks: move file_chunks,
-        file_entries: move file_entries,
-        decoded_chunks: map::new<i64, project::DecodedStdChunk>(var r),
-        stripped_kept: move stripped_kept,
-        error_codes: project::StdErrorCodes { sets: move sets, base: base_code }
-    };
+    hint.deps = move deps;
+    hint.file_chunks = move file_chunks;
+    hint.file_entries = move file_entries;
+    hint.stripped_kept = move stripped_kept;
+    hint.error_codes = project::StdErrorCodes { sets: move sets, base: base_code };
+    return true;
 }
 
 pub fn save_std_iface_cache(
@@ -411,152 +424,10 @@ pub fn save_std_iface_cache(
             project::pack_put_stamp(var scratch, var body, dstamp);
             project::pack_put_bytes(var scratch, var body, drel.as_bytes());
         }
-        var all_paths = array::new<string::String>(var scratch);
-        var mi = 0;
-        while graph.modules.at(mi) |module| {
-            mi = mi + 1;
-            if module.files.len() > 0 {
-                let mp_item = string::from_bytes(var scratch, module.path.as_bytes());
-                all_paths.push(var scratch, move mp_item);
-            }
-        }
-        if sort::strings(var all_paths) {} else |_| {}
-        let chunk_cap = project::std_pack_chunk_size();
-        var chunk_blobs = array::new<string::String>(var scratch);
-        var chunk_ulens = array::new<i64>(var scratch);
-        var all_entries = array::new<project::StdStubEntry>(var scratch);
-        project::pack_put_uvarint(var scratch, var body, graph.modules.len());
-        mi = 0;
-        while graph.modules.at(mi) |module| {
-            mi = mi + 1;
-            let mod_path = module.path.as_bytes();
-            var mod_deps = array::new<string::String>(var scratch);
-            var seen_deps = map::new<[]u8, bool>(var scratch);
-            var mod_fdigs = array::new<string::String>(var scratch);
-            var mod_fstamps = array::new<buildcache::FileStamp>(var scratch);
-            var mod_frels = array::new<string::String>(var scratch);
-            var mod_fchunks = array::new<i64>(var scratch);
-            var mod_fentries = array::new<i64>(var scratch);
-            var fi = 0;
-            while module.files.at(fi) |file| {
-                fi = fi + 1;
-                let fpath = file.as_bytes();
-                let fstamp = buildcache::stamp_file(io, var scratch, fpath) orelse return;
-                if !buildcache::stamp_settled(fstamp, now_ms) {
-                    return;
-                }
-                let frel = project::pack_rel_path(var scratch, std_dir_bytes, fpath);
-                var fdigest = string::new(var scratch);
-                var stripped_owned = string::new(var scratch);
-                var kept_owned = array::new<i64>(var scratch);
-                region file_r(scratch) {
-                    let ftext = fsutil::read_file(io, var file_r, fpath, mem::Limit::Unlimited) catch return;
-                    let fstamp_after = buildcache::stamp_file(io, var file_r, fpath) orelse return;
-                    if !buildcache::stamps_equal(fstamp, fstamp_after) {
-                        return;
-                    }
-                    let fbytes = ftext.as_bytes();
-                    sha256::append_blake3_hex_digest_in(var scratch, fbytes, var fdigest);
-                    project::scan_std_module_deps(var scratch, all_paths, fbytes, var seen_deps, var mod_deps);
-                    var tree = ast::new(var file_r);
-                    let sid = source::SourceId { index: 0 };
-                    let scanner = lexer::new_source(var file_r, sid, fbytes);
-                    var reader = parser::new(var file_r, move scanner);
-                    reader.record_bodies = true;
-                    let _ = reader.parse_program(var file_r, var tree);
-                    var stripped = string::new(var file_r);
-                    var stripped_kept = array::new<i64>(var file_r);
-                    if reader.diagnostic(0) |_| {
-                        stripped.append_bytes(var file_r, fbytes);
-                    } else {
-                        project::strip_skippable_bodies(
-                            var file_r, fbytes, reader.body_ranges, reader.static_bodies, true, true,
-                            var stripped, var stripped_kept
-                        );
-                    }
-                    stripped_owned.append_bytes(var scratch, stripped.as_bytes());
-                    var ki = 0;
-                    while stripped_kept.get(ki) |off| {
-                        ki = ki + 1;
-                        kept_owned.push(var scratch, off);
-                    }
-                }
-                let global_idx = all_entries.len();
-                let assigned_chunk = global_idx / chunk_cap;
-                let assigned_entry = global_idx % chunk_cap;
-                all_entries.push(var scratch, project::StdStubEntry {
-                    kept: move kept_owned,
-                    stripped: move stripped_owned
-                });
-                mod_fdigs.push(var scratch, move fdigest);
-                mod_fstamps.push(var scratch, fstamp);
-                mod_frels.push(var scratch, move frel);
-                mod_fchunks.push(var scratch, assigned_chunk);
-                mod_fentries.push(var scratch, assigned_entry);
-            }
-            project::pack_put_bytes(var scratch, var body, mod_path);
-            project::pack_put_uvarint(var scratch, var body, mod_deps.len());
-            var dpi = 0;
-            while mod_deps.at(dpi) |dep| {
-                dpi = dpi + 1;
-                project::pack_put_bytes(var scratch, var body, dep.as_bytes());
-            }
-            project::pack_put_uvarint(var scratch, var body, mod_fdigs.len());
-            var wfi = 0;
-            while mod_fdigs.at(wfi) |fd| {
-                if !project::pack_put_hex32(var scratch, var body, fd.as_bytes()) {
-                    return;
-                }
-                let fs = mod_fstamps.get_or_panic(wfi);
-                project::pack_put_stamp(var scratch, var body, fs);
-                if mod_frels.at(wfi) |fr| {
-                    project::pack_put_bytes(var scratch, var body, fr.as_bytes());
-                }
-                project::pack_put_uvarint(var scratch, var body, mod_fchunks.get_or_panic(wfi));
-                project::pack_put_uvarint(var scratch, var body, mod_fentries.get_or_panic(wfi));
-                wfi = wfi + 1;
-            }
-        }
-        var cstart = 0;
-        let total_entries = all_entries.len();
-        while cstart < total_entries {
-            var cend = cstart + chunk_cap;
-            if cend > total_entries {
-                cend = total_entries;
-            }
-            var comp = string::new(var scratch);
-            let ulen = project::pack_encode_std_chunk_range(var scratch, all_entries, cstart, cend, var comp);
-            chunk_blobs.push(var scratch, move comp);
-            chunk_ulens.push(var scratch, ulen);
-            cstart = cend;
-        }
-        project::pack_put_uvarint(var scratch, var body, codes.sets.len());
-        var si = 0;
-        while codes.sets.key_at(si) |sname| {
-            si = si + 1;
-            if codes.sets.at(sname) |members| {
-                project::pack_put_bytes(var scratch, var body, sname);
-                project::pack_put_uvarint(var scratch, var body, members.len());
-                var mbi = 0;
-                while members.key_at(mbi) |mname| {
-                    mbi = mbi + 1;
-                    if members.get(mname) |code| {
-                        project::pack_put_bytes(var scratch, var body, mname);
-                        project::pack_put_uvarint(var scratch, var body, code);
-                    }
-                }
-            }
-        }
-        project::pack_put_uvarint(var scratch, var body, codes.base);
         var out = string::new(var scratch);
-        project::pack_build_container(
-            var scratch,
-            project::std_pack_magic(),
-            body.as_bytes(),
-            chunk_blobs,
-            chunk_ulens,
-            var out
-        );
+        if !encode_std_modules(io, var scratch, std_dir_bytes, graph, codes, false, var body, var out) {
+            return;
+        }
         let dir_bytes = dir.as_bytes();
         let key_bytes = key.as_bytes();
         let path_bytes = path.as_bytes();
@@ -566,4 +437,172 @@ pub fn save_std_iface_cache(
         );
     }
     return;
+}
+
+fn encode_std_modules(
+    io: Io,
+    var scratch: mem::Region,
+    std_dir_bytes: []u8,
+    graph: project::Graph,
+    codes: project::StdErrorCodes,
+    embedded: bool,
+    var body: string::String,
+    var out: string::String
+) -> bool {
+    let now_ms = time::unix_millis(io);
+    var all_paths = array::new<string::String>(var scratch);
+    var mi = 0;
+    while graph.modules.at(mi) |module| {
+        mi = mi + 1;
+        if module.files.len() > 0 {
+            let mp_item = string::from_bytes(var scratch, module.path.as_bytes());
+            all_paths.push(var scratch, move mp_item);
+        }
+    }
+    if sort::strings(var all_paths) {} else |_| {}
+    let chunk_cap = project::std_pack_chunk_size();
+    var chunk_blobs = array::new<string::String>(var scratch);
+    var chunk_ulens = array::new<i64>(var scratch);
+    var all_entries = array::new<project::StdStubEntry>(var scratch);
+    project::pack_put_uvarint(var scratch, var body, graph.modules.len());
+    mi = 0;
+    while graph.modules.at(mi) |module| {
+        mi = mi + 1;
+        let mod_path = module.path.as_bytes();
+        var mod_deps = array::new<string::String>(var scratch);
+        var seen_deps = map::new<[]u8, bool>(var scratch);
+        var mod_fdigs = array::new<string::String>(var scratch);
+        var mod_fstamps = array::new<buildcache::FileStamp>(var scratch);
+        var mod_frels = array::new<string::String>(var scratch);
+        var mod_fchunks = array::new<i64>(var scratch);
+        var mod_fentries = array::new<i64>(var scratch);
+        var fi = 0;
+        while module.files.at(fi) |file| {
+            fi = fi + 1;
+            let fpath = file.as_bytes();
+            var fstamp = project::zero_file_stamp();
+            if !embedded {
+                fstamp = buildcache::stamp_file(io, var scratch, fpath) orelse return false;
+                if !buildcache::stamp_settled(fstamp, now_ms) {
+                    return false;
+                }
+            }
+            let frel = project::pack_rel_path(var scratch, std_dir_bytes, fpath);
+            var fdigest = string::new(var scratch);
+            var stripped_owned = string::new(var scratch);
+            var kept_owned = array::new<i64>(var scratch);
+            region file_r(scratch) {
+                let ftext = fsutil::read_file(io, var file_r, fpath, mem::Limit::Unlimited) catch return false;
+                if !embedded {
+                    let fstamp_after = buildcache::stamp_file(io, var file_r, fpath) orelse return false;
+                    if !buildcache::stamps_equal(fstamp, fstamp_after) {
+                        return false;
+                    }
+                }
+                let fbytes = ftext.as_bytes();
+                if !embedded {
+                    sha256::append_blake3_hex_digest_in(var scratch, fbytes, var fdigest);
+                }
+                project::scan_std_module_deps(var scratch, all_paths, fbytes, var seen_deps, var mod_deps);
+                var tree = ast::new(var file_r);
+                let sid = source::SourceId { index: 0 };
+                let scanner = lexer::new_source(var file_r, sid, fbytes);
+                var reader = parser::new(var file_r, move scanner);
+                reader.record_bodies = true;
+                let _ = reader.parse_program(var file_r, var tree);
+                var stripped = string::new(var file_r);
+                var stripped_kept = array::new<i64>(var file_r);
+                if reader.diagnostic(0) |_| {
+                    stripped.append_bytes(var file_r, fbytes);
+                } else {
+                    project::strip_skippable_bodies(
+                        var file_r, fbytes, reader.body_ranges, reader.static_bodies, true, true,
+                        var stripped, var stripped_kept
+                    );
+                }
+                stripped_owned.append_bytes(var scratch, stripped.as_bytes());
+                var ki = 0;
+                while stripped_kept.get(ki) |off| {
+                    ki = ki + 1;
+                    kept_owned.push(var scratch, off);
+                }
+            }
+            let global_idx = all_entries.len();
+            let assigned_chunk = global_idx / chunk_cap;
+            let assigned_entry = global_idx % chunk_cap;
+            all_entries.push(var scratch, project::StdStubEntry {
+                kept: move kept_owned,
+                stripped: move stripped_owned
+            });
+            mod_fdigs.push(var scratch, move fdigest);
+            mod_fstamps.push(var scratch, fstamp);
+            mod_frels.push(var scratch, move frel);
+            mod_fchunks.push(var scratch, assigned_chunk);
+            mod_fentries.push(var scratch, assigned_entry);
+        }
+        project::pack_put_bytes(var scratch, var body, mod_path);
+        project::pack_put_uvarint(var scratch, var body, mod_deps.len());
+        var dpi = 0;
+        while mod_deps.at(dpi) |dep| {
+            dpi = dpi + 1;
+            project::pack_put_bytes(var scratch, var body, dep.as_bytes());
+        }
+        project::pack_put_uvarint(var scratch, var body, mod_fdigs.len());
+        var wfi = 0;
+        while mod_fdigs.at(wfi) |fd| {
+            if !embedded {
+                if !project::pack_put_hex32(var scratch, var body, fd.as_bytes()) {
+                    return false;
+                }
+                let fs = mod_fstamps.get_or_panic(wfi);
+                project::pack_put_stamp(var scratch, var body, fs);
+            }
+            if mod_frels.at(wfi) |fr| {
+                project::pack_put_bytes(var scratch, var body, fr.as_bytes());
+            }
+            project::pack_put_uvarint(var scratch, var body, mod_fchunks.get_or_panic(wfi));
+            project::pack_put_uvarint(var scratch, var body, mod_fentries.get_or_panic(wfi));
+            wfi = wfi + 1;
+        }
+    }
+    var cstart = 0;
+    let total_entries = all_entries.len();
+    while cstart < total_entries {
+        var cend = cstart + chunk_cap;
+        if cend > total_entries {
+            cend = total_entries;
+        }
+        var comp = string::new(var scratch);
+        let ulen = project::pack_encode_std_chunk_range(var scratch, all_entries, cstart, cend, var comp);
+        chunk_blobs.push(var scratch, move comp);
+        chunk_ulens.push(var scratch, ulen);
+        cstart = cend;
+    }
+    project::pack_put_uvarint(var scratch, var body, codes.sets.len());
+    var si = 0;
+    while codes.sets.key_at(si) |sname| {
+        si = si + 1;
+        if codes.sets.at(sname) |members| {
+            project::pack_put_bytes(var scratch, var body, sname);
+            project::pack_put_uvarint(var scratch, var body, members.len());
+            var mbi = 0;
+            while members.key_at(mbi) |mname| {
+                mbi = mbi + 1;
+                if members.get(mname) |code| {
+                    project::pack_put_bytes(var scratch, var body, mname);
+                    project::pack_put_uvarint(var scratch, var body, code);
+                }
+            }
+        }
+    }
+    project::pack_put_uvarint(var scratch, var body, codes.base);
+    project::pack_build_container(
+        var scratch,
+        if embedded { "KZESPK01" } else { project::std_pack_magic() },
+        body.as_bytes(),
+        chunk_blobs,
+        chunk_ulens,
+        var out
+    );
+    return true;
 }
