@@ -33,8 +33,8 @@ fn is_pure_licm_op(op: MOp) -> bool {
     };
 }
 
-fn is_loop_opt_trigger(op: MOp) -> bool {
-    return is_pure_licm_op(op) or op == MOp::LoadIdx or op == MOp::StoreIdx;
+fn is_loop_opt_trigger(inst: MInst) -> bool {
+    return is_pure_licm_op(inst.op) or inst.op == MOp::LoadIdx or inst.op == MOp::StoreIdx or division_candidate(inst);
 }
 
 fn has_loop_opt_candidate(func: MFunction) -> bool {
@@ -47,7 +47,7 @@ fn has_loop_opt_candidate(func: MFunction) -> bool {
         var ii = 0;
         while block.insts.at(ii) |inst| {
             ii = ii + 1;
-            if is_loop_opt_trigger(inst.op) {
+            if is_loop_opt_trigger(inst) {
                 return true;
             }
         }
@@ -475,7 +475,7 @@ fn loop_is_eligible_innermost(func: MFunction, header: i64, nb: i64, entry: i64,
                 if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Trap or is_vector(inst.op) or is_packed_int(inst.op) {
                     return false;
                 }
-                if !block.cold and !has_trigger and !block_trigger and is_loop_opt_trigger(inst.op) {
+                if !block.cold and !has_trigger and !block_trigger and is_loop_opt_trigger(inst) {
                     block_trigger = true;
                 }
             }
@@ -505,7 +505,7 @@ fn loop_is_eligible_innermost(func: MFunction, header: i64, nb: i64, entry: i64,
     return true;
 }
 
-fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header: i64, old_nb: i64, old_nv: i64, stamp: i64, entry: i64, order: array::Array<i64>, idom: array::Array<i64>, in_loop: array::Array<bool>, latches: array::Array<i64>, def_count: array::Array<i64>, def_block: array::Array<i64>, def_pos: array::Array<i64>, early_read: array::Array<bool>, var use_count: array::Array<i64>, const_valid: array::Array<bool>, const_val: array::Array<i64>, var non_par_stamp: array::Array<i64>, var par_stamp: array::Array<i64>, var par_count: array::Array<i64>, var hoisted_stamp: array::Array<i64>, var biv_stamp: array::Array<i64>, var biv_step: array::Array<i64>, var reads_buf: array::Array<i64>) -> bool {
+fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, optimized: bool, pre: i64, header: i64, old_nb: i64, old_nv: i64, stamp: i64, entry: i64, order: array::Array<i64>, idom: array::Array<i64>, in_loop: array::Array<bool>, latches: array::Array<i64>, def_count: array::Array<i64>, def_block: array::Array<i64>, def_pos: array::Array<i64>, early_read: array::Array<bool>, var use_count: array::Array<i64>, const_valid: array::Array<bool>, const_val: array::Array<i64>, var non_par_stamp: array::Array<i64>, var par_stamp: array::Array<i64>, var par_count: array::Array<i64>, var hoisted_stamp: array::Array<i64>, var biv_stamp: array::Array<i64>, var biv_step: array::Array<i64>, var reads_buf: array::Array<i64>) -> bool {
     var loop_blocks_list = array::new<i64>(var mem_r);
     var oi = 0;
     while order.get(oi) |b| {
@@ -532,17 +532,9 @@ fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header
     var li = 0;
     while loop_blocks_list.get(li) |b| {
         li = li + 1;
-        var all_dom = true;
-        var k = 0;
-        while latches.get(k) |latch| {
-            k = k + 1;
-            if !dominates(idom, entry, b, latch) {
-                all_dom = false;
-                break;
-            }
-        }
-        dom_latches[b] = all_dom;
+        dom_latches[b] = block_dominates_latches(idom, entry, header, b, latches);
     }
+    var has_division = false;
     li = 0;
     while loop_blocks_list.get(li) |b| {
         li = li + 1;
@@ -550,6 +542,9 @@ fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header
             var ii = 0;
             while block.insts.at(ii) |inst| {
                 ii = ii + 1;
+                if inst.division_reciprocal_width != 0 {
+                    has_division = true;
+                }
                 if writes_rd(inst.op) and is_vreg(inst.rd) {
                     let id = inst.rd - first_vreg();
                     if id < old_nv {
@@ -854,7 +849,14 @@ fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header
             }
         }
     }
-    if preheader_insts.len() == 0 {
+    var divisors = array::new<HoistedDivisor>(var mem_r);
+    if optimized and has_division {
+        plan_loop_divisions(
+            var mem_r, func, arch, pre, header, old_nv, stamp, loop_blocks_list, in_loop, latches, dom_latches,
+            non_par_stamp, par_stamp, hoisted_stamp, biv_stamp, biv_step, const_valid, const_val, var divisors
+        );
+    }
+    if preheader_insts.len() == 0 and divisors.len() == 0 {
         return false;
     }
     var header_cold = false;
@@ -870,20 +872,14 @@ fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header
             pblk.insts.push(var mem_r, pinst);
         }
     }
-    func.end(preheader, Term::Jump, Cond::Eq, reg_none(), header, 0 - 1);
-    for 0..old_nb |e| {
-        if in_loop.get_or_panic(e) {
-            continue;
-        }
-        if func.blocks.at_mut(e) |eblk| {
-            if eblk.succ0 == header {
-                eblk.succ0 = preheader;
-            }
-            if (eblk.term == Term::Flags or eblk.term == Term::Zero or eblk.term == Term::NonZero) and eblk.succ1 == header {
-                eblk.succ1 = preheader;
-            }
+    retarget_loop_entries(var func, old_nb, in_loop, header, preheader);
+    var tail = preheader;
+    for 0..divisors.len() |index| {
+        if divisors.at_mut(index) |plan| {
+            tail = emit_reciprocal(var mem_r, var func, tail, var plan);
         }
     }
+    func.end(tail, Term::Jump, Cond::Eq, reg_none(), header, -1);
     if lsr_old.len() > 0 {
         li = 0;
         while loop_blocks_list.get(li) |b| {
@@ -1024,10 +1020,13 @@ fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header
             }
         }
     }
+    if divisors.len() > 0 {
+        rewrite_loop_divisions(var mem_r, var func, loop_blocks_list, dom_latches, def_count, old_nv, stamp, biv_stamp, var divisors);
+    }
     return true;
 }
 
-fn reduce_loop_strength(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> bool {
+fn reduce_loop_strength(var mem_r: mem::Region, var func: MFunction, arch: Arch, optimized: bool) -> bool {
     let nb = func.blocks.len();
     let nv = func.vregs;
     if nb < 2 or nv <= 0 or !has_loop_opt_candidate(func) {
@@ -1227,18 +1226,22 @@ fn reduce_loop_strength(var mem_r: mem::Region, var func: MFunction, arch: Arch)
         if overlaps {
             continue;
         }
+        var pre = -1;
         for pred_start.get_or_panic(h)..pred_start.get_or_panic(h + 1) |at| {
             let p = preds.get_or_panic(at);
-            if p >= 0 and p < nb and !in_loop.get_or_panic(p) and touched.get_or_panic(p) {
-                overlaps = true;
-                break;
+            if p >= 0 and p < nb and !in_loop.get_or_panic(p) {
+                if touched.get_or_panic(p) {
+                    overlaps = true;
+                    break;
+                }
+                pre = if pre == -1 { p } else { -2 };
             }
         }
         if overlaps {
             continue;
         }
         stamp = stamp + 1;
-        let changed = optimize_loop(var mem_r, var func, arch, h, nb, nv, stamp, entry, order, idom, in_loop, latches, def_count, def_block, def_pos, early_read, var use_count, const_valid, const_val, var non_par_stamp, var par_stamp, var par_count, var hoisted_stamp, var biv_stamp, var biv_step, var reads_buf);
+        let changed = optimize_loop(var mem_r, var func, arch, optimized, pre, h, nb, nv, stamp, entry, order, idom, in_loop, latches, def_count, def_block, def_pos, early_read, var use_count, const_valid, const_val, var non_par_stamp, var par_stamp, var par_count, var hoisted_stamp, var biv_stamp, var biv_step, var reads_buf);
         if changed {
             any_changed = true;
             for 0..nb |b| {

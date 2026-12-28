@@ -1,0 +1,426 @@
+import compiler::internal::ir;
+import std::array;
+import std::mem;
+
+struct HoistedDivisor {
+    divisor: i64,
+    width: u8,
+    signed: bool,
+    multiplier: i64,
+    shift1: i64,
+    shift2: i64,
+    sign: i64,
+    uses: i64,
+    dividend: i64,
+    quotient: i64,
+    checked: bool,
+}
+
+fn loop_imm(var r: mem::Region, var func: MFunction, b: i64, op: MOp, rn: i64, imm: i64) -> i64 {
+    var inst = blank(op);
+    inst.rd = func.new_vreg();
+    inst.rn = rn;
+    inst.imm = imm;
+    func.emit(var r, b, inst);
+    return inst.rd;
+}
+
+fn loop_msub(var r: mem::Region, var func: MFunction, b: i64, a: i64, x: i64, y: i64) -> i64 {
+    var inst = blank(MOp::MSub);
+    inst.rd = func.new_vreg();
+    inst.rn = x;
+    inst.rm = y;
+    inst.ra = a;
+    func.emit(var r, b, inst);
+    return inst.rd;
+}
+
+fn select_if_above(var r: mem::Region, var func: MFunction, b: i64, x: i64, y: i64, yes: i64, no: i64) -> i64 {
+    var cmp = blank(MOp::Cmp);
+    cmp.rn = x;
+    cmp.rm = y;
+    func.emit(var r, b, cmp);
+    var pick = blank(MOp::CSel);
+    pick.rd = func.new_vreg();
+    pick.cond = Cond::Hi;
+    pick.rn = yes;
+    pick.rm = no;
+    func.emit(var r, b, pick);
+    return pick.rd;
+}
+
+fn quotient_digit(
+    var r: mem::Region, var func: MFunction, b: i64, high: i64, d: i64, top: i64, low: i64, one: i64, two: i64
+) -> i64 {
+    let estimate = loop_binary(var r, var func, b, MOp::UDiv, high, top);
+    let rem = loop_msub(var r, var func, b, high, estimate, top);
+    let scaled = loop_imm(var r, var func, b, MOp::LslImm, rem, 32);
+    let product = loop_binary(var r, var func, b, MOp::Mul, estimate, low);
+    let excess = loop_binary(var r, var func, b, MOp::Sub, product, scaled);
+    let correction = select_if_above(var r, var func, b, excess, d, two, one);
+    let adjust = select_if_above(var r, var func, b, product, scaled, correction, reg_zr());
+    return loop_binary(var r, var func, b, MOp::Sub, estimate, adjust);
+}
+
+fn reciprocal_64(var r: mem::Region, var func: MFunction, b: i64, magnitude: i64, leading: i64, one: i64) -> i64 {
+    let d = loop_binary(var r, var func, b, MOp::Lsl, magnitude, leading);
+    let high = loop_imm(var r, var func, b, MOp::Neg, d, 0);
+    let top = loop_imm(var r, var func, b, MOp::LsrImm, d, 32);
+    var low = blank(MOp::Extend);
+    low.rd = func.new_vreg();
+    low.rn = d;
+    low.width = 4;
+    func.emit(var r, b, low);
+    let two = loop_imm(var r, var func, b, MOp::MovImm, reg_none(), 2);
+    let q1 = quotient_digit(var r, var func, b, high, d, top, low.rd, one, two);
+    let scaled = loop_imm(var r, var func, b, MOp::LslImm, high, 32);
+    let next = loop_msub(var r, var func, b, scaled, q1, d);
+    let q0 = quotient_digit(var r, var func, b, next, d, top, low.rd, one, two);
+    let upper = loop_imm(var r, var func, b, MOp::LslImm, q1, 32);
+    return loop_binary(var r, var func, b, MOp::Orr, upper, q0);
+}
+
+fn apply_sign(var r: mem::Region, var func: MFunction, b: i64, value: i64, sign: i64) -> i64 {
+    let flipped = loop_binary(var r, var func, b, MOp::Eor, value, sign);
+    return loop_binary(var r, var func, b, MOp::Sub, flipped, sign);
+}
+
+fn emit_reciprocal(var r: mem::Region, var func: MFunction, start: i64, var plan: HoistedDivisor) -> i64 {
+    let calc = func.add_block(var r);
+    let zero = func.add_block(var r);
+    let join = func.add_block(var r);
+    var magnitude = plan.divisor;
+    if plan.signed {
+        plan.sign = loop_imm(var r, var func, start, MOp::AsrImm, plan.divisor, 63);
+        magnitude = apply_sign(var r, var func, start, plan.divisor, plan.sign);
+    }
+    func.end(start, Term::NonZero, Cond::Ne, plan.divisor, calc, zero);
+    let prev = loop_imm(var r, var func, calc, MOp::SubImm, magnitude, 1);
+    let leading = loop_imm(var r, var func, calc, MOp::Clz, prev, 0);
+    let bits = loop_imm(var r, var func, calc, MOp::MovImm, reg_none(), 64);
+    let length = loop_binary(var r, var func, calc, MOp::Sub, bits, leading);
+    var cmp = blank(MOp::CmpImm);
+    cmp.rn = prev;
+    func.emit(var r, calc, cmp);
+    var nonzero = blank(MOp::CSet);
+    nonzero.cond = Cond::Ne;
+    nonzero.rd = func.new_vreg();
+    func.emit(var r, calc, nonzero);
+    plan.shift1 = nonzero.rd;
+    plan.shift2 = loop_binary(var r, var func, calc, MOp::Sub, length, plan.shift1);
+    let one = loop_imm(var r, var func, calc, MOp::MovImm, reg_none(), 1);
+    var divide = calc;
+    var quotient = reg_none();
+    plan.multiplier = func.new_vreg();
+    if plan.width == 4 {
+        let power = loop_binary(var r, var func, calc, MOp::Lsl, one, length);
+        let diff = loop_binary(var r, var func, calc, MOp::Sub, power, magnitude);
+        let num = loop_imm(var r, var func, calc, MOp::LslImm, diff, 32);
+        quotient = loop_binary(var r, var func, calc, MOp::UDiv, num, magnitude);
+    } else {
+        divide = func.add_block(var r);
+        let power = func.add_block(var r);
+        let rest = loop_binary(var r, var func, calc, MOp::And, magnitude, prev);
+        func.end(calc, Term::NonZero, Cond::Ne, rest, divide, power);
+        var unit = blank(MOp::MovImm);
+        unit.rd = plan.multiplier;
+        unit.imm = 1;
+        func.emit(var r, power, unit);
+        func.end(power, Term::Jump, Cond::Eq, reg_none(), join, -1);
+        quotient = reciprocal_64(var r, var func, divide, magnitude, leading, one);
+    }
+    func.emit(var r, divide, emit_step_imm_inst(plan.multiplier, quotient, 1));
+    func.end(divide, Term::Jump, Cond::Eq, reg_none(), join, -1);
+    var dummy = blank(MOp::MovImm);
+    dummy.rd = plan.multiplier;
+    func.emit(var r, zero, dummy);
+    dummy.rd = plan.shift1;
+    func.emit(var r, zero, dummy);
+    dummy.rd = plan.shift2;
+    func.emit(var r, zero, dummy);
+    func.end(zero, Term::Jump, Cond::Eq, reg_none(), join, -1);
+    return join;
+}
+
+fn reciprocal_quotient(var r: mem::Region, var func: MFunction, b: i64, n: i64, plan: HoistedDivisor) -> i64 {
+    var sign = reg_none();
+    var magnitude = n;
+    if plan.signed {
+        sign = loop_imm(var r, var func, b, MOp::AsrImm, n, 63);
+        magnitude = apply_sign(var r, var func, b, n, sign);
+    }
+    var high = reg_none();
+    if plan.width == 4 {
+        let product = loop_binary(var r, var func, b, MOp::Mul, magnitude, plan.multiplier);
+        high = loop_imm(var r, var func, b, MOp::LsrImm, product, 32);
+    } else {
+        high = loop_binary(var r, var func, b, MOp::UMulH, magnitude, plan.multiplier);
+    }
+    let diff = loop_binary(var r, var func, b, MOp::Sub, magnitude, high);
+    let shifted = loop_binary(var r, var func, b, MOp::Lsr, diff, plan.shift1);
+    let sum = loop_binary(var r, var func, b, MOp::Add, high, shifted);
+    let q = loop_binary(var r, var func, b, MOp::Lsr, sum, plan.shift2);
+    if plan.signed {
+        let sign_q = loop_binary(var r, var func, b, MOp::Eor, sign, plan.sign);
+        return apply_sign(var r, var func, b, q, sign_q);
+    }
+    return q;
+}
+
+fn division_trip_count(
+    func: MFunction, pre: i64, header: i64, latches: array::Array<i64>, old_nv: i64, stamp: i64,
+    biv_stamp: array::Array<i64>, biv_step: array::Array<i64>, const_valid: array::Array<bool>, const_val: array::Array<i64>
+) -> i64 {
+    if pre < 0 or latches.len() != 1 {
+        return -1;
+    }
+    let latch = latches.get_or_panic(0);
+    if func.blocks.at(latch) |block| {
+        if block.term != Term::Flags or !is_full_unroll_cond(block.cond) {
+            return -1;
+        }
+        let pc_pos = find_latch_parcopy(block);
+        if pc_pos < 0 {
+            return -1;
+        }
+        let last = block.insts.len() - 1;
+        let pos = if pc_pos == last { last - 1 } else { last };
+        let cmp = block.insts.get(pos) orelse return -1;
+        if cmp.op != MOp::CmpImm and cmp.op != MOp::Cmp {
+            return -1;
+        }
+        let pc = block.insts.get_or_panic(pc_pos);
+        for 0..pc.imm |i| {
+            let copy = func.copies.get_or_panic(pc.slot + i);
+            if !is_biv_reg(copy.dst, old_nv, stamp, biv_stamp) {
+                continue;
+            }
+            let control = if pos > pc_pos { copy.dst } else { copy.src };
+            var cond = if block.succ0 == header { block.cond } else { invert(block.cond) };
+            var limit = cmp.imm;
+            if cmp.op == MOp::Cmp {
+                var bound = cmp.rm;
+                if cmp.rn != control {
+                    if cmp.rm != control {
+                        continue;
+                    }
+                    bound = cmp.rn;
+                    cond = swap_cond(cond);
+                }
+                let value = resolve_local_const(block, pos, bound, old_nv, const_valid, const_val);
+                if !value.ok {
+                    continue;
+                }
+                limit = value.val;
+            } else if cmp.rn != control {
+                continue;
+            }
+            let init = find_preheader_init_const(func, pre, copy.dst, old_nv, const_valid, const_val);
+            if !init.ok {
+                continue;
+            }
+            let guard = analyze_preheader_guard(func, pre, header, copy.dst, init.val, init.pc_pos, old_nv, const_valid, const_val);
+            if guard.kind == PreGuardKind::FoldToExit {
+                return 0;
+            }
+            let step = biv_step.get_or_panic(copy.dst - first_vreg());
+            let trips = compute_const_trip_count(init.val, step, limit, cond, 3);
+            return if trips < 0 { 4 } else { trips };
+        }
+    }
+    return -1;
+}
+
+fn division_entry_guarded(func: MFunction, pre: i64, header: i64, in_loop: array::Array<bool>) -> bool {
+    if pre >= 0 and func.successor(pre, 1) >= 0 {
+        let other = if func.successor(pre, 0) == header { func.successor(pre, 1) } else { func.successor(pre, 0) };
+        if func.blocks.at(other) |block| {
+            if other != header and !block.cold {
+                return true;
+            }
+        }
+    }
+    if func.successor(header, 1) >= 0 and func.successor(header, 0) != header and func.successor(header, 1) != header {
+        if func.blocks.at(header) |test| {
+            for 0..test.insts.len() |pos| {
+                if division_candidate(test.insts.get_or_panic(pos)) {
+                    return false;
+                }
+            }
+        }
+        for 0..2 |edge| {
+            let succ = func.successor(header, edge);
+            if !in_loop.get_or_panic(succ) {
+                if func.blocks.at(succ) |block| {
+                    return !block.cold;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn loop_division_enabled(module: ir::Module) -> bool {
+    return module.optimize_for_speed and !module.has_ct_secrets;
+}
+
+fn division_candidate(inst: MInst) -> bool {
+    return (inst.op == MOp::UDiv or inst.op == MOp::SDiv) and inst.division_reciprocal_width != 0 and
+        is_vreg(inst.rm) and is_vreg(inst.rn) and is_vreg(inst.rd) and !inst.volatile;
+}
+
+fn divisor_index(plans: array::Array<HoistedDivisor>, inst: MInst) -> i64 {
+    if !division_candidate(inst) {
+        return -1;
+    }
+    for 0..plans.len() |i| {
+        let plan = plans.get_or_panic(i);
+        if plan.divisor == inst.rm and plan.signed == (inst.op == MOp::SDiv) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn plan_loop_divisions(
+    var r: mem::Region, func: MFunction, arch: Arch, pre: i64, header: i64, old_nv: i64, stamp: i64,
+    blocks: array::Array<i64>, in_loop: array::Array<bool>, latches: array::Array<i64>, dom_latches: array::Array<bool>,
+    non_par_stamp: array::Array<i64>, par_stamp: array::Array<i64>, hoisted_stamp: array::Array<i64>,
+    biv_stamp: array::Array<i64>, biv_step: array::Array<i64>, const_valid: array::Array<bool>, const_val: array::Array<i64>,
+    var plans: array::Array<HoistedDivisor>
+) -> void {
+    var candidates = array::new<HoistedDivisor>(var r);
+    for 0..blocks.len() |i| {
+        let b = blocks.get_or_panic(i);
+        if !dom_latches.get_or_panic(b) {
+            continue;
+        }
+        if func.blocks.at(b) |block| {
+            if block.cold {
+                continue;
+            }
+            for 0..block.insts.len() |j| {
+                let inst = block.insts.get_or_panic(j);
+                if !division_candidate(inst) or !is_loop_inv_reg(inst.rm, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) or
+                    const_valid.get_or_panic(inst.rm - first_vreg()) {
+                    continue;
+                }
+                let idx = divisor_index(candidates, inst);
+                if idx >= 0 {
+                    if candidates.at_mut(idx) |plan| {
+                        plan.uses = plan.uses + 1;
+                        if inst.division_reciprocal_width > plan.width {
+                            plan.width = inst.division_reciprocal_width;
+                        }
+                    }
+                } else {
+                    candidates.push(var r, HoistedDivisor {
+                        divisor: inst.rm, width: inst.division_reciprocal_width, signed: inst.op == MOp::SDiv,
+                        uses: 1, multiplier: reg_none(), shift1: reg_none(), shift2: reg_none(), sign: reg_none(),
+                        dividend: reg_none(), quotient: reg_none(), checked: false
+                    });
+                }
+            }
+        }
+    }
+    if candidates.len() == 0 {
+        return;
+    }
+    let trips = division_trip_count(func, pre, header, latches, old_nv, stamp, biv_stamp, biv_step, const_valid, const_val);
+    let guarded = division_entry_guarded(func, pre, header, in_loop);
+    let max_divisors = if is_x86(arch) { 1 } else { 2 };
+    for 0..candidates.len() |i| {
+        let plan = candidates.get_or_panic(i);
+        let minimum = if plan.width == 4 { 2 } else { 4 };
+        if (trips >= 0 and trips < minimum) or (trips < 0 and !guarded and plan.uses < 2) {
+            continue;
+        }
+        plans.push(var r, plan);
+        if plans.len() == max_divisors {
+            break;
+        }
+    }
+}
+
+fn guard_loop_divisor(var r: mem::Region, var func: MFunction, b: i64, inst: MInst) -> i64 {
+    let fail = func.add_block(var r);
+    let next = func.add_block(var r);
+    var cmp = blank(MOp::CmpImm);
+    cmp.rn = inst.rm;
+    cmp.loc_id = inst.loc_id;
+    func.emit(var r, b, cmp);
+    func.end(b, Term::Flags, Cond::Ne, reg_none(), next, fail);
+    if func.blocks.at_mut(fail) |cold| {
+        cold.cold = true;
+    }
+    var trap = blank(MOp::Trap);
+    trap.imm = trap_division_by_zero();
+    trap.loc_id = inst.loc_id;
+    func.emit(var r, fail, trap);
+    func.end(fail, Term::Stop, Cond::Eq, reg_none(), -1, -1);
+    return next;
+}
+
+fn rewrite_loop_divisions(
+    var r: mem::Region, var func: MFunction, blocks: array::Array<i64>, dom_latches: array::Array<bool>,
+    def_count: array::Array<i64>, old_nv: i64, stamp: i64, biv_stamp: array::Array<i64>, var plans: array::Array<HoistedDivisor>
+) -> void {
+    for 0..blocks.len() |i| {
+        let b = blocks.get_or_panic(i);
+        if !dom_latches.get_or_panic(b) {
+            continue;
+        }
+        var found = false;
+        if func.blocks.at(b) |block| {
+            if block.cold {
+                continue;
+            }
+            for 0..block.insts.len() |j| {
+                if divisor_index(plans, block.insts.get_or_panic(j)) >= 0 {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            continue;
+        }
+        let old = func.blocks.replace(b, MBlock {
+            insts: array::new<MInst>(var r), term: Term::Open, cond: Cond::Eq, treg: reg_none(),
+            succ0: -1, succ1: -1, cold: false, loc_id: 0
+        });
+        var current = b;
+        var after_copy = false;
+        for 0..old.insts.len() |j| {
+            let inst = old.insts.get_or_panic(j);
+            let idx = divisor_index(plans, inst);
+            if idx < 0 {
+                after_copy = after_copy or inst.op == MOp::ParCopy;
+                func.emit(var r, current, inst);
+                continue;
+            }
+            if plans.at_mut(idx) |plan| {
+                if inst.division_may_trap and !plan.checked {
+                    current = guard_loop_divisor(var r, var func, current, inst);
+                    plan.checked = true;
+                }
+                let id = inst.rn - first_vreg();
+                let reusable = id < old_nv and (def_count.get_or_panic(id) == 1 or
+                    (!after_copy and is_biv_reg(inst.rn, old_nv, stamp, biv_stamp)));
+                if !reusable or plan.dividend != inst.rn {
+                    plan.quotient = reciprocal_quotient(var r, var func, current, inst.rn, plan);
+                    plan.dividend = if reusable { inst.rn } else { reg_none() };
+                }
+                var result = blank(MOp::Mov);
+                result.rd = inst.rd;
+                result.rn = plan.quotient;
+                result.loc_id = inst.loc_id;
+                func.emit(var r, current, result);
+            }
+        }
+        func.end(current, old.term, old.cond, old.treg, old.succ0, old.succ1);
+        if func.blocks.at_mut(current) |last| {
+            last.loc_id = old.loc_id;
+        }
+    }
+}
