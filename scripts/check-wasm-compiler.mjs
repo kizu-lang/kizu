@@ -66,7 +66,8 @@ try {
 
   const stdRoot = 'lib/kizu/std';
   const stdFiles = [join(stdRoot, 'kizu.toml'), ...files(join(stdRoot, 'src')).filter((path) => !path.endsWith('_test.kizu'))];
-  inputs = stdFiles.flatMap((path) => [encoder.encode(join('std', relative(stdRoot, path))), readFileSync(path)]);
+  const stdInputs = stdFiles.flatMap((path) => [encoder.encode(join('std', relative(stdRoot, path))), readFileSync(path)]);
+  inputs = stdInputs;
   const loadStart = performance.now();
   const std = hosted.exports.load_std(stdFiles.length);
   const loadMs = performance.now() - loadStart;
@@ -107,6 +108,14 @@ try {
     assert.equal(compile(programs[0], hello).status, 0);
     assert.equal(hosted.memory.buffer.byteLength, settled, `compile ${round} grew memory`);
   }
+
+  hosted.exports.release_std(std);
+  inputs = stdInputs;
+  const reloaded = hosted.exports.load_std(stdFiles.length);
+  assert.notEqual(reloaded, 0, diagnostic?.text);
+  inputs = [encoder.encode(programs[0]), encoder.encode(hello)];
+  assert.equal(hosted.exports.check_input(reloaded), 0, diagnostic?.text);
+  hosted.exports.release_std(reloaded);
 
   const gzip = gzipSync(wasm, { level: 9 }).length;
   const brotli = brotliCompressSync(wasm, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } }).length;
