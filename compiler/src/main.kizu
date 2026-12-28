@@ -1523,7 +1523,16 @@ fn embed_command(io: Io, var r: mem::Region, lib_dir: []u8, args: array::Array<[
         try report(io, var r, sources, problem);
         return 1;
     }
-    if !try embedded::generate(io, var r, lib_dir, target, out.as_bytes()) {
+    var arch = direct::Arch::Arm64;
+    var format = direct::Format::MachO;
+    let arm64 = stdtarget::is_arm64(target);
+    if !try direct_machine(io, target, !arm64, arm64, var arch, var format) {
+        return 1;
+    }
+    var options = default_native_options(var r);
+    options.target = target;
+    let machine = native::Machine { arch: arch, format: format, cpu: options.resolved_cpu };
+    if !try embedded::generate(io, var r, lib_dir, var options, machine, out.as_bytes()) {
         try io::write_stderr_line(io, "error: cannot generate embedded std caches");
         return 1;
     }
@@ -3216,6 +3225,7 @@ fn default_native_options(var r: mem::Region) -> native::Options {
         subsystem: string::new(var r),
         stack_size: 0,
         link_objects: array::new<string::String>(var r),
+        embedded_key: string::new(var r),
         compiler: string::new(var r),
     };
 }
@@ -4232,6 +4242,7 @@ fn append_native_output(
 }
 
 struct NativeMeta {
+    embedded_std: bool,
     sources: source::SourceMap,
     package_name: string::String,
     filtered_tests: array::Array<ir::Name>,
@@ -4409,6 +4420,7 @@ fn lower_native(
                         std_errors_out.push(var out_r, move cloned_errors);
                         let pkg_copy = string::from_bytes(var out_r, package_name.as_bytes());
                         meta_out.push(var out_r, NativeMeta {
+                            embedded_std: loader.uses_embedded_std(),
                             sources: move debug_sources,
                             package_name: move pkg_copy,
                             filtered_tests: move filtered_tests,
@@ -4513,6 +4525,7 @@ fn lower_native_warm_attempt(
                     let pkg_copy = string::from_bytes(var out_r, package_name.as_bytes());
                     let filtered_tests = array::new<ir::Name>(var out_r);
                     meta_out.push(var out_r, NativeMeta {
+                        embedded_std: loader.uses_embedded_std(),
                         sources: move debug_sources,
                         package_name: move pkg_copy,
                         filtered_tests: move filtered_tests,
@@ -4637,6 +4650,7 @@ fn lower_native_attempt(
                         let pkg_copy = string::from_bytes(var out_r, package_name.as_bytes());
                         let filtered_tests = array::new<ir::Name>(var out_r);
                         meta_out.push(var out_r, NativeMeta {
+                            embedded_std: loader.uses_embedded_std(),
                             sources: move debug_sources,
                             package_name: move pkg_copy,
                             filtered_tests: move filtered_tests,
@@ -4899,6 +4913,14 @@ fn native_target_with(
         }
         if !try direct_machine(io, build_target, native::target_is_x86_64(options, host), arm64, var arch, var format) {
             return 1;
+        }
+        if !options.debug_info and options.opt != ir::OptLevel::Size {
+            if std_errors_holder.at(0) |codes| {
+                let machine = native::Machine { arch: arch, format: format, cpu: options.resolved_cpu };
+                options.embedded_key = embedded::native_key(
+                    io, var r, var pool, libraries.dir, options, machine, codes, meta.embedded_std, command == NativeCommand::Test
+                );
+            }
         }
         if try emit_direct_object(io, var r, var module_r, var pool, var final_module, meta.sources, arch, format, var options, var object) |failed| {
             try report(io, var r, empty_sources, failed);
@@ -5425,8 +5447,20 @@ fn emit_direct_object(
                 }
             }
         }
+        if options.opt == ir::OptLevel::None and options.embedded_key.len() > 0 {
+            cg.seed_key.append_string(var emit_r, options.embedded_key);
+            cg.enabled = true;
+        }
         if direct::emit_object_with_cgcache(io, var r, var emit_r, var mod_r, var pool, var module, arch, format, options.resolved_cpu, var cg, var object) |failed| {
             return move failed;
+        }
+        if cg.seed_hits > 0 {
+            if process::env("KIZU_EMBED_TRACE_FILE") |_| {
+                var text = string::from_bytes(var emit_r, "KZCGPK01 hits=");
+                stdfmt::append_i64(var emit_r, var text, cg.seed_hits);
+                text.append_byte(var emit_r, '\n');
+                native::trace_embedded(io, text.as_bytes());
+            }
         }
         let dirty_count = cg.dirty_shard_count();
         if cg.enabled and dirty_count > 0 and shard_dir.len() > 0 {

@@ -86,7 +86,9 @@ case "$line" in
   "kizu $tag ("*) ;;
   *) echo "error: the version line does not name $tag" >&2; exit 1 ;;
 esac
-"$kizu" run "$hello"
+KIZU_EMBED_TRACE_FILE=embedded.trace "$kizu" run "$hello"
+grep -Eq '^KZCGPK01 hits=[1-9][0-9]*$' embedded.trace
+grep -qx 'KZRT0001 none' embedded.trace
 "$kizu" build --target wasm32-browser --emit esm -o browser "$hello"
 test -f browser/app.wasm
 test -f browser/app.mjs

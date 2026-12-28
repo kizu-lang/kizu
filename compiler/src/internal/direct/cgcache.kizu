@@ -114,6 +114,11 @@ pub struct CgCache {
     pub enabled: bool,
     pub salt: string::String,
     pub context_digest: string::String,
+    pub seed_key: string::String,
+    pub generating_seed: bool,
+    pub seed_hits: i64,
+    seed_context: string::String,
+    first_seed: i64,
     raw_shards: array::Array<string::String>,
     shards: array::Array<LoadedCgShard>,
     shard_by_mod: map::Map<[]u8, i64>,
@@ -140,6 +145,11 @@ pub fn new_cg_cache(var r: mem::Region) -> CgCache {
         enabled: false,
         salt: string::new(var r),
         context_digest: string::new(var r),
+        seed_key: string::new(var r),
+        generating_seed: false,
+        seed_hits: 0,
+        seed_context: string::new(var r),
+        first_seed: 0,
         raw_shards: array::new<string::String>(var r),
         shards: array::new<LoadedCgShard>(var r),
         shard_by_mod: map::new<[]u8, i64>(var r),
@@ -207,12 +217,13 @@ fn cg_compute_context_digest(
     base_cpu: stdtarget::Cpu,
     optimized: bool,
     runtime: bool,
+    seed: bool,
     selector: Selector,
     module: ir::Module,
     var out: string::String
 ) -> void {
     region scratch(r) {
-        var buf = string::from_bytes(var scratch, "kizu-cg-ctx-v2\n");
+        var buf = string::from_bytes(var scratch, if seed { "kizu-cg-std-v1\n" } else { "kizu-cg-ctx-v2\n" });
         cg_put_bytes(var scratch, var buf, salt);
         cg_put_int(var scratch, var buf, arch_code(arch));
         cg_put_int(var scratch, var buf, format_code(format));
@@ -223,13 +234,17 @@ fn cg_compute_context_digest(
         cg_put_int(var scratch, var buf, if selector.freestanding { 1 } else { 0 });
         cg_put_int(var scratch, var buf, selector.oom);
         cg_put_int(var scratch, var buf, selector.oob);
-        cg_put_int(var scratch, var buf, if selector.main_wraps { 1 } else { 0 });
+        cg_put_int(var scratch, var buf, if selector.main_wraps and !seed { 1 } else { 0 });
         cg_put_int(var scratch, var buf, if selector.stacks_variadics { 1 } else { 0 });
         cg_put_int(var scratch, var buf, if selector.words_variadics { 1 } else { 0 });
-        var types_dig = string::new(var scratch);
-        ir::module_types_digest(var scratch, module, var types_dig);
-        let types_bytes = types_dig.as_bytes();
-        cg_put_bytes(var scratch, var buf, types_bytes);
+        if seed {
+            cg_put_int(var scratch, var buf, if module.has_atomic_cells { 1 } else { 0 });
+            cg_put_int(var scratch, var buf, if module.has_constrained_types { 1 } else { 0 });
+        } else {
+            var types_dig = string::new(var scratch);
+            ir::module_types_digest(var scratch, module, var types_dig);
+            cg_put_bytes(var scratch, var buf, types_dig.as_bytes());
+        }
         let buf_bytes = buf.as_bytes();
         sha256::append_fast_hex_digest_in(var r, buf_bytes, var out);
     }
@@ -279,7 +294,7 @@ fn cg_parse_shard(var r: mem::Region, raw_bytes: []u8, want_ctx: []u8, var check
         return null;
     }
     let count = cg_parse_decimal(body[n_start..n_end]) orelse return null;
-    if count < 0 {
+    if count < 0 or count > data_end - n_end {
         return null;
     }
     var entries = array::with_capacity<LoadedCgEntry>(var r, count);
@@ -376,46 +391,53 @@ pub fn (var self: CgCache) prepare(
         return;
     }
     self.context_digest.clear();
-    let salt_bytes = self.salt.as_bytes();
+    if self.seed_key.len() > 0 and !optimized and !runtime and !selector.freestanding and
+        !module.debug_info and base_cpu == stdtarget::Cpu::Baseline {
+        cg_compute_context_digest(
+            var r, self.seed_key.as_bytes(), arch, format, base_cpu, optimized, runtime, true, selector, module, var self.seed_context
+        );
+    }
+    if self.generating_seed {
+        self.context_digest.append_string(var r, self.seed_context);
+        return;
+    }
     cg_compute_context_digest(
-        var r, salt_bytes, arch, format, base_cpu, optimized, runtime, selector, module, var self.context_digest
+        var r, self.salt.as_bytes(), arch, format, base_cpu, optimized, runtime, false, selector, module, var self.context_digest
     );
-    let want_ctx = self.context_digest.as_bytes();
-    var raw_idx = 0;
     var check_buf = string::new(var r);
-    while self.raw_shards.at(raw_idx) |raw_str| {
-        raw_idx = raw_idx + 1;
-        let raw_bytes = raw_str.as_bytes();
-        if cg_parse_shard(var r, raw_bytes, want_ctx, var check_buf) |shard| {
-            let shard_idx = self.shards.len();
-            var fn_names = array::new<string::String>(var r);
-            var mod_copy = string::new(var r);
-            with shard.module_name.as_bytes() |mb| {
-                mod_copy.append_bytes(var r, mb);
-            }
-            with shard.raw.as_bytes() |sbytes| {
-                for 0..shard.entries.len() |ei| {
-                    let e = shard.entries.get_or_panic(ei);
-                    var at = e.entry_start;
-                    var ok = true;
-                    let flen = cg_take_int(sbytes, var at, var ok);
-                    let fcopy = string::from_bytes(var r, sbytes[at..at + flen]);
-                    fn_names.push(var r, move fcopy);
-                }
-            }
-            let mod_copy_bytes = mod_copy.as_bytes();
-            let _ = self.shard_by_mod.put(var r, mod_copy_bytes, shard_idx);
-            self.shards.push(var r, move shard);
-            for 0..fn_names.len() |ei| {
-                if fn_names.at(ei) |fn_str| {
-                    let fb = fn_str.as_bytes();
-                    let _ = self.fn_lookup_shard.put(var r, fb, shard_idx);
-                    let _ = self.fn_lookup_entry.put(var r, fb, ei);
-                    self.loaded_fn_count = self.loaded_fn_count + 1;
-                }
-            }
+    while self.raw_shards.pop() |raw| {
+        if cg_parse_shard(var r, raw.as_bytes(), self.context_digest.as_bytes(), var check_buf) |shard| {
+            self.index_shard(var r, move shard, false);
         }
     }
+    self.first_seed = self.shards.len();
+    if self.seed_context.len() > 0 {
+        self.load_seed(var r, module, @embed_file("src/internal/embedded/cg_seed_host.bin"));
+    }
+    return;
+}
+
+fn (var self: CgCache) index_shard(var r: mem::Region, move shard: LoadedCgShard, seed: bool) -> void {
+    let shard_idx = self.shards.len();
+    if !seed {
+        let _ = self.shard_by_mod.put(var r, shard.module_name.as_bytes(), shard_idx);
+    }
+    with shard.raw.as_bytes() |bytes| {
+        for 0..shard.entries.len() |ei| {
+            let e = shard.entries.get_or_panic(ei);
+            var at = e.entry_start;
+            var ok = true;
+            let flen = cg_take_int(bytes, var at, var ok);
+            let name = bytes[at..at + flen];
+            if seed and self.fn_lookup_shard.contains(name) {
+                continue;
+            }
+            let _ = self.fn_lookup_shard.put(var r, name, shard_idx);
+            let _ = self.fn_lookup_entry.put(var r, name, ei);
+            self.loaded_fn_count = self.loaded_fn_count + 1;
+        }
+    }
+    self.shards.push(var r, move shard);
     return;
 }
 
@@ -483,6 +505,7 @@ fn cg_fn_input_digest_fast(
     selector: Selector,
     fn_index: i64,
     is_recursive: bool,
+    seed: bool,
     var sc: CgScratch,
     var out: string::String
 ) -> void {
@@ -494,7 +517,7 @@ fn cg_fn_input_digest_fast(
     cg_put_bytes(var r, var sc.buf, cg_context);
     var used_cached = false;
     if module.cached_ir_digests.at(fn_id) |dig| {
-        if dig.len() == 64 {
+        if !seed and dig.len() == 64 {
             let dig_bytes = dig.as_bytes();
             cg_put_bytes(var r, var sc.buf, dig_bytes);
             used_cached = true;
@@ -716,8 +739,7 @@ fn (var self: CgCache) ensure_out_module(var r: mem::Region, mod_name: []u8) -> 
     let copy = string::from_bytes(var r, mod_name);
     self.out_mod_names.push(var r, move copy);
     let _ = self.out_mod_index.put(var r, mod_name, idx);
-    let missing_old = !self.shard_by_mod.contains(mod_name);
-    self.out_mod_dirty.push(var r, missing_old);
+    self.out_mod_dirty.push(var r, false);
     let empty_refs = array::new<CgOutRef>(var r);
     self.out_mod_refs.push(var r, move empty_refs);
     return idx;
@@ -1458,6 +1480,9 @@ fn cg_stitch_loaded_entry_fast(
         });
     }
     cg.hits = cg.hits + 1;
+    if shard_idx >= cg.first_seed {
+        cg.seed_hits = cg.seed_hits + 1;
+    }
     return true;
 }
 
@@ -1763,6 +1788,17 @@ fn (var self: CgCache) store_captured_fn(
     return;
 }
 
+fn (self: CgCache) disk_ref_count(refs: array::Array<CgOutRef>) -> i64 {
+    var count = 0;
+    for 0..refs.len() |i| {
+        let ref = refs.get_or_panic(i);
+        if !ref.from_shard or ref.shard_idx < self.first_seed {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
 pub fn (var self: CgCache) finalize_dirty_flags() -> void {
     for 0..self.out_mod_names.len() |mi| {
         if self.out_mod_dirty.get_or_panic(mi) {
@@ -1773,13 +1809,11 @@ pub fn (var self: CgCache) finalize_dirty_flags() -> void {
             if self.shard_by_mod.get(mb) |old_idx| {
                 if self.shards.at(old_idx) |old_shard| {
                     if self.out_mod_refs.at(mi) |refs| {
-                        if refs.len() != old_shard.entries.len() {
+                        if self.disk_ref_count(refs) != old_shard.entries.len() {
                             self.out_mod_dirty[mi] = true;
                         }
                     }
                 }
-            } else {
-                self.out_mod_dirty[mi] = true;
             }
         }
     }
@@ -1832,11 +1866,14 @@ pub fn (self: CgCache) serialize_dirty_shard(
         body.append_bytes(var r, mb);
         body.append_byte(var r, '\n');
         if self.out_mod_refs.at(mod_idx) |refs| {
-            append_i64(var r, var body, refs.len());
+            append_i64(var r, var body, self.disk_ref_count(refs));
             body.append_byte(var r, '\n');
             for 0..refs.len() |ri| {
                 let rf = refs.get_or_panic(ri);
                 if rf.from_shard {
+                    if rf.shard_idx >= self.first_seed {
+                        continue;
+                    }
                     if self.shards.at(rf.shard_idx) |shard| {
                         if shard.entries.get(rf.entry_idx) |e| {
                             let sraw = shard.raw.as_bytes();

@@ -3,6 +3,7 @@ import compiler::internal::diagnostic;
 import compiler::internal::fsutil;
 import compiler::internal::ir;
 import compiler::internal::modcache;
+import compiler::internal::native;
 import compiler::internal::ownership;
 import compiler::internal::project;
 import compiler::internal::sha256;
@@ -17,7 +18,7 @@ import std::process;
 import std::sort;
 import std::string;
 
-pub error Error = io::Error or process::Error or project::Error;
+pub error Error = io::Error or native::Error;
 
 fn failed(io: Io, var r: mem::Region, sources: source::SourceMap, problem: diagnostic::Diagnostic) -> Error!bool {
     let rendered = problem.cli_error_in(var r, sources);
@@ -42,7 +43,7 @@ fn append_argument(var r: mem::Region, var args: array::Array<string::String>, t
     return;
 }
 
-fn compress_ir(io: Io, var r: mem::Region, file: []u8, payload: []u8) -> Error!string::String {
+fn compress_chunk(io: Io, var r: mem::Region, file: []u8, payload: []u8) -> Error!string::String {
     try fs::write_file(io, file, payload);
     var args = array::new<string::String>(var r);
     append_argument(var r, var args, "zstd");
@@ -113,7 +114,7 @@ fn build_ir_pack(
                 var one, lowerer.module, lowerer.recorded_fn_fragments, lowerer.recorded_gen_reqs,
                 lowerer.recorded_type_insts, name, var payload
             );
-            let compressed = try compress_ir(io, var one, file_path, payload.as_bytes());
+            let compressed = try compress_chunk(io, var one, file_path, payload.as_bytes());
             if compressed.len() == 0 {
                 return generation_error(io, "error: zstd failed to compress an IR fragment");
             }
@@ -178,6 +179,7 @@ fn lower_std(
     loader: project::Loader,
     var tree: ast::Ast,
     program: ast::Program,
+    var module: ir::Module,
     var out: string::String
 ) -> Error!bool {
     let cpu = stdtarget::Cpu::Baseline;
@@ -205,37 +207,51 @@ fn lower_std(
         return generation_error(io, "error: no std IR functions recorded");
     }
     let depths = lowerer.fragment_borrow_depths(var r, tree);
-    return build_ir_pack(io, var r, target, inventory, cache.graph, lowerer, depths, var out);
+    if !try build_ir_pack(io, var r, target, inventory, cache.graph, lowerer, depths, var out) {
+        return false;
+    }
+    module = move lowerer.module;
+    return true;
 }
 
 pub fn generate(
     io: Io,
     var r: mem::Region,
     lib_dir: []u8,
-    target: stdtarget::Target,
+    var options: native::Options,
+    machine: native::Machine,
     destination: []u8
 ) -> Error!bool {
+    let target = options.target;
     let inventory = modcache::std_tree_manifest(io, var r, lib_dir) orelse return generation_error(io, "error: cannot read the std tree");
     var loader = project::new_loader(io, var r, lib_dir);
     var tree = ast::new(var r);
     var iface_pack = string::new(var r);
     var ir_pack = string::new(var r);
+    var runtime_pack = string::new(var r);
+    var cg_pack = string::new(var r);
     let loaded = try project::load_std_cache(io, var r, lib_dir);
     match loaded {
         Error(problem) => return failed(io, var r, loader.sources, problem),
         Cache(cache) => {
+            var module = ir::new_module(var r);
             let result = try loader.load_std_package(var r, var tree, cache.graph, false);
             match result {
                 Error(problem) => return failed(io, var r, loader.sources, problem),
                 Program(program) => {
                     let library = production_program(var r, tree, program);
-                    if !try lower_std(io, var r, target, inventory.as_bytes(), cache, loader, var tree, library, var ir_pack) {
+                    if !try lower_std(io, var r, target, inventory.as_bytes(), cache, loader, var tree, library, var module, var ir_pack) {
                         return false;
                     }
                 },
             }
             if !modcache::build_embedded_std_pack(io, var r, cache, inventory.as_bytes(), var iface_pack) {
                 return generation_error(io, "error: cannot encode the std interface");
+            }
+            if !try generate_native(
+                io, var r, lib_dir, var options, machine, cache.error_codes, iface_pack.as_bytes(), var module, var runtime_pack, var cg_pack
+            ) {
+                return false;
             }
         },
     }
@@ -251,6 +267,10 @@ pub fn generate(
     try fs::create_dir_all(io, destination);
     let iface_path = fsutil::path_join(var r, destination, "std_pack.bin");
     let ir_path = fsutil::path_join(var r, destination, "std_ir_host.bin");
+    let runtime_path = fsutil::path_join(var r, destination, "runtime_host.bin");
+    let cg_path = fsutil::path_join(var r, destination, "cg_seed_host.bin");
+    try fs::write_file_atomic(io, var r, runtime_path.as_bytes(), runtime_pack.as_bytes());
+    try fs::write_file_atomic(io, var r, cg_path.as_bytes(), cg_pack.as_bytes());
     try fs::write_file_atomic(io, var r, iface_path.as_bytes(), iface_pack.as_bytes());
     try fs::write_file_atomic(io, var r, ir_path.as_bytes(), ir_pack.as_bytes());
     return true;

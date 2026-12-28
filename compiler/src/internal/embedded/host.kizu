@@ -1,0 +1,113 @@
+import compiler::internal::direct;
+import compiler::internal::fsutil;
+import compiler::internal::ir;
+import compiler::internal::modcache;
+import compiler::internal::native;
+import compiler::internal::parallel;
+import compiler::internal::project;
+import compiler::internal::source;
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::string;
+
+fn host_key(
+    io: Io,
+    var r: mem::Region,
+    lib_dir: []u8,
+    options: native::Options,
+    machine: native::Machine,
+    codes: project::StdErrorCodes,
+    iface: []u8
+) -> string::String {
+    var key = string::new(var r);
+    if mem::len(iface) < 32 {
+        return move key;
+    }
+    project::pack_put_bytes(var r, var key, triple_for(options.target));
+    project::pack_put_bytes(var r, var key, stdtarget::cpu_name(machine.cpu));
+    project::pack_put_bytes(var r, var key, direct::object_target(machine.arch, machine.format));
+    key.append_bytes(var r, iface[mem::len(iface) - 32..mem::len(iface)]);
+    if !native::runtime_inputs(io, var r, lib_dir, options, machine, codes, var key) {
+        key.clear();
+    }
+    return move key;
+}
+
+pub fn native_key(
+    io: Io,
+    var r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    lib_dir: []u8,
+    options: native::Options,
+    machine: native::Machine,
+    codes: project::StdErrorCodes,
+    verified_std: bool,
+    tests: bool
+) -> string::String {
+    if !verified_std {
+        let triple = options.triple.as_bytes();
+        let target = if mem::len(triple) == 0 { "native" } else { triple };
+        if !tests or !eligible(options.target, machine.cpu, target, options.cpu.as_bytes()) {
+            return string::new(var r);
+        }
+        region scratch(r) {
+            var digest = string::new(var scratch);
+            let _ = modcache::load_embedded_std_pack(io, var scratch, var pool, lib_dir, interface_bytes(), var digest) orelse return string::new(var r);
+        }
+    }
+    return host_key(io, var r, lib_dir, options, machine, codes, interface_bytes());
+}
+
+fn generate_native(
+    io: Io,
+    var r: mem::Region,
+    lib_dir: []u8,
+    var options: native::Options in _,
+    machine: native::Machine,
+    codes: project::StdErrorCodes,
+    iface: []u8,
+    var module: ir::Module,
+    var runtime_pack: string::String,
+    var cg_pack: string::String
+) -> Error!bool {
+    if native::require_runtime_error_sets(var r, codes.sets) |_| {
+        return true;
+    }
+    let identity = host_key(io, var r, lib_dir, options, machine, codes, iface);
+    if identity.len() == 0 {
+        return generation_error(io, "error: inconsistent runtime inputs");
+    }
+    let key = identity.as_bytes();
+    let tmp = try fsutil::create_temp_dir(io, var r, "kizu-native-pack-");
+    let dir = tmp.as_bytes();
+    let file = fsutil::path_join(var r, dir, "payload");
+    let path = file.as_bytes();
+    defer remove_scratch(io, dir, path);
+    var pool = parallel::new_pool(io);
+    defer pool.deinit();
+    var chunks = array::new<string::String>(var r);
+    var sizes = array::new<i64>(var r);
+    for 0..2 |slot| {
+        region one(r) {
+            options.opt = if slot == 0 { ir::OptLevel::None } else { ir::OptLevel::Speed };
+            var object = string::new(var one);
+            if try native::runtime_object(io, var one, var pool, options, machine, codes.sets, var object) |problem| {
+                let sources = source::new(var one);
+                return failed(io, var one, sources, problem);
+            }
+            let packed = try compress_chunk(io, var one, path, object.as_bytes());
+            if packed.len() == 0 {
+                return generation_error(io, "error: zstd failed to compress runtime");
+            }
+            let copy = string::from_bytes(var r, packed.as_bytes());
+            chunks.push(var r, move copy);
+            sizes.push(var r, object.len());
+        }
+    }
+    project::pack_build_container(var r, "KZRT0001", key, chunks, sizes, var runtime_pack);
+    if runtime_pack.len() > native::runtime_pack_limit() {
+        return generation_error(io, "error: embedded runtime exceeds its size budget");
+    }
+    return build_cg_pack(io, var r, var pool, lib_dir, options.target, machine, codes, key, path, var module, var cg_pack);
+}
