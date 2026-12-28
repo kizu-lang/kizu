@@ -12,6 +12,79 @@ import tempfile
 import time
 
 
+def exercise_main_exit_status(invoke, root):
+    package = root / "exit_status"
+    (package / "src" / "helper").mkdir(parents=True)
+    (package / "src" / "helper" / "code.kizu").write_text(
+        'pub fn main() -> u8 { return 7; }\n', encoding="utf-8",
+    )
+    (package / "kizu.toml").write_text('[package]\nname = "app"\n', encoding="utf-8")
+    main = package / "src" / "main.kizu"
+    main.write_text(
+        'import std;\n'
+        'import app::helper;\n'
+        'fn cleanup() { print("done"); }\n'
+        'fn code() -> std::array::Error!u8 { return helper::main(); }\n'
+        'pub fn main() -> std::process::ExitStatus {\n'
+        '    defer cleanup();\n'
+        '    if std::process::arg(0) |arg| {\n'
+        '        if std::mem::len(arg) == 0 { return std::process::ExitStatus::Success; }\n'
+        '        if code() |n| { return std::process::ExitStatus::Specific(n); } else |_| {}\n'
+        '    } else |_| {}\n'
+        '    return std::process::ExitStatus::Failure;\n'
+        '}\n', encoding="utf-8",
+    )
+    binary = root / ("status.exe" if os.name == "nt" else "status")
+    for flags in ((), ("--opt",)):
+        invoke("build", "--target", "native", *flags, "-o", binary, package)
+        for args, status in (([], 1), ([""], 0), (["value"], 7)):
+            run = subprocess.run([binary, *args], capture_output=True, text=True, timeout=10)
+            assert (run.returncode, run.stdout, run.stderr) == (status, "done\n", ""), (flags, run)
+
+    main.write_text(
+        'import std::process;\n'
+        'fn cleanup() { print("done"); }\n'
+        'fn main() -> process::Error!void {\n'
+        '    defer cleanup();\n'
+        '    print(try process::arg(0));\n'
+        '    return;\n'
+        '}\n', encoding="utf-8",
+    )
+    invoke("build", "--target", "native", "--opt", "-o", binary, package)
+    failed = subprocess.run([binary], capture_output=True, text=True, timeout=10)
+    assert (failed.returncode, failed.stdout, failed.stderr) == (
+        1, "done\n", "runtime error: std::process::Error::ArgIndexOutOfBounds\n",
+    ), failed
+
+    standalone = root / "status.kizu"
+    wasm = root / "status.wasm"
+    for prefix, variant, expected in (("", "Failure", 1), ("", "Specific(209)", 209),
+                                      ("process::Error!", "Specific(7)", 7)):
+        standalone.write_text(
+            'import std::process;\n'
+            f'fn main() -> {prefix}process::ExitStatus {{\n'
+            f'    return process::ExitStatus::{variant};\n'
+            '}\n', encoding="utf-8",
+        )
+        for target in ("wasm32-wasi", "wasm32-browser"):
+            invoke("build", "--target", target, "--opt", "--emit", "wasm", "-o", wasm, standalone)
+            run = subprocess.run(
+                ["node", "--no-warnings", "-e",
+                 "const { WASI } = require('node:wasi');"
+                 "const wasi = new WASI({ version: 'preview1', returnOnExit: true });"
+                 "const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));"
+                 "const app = new WebAssembly.Instance(mod, { wasi_snapshot_preview1: wasi.wasiImport,"
+                 "  kizu: { write() { throw Error('unexpected output'); } } });"
+                 "process.exitCode = app.exports.kizu_start ? app.exports.kizu_start() : wasi.start(app);",
+                 str(wasm)], capture_output=True, timeout=10,
+            )
+            assert (run.returncode, run.stdout, run.stderr) == (expected, b"", b""), (target, run)
+
+    main.write_text('pub fn main() -> i64 { return 1; }\n', encoding="utf-8")
+    invoke("build", "--target", "native", "-o", binary, package, error="`main` returns `i64`")
+    invoke("check", package, error="`main` returns `i64`")
+
+
 def exercise_file_times(invoke, root):
     fixture = root / "timestamped"
     fixture.write_bytes(b"before")
@@ -898,6 +971,7 @@ def exercise(kizu, root):
             check=True, cwd=root, timeout=30,
         )
 
+    exercise_main_exit_status(invoke, root)
     exercise_file_times(invoke, root)
     exercise_hostname_targets(invoke, root)
     exercise_stdio_write_errors(invoke, root)
