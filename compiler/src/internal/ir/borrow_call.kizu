@@ -1,0 +1,297 @@
+import std::map;
+import std::mem;
+
+pub fn borrow_call_inputs(var r: mem::Region, var module: Module in r) -> void {
+    region scratch(r) {
+        var functions = map::new<i64, Function>(var scratch);
+        var safe = map::new<i64, bool>(var scratch);
+        for 0..module.functions.len() |index| {
+            let function = module.functions.get_or_panic(index);
+            let id = name_id(module.function_name(function));
+            let _ = functions.put(var scratch, id, function);
+            if borrow_body_candidate(module, function) {
+                let _ = safe.put(var scratch, id, true);
+            }
+        }
+        retain_closed_functions(var scratch, module, var safe);
+        for 0..module.functions.len() |index| {
+            let function = module.functions.get_or_panic(index);
+            region local(scratch) {
+                borrow_function_inputs(var r, var local, var module, function, functions, safe);
+            }
+        }
+    }
+}
+
+fn borrow_function_inputs(
+    var r: mem::Region, var local: mem::Region, var module: Module in r, function: Function,
+    functions: map::Map<i64, Function>, safe: map::Map<i64, bool>
+) -> void {
+    var uses = map::new<i64, i64>(var local);
+    let unsafe_caller = module.unsafe_functions.contains(name_id(module.function_name(function)));
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var start = 0;
+        var has_load = false;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            let pos = index;
+            index = index + 1;
+            let op = module.instr_op(instr);
+            let cleanup = input_has_cleanup(module, instr);
+            if (op == Op::RefLoad or op == Op::FieldRef) and !cleanup {
+                has_load = true;
+                continue;
+            }
+            if op == Op::Call and has_load {
+                borrow_inputs_at_call(
+                    var r, var local, var module, function, block, start, pos, instr, var uses, unsafe_caller, functions, safe
+                );
+            }
+            if op == Op::Call and has_load and !cleanup and plain_closed_call(module, instr, safe) {
+                continue;
+            }
+            if instr_may_write_memory(module, instr) or cleanup {
+                start = index;
+                has_load = false;
+            }
+        }
+    }
+}
+
+fn input_has_cleanup(module: Module, instr: Instr) -> bool {
+    let node = module.instrs.at(instr.node);
+    return node.cleanups.len() > 0;
+}
+
+fn borrow_inputs_at_call(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, function: Function, block: Block,
+    start: i64, end: i64, instr: Instr, var uses: map::Map<i64, i64> in scratch, unsafe_caller: bool,
+    functions: map::Map<i64, Function>, safe: map::Map<i64, bool>
+) -> void {
+    let callee = direct_input_callee(module, instr, functions) orelse return;
+    let count = module.function_param_count(callee);
+    for 0..count |i| {
+        let param = module.function_param(callee, i) orelse return;
+        if param.passing != Passing::CopyAddress {
+            continue;
+        }
+        let arg = index_snapshot_arg(module, instr, i);
+        if module.names.is_reference_type(arg.type_name) {
+            continue;
+        }
+        let load = input_load(module, block, start, end, arg) orelse continue;
+        if !ir_param_matches_copy_address(module, param, arg.type_name) or
+            !is_pure_plain_data(module, arg.type_name) {
+            continue;
+        }
+        if uses.len() == 0 {
+            collect_value_use_counts(var scratch, module, function, var uses);
+        }
+        if (uses.get(name_id(arg.name)) orelse 0) != 1 {
+            continue;
+        }
+        let closed = safe.get(name_id(module.function_name(callee))) orelse false;
+        let disjoint = closed and other_inputs_disjoint(module, block, instr, load, callee, i, arg.type_name, unsafe_caller);
+        if !disjoint and !read_before_effects(var scratch, module, callee, param, safe) {
+            continue;
+        }
+        let borrowed = Value { name: arg.name, type_name: param.type_name };
+        if module.instrs.at_mut(load.node) |node| {
+            node.result = borrowed;
+            if node.op == Op::FieldRef {
+                node.op = Op::FieldAddr;
+            } else {
+                node.op = Op::Cast;
+                node.immediate = param.type_name;
+            }
+        }
+        if module.instrs.at_mut(instr.node) |node| {
+            node.args[i] = borrowed;
+        }
+    }
+}
+
+fn direct_input_callee(module: Module, instr: Instr, functions: map::Map<i64, Function>) -> ?Function {
+    let call = module.instrs.at(instr.node);
+    if !is_empty(call.extern_abi) or !is_empty(call.extern_name) or call.cleanups.len() > 0 {
+        return null;
+    }
+    let callee = functions.get(name_id(call.operand)) orelse return null;
+    if module.function_param_count(callee) != call.args.len() {
+        return null;
+    }
+    let result = module.function_return(callee);
+    if !is_pure_plain_data(module, result) {
+        return null;
+    }
+    return callee;
+}
+
+fn input_load(module: Module, block: Block, start: i64, end: i64, arg: Value) -> ?Instr {
+    var i = end;
+    while i > start {
+        i = i - 1;
+        let instr = block_instr_at(module, block, i) orelse return null;
+        let node = module.instrs.at(instr.node);
+        if !same_value(node.result, arg) {
+            continue;
+        }
+        if (node.op == Op::RefLoad or node.op == Op::FieldRef) and node.cleanups.len() == 0 and
+            module.names.is_mutable_reference_type(index_snapshot_arg(module, instr, 0).type_name) {
+            return instr;
+        }
+        return null;
+    }
+    return null;
+}
+
+fn other_inputs_disjoint(
+    module: Module, block: Block, call: Instr, load: Instr, callee: Function, skip: i64, elem: Name, unsafe_caller: bool
+) -> bool {
+    for 0..module.function_param_count(callee) |i| {
+        if i == skip {
+            continue;
+        }
+        let other = module.function_param(callee, i) orelse return false;
+        let alias = ir_param_alias_for_elem_name(module, other, elem);
+        if alias == ParamAlias::MayAlias {
+            return false;
+        }
+        if alias == ParamAlias::OverlapCallerStorage or (unsafe_caller and other.passing == Passing::CallerStorage) {
+            let target = index_snapshot_arg(module, call, i);
+            if !sibling_input_fields(module, block, load, target) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn sibling_input_fields(module: Module, block: Block, load: Instr, target: Value) -> bool {
+    let source = module.instrs.at(load.node);
+    if source.op != Op::FieldRef {
+        return false;
+    }
+    let address = block_last_definition(module, block, target.name) orelse return false;
+    let dest = module.instrs.at(address.node);
+    if dest.op != Op::FieldAddr or same_name(dest.operand, source.operand) {
+        return false;
+    }
+    let base = source.args.get(0) orelse return false;
+    let parent = dest.args.get(0) orelse return false;
+    return same_value(base, parent);
+}
+
+fn borrow_body_candidate(module: Module, function: Function) -> bool {
+    let body = module.function_nodes.at(function.node);
+    if body.blocks.len() == 0 or module.unsafe_functions.contains(name_id(body.name)) {
+        return false;
+    }
+    var bi = 0;
+    while body.blocks.get(bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.cleanups.len() > 0 {
+                return false;
+            }
+            if node.op == Op::Call {
+                if is_empty(node.operand) or !is_empty(node.extern_abi) or !is_empty(node.extern_name) {
+                    return false;
+                }
+            } else if node.op != Op::ConstAddr and !ir_op_safe_in_non_aliasing_callee(module, node) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn read_before_effects(
+    var r: mem::Region, module: Module, function: Function, input: Param, safe: map::Map<i64, bool>
+) -> bool {
+    let body = module.function_nodes.at(function.node);
+    if body.blocks.len() != 1 or module.unsafe_functions.contains(name_id(body.name)) {
+        return false;
+    }
+    let block = body.blocks.get(0) orelse return false;
+    let term = module.block_terminator(block);
+    if term.op != TermOp::Return {
+        return false;
+    }
+    region scratch(r) {
+        var derived = map::new<i64, bool>(var scratch);
+        let _ = derived.put(var scratch, name_id(input.name), true);
+        var locals = map::new<i64, bool>(var scratch);
+        var barrier = false;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.cleanups.len() > 0 or node.op == Op::Phi {
+                return false;
+            }
+            let projection = node.op == Op::FieldAddr or node.op == Op::BufferAddr;
+            let result = name_id(node.result.name);
+            var ai = 0;
+            while instr_read_at(module, instr, ai) |arg| {
+                if derived.contains(name_id(arg.name)) {
+                    if barrier or ai != 0 {
+                        return false;
+                    }
+                    if projection {
+                        let _ = derived.put(var scratch, result, true);
+                    } else if (node.op != Op::RefLoad and node.op != Op::FieldRef) or
+                        !is_pure_plain_data(module, node.result.type_name) {
+                        return false;
+                    }
+                }
+                ai = ai + 1;
+            }
+            if barrier {
+                continue;
+            }
+            if node.op == Op::LocalSlot {
+                let _ = locals.put(var scratch, result, true);
+                continue;
+            }
+            if projection or node.op == Op::RefStore or node.op == Op::FieldRefSet {
+                let base = node.args.get(0) orelse return false;
+                if locals.contains(name_id(base.name)) {
+                    if projection {
+                        let _ = locals.put(var scratch, result, true);
+                    }
+                    continue;
+                }
+            }
+            if node.op == Op::Call {
+                barrier = !plain_closed_call(module, instr, safe);
+            } else if instr_may_write_memory(module, instr) {
+                barrier = true;
+            }
+        }
+        if derived.contains(name_id(term.value.name)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn plain_closed_call(module: Module, instr: Instr, safe: map::Map<i64, bool>) -> bool {
+    let node = module.instrs.at(instr.node);
+    if !is_empty(node.extern_abi) or !is_empty(node.extern_name) or !(safe.get(name_id(node.operand)) orelse false) {
+        return false;
+    }
+    var i = 0;
+    while node.args.get(i) |arg| {
+        i = i + 1;
+        if !is_pure_plain_data(module, arg.type_name) {
+            return false;
+        }
+    }
+    return true;
+}
