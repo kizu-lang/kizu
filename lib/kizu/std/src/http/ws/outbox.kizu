@@ -1,0 +1,197 @@
+enum CloseState {
+    Open,
+    Queued,
+    Sent,
+}
+
+struct QueuedFrame {
+    wire: std::string::String,
+    opcode: Opcode,
+    reply: bool,
+}
+
+pub fn (move self: QueuedFrame) deinit(allocator: Allocator) -> void {
+    self.wire.deinit(allocator);
+}
+
+struct Fragments {
+    count: i64,
+    size: i64,
+}
+
+struct Outbox {
+    frames: std::array::Array<QueuedFrame>,
+    head: i64,
+    offset: i64,
+    pending: i64,
+    limit: i64,
+    fragments: Fragments,
+}
+
+fn outbox_new(allocator: Allocator) -> Outbox {
+    let defaults = default_limits();
+    return Outbox {
+        frames: std::array::new_alloc<QueuedFrame>(allocator),
+        head: 0,
+        offset: 0,
+        pending: 0,
+        limit: defaults.max_message_size + defaults.max_fragments * 14,
+        fragments: Fragments { count: 0, size: 0 },
+    };
+}
+
+fn (move self: Outbox) deinit(allocator: Allocator) -> void {
+    self.frames.deinit(allocator);
+}
+
+fn (self: Outbox) room() -> i64 {
+    if self.pending >= self.limit {
+        return 0;
+    }
+    return self.limit - self.pending;
+}
+
+fn (self: Outbox) fits_message(role: Role, length: i64, chunk: i64) -> bool {
+    let full = (length - 1) / chunk;
+    let masked = role == Role::Client;
+    let tail = frame_header_size(length - full * chunk, masked);
+    let room = self.room();
+    if length > room or tail > room - length {
+        return false;
+    }
+    return full <= (room - length - tail) / frame_header_size(chunk, masked);
+}
+
+fn (var self: Outbox) advance(allocator: Allocator, count: i64, complete: bool) -> void {
+    self.pending = self.pending - count;
+    self.offset = self.offset + count;
+    if !complete {
+        return;
+    }
+    self.offset = 0;
+    self.head = self.head + 1;
+    if self.head == self.frames.len() {
+        self.frames.clear(allocator);
+        self.head = 0;
+        return;
+    }
+    let done = self.frames.replace(self.head - 1, QueuedFrame {
+        wire: std::string::new_alloc(allocator), opcode: Opcode::Continuation, reply: false,
+    });
+    done.deinit(allocator);
+    if self.head >= self.frames.len() - self.head {
+        let keep = self.frames.len() - self.head;
+        for 0..keep |index| {
+            self.frames.swap(index, self.head + index) catch std::internal::builtin::panic("invalid outbox head");
+        }
+        self.truncate(allocator, keep);
+        self.head = 0;
+    }
+}
+
+fn (var self: Outbox) truncate(allocator: Allocator, length: i64) -> void {
+    self.frames.truncate(allocator, length) catch std::internal::builtin::panic("invalid outbox length");
+}
+
+fn (var self: Outbox) discard_unsent_data(allocator: Allocator) -> void {
+    var keep = self.head;
+    for self.head..self.frames.len() |index| {
+        var retain = index == self.head and self.offset > 0;
+        if self.frames.at(index) |frame| {
+            retain = retain or frame.opcode == Opcode::Close or frame.reply;
+            if !retain {
+                self.pending = self.pending - frame.wire.len();
+            }
+        }
+        if retain {
+            if index != keep {
+                self.frames.swap(index, keep) catch std::internal::builtin::panic("invalid outbox index");
+            }
+            keep = keep + 1;
+        }
+    }
+    self.truncate(allocator, keep);
+    if self.pending == 0 {
+        self.frames.clear(allocator);
+        self.head = 0;
+    }
+}
+
+fn (self: Outbox) unsent_pong() -> ?i64 {
+    var index = self.frames.len();
+    while index > self.head {
+        index = index - 1;
+        if index == self.head and self.offset > 0 {
+            break;
+        }
+        if self.frames.at(index) |frame| {
+            if frame.reply and frame.opcode == Opcode::Pong {
+                return index;
+            }
+        }
+    }
+    return null;
+}
+
+fn (var self: Outbox) append(
+    io: Io, allocator: Allocator, role: Role, opcode: Opcode, fin: bool, payload: []u8, reply: bool
+) -> Failure!void {
+    let size = std::mem::len(payload);
+    if is_control_opcode(opcode) and (!fin or size > 125) {
+        return Error::ProtocolError;
+    }
+    let header = frame_header_size(size, role == Role::Client);
+    var replace: ?i64 = null;
+    let room = self.room();
+    if opcode != Opcode::Close and (header > room or size > room - header) {
+        if !reply {
+            return std::net::Error::LimitExceeded;
+        }
+        replace = self.unsent_pong();
+    }
+    if replace == null {
+        try self.frames.reserve_alloc(allocator, 1);
+    }
+    var mask: ?[4]u8 = null;
+    if role == Role::Client {
+        let key = try std::crypto::random_bytes_alloc(io, allocator, 4);
+        defer key.deinit(allocator);
+        let bytes = key.as_bytes();
+        mask = [4]u8{ bytes[0], bytes[1], bytes[2], bytes[3] };
+    }
+    var wire = std::string::new_alloc(allocator);
+    errdefer wire.deinit(allocator);
+    try encode_frame(allocator, fin, opcode, payload, mask, var wire);
+    let length = wire.len();
+    let frame = QueuedFrame { wire: move wire, opcode: opcode, reply: reply };
+    errdefer frame.deinit(allocator);
+    if replace |index| {
+        let old = self.frames.replace(index, move frame);
+        self.pending = self.pending - old.wire.len();
+        old.deinit(allocator);
+    } else {
+        try self.frames.push_alloc(allocator, move frame);
+    }
+    self.pending = self.pending + length;
+    return;
+}
+
+fn (self: Fragments) next(limits: Limits, opcode: Opcode, fin: bool, length: i64) -> Error!Fragments {
+    if (opcode == Opcode::Continuation) != (self.count > 0) {
+        return Error::ProtocolError;
+    }
+    if limits.max_frame_size >= 0 and length > limits.max_frame_size {
+        return Error::FrameTooLarge;
+    }
+    if limits.max_fragments > 0 and self.count >= limits.max_fragments {
+        return Error::TooManyFragments;
+    }
+    if length > 9223372036854775807 - self.size
+        or (limits.max_message_size >= 0 and length > limits.max_message_size - self.size) {
+        return Error::MessageTooLarge;
+    }
+    if fin {
+        return Fragments { count: 0, size: 0 };
+    }
+    return Fragments { count: self.count + 1, size: self.size + length };
+}

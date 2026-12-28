@@ -1,0 +1,505 @@
+import std::fmt;
+import std::http;
+import std::http::ws;
+import std::io;
+import std::mem;
+import std::net;
+import std::string;
+import std::testing;
+import std::thread;
+import std::time;
+
+resource struct Pair {
+    server: ws::Connection,
+    client: ws::Connection,
+}
+
+fn (move self: Pair) deinit(allocator: Allocator) -> void {
+    self.client.deinit(allocator);
+    self.server.deinit(allocator);
+}
+
+struct Destination {
+    port: i64,
+    secure: bool,
+}
+
+fn open_client(move destination: Destination) -> Failure!ws::Connection {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var url = string::new_alloc(allocator);
+    defer url.deinit(allocator);
+    try url.append_bytes_alloc(allocator, if destination.secure { "wss://localhost:" } else { "ws://127.0.0.1:" });
+    try fmt::append_i64_alloc(allocator, var url, destination.port);
+    let config = ws::default_client_config(allocator);
+    defer config.deinit(allocator);
+    if destination.secure {
+        let roots = try load_localhost_roots(handle, allocator);
+        defer roots.deinit(allocator);
+        return ws::connect_secure(handle, allocator, url.as_bytes(), roots, config);
+    }
+    return ws::connect(handle, allocator, url.as_bytes(), config);
+}
+
+fn pair(handle: Io, secure: bool, limits: ws::Limits) -> Failure!Pair {
+    let allocator = mem::page_allocator();
+    var listener = if secure {
+        let chain = try load_localhost_roots(handle, allocator);
+        defer chain.deinit(allocator);
+        let key = try load_localhost_key(handle, allocator);
+        defer key.deinit(allocator);
+        try http::listen_secure(handle, allocator, "127.0.0.1:0", chain, key.as_bytes(), http::default_limits())
+    } else {
+        try http::listen(handle, allocator, "127.0.0.1:0")
+    };
+    defer listener.deinit(allocator);
+    let destination = Destination { port: try listener.local_port(), secure: secure };
+    let spawned = thread::spawn<Destination, Failure!ws::Connection>(handle, allocator, open_client, destination);
+    match spawned {
+        Started(worker) => {
+            errdefer join_client(allocator, move worker);
+            let server = try accept_peer(handle, allocator, var listener, limits);
+            errdefer server.deinit(allocator);
+            let client = try worker.join(allocator);
+            return Pair { server: move server, client: move client };
+        },
+        Failed(failure) => {
+            let _ = failure.take_state();
+            return thread::Error::SpawnFailed;
+        },
+    }
+}
+
+fn join_client(allocator: Allocator, move worker: thread::JoinHandle<Failure!ws::Connection>) -> void {
+    if worker.join(allocator) |client| {
+        client.deinit(allocator);
+    } else |_| {}
+}
+
+fn accept_peer(handle: Io, allocator: Allocator, var listener: http::Server, limits: ws::Limits) -> Failure!ws::Connection {
+    var cfg = ws::default_server_config(allocator);
+    defer cfg.deinit(allocator);
+    cfg.limits = limits;
+    let exchange = try listener.accept_head(handle, allocator);
+    return ws::upgrade(handle, allocator, move exchange, cfg);
+}
+
+fn read_ready(handle: Io, allocator: Allocator, var conn: ws::Connection) -> ws::Failure!ws::Message {
+    var poller = try net::poller_new(handle, 2);
+    defer poller.deinit();
+    try conn.watch_read(handle, var poller, 1);
+    let before = time::after(handle, time::millis(3000));
+    while true {
+        if try conn.read_message_ready(handle, allocator) |msg| {
+            return move msg;
+        }
+        if try poller.wait(handle, before) == 0 {
+            return net::Error::TimedOut;
+        }
+    }
+    return net::Error::TimedOut;
+}
+
+fn expect_quiet(handle: Io, allocator: Allocator, var conn: ws::Connection) -> Failure!void {
+    if try conn.read_message_ready(handle, allocator) |msg| {
+        msg.deinit(allocator);
+        testing::fail("unexpected WebSocket message before flush");
+    }
+    return;
+}
+
+test "WebSocket ready queues Pong and Close, rejects data immediately and sends each response once" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var peers = try pair(handle, false, ws::default_limits());
+    defer peers.deinit(allocator);
+    peers.client.set_write_deadline(time::now(handle));
+    peers.client.set_outbox_limit(0);
+    try peers.server.send_ping(handle, allocator, "superseded");
+    let prior = try read_ready(handle, allocator, var peers.client);
+    defer prior.deinit(allocator);
+    testing::expect(prior.kind == ws::MessageKind::Ping);
+    try peers.server.send_ping(handle, allocator, "echo");
+    let ping = try read_ready(handle, allocator, var peers.client);
+    defer ping.deinit(allocator);
+    testing::expect(ping.kind == ws::MessageKind::Ping);
+    testing::expect(peers.client.has_pending_write());
+    try expect_quiet(handle, allocator, var peers.server);
+    try peers.client.flush_ready(handle, allocator);
+    testing::expect(!peers.client.has_pending_write());
+    let pong = try read_ready(handle, allocator, var peers.server);
+    defer pong.deinit(allocator);
+    testing::expect(pong.kind == ws::MessageKind::Pong);
+    testing::expect_equal<[]u8>("echo", pong.data.as_bytes());
+
+    try peers.server.send_close(handle, allocator, ws::CLOSE_NORMAL, "done");
+    let close = try read_ready(handle, allocator, var peers.client);
+    defer close.deinit(allocator);
+    testing::expect(close.kind == ws::MessageKind::Close);
+    testing::expect(peers.client.close_received() and !peers.client.close_sent());
+    testing::expect(peers.client.has_pending_write() and !peers.client.is_closed());
+    if peers.client.send_text(handle, allocator, "late") {
+        testing::fail("sent data while Close reply pending");
+    } else |err| {
+        expect_ws_err(err, ws::Error::Closed);
+    }
+    if peers.client.queue_binary(handle, allocator, "late") {
+        testing::fail("queued data while Close reply pending");
+    } else |err| {
+        expect_ws_err(err, ws::Error::Closed);
+    }
+    try expect_quiet(handle, allocator, var peers.server);
+    try peers.client.queue_close(handle, allocator, ws::CLOSE_GOING_AWAY, "duplicate");
+    try peers.client.flush_ready(handle, allocator);
+    testing::expect(peers.client.is_closed() and !peers.client.has_pending_write());
+    let reply = try read_ready(handle, allocator, var peers.server);
+    defer reply.deinit(allocator);
+    testing::expect(reply.kind == ws::MessageKind::Close and peers.server.is_closed());
+    testing::expect_equal<u16>(ws::CLOSE_NORMAL, reply.close_code orelse 0);
+    testing::expect_equal<[]u8>("done", reply.data.as_bytes());
+    try peers.client.send_close(handle, allocator, null, "");
+    testing::expect(!peers.client.has_pending_write() and !peers.server.has_pending_write());
+}
+
+fn pressure_payload(allocator: Allocator) -> Failure!string::String {
+    var bytes = string::new_alloc(allocator);
+    errdefer bytes.deinit(allocator);
+    var block = [4096]u8{};
+    for 0..4096 |index| {
+        block[index] = cast<u8>((index * 29 + index / 256) & 255);
+    }
+    for 0..64 |_| {
+        try bytes.append_bytes_alloc(allocator, block.as_bytes());
+    }
+    try bytes.append_bytes_alloc(allocator, "end");
+    return move bytes;
+}
+
+fn number_payload(var bytes: string::String, index: i64) -> void {
+    let data = bytes.as_mut_bytes();
+    data[0] = cast<u8>(index & 255);
+    data[1] = cast<u8>(index >> 8);
+    data[mem::len(data) - 1] = cast<u8>(255 - (index & 255));
+}
+
+fn fill_socket(
+    handle: Io, allocator: Allocator, var sender: ws::Connection, var payload: string::String
+) -> Failure!i64 {
+    sender.set_write_deadline(time::now(handle));
+    let offers = 67108864 / payload.len();
+    for 0..offers |index| {
+        number_payload(var payload, index);
+        try sender.queue_binary(handle, allocator, payload.as_bytes());
+        try sender.flush_ready(handle, allocator);
+        if sender.has_pending_write() {
+            try sender.flush_ready(handle, allocator);
+            if sender.has_pending_write() {
+                return index + 1;
+            }
+        }
+    }
+    testing::fail("peer did not apply backpressure");
+    return 0;
+}
+
+fn run_pressure(secure: bool) -> Failure!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var limits = ws::default_limits();
+    limits.max_frame_size = 32769;
+    var peers = try pair(handle, secure, limits);
+    defer peers.deinit(allocator);
+    var payload = try pressure_payload(allocator);
+    defer payload.deinit(allocator);
+    if secure {
+        payload.truncate(16380) catch return net::Error::InvalidLength;
+    }
+    let sent = try fill_socket(handle, allocator, var peers.server, var payload);
+    try peers.client.send_ping(handle, allocator, "while blocked");
+    let ping = try read_ready(handle, allocator, var peers.server);
+    defer ping.deinit(allocator);
+    testing::expect(ping.kind == ws::MessageKind::Ping);
+    var fragmented = try pressure_payload(allocator);
+    defer fragmented.deinit(allocator);
+    number_payload(var fragmented, sent);
+    try peers.server.queue_binary(handle, allocator, fragmented.as_bytes());
+    try peers.server.queue_text(handle, allocator, "tail");
+
+    var poller = try net::poller_new(handle, 4);
+    defer poller.deinit();
+    try peers.server.watch_write(handle, var poller, 10);
+    try peers.client.watch_read(handle, var poller, 20);
+    let deadline = time::after(handle, time::millis(15000));
+    var received = 0;
+    var resumed = false;
+    while received < sent + 3 {
+        let count = try poller.wait(handle, deadline);
+        if count == 0 {
+            return net::Error::TimedOut;
+        }
+        var writable = false;
+        var readable = false;
+        for 0..count |index| {
+            if poller.ready(index) |event| {
+                if event.token == 10 and event.writable { writable = true; }
+                if event.token == 20 and event.readable { readable = true; }
+            }
+        }
+        if writable {
+            resumed = true;
+            try peers.server.flush_ready(handle, allocator);
+            if !peers.server.has_pending_write() {
+                try peers.server.watch_read(handle, var poller, 10);
+            }
+        }
+        if readable {
+            while try peers.client.read_message_ready(handle, allocator) |msg| {
+                defer msg.deinit(allocator);
+                if received < sent {
+                    number_payload(var payload, received);
+                    testing::expect(msg.kind == ws::MessageKind::Binary);
+                    testing::expect_equal<[]u8>(payload.as_bytes(), msg.data.as_bytes());
+                } else if received == sent {
+                    testing::expect(msg.kind == ws::MessageKind::Pong);
+                    testing::expect_equal<[]u8>("while blocked", msg.data.as_bytes());
+                } else if received == sent + 1 {
+                    testing::expect(msg.kind == ws::MessageKind::Binary);
+                    testing::expect_equal<[]u8>(fragmented.as_bytes(), msg.data.as_bytes());
+                } else {
+                    testing::expect(received == sent + 2 and msg.kind == ws::MessageKind::Text);
+                    testing::expect_equal<[]u8>("tail", msg.data.as_bytes());
+                }
+                received = received + 1;
+            }
+        }
+    }
+    testing::expect(resumed and !peers.server.has_pending_write());
+    testing::expect_equal<i64>(0, try poller.wait(handle, time::now(handle)));
+    return;
+}
+
+test "WebSocket ready resumes ordered ws frames after the peer stops reading" {
+    try run_pressure(false);
+}
+
+test "WebSocket ready resumes ordered wss frames after the peer stops reading" {
+    try run_pressure(true);
+}
+
+test "WebSocket ready poller reads a request while pushing events on the same socket" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var peers = try pair(handle, false, ws::default_limits());
+    defer peers.deinit(allocator);
+    var poller = try net::poller_new(handle, 4);
+    defer poller.deinit();
+    try peers.server.queue_text(handle, allocator, "push");
+    try peers.server.watch(handle, var poller, 7, net::Interest::ReadWrite);
+    try peers.client.send_text(handle, allocator, "request");
+    let deadline = time::after(handle, time::millis(3000));
+    var answered = false;
+    while !answered or peers.server.has_pending_write() {
+        let count = try poller.wait(handle, deadline);
+        testing::expect(count > 0);
+        for 0..count |index| {
+            if poller.ready(index) |event| {
+                testing::expect_equal<i64>(7, event.token);
+                if event.readable {
+                    if try peers.server.read_message_ready(handle, allocator) |request| {
+                        defer request.deinit(allocator);
+                        testing::expect_equal<[]u8>("request", request.data.as_bytes());
+                        try peers.server.queue_text(handle, allocator, "response");
+                        answered = true;
+                    }
+                }
+                if event.writable {
+                    try peers.server.flush_ready(handle, allocator);
+                }
+            }
+        }
+        if peers.server.has_pending_write() {
+            try peers.server.watch(handle, var poller, 7, net::Interest::ReadWrite);
+        } else {
+            try peers.server.watch_read(handle, var poller, 7);
+        }
+    }
+    let first = try read_ready(handle, allocator, var peers.client);
+    defer first.deinit(allocator);
+    let second = try read_ready(handle, allocator, var peers.client);
+    defer second.deinit(allocator);
+    testing::expect_equal<[]u8>("push", first.data.as_bytes());
+    testing::expect_equal<[]u8>("response", second.data.as_bytes());
+    testing::expect_equal<i64>(0, try poller.wait(handle, time::now(handle)));
+}
+
+test "WebSocket ready bounds wire bytes and rolls back rejected fragmented messages" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var limits = ws::default_limits();
+    limits.max_frame_size = 3;
+    limits.max_message_size = 8;
+    limits.max_fragments = 2;
+    var peers = try pair(handle, false, limits);
+    defer peers.deinit(allocator);
+    peers.server.set_outbox_limit(8);
+    let text = [5]u8{ 'A', 0xf0, 0x9f, 0x8e, 0x89 };
+    if peers.server.queue_text(handle, allocator, text.as_bytes()) {
+        testing::fail("partial message exceeded the queue limit");
+    } else |err| {
+        testing::expect(err == net::Error::LimitExceeded);
+    }
+    testing::expect(!peers.server.has_pending_write());
+    if peers.server.queue_frame(handle, allocator, ws::Opcode::Binary, true, "1234") {
+        testing::fail("oversized explicit frame accepted");
+    } else |err| {
+        expect_ws_err(err, ws::Error::FrameTooLarge);
+    }
+    if peers.server.queue_binary(handle, allocator, "123456789") {
+        testing::fail("oversized message accepted");
+    } else |err| {
+        expect_ws_err(err, ws::Error::MessageTooLarge);
+    }
+    if peers.server.queue_binary(handle, allocator, "1234567") {
+        testing::fail("too many fragments accepted");
+    } else |err| {
+        expect_ws_err(err, ws::Error::TooManyFragments);
+    }
+    peers.server.set_outbox_limit(9);
+    try peers.server.queue_text(handle, allocator, text.as_bytes());
+    try peers.server.flush_ready(handle, allocator);
+    let joined = try read_ready(handle, allocator, var peers.client);
+    defer joined.deinit(allocator);
+    testing::expect(joined.kind == ws::MessageKind::Text);
+    testing::expect_equal<[]u8>(text.as_bytes(), joined.data.as_bytes());
+
+    peers.client.set_outbox_limit(7);
+    try peers.client.queue_frame(handle, allocator, ws::Opcode::Binary, false, "a");
+    if peers.client.queue_frame(handle, allocator, ws::Opcode::Continuation, true, "b") {
+        testing::fail("masked header did not count toward limit");
+    } else |err| {
+        testing::expect(err == net::Error::LimitExceeded);
+    }
+    try peers.client.flush_ready(handle, allocator);
+    if peers.client.queue_text(handle, allocator, "x") {
+        testing::fail("new message during fragmentation");
+    } else |err| {
+        expect_ws_err(err, ws::Error::ProtocolError);
+    }
+    try peers.client.queue_frame(handle, allocator, ws::Opcode::Continuation, true, "b");
+    try peers.client.send_text(handle, allocator, "c");
+    let binary = try read_ready(handle, allocator, var peers.server);
+    defer binary.deinit(allocator);
+    testing::expect(binary.kind == ws::MessageKind::Binary);
+    testing::expect_equal<[]u8>("ab", binary.data.as_bytes());
+    let last = try read_ready(handle, allocator, var peers.server);
+    defer last.deinit(allocator);
+    testing::expect_equal<[]u8>("c", last.data.as_bytes());
+}
+
+fn close_while_blocked(violation: bool) -> Failure!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var listener = try http::listen(handle, allocator, "127.0.0.1:0");
+    defer listener.deinit(allocator);
+    let socket = try connect_raw_loopback(handle, allocator, try listener.local_port());
+    var raw = http::take(allocator, move socket, http::default_limits());
+    errdefer raw.deinit(allocator);
+    let config = ws::default_client_config(allocator);
+    defer config.deinit(allocator);
+    let url = try ws::parse_url(allocator, "ws://127.0.0.1/close");
+    defer url.deinit(allocator);
+    let key = try ws::send_client_upgrade(handle, allocator, var raw, url, config);
+    defer key.deinit(allocator);
+    var server = try accept_peer(handle, allocator, var listener, ws::default_limits());
+    defer server.deinit(allocator);
+    if violation {
+        try raw.write_all(handle, allocator, "\x81\x00");
+    }
+    var client = try ws::finish_client_upgrade(handle, allocator, move raw, key.as_bytes(), config);
+    defer client.deinit(allocator);
+    var payload = try pressure_payload(allocator);
+    defer payload.deinit(allocator);
+    let sent = try fill_socket(handle, allocator, var server, var payload);
+    try server.queue_text(handle, allocator, "discard unsent data");
+    if violation {
+        if read_ready(handle, allocator, var server) |msg| {
+            msg.deinit(allocator);
+            testing::fail("accepted invalid frame while blocked");
+        } else |err| {
+            expect_ws_err(err, ws::Error::UnmaskedFrame);
+        }
+    } else {
+        try client.send_close(handle, allocator, ws::CLOSE_NORMAL, "stop");
+        let request = try read_ready(handle, allocator, var server);
+        defer request.deinit(allocator);
+        testing::expect(request.kind == ws::MessageKind::Close and server.close_received());
+    }
+    testing::expect(server.has_pending_write() and !server.close_sent());
+    if server.queue_text(handle, allocator, "late") {
+        testing::fail("queued data after starting Close");
+    } else |err| {
+        expect_ws_err(err, ws::Error::Closed);
+    }
+
+    var poller = try net::poller_new(handle, 4);
+    defer poller.deinit();
+    try server.watch_write(handle, var poller, 1);
+    try client.watch_read(handle, var poller, 2);
+    let deadline = time::after(handle, time::millis(5000));
+    var received = 0;
+    while !client.close_received() {
+        if server.has_pending_write() {
+            try server.flush_ready(handle, allocator);
+            if !server.has_pending_write() {
+                try server.watch_read(handle, var poller, 1);
+            }
+        }
+        while try client.read_message_ready(handle, allocator) |msg| {
+            defer msg.deinit(allocator);
+            if msg.kind == ws::MessageKind::Close {
+                let code = if violation { ws::CLOSE_PROTOCOL_ERROR } else { ws::CLOSE_NORMAL };
+                testing::expect_equal<u16>(code, msg.close_code orelse 0);
+                break;
+            }
+            testing::expect(msg.kind == ws::MessageKind::Binary and received < sent);
+            number_payload(var payload, received);
+            testing::expect_equal<[]u8>(payload.as_bytes(), msg.data.as_bytes());
+            received = received + 1;
+        }
+        if !client.close_received() and try poller.wait(handle, deadline) == 0 {
+            return net::Error::TimedOut;
+        }
+    }
+    testing::expect(received >= sent - 1 and received <= sent);
+    testing::expect(server.close_sent() and !server.has_pending_write());
+    return;
+}
+
+test "WebSocket ready preserves an in-flight frame and drops unsent data on peer Close or protocol failure" {
+    try close_while_blocked(false);
+    try close_while_blocked(true);
+}
+
+test "WebSocket ready keeps expired blocking writes out of the queue and resumes explicit writes" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var peers = try pair(handle, false, ws::default_limits());
+    defer peers.deinit(allocator);
+    peers.server.set_write_deadline(time::now(handle));
+    if peers.server.send_text(handle, allocator, "expired") {
+        testing::fail("blocking send ignored expired deadline");
+    } else |err| {
+        testing::expect(err == net::Error::TimedOut);
+    }
+    testing::expect(!peers.server.has_pending_write());
+    try peers.server.queue_text(handle, allocator, "queued");
+    try peers.server.flush_ready(handle, allocator);
+    peers.server.clear_write_deadline();
+    try peers.server.send_binary(handle, allocator, "next");
+    let first = try read_ready(handle, allocator, var peers.client);
+    defer first.deinit(allocator);
+    testing::expect_equal<[]u8>("queued", first.data.as_bytes());
+    let second = try read_ready(handle, allocator, var peers.client);
+    defer second.deinit(allocator);
+    testing::expect_equal<[]u8>("next", second.data.as_bytes());
+}

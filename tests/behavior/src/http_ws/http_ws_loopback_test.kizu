@@ -104,6 +104,11 @@ fn loopback_server(move args: LoopbackArgs) -> Failure!void {
         testing::fail("expected close code");
     }
     testing::expect_equal<[]u8>("clean", closing.data.as_bytes());
+    if conn.send_fragment(handle, allocator, ws::Opcode::Binary, true, "late") {
+        testing::fail("sent data after receiving Close");
+    } else |err| {
+        expect_ws_err(err, ws::Error::Closed);
+    }
     try conn.close(handle, allocator, ws::CLOSE_NORMAL, "clean");
     try conn.close(handle, allocator, ws::CLOSE_NORMAL, "clean");
     testing::expect(conn.is_closed());
@@ -307,6 +312,17 @@ fn run_wire_violation_case(
     expected_close_code: u16,
     max_frame: i64
 ) -> Failure!void {
+    try check_wire_violation(bad_frame, expected_err, expected_close_code, max_frame, false);
+    return check_wire_violation(bad_frame, expected_err, expected_close_code, max_frame, true);
+}
+
+fn check_wire_violation(
+    bad_frame: []u8,
+    expected_err: ws::Error,
+    expected_close_code: u16,
+    max_frame: i64,
+    ready: bool
+) -> Failure!void {
     let handle = io::blocking();
     let allocator = mem::page_allocator();
     var server = try http::listen(handle, allocator, "127.0.0.1:0");
@@ -337,7 +353,24 @@ fn run_wire_violation_case(
 
     // Write the offending raw frame and verify server returns expected_err AND sends Close(expected_close_code)
     try http_conn.write_all(handle, allocator, bad_frame);
-    if sconn.read_message(handle, allocator) |m| {
+    if ready {
+        sconn.set_write_deadline(time::now(handle));
+        sconn.set_outbox_limit(0);
+        if read_ready(handle, allocator, var sconn) |msg| {
+            msg.deinit(allocator);
+            testing::fail("ready read accepted invalid frame");
+        } else |err| {
+            expect_ws_err(err, expected_err);
+        }
+        testing::expect(sconn.has_pending_write() and !sconn.close_sent());
+        var probe = string::new_alloc(allocator);
+        defer probe.deinit(allocator);
+        if try http_conn.read_ready_into(handle, allocator, var probe, 128) |_| {
+            testing::fail("ready read wrote before flush");
+        }
+        try sconn.flush_ready(handle, allocator);
+        testing::expect(!sconn.has_pending_write() and sconn.close_sent());
+    } else if sconn.read_message(handle, allocator) |m| {
         m.deinit(allocator);
         testing::fail("server accepted invalid frame");
     } else |err| {
