@@ -1,0 +1,184 @@
+pub fn (var self: Connection) set_outbox_limit(max_bytes: i64) -> void {
+    self.outbox.limit = max_bytes;
+}
+
+pub fn (self: Connection) has_pending_write() -> bool {
+    return self.outbox.pending > 0 or self.transport.has_pending_write();
+}
+
+pub fn (var self: Connection) flush_ready(io: Io, allocator: Allocator) -> Failure!void {
+    let deadline = self.limits.deadline;
+    return self.flush_available(io, allocator, deadline);
+}
+
+fn (var self: Connection) flush_available(
+    io: Io, allocator: Allocator, deadline: ?std::time::Instant
+) -> Failure!void {
+    while self.outbox.pending > 0 {
+        try check_write_deadline(io, deadline);
+        var accepted = 0;
+        var remaining = 0;
+        if self.outbox.frames.at(self.outbox.head) |frame| {
+            let bytes = frame.wire.as_bytes();
+            remaining = frame.wire.len() - self.outbox.offset;
+            accepted = try self.transport.write_some(io, allocator, bytes[self.outbox.offset..frame.wire.len()]);
+        } else {
+            std::internal::builtin::panic("missing pending frame");
+        }
+        if accepted == 0 {
+            return;
+        }
+        self.outbox.advance(allocator, accepted, accepted == remaining);
+    }
+    if self.transport.has_pending_write() {
+        try check_write_deadline(io, deadline);
+        try self.transport.flush_ready(io);
+    }
+    if self.close_state == CloseState::Queued and !self.has_pending_write() {
+        self.close_state = CloseState::Sent;
+    }
+    return;
+}
+
+fn (self: Connection) blocking_write_deadline(io: Io) -> ?std::time::Instant {
+    if self.custom_write_deadline {
+        return earlier(self.write_deadline, self.limits.deadline);
+    }
+    return ws_phase_deadline(io, self.limits.write_millis, self.limits.deadline);
+}
+
+fn check_write_deadline(io: Io, deadline: ?std::time::Instant) -> std::net::Error!void {
+    if deadline |at| {
+        if !std::time::now(io).before(at) {
+            return std::net::Error::TimedOut;
+        }
+    }
+    return;
+}
+
+fn (var self: Connection) begin_send(io: Io, allocator: Allocator) -> Failure!?std::time::Instant {
+    if !self.can_send() {
+        return Error::Closed;
+    }
+    let deadline = self.blocking_write_deadline(io);
+    if self.has_pending_write() {
+        try self.flush_wait(io, allocator, deadline);
+    }
+    try check_write_deadline(io, deadline);
+    return deadline;
+}
+
+fn (var self: Connection) flush_wait(
+    io: Io, allocator: Allocator, deadline: ?std::time::Instant
+) -> Failure!void {
+    try self.flush_available(io, allocator, deadline);
+    if !self.has_pending_write() {
+        return;
+    }
+    var poller = try std::net::poller_new(io, 1);
+    defer poller.deinit();
+    try self.watch_write(io, var poller, 0);
+    while self.has_pending_write() {
+        if try poller.wait(io, deadline) == 0 {
+            return std::net::Error::TimedOut;
+        }
+        try self.flush_available(io, allocator, deadline);
+    }
+    return;
+}
+
+fn (self: Connection) can_send() -> bool {
+    return self.close_state == CloseState::Open and !self.close_received;
+}
+
+pub fn (var self: Connection) queue_frame(
+    io: Io, allocator: Allocator, opcode: Opcode, fin: bool, payload: []u8
+) -> Failure!void {
+    if opcode == Opcode::Close {
+        if !fin {
+            return Error::ProtocolError;
+        }
+        let close_frame = try decode_close_payload(allocator, payload);
+        defer close_frame.deinit(allocator);
+        return self.queue_close(io, allocator, close_frame.code, close_frame.reason.as_bytes());
+    }
+    if !self.can_send() {
+        return Error::Closed;
+    }
+    var fragments = self.outbox.fragments;
+    if !is_control_opcode(opcode) {
+        fragments = try fragments.next(self.limits, opcode, fin, std::mem::len(payload));
+        if opcode == Opcode::Text and fin and !std::unicode::is_valid_utf8(payload) {
+            return Error::InvalidUtf8;
+        }
+    }
+    try self.outbox.append(io, allocator, self.role, opcode, fin, payload, false);
+    self.outbox.fragments = fragments;
+    return;
+}
+
+pub fn (var self: Connection) queue_close(
+    io: Io, allocator: Allocator, code: ?u16, reason: []u8
+) -> Failure!void {
+    if self.close_state != CloseState::Open {
+        return;
+    }
+    var payload = std::string::new_alloc(allocator);
+    defer payload.deinit(allocator);
+    try encode_close_payload(allocator, code, reason, var payload);
+    try self.outbox.append(io, allocator, self.role, Opcode::Close, true, payload.as_bytes(), false);
+    self.close_state = CloseState::Queued;
+    return;
+}
+
+pub fn (var self: Connection) queue_text(io: Io, allocator: Allocator, text: []u8) -> Failure!void {
+    return self.queue_message(io, allocator, Opcode::Text, text);
+}
+
+pub fn (var self: Connection) queue_binary(io: Io, allocator: Allocator, data: []u8) -> Failure!void {
+    return self.queue_message(io, allocator, Opcode::Binary, data);
+}
+
+fn (var self: Connection) queue_message(
+    io: Io, allocator: Allocator, opcode: Opcode, data: []u8
+) -> Failure!void {
+    let length = std::mem::len(data);
+    let chunk = self.limits.max_frame_size;
+    if chunk <= 0 or length <= chunk {
+        return self.queue_frame(io, allocator, opcode, true, data);
+    }
+    if !self.can_send() {
+        return Error::Closed;
+    }
+    if self.outbox.fragments.count > 0 {
+        return Error::ProtocolError;
+    }
+    if self.limits.max_message_size >= 0 and length > self.limits.max_message_size {
+        return Error::MessageTooLarge;
+    }
+    if self.limits.max_fragments > 0 and (length - 1) / chunk >= self.limits.max_fragments {
+        return Error::TooManyFragments;
+    }
+    if !self.outbox.fits_message(self.role, length, chunk) {
+        return std::net::Error::LimitExceeded;
+    }
+    if opcode == Opcode::Text and !std::unicode::is_valid_utf8(data) {
+        return Error::InvalidUtf8;
+    }
+    let saved = self.outbox.frames.len();
+    let bytes = self.outbox.pending;
+    errdefer self.rollback_message(allocator, saved, bytes);
+    var at = 0;
+    while at < length {
+        let end = if chunk < length - at { at + chunk } else { length };
+        let kind = if at == 0 { opcode } else { Opcode::Continuation };
+        try self.outbox.append(io, allocator, self.role, kind, end == length, data[at..end], false);
+        at = end;
+    }
+    return;
+}
+
+fn (var self: Connection) rollback_message(allocator: Allocator, saved: i64, bytes: i64) -> void {
+    self.outbox.truncate(allocator, saved);
+    self.outbox.pending = bytes;
+}

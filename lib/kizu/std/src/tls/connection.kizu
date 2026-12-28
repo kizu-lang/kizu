@@ -488,9 +488,9 @@ fn (var self: Connection) send(
     var record = std::string::new_alloc(allocator);
     defer record.deinit(allocator);
     try self.seal(allocator, content_type, content, var record);
-    self.write_sequence = self.write_sequence + 1;
     let record_bytes = record.as_bytes();
     try self.send_record(io, allocator, record_bytes);
+    self.write_sequence = self.write_sequence + 1;
     return;
 }
 
@@ -516,20 +516,50 @@ fn (var self: Connection) send_plain(
 
 fn (var self: Connection) send_record(io: Io, allocator: Allocator, bytes: []u8) -> std::tls::Failure!void {
     if self.queue_writes {
-        if std::mem::len(bytes) > 1048576 - self.queued.len() {
+        let pending = self.queued.len() - self.queued_at;
+        if std::mem::len(bytes) > 1048576 - pending {
             return std::net::Error::LimitExceeded;
+        }
+        if std::mem::len(bytes) > 1048576 - self.queued.len() {
+            {
+                let held = self.queued.as_mut_bytes();
+                for 0..pending |i| {
+                    held[i] = held[self.queued_at + i];
+                }
+            }
+            self.queued.truncate(pending) catch std::internal::builtin::panic("invalid TLS queue offset");
+            self.queued_at = 0;
         }
         try self.queued.append_bytes_alloc(allocator, bytes);
         return;
+    }
+    errdefer self.abort_write();
+    if self.has_queued_writes() {
+        {
+            let held = self.queued.as_bytes();
+            try self.stream.write_all(io, held[self.queued_at..self.queued.len()]);
+        }
+        self.queued.clear();
+        self.queued_at = 0;
     }
     try self.stream.write_all(io, bytes);
     return;
 }
 
+fn (var self: Connection) set_queued_writes(enabled: bool) -> void {
+    self.queue_writes = enabled;
+}
+
+fn (var self: Connection) abort_write() -> void {
+    self.engine.set_closed();
+    self.queued.clear();
+    self.queued_at = 0;
+}
+
 /// Enables caller-driven writes. Writes queue up to 1 MiB of records.
 /// Drive flush_ready to send them and reclaim queue space.
 pub fn (var self: Connection) enable_queued_writes() -> void {
-    self.queue_writes = true;
+    self.set_queued_writes(true);
 }
 
 /// Reports whether TLS records still need to be written to the socket.
@@ -539,6 +569,7 @@ pub fn (self: Connection) has_queued_writes() -> bool {
 
 /// Sends the available prefix of queued records without waiting for writability.
 pub fn (var self: Connection) flush_ready(io: Io) -> std::tls::Failure!void {
+    errdefer self.abort_write();
     if self.queued_at < self.queued.len() {
         let bytes = self.queued.as_bytes();
         self.queued_at = self.queued_at + try self.stream.write_some(io, bytes[self.queued_at..self.queued.len()]);
@@ -548,6 +579,29 @@ pub fn (var self: Connection) flush_ready(io: Io) -> std::tls::Failure!void {
         self.queued_at = 0;
     }
     return;
+}
+
+pub fn (var self: Connection) write_some(io: Io, allocator: Allocator, bytes: []u8) -> std::tls::Failure!i64 {
+    if !self.connected() {
+        return std::tls::Error::Closed;
+    }
+    if self.has_queued_writes() {
+        try self.flush_ready(io);
+        if self.has_queued_writes() {
+            return 0;
+        }
+    }
+    let length = std::mem::len(bytes);
+    if length == 0 {
+        return 0;
+    }
+    let take = if length > 16384 { 16384 } else { length };
+    let queued = self.queue_writes;
+    self.enable_queued_writes();
+    defer self.set_queued_writes(queued);
+    try self.send(io, allocator, std::tls::internal::content_application_data(), bytes[0..take]);
+    try self.flush_ready(io);
+    return take;
 }
 
 fn (self: Connection) seal(
@@ -626,6 +680,9 @@ pub fn (var self: Connection) read_ready(
     var out: std::string::String,
     max: i64
 ) -> std::tls::Failure!?i64 {
+    let queued = self.queue_writes;
+    self.enable_queued_writes();
+    defer self.set_queued_writes(queued);
     while self.plain.len() == self.plain_at {
         if !self.connected() {
             return 0;

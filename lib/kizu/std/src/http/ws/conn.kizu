@@ -1,108 +1,17 @@
-resource union Transport {
-    Server(std::http::Exchange),
-    Client(std::http::Connection),
-}
-
-fn (move self: Transport) deinit(allocator: Allocator) -> void {
-    match self {
-        Server(exchange) => exchange.deinit(allocator),
-        Client(connection) => connection.deinit(allocator),
-    }
-    return;
-}
-
-fn (var self: Transport) read_into(
-    io: Io,
-    allocator: Allocator,
-    var out: std::string::String,
-    max: i64
-) -> std::http::Failure!i64 {
-    return match self {
-        Server(exchange) => exchange.read_into(io, allocator, var out, max),
-        Client(connection) => connection.read_into(io, allocator, var out, max),
-    };
-}
-
-fn (var self: Transport) read_ready_into(
-    io: Io,
-    allocator: Allocator,
-    var out: std::string::String,
-    max: i64
-) -> std::http::Failure!?i64 {
-    return match self {
-        Server(exchange) => exchange.read_ready_into(io, allocator, var out, max),
-        Client(connection) => connection.read_ready_into(io, allocator, var out, max),
-    };
-}
-
-fn (var self: Transport) write_all(
-    io: Io,
-    allocator: Allocator,
-    bytes: []u8
-) -> std::http::Failure!void {
-    match self {
-        Server(exchange) => try exchange.write_all(io, allocator, bytes),
-        Client(connection) => try connection.write_all(io, allocator, bytes),
-    }
-    return;
-}
-
-fn (self: Transport) watch_read(
-    io: Io,
-    var poller: std::net::Poller,
-    token: i64
-) -> std::http::Failure!void {
-    match self {
-        Server(exchange) => try exchange.watch_read(io, var poller, token),
-        Client(connection) => try connection.watch_read(io, var poller, token),
-    }
-    return;
-}
-
-fn (var self: Transport) set_read_deadline(at: ?std::time::Instant) -> void {
-    match self {
-        Server(exchange) => exchange.set_read_deadline(at),
-        Client(connection) => connection.set_read_deadline(at),
-    }
-    return;
-}
-
-fn (var self: Transport) set_write_deadline(at: ?std::time::Instant) -> void {
-    match self {
-        Server(exchange) => exchange.set_write_deadline(at),
-        Client(connection) => connection.set_write_deadline(at),
-    }
-    return;
-}
-
-fn (var self: Transport) clear_read_deadline() -> void {
-    match self {
-        Server(exchange) => exchange.clear_read_deadline(),
-        Client(connection) => connection.clear_read_deadline(),
-    }
-    return;
-}
-
-fn (var self: Transport) clear_write_deadline() -> void {
-    match self {
-        Server(exchange) => exchange.clear_write_deadline(),
-        Client(connection) => connection.clear_write_deadline(),
-    }
-    return;
-}
-
 /// An established RFC 6455 WebSocket connection over plaintext `ws://` or TLS `wss://`.
 /// Owns its underlying HTTP exchange or client connection and preserves unread bytes after 101.
 pub resource struct Connection {
-    transport: Transport,
+    transport: std::http::Connection,
     role: Role,
     limits: Limits,
     decoder: Decoder,
     subprotocol: std::string::String,
-    close_sent: bool,
+    outbox: Outbox,
+    close_state: CloseState,
     close_received: bool,
     custom_read_deadline: bool,
     custom_write_deadline: bool,
+    write_deadline: ?std::time::Instant,
 }
 
 /// Validates an incoming HTTP/1.1 WebSocket upgrade on `exchange`, sends the 101 Switching
@@ -181,19 +90,8 @@ fn complete_server_upgrade(
         try held.response.header(allocator, "Sec-WebSocket-Protocol", selected.as_bytes());
     }
     try held.respond_head(io, allocator, std::http::Framing::Raw);
-    held.clear_read_deadline();
-    held.clear_write_deadline();
-    return Connection {
-        transport: Transport::Server(move held),
-        role: Role::Server,
-        limits: limits,
-        decoder: decoder_new(allocator, Role::Server, limits),
-        subprotocol: move selected,
-        close_sent: false,
-        close_received: false,
-        custom_read_deadline: false,
-        custom_write_deadline: false,
-    };
+    let transport = try held.into_upgraded(allocator);
+    return established(allocator, move transport, Role::Server, limits, move selected);
 }
 
 /// Opens a plaintext `ws://` WebSocket client connection. Rejects `wss://` with
@@ -293,18 +191,33 @@ pub fn finish_client_upgrade(
     defer response.deinit(allocator);
     var selected = try validate_upgrade_response(allocator, response, expected_accept, config);
     errdefer selected.deinit(allocator);
-    open.clear_read_deadline();
-    open.clear_write_deadline();
+    return established(allocator, move open, Role::Client, config.limits, move selected);
+}
+
+fn established(
+    allocator: Allocator,
+    move connection: std::http::Connection,
+    role: Role,
+    limits: Limits,
+    move selected: std::string::String
+) -> Connection {
+    var transport = move connection;
+    transport.clear_read_deadline();
+    transport.clear_write_deadline();
+    var bounds = limits;
+    bounds.deadline = earlier(limits.deadline, transport.deadline());
     return Connection {
-        transport: Transport::Client(move open),
-        role: Role::Client,
-        limits: config.limits,
-        decoder: decoder_new(allocator, Role::Client, config.limits),
+        transport: move transport,
+        role: role,
+        limits: bounds,
+        decoder: decoder_new(allocator, role, limits),
         subprotocol: move selected,
-        close_sent: false,
+        outbox: outbox_new(allocator),
+        close_state: CloseState::Open,
         close_received: false,
         custom_read_deadline: false,
         custom_write_deadline: false,
+        write_deadline: null,
     };
 }
 
@@ -312,6 +225,7 @@ pub fn finish_client_upgrade(
 pub fn (move self: Connection) deinit(allocator: Allocator) -> void {
     self.transport.deinit(allocator);
     self.decoder.deinit(allocator);
+    self.outbox.deinit(allocator);
     self.subprotocol.deinit(allocator);
     return;
 }
@@ -329,7 +243,7 @@ pub fn (self: Connection) subprotocol() -> []u8 {
 
 /// Reports whether a Close frame has been sent on this connection.
 pub fn (self: Connection) close_sent() -> bool {
-    return self.close_sent;
+    return self.close_state == CloseState::Sent;
 }
 
 /// Reports whether a Close frame has been received from the peer.
@@ -339,7 +253,7 @@ pub fn (self: Connection) close_received() -> bool {
 
 /// Reports whether both directions of the Close handshake have completed.
 pub fn (self: Connection) is_closed() -> bool {
-    return self.close_sent and self.close_received;
+    return self.close_sent() and self.close_received;
 }
 
 /// Registers the underlying socket with `poller` for read readiness under `token`.
@@ -348,8 +262,24 @@ pub fn (self: Connection) watch_read(
     var poller: std::net::Poller,
     token: i64
 ) -> Failure!void {
-    try self.transport.watch_read(io, var poller, token);
-    return;
+    return self.watch(io, var poller, token, std::net::Interest::Read);
+}
+
+pub fn (self: Connection) watch_write(
+    io: Io,
+    var poller: std::net::Poller,
+    token: i64
+) -> Failure!void {
+    return self.watch(io, var poller, token, std::net::Interest::Write);
+}
+
+pub fn (self: Connection) watch(
+    io: Io,
+    var poller: std::net::Poller,
+    token: i64,
+    interest: std::net::Interest
+) -> Failure!void {
+    return self.transport.watch(io, var poller, token, interest);
 }
 
 /// Overrides the read deadline used by subsequent reads until `clear_read_deadline`.
@@ -362,6 +292,7 @@ pub fn (var self: Connection) set_read_deadline(at: ?std::time::Instant) -> void
 /// Overrides the write deadline used by subsequent writes until `clear_write_deadline`.
 pub fn (var self: Connection) set_write_deadline(at: ?std::time::Instant) -> void {
     self.custom_write_deadline = true;
+    self.write_deadline = at;
     self.transport.set_write_deadline(at);
     return;
 }
@@ -376,6 +307,7 @@ pub fn (var self: Connection) clear_read_deadline() -> void {
 /// Clears any custom write deadline and restores automatic per-write `Limits.write_millis` deadlines.
 pub fn (var self: Connection) clear_write_deadline() -> void {
     self.custom_write_deadline = false;
+    self.write_deadline = null;
     self.transport.clear_write_deadline();
     return;
 }
@@ -386,13 +318,9 @@ pub fn (var self: Connection) send_text(
     allocator: Allocator,
     text: []u8
 ) -> Failure!void {
-    if self.close_sent {
-        return Error::Closed;
-    }
-    if !std::unicode::is_valid_utf8(text) {
-        return Error::InvalidUtf8;
-    }
-    return self.write_frame(io, allocator, true, Opcode::Text, text);
+    let deadline = try self.begin_send(io, allocator);
+    try self.queue_text(io, allocator, text);
+    return self.flush_wait(io, allocator, deadline);
 }
 
 /// Sends a complete binary message.
@@ -401,10 +329,9 @@ pub fn (var self: Connection) send_binary(
     allocator: Allocator,
     data: []u8
 ) -> Failure!void {
-    if self.close_sent {
-        return Error::Closed;
-    }
-    return self.write_frame(io, allocator, true, Opcode::Binary, data);
+    let deadline = try self.begin_send(io, allocator);
+    try self.queue_binary(io, allocator, data);
+    return self.flush_wait(io, allocator, deadline);
 }
 
 /// Sends one data fragment (`Text`, `Binary`, or `Continuation`) with explicit `fin`.
@@ -415,13 +342,12 @@ pub fn (var self: Connection) send_fragment(
     fin: bool,
     payload: []u8
 ) -> Failure!void {
-    if self.close_sent {
-        return Error::Closed;
-    }
     if is_control_opcode(opcode) {
         return Error::ProtocolError;
     }
-    return self.write_frame(io, allocator, fin, opcode, payload);
+    let deadline = try self.begin_send(io, allocator);
+    try self.queue_frame(io, allocator, opcode, fin, payload);
+    return self.flush_wait(io, allocator, deadline);
 }
 
 /// Sends a Ping control frame (payload at most 125 bytes).
@@ -430,13 +356,9 @@ pub fn (var self: Connection) send_ping(
     allocator: Allocator,
     payload: []u8
 ) -> Failure!void {
-    if self.close_sent {
-        return Error::Closed;
-    }
-    if std::mem::len(payload) > 125 {
-        return Error::ProtocolError;
-    }
-    return self.write_frame(io, allocator, true, Opcode::Ping, payload);
+    let deadline = try self.begin_send(io, allocator);
+    try self.queue_frame(io, allocator, Opcode::Ping, true, payload);
+    return self.flush_wait(io, allocator, deadline);
 }
 
 /// Sends a Pong control frame (payload at most 125 bytes).
@@ -445,13 +367,9 @@ pub fn (var self: Connection) send_pong(
     allocator: Allocator,
     payload: []u8
 ) -> Failure!void {
-    if self.close_sent {
-        return Error::Closed;
-    }
-    if std::mem::len(payload) > 125 {
-        return Error::ProtocolError;
-    }
-    return self.write_frame(io, allocator, true, Opcode::Pong, payload);
+    let deadline = try self.begin_send(io, allocator);
+    try self.queue_frame(io, allocator, Opcode::Pong, true, payload);
+    return self.flush_wait(io, allocator, deadline);
 }
 
 /// Sends a Close control frame once without waiting for the peer's reply.
@@ -462,15 +380,13 @@ pub fn (var self: Connection) send_close(
     code: ?u16,
     reason: []u8
 ) -> Failure!void {
-    if self.close_sent {
+    if self.close_sent() {
         return;
     }
-    var payload = std::string::new_alloc(allocator);
-    defer payload.deinit(allocator);
-    try encode_close_payload(allocator, code, reason, var payload);
-    try self.write_frame(io, allocator, true, Opcode::Close, payload.as_bytes());
-    self.close_sent = true;
-    return;
+    let deadline = self.blocking_write_deadline(io);
+    try check_write_deadline(io, deadline);
+    try self.queue_close(io, allocator, code, reason);
+    return self.flush_wait(io, allocator, deadline);
 }
 
 /// Performs a clean RFC 6455 close handshake without double-closing: sends a Close frame if
@@ -523,18 +439,26 @@ pub fn (var self: Connection) read_message_ready(
     io: Io,
     allocator: Allocator
 ) -> Failure!?Message {
-    if try self.poll_decoder(io, allocator) |msg| {
-        return move msg;
-    }
     var chunk = std::string::new_alloc(allocator);
     defer chunk.deinit(allocator);
-    let maybe_got = try self.transport.read_ready_into(io, allocator, var chunk, 4096);
-    let got = maybe_got orelse return null;
-    if got == 0 {
-        return Error::Closed;
+    while true {
+        if try self.poll_decoder(io, allocator) |msg| {
+            errdefer msg.deinit(allocator);
+            if msg.kind == MessageKind::Close {
+                try self.queue_close(io, allocator, msg.close_code, msg.data.as_bytes());
+            } else if msg.kind == MessageKind::Ping and self.can_send() {
+                try self.outbox.append(io, allocator, self.role, Opcode::Pong, true, msg.data.as_bytes(), true);
+            }
+            return move msg;
+        }
+        chunk.clear();
+        let got = try self.transport.read_ready_into(io, allocator, var chunk, 4096) orelse return null;
+        if got == 0 {
+            return Error::Closed;
+        }
+        try self.decoder.feed(allocator, chunk.as_bytes());
     }
-    try self.decoder.feed(allocator, chunk.as_bytes());
-    return self.poll_decoder(io, allocator);
+    return null;
 }
 
 fn (var self: Connection) read_message_inner(
@@ -542,8 +466,16 @@ fn (var self: Connection) read_message_inner(
     allocator: Allocator
 ) -> Failure!Message {
     while true {
-        if try self.poll_decoder(io, allocator) |msg| {
-            return move msg;
+        if self.poll_decoder(io, allocator) |maybe| {
+            if move maybe |msg| {
+                return move msg;
+            }
+        } else |err| {
+            if self.close_state == CloseState::Queued {
+                let deadline = self.blocking_write_deadline(io);
+                self.flush_wait(io, allocator, deadline) catch return err;
+            }
+            return err;
         }
         var chunk = std::string::new_alloc(allocator);
         defer chunk.deinit(allocator);
@@ -560,55 +492,26 @@ fn (var self: Connection) poll_decoder(
     io: Io,
     allocator: Allocator
 ) -> Failure!?Message {
+    if self.close_received {
+        return Error::Closed;
+    }
     if self.decoder.next_message(allocator) |maybe_msg| {
         if self.decoder.last_close {
             self.close_received = true;
+            self.outbox.discard_unsent_data(allocator);
         }
         return move maybe_msg;
     } else |err| {
-        self.send_protocol_close_best_effort(io, allocator, err);
+        self.queue_protocol_close_best_effort(io, allocator, err);
         return err;
     }
 }
 
-fn (var self: Connection) write_frame(
-    io: Io,
-    allocator: Allocator,
-    fin: bool,
-    opcode: Opcode,
-    payload: []u8
-) -> Failure!void {
-    if !self.custom_write_deadline {
-        self.transport.set_write_deadline(ws_phase_deadline(io, self.limits.write_millis, self.limits.deadline));
-    }
-    var mask: ?[4]u8 = null;
-    if self.role == Role::Client {
-        var key_str = std::string::new_alloc(allocator);
-        defer key_str.deinit(allocator);
-        try std::crypto::random_into_alloc(io, allocator, var key_str, 4);
-        let key_bytes = key_str.as_bytes();
-        var key_arr = [4]u8{};
-        key_arr[0] = key_bytes[0];
-        key_arr[1] = key_bytes[1];
-        key_arr[2] = key_bytes[2];
-        key_arr[3] = key_bytes[3];
-        mask = key_arr;
-    }
-    var wire = std::string::new_alloc(allocator);
-    defer wire.deinit(allocator);
-    try encode_frame(allocator, fin, opcode, payload, mask, var wire);
-    try self.transport.write_all(io, allocator, wire.as_bytes());
-    return;
-}
-
-fn (var self: Connection) send_protocol_close_best_effort(
+fn (var self: Connection) queue_protocol_close_best_effort(
     io: Io,
     allocator: Allocator,
     err: Failure
 ) -> void {
-    if self.close_sent {
-        return;
-    }
     var code: ?u16 = null;
     match err {
         Error::ProtocolError => { code = CLOSE_PROTOCOL_ERROR; },
@@ -622,7 +525,8 @@ fn (var self: Connection) send_protocol_close_best_effort(
         _ => {},
     }
     if code |status| {
-        self.send_close(io, allocator, status, "") catch return;
+        self.outbox.discard_unsent_data(allocator);
+        self.queue_close(io, allocator, status, "") catch return;
     }
     return;
 }
@@ -673,6 +577,10 @@ fn ws_phase_deadline(
     if millis > 0 {
         phase = std::time::after(io, std::time::millis(millis));
     }
+    return earlier(phase, total);
+}
+
+fn earlier(phase: ?std::time::Instant, total: ?std::time::Instant) -> ?std::time::Instant {
     let cap = total orelse return phase;
     if phase |at| {
         if at.before(cap) {
