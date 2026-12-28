@@ -19,9 +19,9 @@ DESCRIPTION = (
 )
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS = ROOT / "scripts/tv-ssa"
-CI_SOURCES = [CORPUS / "cases.kizu", CORPUS / "std.kizu"]
+CI_SOURCES = [CORPUS / "cases.kizu", CORPUS / "std.kizu", CORPUS / "slp.kizu"]
 LEVELS = ["opt", "opt=size"]
-CI_FLOOR = 520
+CI_FLOOR = 546
 INTEGERS = {
     "i8": (8, True), "i16": (16, True), "i32": (32, True), "i64": (64, True), "isize": (64, True),
     "u8": (8, False), "u16": (16, False), "u32": (32, False), "u64": (64, False), "usize": (64, False),
@@ -1294,8 +1294,9 @@ class Side:
             target = self.reference(self.arg(args[0], state))
             region = self.shared.regions[target[1]]
             pointee = self.arg_type(args[0])[1]
-            if target[2] is not None or target[3] or region.cell or pointee[0] != "arr" or pointee[2] != ("int", 8, False, None):
-                raise Unsupported("unsupported_memory", "bytes of a non-byte buffer")
+            if (target[2] is not None or target[3] or region.cell or pointee[0] != "arr"
+                    or pointee[2] != region.elem or result_ty != ("slice", region.elem)):
+                raise Unsupported("unsupported_memory", "incompatible buffer view")
             self.define(state, instr, ("SL", target[1], bits(0, 64), bits(pointee[1], 64)), result_ty)
             return
         if op == "slice.len":

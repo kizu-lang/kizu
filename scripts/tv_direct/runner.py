@@ -30,7 +30,7 @@ DESCRIPTION = (
     "write the same memory, trap on the same inputs, and keep the calling convention."
 )
 CORPUS = ROOT / "scripts/tv-direct"
-CI_SOURCES = [CORPUS / "cases.kizu", CORPUS / "floats.kizu"]
+CI_SOURCES = [CORPUS / "cases.kizu", CORPUS / "floats.kizu", tv.CORPUS / "slp.kizu"]
 CUT_PLAN = [
     (CORPUS / "loops.kizu", [("aarch64-linux", "aarch64-dotprod")], {"sum_i32"}),
     (CORPUS / "loops.kizu", [("x86_64-linux", "baseline")], {"xor_bytes"}),
@@ -43,7 +43,7 @@ CI_PLAN = [
     (CORPUS / "floats.kizu", [("x86_64-linux", "x86-64-v3")]),
 ]
 LEVELS = ["opt", "opt=size"]
-CI_FLOOR = 1210
+CI_FLOOR = 1325
 STACK_TOP = (E.TAG_STACK << 56) + 0x10000000
 MIR_SP = (E.TAG_STACK << 56) + 0x8000000
 RETURN_MARKER = 0x7F00000000000000
