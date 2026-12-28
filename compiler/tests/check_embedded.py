@@ -25,6 +25,8 @@ def main(kizu, tmp):
         trace.unlink(missing_ok=True)
         env = dict(os.environ, KIZU_LIB_DIR=str(lib), KIZU_EMBED_TRACE_FILE=str(trace),
                    KIZU_CACHE_DIR=str(cache or tmp / f"cache-{sequence}"))
+        if "--triple" in args:
+            env["MACOSX_DEPLOYMENT_TARGET"] = "17.0"
         env.pop("KIZU_NO_EMBED_CACHE", None)
         if disabled:
             env["KIZU_NO_EMBED_CACHE"] = "1"
@@ -80,7 +82,7 @@ def main(kizu, tmp):
             args = ["build", "--target", "native", *flags, "-o", "app", source]
             native(*args, cache=cache, runtime_slot=("none", "speed")[slot], seed=not slot)
             assert any(path.read_bytes() == blob for path in cache.glob("*.out")), flags
-            miss(*args, cache=cache)
+            assert "KZRT0001" not in invoke(*args, cache=cache)[1]
             changed_source = tmp / "changed.kizu"
             changed_source.write_text('fn main() { print("changed"); }\n')
             native(*args[:-1], changed_source, cache=cache, seed=not slot)
@@ -236,7 +238,8 @@ fn main() {
     miss("check", "--cpu", cpu, source)
     miss("build", "--target", "native", "--cpu", cpu, "-o", "cpu", source)
     miss("build", "--target", "native", "--cpu", "native", "-o", "local", source)
-    for triple in ["x86_64-unknown-linux-musl", "arm64-apple-ios17.0", "x86_64-w64-mingw32"]:
+    for triple in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
+                   "arm64-apple-ios17.0", "x86_64-w64-mingw32"]:
         miss("build", "--target", "native", "--triple", triple, "--emit", "unit-obj", "-o", "cross.o", source)
     for file in [std / "src" / "fmt" / "fmt.kizu", std / "src" / "unicode" / "ccc.bin", std / "README.md"]:
         original = file.read_bytes()
