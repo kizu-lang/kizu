@@ -200,6 +200,90 @@ def exercise_current_dir_and_sleep_targets(invoke, root):
     assert '"poll_oneoff"' in (root / "sleep.wat").read_text()
 
 
+def exercise_virtual_io(invoke, root):
+    source = Path(__file__).resolve().parent / "fixtures" / "virtual_io.kizu"
+    native = root / ("virtual-io.exe" if os.name == "nt" else "virtual-io")
+    invoke("build", "--target", "native", "-o", native, source)
+    result = subprocess.run([native], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), result
+    assert not (root / "output").exists()
+    wasm = root / "virtual-io.wasm"
+    for flags in ((), ("--opt",), ("--opt=size",)):
+        invoke("build", "--target", "wasm32-wasi", "--emit", "wasm", *flags, "-o", wasm, source)
+        subprocess.run([
+            "node", "-e",
+            "const module_ = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));"
+            "const host = Object.fromEntries(WebAssembly.Module.imports(module_).map(({name}) => "
+            "[name, () => { throw Error('unexpected WASI call: ' + name); }]));"
+            "new WebAssembly.Instance(module_, {wasi_snapshot_preview1: host}).exports._start();",
+            str(wasm),
+        ], check=True, timeout=5)
+
+    program = root / "virtual-owner.kizu"
+    setup = (
+        '    let allocator = std::mem::page_allocator();\n'
+        '    var state = try std::testing::virtual_io_new(allocator, std::time::instant(0), std::time::unix(0));\n'
+    )
+    program.write_text(
+        'import std;\n'
+        'fn leak() -> std::testing::VirtualIoError!Io {\n' + setup +
+        '    defer state.deinit(allocator);\n'
+        '    return std::testing::virtual_io(var state);\n'
+        '}\n'
+        'fn main() -> std::testing::VirtualIoError!void {\n'
+        '    let handle = try leak();\n'
+        '    print(std::time::monotonic_millis(handle));\n'
+        '    return;\n'
+        '}\n', encoding="utf-8",
+    )
+    invoke("check", program, error="returns a value tied to local state and cannot escape")
+    program.write_text(
+        'import std;\n'
+        'fn main() -> std::testing::VirtualIoError!void {\n' + setup +
+        '    let handle = std::testing::virtual_io(var state);\n'
+        '    state.deinit(allocator);\n'
+        '    print(std::time::monotonic_millis(handle));\n'
+        '    return;\n'
+        '}\n', encoding="utf-8",
+    )
+    invoke("check", program, error="cannot be moved while borrowed")
+    program.write_text(
+        'import std;\n'
+        'fn leak() -> std::testing::VirtualIoError!std::testing::VirtualIo {\n'
+        '    var storage = [512]u8{};\n'
+        '    let bytes = storage.as_mut_bytes();\n'
+        '    let allocator = std::mem::fixed_buffer(var bytes);\n'
+        '    let owner = try std::testing::virtual_io_new(allocator, std::time::instant(0), std::time::unix(0));\n'
+        '    return move owner;\n'
+        '}\n'
+        'fn main() -> std::testing::VirtualIoError!void {\n'
+        '    let owner = try leak();\n'
+        '    owner.deinit(std::mem::page_allocator());\n'
+        '    return;\n'
+        '}\n', encoding="utf-8",
+    )
+    invoke("check", program, error="allocated from a tied allocator and cannot escape")
+    program.write_text(
+        'import std;\n'
+        'fn main() { let handle = std::internal::builtin::io_virtual(4); print(std::time::unix_millis(handle)); }\n',
+        encoding="utf-8",
+    )
+    invoke("check", program, error="is internal to `std`")
+    program.write_text(
+        'import std;\n'
+        'fn main() -> std::testing::VirtualIoError!void {\n' + setup +
+        '    defer state.deinit(allocator);\n'
+        '    let handle = std::testing::virtual_io(var state);\n'
+        '    try std::testing::set_wall(handle, std::time::unix(9223372036854775807));\n'
+        '    std::time::sleep(handle, std::time::millis(1));\n'
+        '    return;\n'
+        '}\n', encoding="utf-8",
+    )
+    invoke("run", program, error="virtual clock overflow")
+    invoke("build", "--target", "wasm32-browser", program,
+           error="target wasm32-browser does not support std::time::sleep")
+
+
 def exercise_shutdown_wakeup(invoke, root):
     source = Path(__file__).resolve().parent / "fixtures" / "shutdown_wakeup.kizu"
     binary = root / ("shutdown-wakeup.exe" if os.name == "nt" else "shutdown-wakeup")
@@ -1063,6 +1147,7 @@ def exercise(kizu, root):
     exercise_stdio_write_errors(invoke, root)
     exercise_temp_dir_and_shutdown(invoke, root)
     exercise_current_dir_and_sleep_targets(invoke, root)
+    exercise_virtual_io(invoke, root)
     exercise_shutdown_wakeup(invoke, root)
     exercise_cpu_feature_select(invoke, root)
     exercise_aarch64_freestanding(invoke, root)
