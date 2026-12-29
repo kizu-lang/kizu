@@ -1,0 +1,178 @@
+import std::fs;
+import std::mem;
+import std::testing;
+import std::time;
+
+fn expect_times(times: fs::FileTimes, created: i64, modified: i64) -> void {
+    testing::expect(times.accessed == null);
+    if times.created |start| {
+        testing::expect_equal<i64>(created, start.as_millis());
+    } else {
+        testing::fail("missing creation time");
+    }
+    if times.modified |last| {
+        testing::expect_equal<i64>(modified, last.as_millis());
+    } else {
+        testing::fail("missing modification time");
+    }
+}
+
+fn expect_bytes(handle: Io, path: []u8, contents: []u8) -> fs::Error!void {
+    let allocator = mem::page_allocator();
+    let result = try fs::read_file_alloc(handle, allocator, path, mem::Limit::Unlimited);
+    defer result.deinit(allocator);
+    testing::expect_equal<[]u8>(contents, result.as_bytes());
+    return;
+}
+
+fn expect_rename_failure(handle: Io, source: []u8, dest: []u8, expected: fs::Error) -> void {
+    if fs::rename(handle, source, dest) {
+        testing::fail("invalid rename succeeded");
+    } else |err| {
+        testing::expect(err == expected);
+    }
+}
+
+test "virtual io metadata follows wall time for content and parent changes independently" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(10));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    try testing::set_wall(handle, time::unix(12));
+    let dir = try fs::file_metadata(handle, "/tmp");
+    testing::expect(dir.kind == fs::EntryKind::Directory);
+    testing::expect_equal<u64>(0, dir.size);
+    expect_times(dir.times, 10, 10);
+    var writer = try fs::create(handle, "item");
+    defer writer.deinit();
+    let original = try writer.metadata(handle);
+    testing::expect(original.kind == fs::EntryKind::File);
+    testing::expect_equal<u64>(0, original.size);
+    expect_times(original.times, 12, 12);
+    expect_times(try fs::file_times(handle, "/"), 10, 12);
+    try testing::set_wall(handle, time::unix(15));
+    try writer.write_all(handle, "bytes");
+    let info = try fs::symlink_metadata(handle, "item");
+    testing::expect_equal<u64>(5, info.size);
+    testing::expect_equal<u64>(original.id.device, info.id.device);
+    testing::expect_equal<u64>(original.id.inode, info.id.inode);
+    expect_times(info.times, 12, 15);
+    try testing::set_wall(handle, time::unix(21));
+    let _ = try writer.seek(handle, fs::SeekFrom::Start(9));
+    testing::expect_equal<i64>(0, try writer.write(handle, ""));
+    try writer.sync_all(handle);
+    try expect_bytes(handle, "item", "bytes");
+    expect_times(try writer.times(handle), 12, 15);
+    expect_times(try fs::symlink_times(handle, "item"), 12, 15);
+    expect_times(try fs::file_times(handle, "/"), 10, 12);
+    try fs::rename(handle, "item", "/tmp/moved");
+    expect_times(try fs::file_times(handle, "/tmp/moved"), 12, 15);
+    expect_times(try fs::file_times(handle, "/"), 10, 21);
+    expect_times(try fs::file_times(handle, "tmp"), 10, 21);
+    try testing::set_wall(handle, time::unix(-5));
+    let truncated = try fs::create(handle, "tmp/moved");
+    truncated.deinit();
+    expect_times(try writer.times(handle), 12, -5);
+    expect_times(try fs::file_times(handle, "tmp"), 10, 21);
+    try fs::remove_file(handle, "tmp/moved");
+    expect_times(try fs::file_times(handle, "tmp"), 10, -5);
+}
+
+test "virtual io unlink and replacement preserve open inodes until their final close" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    try fs::write_file(handle, "name", "old");
+    var old = try fs::open(handle, "name");
+    defer old.deinit();
+    let prior = try old.metadata(handle);
+    try fs::write_file(handle, "other", "new");
+    var other = try fs::open(handle, "other");
+    defer other.deinit();
+    let next = try other.metadata(handle);
+    testing::expect(next.id.inode > prior.id.inode);
+    try fs::rename(handle, "name", "tmp/../name");
+    try fs::rename(handle, "other", "name");
+    testing::expect(!try fs::exists(handle, "other"));
+    let current = try fs::file_metadata(handle, "name");
+    testing::expect_equal<u64>(next.id.inode, current.id.inode);
+    try expect_bytes(handle, "name", "new");
+    try fs::remove_file(handle, "name");
+    testing::expect(!try fs::exists(handle, "name"));
+    try fs::write_file(handle, "name", "again");
+    let latest = try fs::file_metadata(handle, "name");
+    testing::expect(latest.id.inode > current.id.inode);
+    var storage = [3]u8{};
+    let bytes = storage.as_mut_bytes();
+    testing::expect_equal<i64>(3, try old.read(handle, var bytes));
+    testing::expect_equal<[]u8>("old", bytes);
+    testing::expect_equal<i64>(3, try other.read(handle, var bytes));
+    testing::expect_equal<[]u8>("new", bytes);
+    try expect_bytes(handle, "name", "again");
+}
+
+test "virtual io rename validates both directories before changing the tree" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    try fs::create_dir_all(handle, "a/child");
+    try fs::write_file(handle, "a/child/item", "data");
+    try fs::create_dir(handle, "b");
+    try fs::write_file(handle, "b/file", "");
+    expect_rename_failure(handle, "/", "a", fs::Error::InvalidPath);
+    expect_rename_failure(handle, "a", "tmp/..", fs::Error::InvalidPath);
+    expect_rename_failure(handle, "a", "a/child/new", fs::Error::InvalidPath);
+    expect_rename_failure(handle, "a", "b", fs::Error::DirectoryNotEmpty);
+    expect_rename_failure(handle, "a", "b/file", fs::Error::NotDirectory);
+    expect_rename_failure(handle, "b/file", "a", fs::Error::IsDirectory);
+    expect_rename_failure(handle, "b/file", "new/", fs::Error::NotDirectory);
+    try expect_bytes(handle, "a/child/item", "data");
+    try fs::remove_file(handle, "b/file");
+    let before = try fs::file_metadata(handle, "a");
+    try fs::rename(handle, "a", "b/.");
+    let after = try fs::file_metadata(handle, "b");
+    testing::expect_equal<u64>(before.id.inode, after.id.inode);
+    try expect_bytes(handle, "b/child/item", "data");
+    testing::expect(!try fs::exists(handle, "a"));
+}
+
+test "virtual io copy rejects aliases and atomic replacement retries deterministic siblings" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    try fs::write_file(handle, "name", "old");
+    if fs::copy_file(handle, "name", "/tmp/../name") |_| {
+        testing::fail("copied a file onto itself");
+    } else |err| {
+        testing::expect(err == fs::Error::InvalidPath);
+    }
+    testing::expect_equal<u64>(3, try fs::copy_file(handle, "name", "copy"));
+    try expect_bytes(handle, "copy", "old");
+    let digits = "0123456789abcdef";
+    var name = [26]u8{};
+    let bytes = name.as_mut_bytes();
+    let prefix = ".name.tmp-000000000000000";
+    for 0..mem::len(prefix) |index| {
+        bytes[index] = prefix[index];
+    }
+    for 0..16 |index| {
+        bytes[25] = digits[index];
+        try fs::write_file(handle, bytes, "occupied");
+    }
+    if fs::write_file_atomic_alloc(handle, allocator, "name", "bad") {
+        testing::fail("exceeded the collision retry limit");
+    } else |err| {
+        testing::expect(err == fs::Error::AlreadyExists);
+    }
+    try expect_bytes(handle, "name", "old");
+    try fs::write_file(handle, ".name.tmp-0000000000000010", "reserved");
+    region r(mem::page_backing()) {
+        try fs::write_file_atomic(handle, var r, "name", "new");
+    }
+    try expect_bytes(handle, "name", "new");
+    try expect_bytes(handle, ".name.tmp-0000000000000010", "reserved");
+    testing::expect(!try fs::exists(handle, ".name.tmp-0000000000000011"));
+}

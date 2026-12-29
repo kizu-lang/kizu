@@ -1,0 +1,89 @@
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+import std::thread;
+import std::time;
+
+resource struct HandleBox<T> {
+    value: T,
+}
+
+pub fn (move self: HandleBox<T>) take() -> T {
+    return move self.value;
+}
+
+fn forward_handle<T>(move file: T) -> T {
+    return move file;
+}
+
+fn release_handle<T>(move file: T) -> void {
+    file.deinit();
+}
+
+fn open_output(handle: Io, path: []u8) -> fs::Error!fs::File {
+    return fs::create(handle, path);
+}
+
+test "virtual io handles follow their source through helpers moves and cleanup without retaining paths" {
+    let allocator = mem::page_allocator();
+    var state = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer state.deinit(allocator);
+    let handle = testing::virtual_io(var state);
+    let path = try string::from_bytes_alloc(allocator, "item");
+    errdefer path.deinit(allocator);
+    let file = try open_output(handle, path.as_bytes());
+    path.deinit(allocator);
+    let next = forward_handle<fs::File>(move file);
+    let box = HandleBox<fs::File> { value: move next };
+    var output = box.take();
+    errdefer output.deinit();
+    try output.write_all(handle, "contents");
+    release_handle<fs::File>(move output);
+    if fs::open_dir(handle, ".") |dir| {
+        var moved = forward_handle<fs::ReadDir>(move dir);
+        defer moved.deinit();
+        var name = string::new_alloc(allocator);
+        errdefer name.deinit(allocator);
+        testing::expect(try moved.next(handle, allocator, var name) != null);
+        name.deinit(allocator);
+        var second = string::new_alloc(allocator);
+        defer second.deinit(allocator);
+        testing::expect(try moved.next(handle, allocator, var second) != null);
+        testing::expect_equal<[]u8>("item", second.as_bytes());
+    } else |err| {
+        return err;
+    }
+}
+
+test "virtual io ownership checks keep host files shareable after temporary path and buffer cleanup" {
+    let allocator = mem::page_allocator();
+    var storage = [1024]u8{};
+    let bytes = storage.as_mut_bytes();
+    let fixed = mem::fixed_buffer(var bytes);
+    let path = try string::from_bytes_alloc(fixed, "examples/fixtures/config.txt");
+    errdefer path.deinit(fixed);
+    var file = try fs::open(io::blocking(), path.as_bytes());
+    defer file.deinit();
+    path.deinit(fixed);
+    {
+        var buf = [4]u8{};
+        let out = buf.as_mut_bytes();
+        let _ = try file.read(io::blocking(), var out);
+    }
+    let group = try thread::scope<fs::File>(io::blocking(), allocator, file);
+    group.deinit(allocator);
+}
+
+test "virtual io capture releases its borrow after cleanup on either branch" {
+    let allocator = mem::page_allocator();
+    var state = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    if fs::create(testing::virtual_io(var state), "a") |file| {
+        file.deinit();
+        state.deinit(allocator);
+    } else |err| {
+        state.deinit(allocator);
+        return err;
+    }
+}

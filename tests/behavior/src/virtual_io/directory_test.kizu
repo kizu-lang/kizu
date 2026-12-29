@@ -1,0 +1,221 @@
+import std::fs;
+import std::mem;
+import std::string;
+import std::testing;
+import std::time;
+
+fn expect_path_error(handle: Io, path: []u8, expected: fs::Error) -> void {
+    if fs::metadata(handle, path) |_| {
+        testing::fail("accepted invalid path");
+    } else |err| {
+        testing::expect(err == expected);
+    }
+}
+
+fn expect_protected_root(handle: Io, allocator: Allocator, path: []u8) -> fs::Error!void {
+    if fs::remove_dir_all_alloc(handle, allocator, path) {
+        testing::fail("removed the root");
+    } else |err| {
+        testing::expect(err == fs::Error::InvalidPath);
+    }
+    testing::expect(try fs::exists(handle, "/tmp/keep"));
+    return;
+}
+
+test "virtual io resolves every component and protects root aliases before removing children" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    try fs::write_file(handle, "../../tmp/keep", "safe");
+    try fs::create_dir_all(handle, "a//b/./c/");
+    try fs::create_dir_all(handle, "/a/b/c");
+    try fs::write_file(handle, "a/b/c/Name", "");
+    let full = try fs::real_path_alloc(handle, allocator, "/a/b/c/../.././b//c/Name");
+    defer full.deinit(allocator);
+    testing::expect_equal<[]u8>("/a/b/c/Name", full.as_bytes());
+    testing::expect(!try fs::exists(handle, "a/b/c/name"));
+    expect_path_error(handle, "missing/../tmp", fs::Error::NotFound);
+    expect_path_error(handle, "tmp/keep/../tmp", fs::Error::NotDirectory);
+    expect_path_error(handle, "tmp/keep/", fs::Error::NotDirectory);
+    expect_path_error(handle, "", fs::Error::InvalidPath);
+    let nul = [3]u8{ 'a', 0, 'b' };
+    expect_path_error(handle, nul.as_bytes(), fs::Error::InvalidPath);
+    expect_path_error(handle, "C:relative", fs::Error::InvalidPath);
+    expect_path_error(handle, "x:/absolute", fs::Error::InvalidPath);
+    expect_path_error(handle, "//server/share", fs::Error::InvalidPath);
+    expect_path_error(handle, "a\\b", fs::Error::InvalidPath);
+    if fs::create_dir_all(handle, "unwanted/child\\bad") {
+        testing::fail("created a foreign path");
+    } else |err| {
+        testing::expect(err == fs::Error::InvalidPath);
+    }
+    testing::expect(!try fs::exists(handle, "unwanted"));
+    if fs::write_file_atomic_alloc(handle, allocator, "c:/item", "") {
+        testing::fail("atomic write with drive prefix");
+    } else |err| {
+        testing::expect(err == fs::Error::InvalidPath);
+    }
+    if fs::open(handle, "/tmp") |file| {
+        file.deinit();
+        testing::fail("opened a directory as a file");
+    } else |err| {
+        testing::expect(err == fs::Error::IsDirectory);
+    }
+    try fs::create_dir(handle, "tmp/keep");
+    if fs::create_dir_all(handle, "tmp/keep/child") {
+        testing::fail("created child of file");
+    } else |err| {
+        testing::expect(err == fs::Error::NotDirectory);
+    }
+    try expect_protected_root(handle, allocator, "/");
+    try expect_protected_root(handle, allocator, "./");
+    try expect_protected_root(handle, allocator, "//");
+    try expect_protected_root(handle, allocator, "///tmp//../");
+    try expect_protected_root(handle, allocator, "a/b/../..");
+    try expect_protected_root(handle, allocator, "tmp/../../..");
+    region r(mem::page_backing()) {
+        try fs::remove_dir_all(handle, var r, "a/b/..");
+    }
+    testing::expect(!try fs::exists(handle, "a"));
+    testing::expect(try fs::exists(handle, "tmp/keep"));
+}
+
+test "virtual io directory snapshots sort bytes and streams skip removals and later arrivals" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    try fs::write_file(handle, "outside", "");
+    try fs::create_dir(handle, "list");
+    try fs::write_file(handle, "list/b", "");
+    try fs::write_file(handle, "list/bb", "");
+    try fs::create_dir_all(handle, "list/A/sub");
+    try fs::write_file(handle, "list/A/sub/data", "");
+    try fs::write_file(handle, "list/a", "");
+    let entries = try fs::read_dir_alloc(handle, allocator, "list/");
+    defer entries.deinit(allocator);
+    testing::expect_equal<i64>(4, entries.len());
+    if entries.at(0) |entry| {
+        testing::expect(entry.is_dir);
+        testing::expect_equal<[]u8>("A", entry.name.as_bytes());
+        testing::expect_equal<[]u8>("list/A", entry.path.as_bytes());
+    }
+    if entries.at(1) |entry| {
+        testing::expect_equal<[]u8>("a", entry.name.as_bytes());
+    }
+    if entries.at(2) |entry| {
+        testing::expect_equal<[]u8>("b", entry.name.as_bytes());
+    }
+    if entries.at(3) |entry| {
+        testing::expect_equal<[]u8>("bb", entry.name.as_bytes());
+    }
+    var stream = try fs::open_dir(handle, "list");
+    defer stream.deinit();
+    var name = try string::from_bytes_alloc(allocator, "previous contents");
+    defer name.deinit(allocator);
+    testing::expect(((try stream.next(handle, allocator, var name)) orelse fs::EntryKind::Unknown) == fs::EntryKind::File);
+    testing::expect_equal<[]u8>("b", name.as_bytes());
+    try fs::remove_file(handle, "list/b");
+    try fs::remove_file(handle, "list/bb");
+    try fs::write_file(handle, "list/c", "new");
+    try fs::rename(handle, "outside", "list/z");
+    testing::expect(((try stream.next(handle, allocator, var name)) orelse fs::EntryKind::Unknown) == fs::EntryKind::Directory);
+    testing::expect_equal<[]u8>("A", name.as_bytes());
+    testing::expect(((try stream.next(handle, allocator, var name)) orelse fs::EntryKind::Unknown) == fs::EntryKind::File);
+    testing::expect_equal<[]u8>("a", name.as_bytes());
+    testing::expect(try stream.next(handle, allocator, var name) == null);
+    testing::expect_equal<i64>(0, name.len());
+    try name.append_bytes_alloc(allocator, "stale");
+    testing::expect(try stream.next(handle, allocator, var name) == null);
+    testing::expect_equal<i64>(0, name.len());
+    if fs::remove_dir(handle, "list") {
+        testing::fail("removed nonempty directory");
+    } else |err| {
+        testing::expect(err == fs::Error::DirectoryNotEmpty);
+    }
+    try fs::remove_dir_all_alloc(handle, allocator, "list");
+    testing::expect(!try fs::exists(handle, "list"));
+    if entries.at(2) |entry| {
+        testing::expect_equal<[]u8>("list/b", entry.path.as_bytes());
+    }
+}
+
+test "virtual io directory entry is consumed even if name allocation fails" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    try fs::write_file(handle, "tmp/first", "");
+    try fs::write_file(handle, "tmp/second", "");
+    var stream = try fs::open_dir(handle, "tmp");
+    defer stream.close(handle);
+    {
+        var storage = [1]u8{};
+        let view = storage.as_mut_bytes();
+        let tiny = mem::fixed_buffer(var view);
+        var name = string::new_alloc(tiny);
+        defer name.deinit(tiny);
+        if stream.next(handle, tiny, var name) |_| {
+            testing::fail("name allocation should fail");
+        } else |err| {
+            testing::expect(err == fs::Error::OutOfMemory);
+        }
+        testing::expect_equal<i64>(0, name.len());
+    }
+    var next = string::new_alloc(allocator);
+    defer next.deinit(allocator);
+    testing::expect(((try stream.next(handle, allocator, var next)) orelse fs::EntryKind::Unknown) == fs::EntryKind::File);
+    testing::expect_equal<[]u8>("second", next.as_bytes());
+}
+
+test "virtual io enforces owner permissions on lookup listing opens and name changes" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    try fs::write_file(handle, "tmp/a", "original");
+    try fs::set_permissions(handle, "tmp/a", 0o477);
+    if fs::write_file(handle, "tmp/a", "changed") {
+        testing::fail("used group write permission");
+    } else |err| {
+        testing::expect(err == fs::Error::PermissionDenied);
+    }
+    let text = try fs::read_file_alloc(handle, allocator, "tmp/a", mem::Limit::Unlimited);
+    defer text.deinit(allocator);
+    testing::expect_equal<[]u8>("original", text.as_bytes());
+    try fs::set_permissions(handle, "tmp/a", 0o277);
+    if fs::open(handle, "tmp/a") |file| {
+        file.deinit();
+        testing::fail("used group read permission");
+    } else |err| {
+        testing::expect(err == fs::Error::PermissionDenied);
+    }
+    try fs::set_permissions(handle, "tmp", 0o677);
+    expect_path_error(handle, "tmp/a", fs::Error::PermissionDenied);
+    expect_path_error(handle, "tmp/../tmp", fs::Error::PermissionDenied);
+    try fs::set_permissions(handle, "tmp", 0o177);
+    if fs::open_dir(handle, "tmp") |dir| {
+        dir.deinit();
+        testing::fail("listed without read permission");
+    } else |err| {
+        testing::expect(err == fs::Error::PermissionDenied);
+    }
+    if fs::remove_file(handle, "tmp/a") {
+        testing::fail("unlinked without parent write permission");
+    } else |err| {
+        testing::expect(err == fs::Error::PermissionDenied);
+    }
+    if fs::rename(handle, "tmp/a", "b") {
+        testing::fail("renamed without parent write permission");
+    } else |err| {
+        testing::expect(err == fs::Error::PermissionDenied);
+    }
+    if fs::create_dir(handle, "tmp/b") {
+        testing::fail("created without parent write permission");
+    } else |err| {
+        testing::expect(err == fs::Error::PermissionDenied);
+    }
+    try fs::set_permissions(handle, "tmp", 0o700);
+    try fs::remove_file(handle, "tmp/a");
+}

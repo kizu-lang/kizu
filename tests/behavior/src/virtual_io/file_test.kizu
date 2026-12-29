@@ -1,0 +1,257 @@
+import std::array;
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+import std::time;
+
+fn expect_contents(handle: Io, path: []u8, expected: []u8) -> fs::Error!void {
+    let allocator = mem::page_allocator();
+    let text = try fs::read_file_alloc(handle, allocator, path, mem::Limit::Bytes(mem::len(expected)));
+    defer text.deinit(allocator);
+    testing::expect_equal<[]u8>(expected, text.as_bytes());
+    return;
+}
+
+test "virtual io files truncate append at the current end and preserve sparse cursors" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(10));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    var writer = try fs::create(handle, "item");
+    errdefer writer.deinit();
+    testing::expect_equal<i64>(3, try writer.write(handle, "abc"));
+    testing::expect_equal<i64>(1, try writer.seek(handle, fs::SeekFrom::Current(-2)));
+    try writer.write_all(handle, "x");
+    testing::expect_equal<i64>(5, try writer.seek(handle, fs::SeekFrom::End(2)));
+    try writer.write_all(handle, "d");
+    try writer.sync_all(handle);
+    var scratch = [2]u8{};
+    let buf = scratch.as_mut_bytes();
+    if writer.read(handle, var buf) |_| {
+        testing::fail("write-only file allowed a read");
+    } else |err| {
+        testing::expect(err == fs::Error::ReadFailed);
+    }
+    try writer.close(handle);
+    let sparse = [6]u8{ 'a', 'x', 'c', 0, 0, 'd' };
+    try expect_contents(handle, "/item", sparse.as_bytes());
+    var reader = try fs::open(handle, "item");
+    defer reader.deinit();
+    testing::expect_equal<i64>(2, try reader.read(handle, var buf));
+    testing::expect_equal<[]u8>("ax", buf);
+    testing::expect_equal<i64>(1, try reader.read_at(handle, 5, var buf));
+    testing::expect_equal<u8>('d', buf[0]);
+    testing::expect_equal<i64>(2, try reader.seek(handle, fs::SeekFrom::Current(0)));
+    testing::expect_equal<i64>(0, try reader.read_at(handle, 6, var buf));
+    testing::expect_equal<i64>(0, try reader.read_at(handle, 9223372036854775807, var buf));
+    if reader.read_at(handle, 18446744073709551615, var buf) |_| {
+        testing::fail("unrepresentable offset");
+    } else |err| {
+        testing::expect(err == fs::Error::ReadFailed);
+    }
+    var empty = array::new_alloc<u8>(allocator);
+    defer empty.deinit(allocator);
+    let none = empty.as_mut_slice();
+    testing::expect_equal<i64>(0, try reader.read_at(handle, 18446744073709551615, var none));
+    testing::expect_equal<i64>(0, try reader.read(handle, var none));
+    testing::expect_equal<i64>(2, try reader.read(handle, var buf));
+    testing::expect_equal<u8>('c', buf[0]);
+    if reader.write(handle, "x") |_| {
+        testing::fail("read-only file allowed a write");
+    } else |err| {
+        testing::expect(err == fs::Error::WriteFailed);
+    }
+    if reader.seek(handle, fs::SeekFrom::Start(-1)) |_| {
+        testing::fail("negative position");
+    } else |err| {
+        testing::expect(err == fs::Error::OperationFailed);
+    }
+    testing::expect_equal<i64>(4, try reader.seek(handle, fs::SeekFrom::Current(0)));
+    testing::expect_equal<i64>(9223372036854775807, try reader.seek(handle, fs::SeekFrom::Start(9223372036854775807)));
+    if reader.seek(handle, fs::SeekFrom::Current(1)) |_| {
+        testing::fail("wrapped position");
+    } else |err| {
+        testing::expect(err == fs::Error::OperationFailed);
+    }
+    testing::expect_equal<i64>(0, try reader.read(handle, var buf));
+    let truncate = try fs::create(handle, "item");
+    truncate.deinit();
+    try expect_contents(handle, "item", "");
+    var one = try fs::open_append(handle, "item");
+    defer one.deinit();
+    var two = try fs::open_append(handle, "item");
+    defer two.deinit();
+    try one.write_all(handle, "ab");
+    try two.write_all(handle, "cd");
+    let _ = try one.seek(handle, fs::SeekFrom::Start(0));
+    try one.write_all(handle, "ef");
+    try expect_contents(handle, "item", "abcdef");
+}
+
+test "virtual io whole-file limits and allocator failure preserve the original string" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    try fs::write_file(handle, "/empty", "");
+    try expect_contents(handle, "empty", "");
+    try fs::write_file(handle, "input", "abcd");
+    try expect_contents(handle, "input", "abcd");
+    if fs::read_file_alloc(handle, allocator, "input", mem::Limit::Bytes(3)) |data| {
+        data.deinit(allocator);
+        testing::fail("exceeded byte limit");
+    } else |err| {
+        testing::expect(err == fs::Error::LimitExceeded);
+    }
+    region r(mem::page_backing()) {
+        let text = try fs::read_file(handle, var r, "input", mem::Limit::Bytes(4));
+        testing::expect_equal<[]u8>("abcd", text.as_bytes());
+        var prefix = string::from_bytes(var r, "prefix");
+        try fs::read_file_into(handle, var r, "/input", var prefix);
+        testing::expect_equal<[]u8>("prefixabcd", prefix.as_bytes());
+        if fs::read_file(handle, var r, "input", mem::Limit::Bytes(0)) |_| {
+            testing::fail("nonempty file with zero limit");
+        } else |err| {
+            testing::expect(err == fs::Error::LimitExceeded);
+        }
+    }
+    let large = [1024]u8{};
+    try fs::write_file(handle, "big", large.as_bytes());
+    var storage = [192]u8{};
+    let buffer = storage.as_mut_bytes();
+    let fixed = mem::fixed_buffer(var buffer);
+    var out = try string::from_bytes_alloc(fixed, "pre:");
+    defer out.deinit(fixed);
+    try fs::read_file_into_alloc(handle, fixed, "input", var out);
+    if fs::read_file_into_alloc(handle, fixed, "big", var out) {
+        testing::fail("grew beyond the fixed buffer");
+    } else |err| {
+        testing::expect(err == fs::Error::OutOfMemory);
+    }
+    testing::expect_equal<[]u8>("pre:abcd", out.as_bytes());
+    if fs::read_file_into_alloc(handle, fixed, "missing", var out) {
+        testing::fail("read absent input");
+    } else |err| {
+        testing::expect(err == fs::Error::NotFound);
+    }
+    testing::expect_equal<[]u8>("pre:abcd", out.as_bytes());
+}
+
+test "virtual io wrong owners and failing capabilities never use virtual handles as host handles" {
+    let allocator = mem::page_allocator();
+    var a = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer a.deinit(allocator);
+    var b = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer b.deinit(allocator);
+    let first = testing::virtual_io(var a);
+    let second = testing::virtual_io(var b);
+    try fs::write_file(first, "item", "first");
+    try fs::write_file(second, "item", "second");
+    var file = try fs::open(first, "item");
+    errdefer file.deinit();
+    var data = [5]u8{};
+    let buf = data.as_mut_bytes();
+    if file.read(second, var buf) |_| {
+        testing::fail("read using the wrong state");
+    } else |err| {
+        testing::expect(err == fs::Error::IoMismatch);
+    }
+    if file.read_at(io::blocking(), 0, var buf) |_| {
+        testing::fail("host read_at");
+    } else |err| {
+        testing::expect(err == fs::Error::IoMismatch);
+    }
+    {
+        var loop = try io::loop_new();
+        defer loop.deinit();
+        let evented = io::evented(var loop);
+        if file.sync_all(evented) {
+            testing::fail("evented sync");
+        } else |err| {
+            testing::expect(err == fs::Error::IoMismatch);
+        }
+    }
+    if file.metadata(testing::failing_io()) |_| {
+        testing::fail("failing capability");
+    } else |err| {
+        testing::expect(err == fs::Error::IoFailing);
+    }
+    if file.write_all(second, "") {
+        testing::fail("unchecked empty write");
+    } else |err| {
+        testing::expect(err == fs::Error::IoMismatch);
+    }
+    testing::expect_equal<i64>(5, try file.read(first, var buf));
+    testing::expect_equal<[]u8>("first", buf);
+    if file.close(second) {
+        testing::fail("closed with wrong state");
+    } else |err| {
+        testing::expect(err == fs::Error::IoMismatch);
+    }
+    let rejected = try fs::open(first, "item");
+    if rejected.close(testing::failing_io()) {
+        testing::fail("failing close");
+    } else |err| {
+        testing::expect(err == fs::Error::IoFailing);
+    }
+    var dir = try fs::open_dir(first, "/");
+    defer dir.close(io::blocking());
+    var name = string::new_alloc(allocator);
+    defer name.deinit(allocator);
+    if dir.next(second, allocator, var name) |_| {
+        testing::fail("read directory from wrong state");
+    } else |err| {
+        testing::expect(err == fs::Error::IoMismatch);
+    }
+    testing::expect(try dir.next(first, allocator, var name) != null);
+    try expect_contents(second, "item", "second");
+    try expect_contents(first, "item", "first");
+}
+
+test "virtual io rejects locks mapping and symbolic links" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    var file = try fs::create(handle, "item");
+    defer file.deinit();
+    if file.lock_exclusive(handle) {
+        testing::fail("exclusive lock");
+    } else |err| {
+        testing::expect(err == fs::Error::IoFailing);
+    }
+    if file.lock_shared(handle) {
+        testing::fail("shared lock");
+    } else |err| {
+        testing::expect(err == fs::Error::IoFailing);
+    }
+    if file.try_lock_exclusive(handle) |_| {
+        testing::fail("try lock");
+    } else |err| {
+        testing::expect(err == fs::Error::IoFailing);
+    }
+    if file.unlock(handle) {
+        testing::fail("unlock");
+    } else |err| {
+        testing::expect(err == fs::Error::IoFailing);
+    }
+    if fs::map_file(handle, "item") |mapped| {
+        mapped.close();
+        testing::fail("mapped virtual file");
+    } else |err| {
+        testing::expect(err == fs::Error::IoFailing);
+    }
+    if fs::symlink(handle, "item", "link") {
+        testing::fail("created link");
+    } else |err| {
+        testing::expect(err == fs::Error::IoFailing);
+    }
+    if fs::read_link_alloc(handle, allocator, "link") |target| {
+        target.deinit(allocator);
+        testing::fail("read link");
+    } else |err| {
+        testing::expect(err == fs::Error::IoFailing);
+    }
+}

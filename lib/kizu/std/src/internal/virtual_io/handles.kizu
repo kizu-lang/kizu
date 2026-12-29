@@ -1,0 +1,203 @@
+const max_generation = 2147483647;
+const slot_mask = 4294967295;
+
+struct OpenFile {
+    generation: i64,
+    node_id: i64,
+    cursor: i64,
+    mode: i64,
+}
+
+struct OpenDir {
+    generation: i64,
+    cursor: Scan,
+}
+
+fn (var self: MemFs) retain_node(id: i64) -> void {
+    let index = self.index_of(id);
+    if self.nodes.at_mut(index) |var node| {
+        node.open_count = node.open_count + 1;
+    }
+}
+
+fn (var self: MemFs) release_node(id: i64) -> void {
+    let index = self.index_of(id);
+    var discard = false;
+    if self.nodes.at_mut(index) |var node| {
+        node.open_count = node.open_count - 1;
+        discard = !node.linked and node.open_count == 0;
+    }
+    if discard {
+        self.discard_node(index);
+    }
+}
+
+fn (var self: MemFs) file_slot() -> FsError!i64 {
+    var index = 0;
+    while self.open_files.get(index) |slot| {
+        if slot.node_id == 0 and slot.generation < max_generation {
+            return index;
+        }
+        index = index + 1;
+    }
+    if index > slot_mask {
+        return FsError::TooManyOpenFiles;
+    }
+    let empty = OpenFile { generation: 0, node_id: 0, cursor: 0, mode: 0 };
+    self.open_files.push_alloc(self.allocator, empty) catch return FsError::OutOfMemory;
+    return index;
+}
+
+pub fn (var self: MemFs) open_file(path: []u8, mode: i64) -> FsError!i64 {
+    let index = try self.file_slot();
+    let id = try self.file_node(path, mode);
+    let prior = self.open_files.get_or_panic(index);
+    let generation = prior.generation + 1;
+    let slot = OpenFile { generation: generation, node_id: id, cursor: 0, mode: mode };
+    let _ = self.open_files.replace(index, slot);
+    self.retain_node(id);
+    return (generation << 32) | index;
+}
+
+fn (self: MemFs) file(handle: i64) -> FsError!OpenFile {
+    let slot = self.open_files.get(handle & slot_mask) orelse return FsError::OperationFailed;
+    if slot.node_id == 0 or slot.generation != (handle >> 32) {
+        return FsError::OperationFailed;
+    }
+    return slot;
+}
+
+pub fn (var self: MemFs) close_file(handle: i64) -> FsError!void {
+    var slot = try self.file(handle);
+    let id = slot.node_id;
+    slot.node_id = 0;
+    let _ = self.open_files.replace(handle & slot_mask, slot);
+    self.release_node(id);
+    return;
+}
+
+pub fn (self: MemFs) file_metadata(handle: i64) -> FsError!Stat {
+    let slot = try self.file(handle);
+    return self.stat(slot.node_id);
+}
+
+pub fn (var self: MemFs) read(handle: i64, offset: ?u64, var buf: []u8) -> FsError!i64 {
+    var slot = try self.file(handle);
+    if slot.mode != 0 {
+        return FsError::ReadFailed;
+    }
+    let count = std::mem::len(buf);
+    if count == 0 {
+        return 0;
+    }
+    var position = slot.cursor;
+    if offset |start| {
+        if start > cast<u64>(max_i64) {
+            return FsError::ReadFailed;
+        }
+        position = cast<i64>(start);
+    }
+    var copied = 0;
+    if self.nodes.at(self.index_of(slot.node_id)) |node| {
+        let data = node.contents.as_bytes();
+        let size = std::mem::len(data);
+        while copied < count and position + copied < size {
+            buf[copied] = data[position + copied];
+            copied = copied + 1;
+        }
+    }
+    if offset == null {
+        slot.cursor = position + copied;
+        let _ = self.open_files.replace(handle & slot_mask, slot);
+    }
+    return copied;
+}
+
+pub fn (var self: MemFs) write(handle: i64, data: []u8) -> FsError!i64 {
+    var slot = try self.file(handle);
+    if slot.mode == 0 {
+        return FsError::WriteFailed;
+    }
+    if std::mem::len(data) == 0 {
+        return 0;
+    }
+    if slot.mode == 2 {
+        let info = self.stat(slot.node_id);
+        slot.cursor = info.size;
+    }
+    let count = try self.write_at(slot.node_id, slot.cursor, data);
+    slot.cursor = slot.cursor + count;
+    let _ = self.open_files.replace(handle & slot_mask, slot);
+    return count;
+}
+
+pub fn (var self: MemFs) seek(handle: i64, offset: i64, origin: i64) -> FsError!i64 {
+    var slot = try self.file(handle);
+    var base = 0;
+    if origin == 1 {
+        base = slot.cursor;
+    } else if origin == 2 {
+        let info = self.stat(slot.node_id);
+        base = info.size;
+    }
+    if offset < -base or offset > max_i64 - base {
+        return FsError::OperationFailed;
+    }
+    slot.cursor = base + offset;
+    let _ = self.open_files.replace(handle & slot_mask, slot);
+    return slot.cursor;
+}
+
+pub fn (var self: MemFs) open_dir(path: []u8) -> FsError!i64 {
+    let cursor = try self.scan(path);
+    var index = 0;
+    var generation = 1;
+    while self.open_dirs.get(index) |prior| {
+        if prior.cursor.node_id == 0 and prior.generation < max_generation {
+            generation = prior.generation + 1;
+            break;
+        }
+        index = index + 1;
+    }
+    if index > slot_mask {
+        return FsError::TooManyOpenFiles;
+    }
+    let slot = OpenDir { generation: generation, cursor: cursor };
+    if index == self.open_dirs.len() {
+        self.open_dirs.push_alloc(self.allocator, slot) catch return FsError::OutOfMemory;
+    } else {
+        let _ = self.open_dirs.replace(index, slot);
+    }
+    self.retain_node(cursor.node_id);
+    return (generation << 32) | index;
+}
+
+fn (self: MemFs) dir(handle: i64) -> FsError!OpenDir {
+    let slot = self.open_dirs.get(handle & slot_mask) orelse return FsError::OperationFailed;
+    if slot.cursor.node_id == 0 or slot.generation != (handle >> 32) {
+        return FsError::OperationFailed;
+    }
+    return slot;
+}
+
+pub fn (var self: MemFs) next(
+    handle: i64, allocator: Allocator, var name: std::string::String
+) -> FsError!i64 {
+    var slot = try self.dir(handle);
+    if self.next_entry(var slot.cursor, allocator, var name) |kind| {
+        let _ = self.open_dirs.replace(handle & slot_mask, slot);
+        return kind;
+    } else |err| {
+        let _ = self.open_dirs.replace(handle & slot_mask, slot);
+        return err;
+    }
+}
+
+pub fn (var self: MemFs) close_dir(handle: i64) -> FsError!void {
+    var slot = try self.dir(handle);
+    let id = slot.cursor.node_id;
+    slot.cursor.node_id = 0;
+    let _ = self.open_dirs.replace(handle & slot_mask, slot);
+    self.release_node(id);
+    return;
+}

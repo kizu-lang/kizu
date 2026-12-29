@@ -80,6 +80,14 @@ fn root_prefix_len(path: []u8) -> i64 {
     return 0;
 }
 
+fn validate_virtual_path(path: []u8) -> Error!void {
+    if std::internal::virtual_io::validate_path(path) {
+        return;
+    } else |err| {
+        return virtual_error(err);
+    }
+}
+
 fn ensure_directory(io: Io, prefix: []u8) -> Error!void {
     if metadata(io, prefix) |info| {
         if info.is_dir {
@@ -118,7 +126,11 @@ pub fn create_dir_all(io: Io, path: []u8) -> Error!void {
         let _ = try exists(io, ".");
         return Error::InvalidPath;
     }
-    let root = root_prefix_len(path);
+    let virtual = std::internal::builtin::io_virtual_address(io) != 0;
+    if virtual {
+        try validate_virtual_path(path);
+    }
+    let root = if virtual { if path[0] == '/' { 1 } else { 0 } } else { root_prefix_len(path) };
     var end = n;
     while end > root and is_path_separator(path[end - 1]) {
         end = end - 1;
@@ -210,6 +222,7 @@ fn scan_and_remove_children(
             kind = info.kind;
         }
         if kind == EntryKind::Directory {
+            dirs.reserve_alloc(allocator, 1) catch return Error::OutOfMemory;
             let owned_child = std::string::from_bytes_alloc(allocator, child_bytes) catch
                 return Error::OutOfMemory;
             dirs.push_alloc(allocator, move owned_child) catch return Error::OutOfMemory;
@@ -244,6 +257,19 @@ pub fn remove_dir_all_alloc(io: Io, allocator: Allocator, path: []u8) -> Error!v
         let _ = try symlink_metadata(io, ".");
         return Error::InvalidPath;
     }
+    if std::internal::builtin::io_virtual_address(io) != 0 {
+        let canonical = try real_path_alloc(io, allocator, path);
+        defer canonical.deinit(allocator);
+        let bytes = canonical.as_bytes();
+        if std::mem::equal_bytes(bytes, "/") {
+            return Error::InvalidPath;
+        }
+        return remove_tree(io, allocator, bytes);
+    }
+    return remove_tree(io, allocator, path);
+}
+
+fn remove_tree(io: Io, allocator: Allocator, path: []u8) -> Error!void {
     let root_info = try symlink_metadata(io, path);
     if root_info.kind == EntryKind::Symlink {
         try remove_symlink_entry(io, path);
@@ -256,6 +282,7 @@ pub fn remove_dir_all_alloc(io: Io, allocator: Allocator, path: []u8) -> Error!v
     defer dirs.deinit(allocator);
     var expanded = std::array::new_alloc<bool>(allocator);
     defer expanded.deinit(allocator);
+    dirs.reserve_alloc(allocator, 1) catch return Error::OutOfMemory;
     let root_copy = std::string::from_bytes_alloc(allocator, path) catch return Error::OutOfMemory;
     dirs.push_alloc(allocator, move root_copy) catch return Error::OutOfMemory;
     expanded.push_alloc(allocator, false) catch return Error::OutOfMemory;
@@ -329,9 +356,28 @@ fn file_name_start(path: []u8) -> i64 {
     return split;
 }
 
-fn fill_random(io: Io, allocator: Allocator, var out: std::string::String) -> bool {
-    std::internal::builtin::crypto_random_into(io, allocator, var out, 8) catch return false;
-    return true;
+fn temp_bytes(io: Io, allocator: Allocator, var out: std::string::String) -> Error!void {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address == 0 {
+        if std::internal::builtin::crypto_random_into(io, allocator, var out, 8) {
+            return;
+        } else |_| {
+            let _ = try exists(io, ".");
+            return Error::ReadFailed;
+        }
+    }
+    var access = try virtual_access(address);
+    defer access.release();
+    let disk = access.borrow_mut();
+    if disk.temp_sequence() |sequence| {
+        for 0..8 |index| {
+            let byte = cast<u8>((sequence >> cast<u64>((7 - index) * 8)) & 255);
+            out.append_byte_alloc(allocator, byte) catch return Error::OutOfMemory;
+        }
+        return;
+    } else |err| {
+        return virtual_error(err);
+    }
 }
 
 fn append_temp_name(
@@ -345,10 +391,7 @@ fn append_temp_name(
     var random = std::string::new_alloc(allocator);
     defer random.deinit(allocator);
     random.reserve_alloc(allocator, 8) catch return Error::OutOfMemory;
-    if !fill_random(io, allocator, var random) {
-        let _ = try exists(io, ".");
-        return Error::ReadFailed;
-    }
+    try temp_bytes(io, allocator, var random);
     out.clear();
     let n = std::mem::len(path);
     out.append_bytes_alloc(allocator, path[0..split]) catch return Error::OutOfMemory;
@@ -413,6 +456,18 @@ pub fn write_file_atomic_alloc(io: Io, allocator: Allocator, path: []u8, data: [
         let _ = try exists(io, ".");
         return Error::InvalidPath;
     }
+    if std::internal::builtin::io_virtual_address(io) != 0 {
+        try validate_virtual_path(path);
+        if metadata(io, path) |info| {
+            if info.is_dir {
+                return Error::IsDirectory;
+            }
+        } else |err| {
+            if err != Error::NotFound {
+                return err;
+            }
+        }
+    }
     let split = file_name_start(path);
     if split == n {
         let _ = try exists(io, ".");
@@ -473,6 +528,17 @@ pub fn copy_file(io: Io, source: []u8, destination: []u8) -> Error!u64 {
 /// no write bit (0o222) and cleared otherwise. Wasm targets reject calls at
 /// build time.
 pub fn set_permissions(io: Io, path: []u8, mode: u32) -> Error!void {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        var access = try virtual_access(address);
+        defer access.release();
+        let disk = access.borrow_mut();
+        if disk.set_permissions(path, mode) {
+            return;
+        } else |err| {
+            return virtual_error(err);
+        }
+    }
     try std::internal::builtin::fs_set_permissions(io, path, cast<i64>(mode));
     return;
 }
@@ -484,6 +550,9 @@ pub fn set_permissions(io: Io, path: []u8, mode: u32) -> Error!void {
 /// neither Developer Mode nor the symlink privilege is available. Wasm targets
 /// reject calls at build time.
 pub fn symlink(io: Io, target: []u8, link_path: []u8) -> Error!void {
+    if std::internal::builtin::io_virtual_address(io) != 0 {
+        return Error::IoFailing;
+    }
     try std::internal::builtin::fs_symlink(io, target, link_path);
     return;
 }
@@ -492,6 +561,9 @@ pub fn symlink(io: Io, target: []u8, link_path: []u8) -> Error!void {
 /// resolving it. Fails with Error::InvalidPath when path is not a symbolic
 /// link. Wasm targets reject calls at build time.
 pub fn read_link(io: Io, var r: std::mem::Region, path: []u8) -> Error!std::string::String {
+    if std::internal::builtin::io_virtual_address(io) != 0 {
+        return Error::IoFailing;
+    }
     var out = std::string::new(var r);
     let allocator = std::mem::region_allocator(var r);
     try std::internal::builtin::fs_read_link_into(io, allocator, path, var out);
@@ -501,6 +573,9 @@ pub fn read_link(io: Io, var r: std::mem::Region, path: []u8) -> Error!std::stri
 /// Reads the contents of the symbolic link at path like read_link into a String
 /// owned by allocator.
 pub fn read_link_alloc(io: Io, allocator: Allocator, path: []u8) -> Error!std::string::String {
+    if std::internal::builtin::io_virtual_address(io) != 0 {
+        return Error::IoFailing;
+    }
     var out = std::string::new_alloc(allocator);
     errdefer out.deinit(allocator);
     try std::internal::builtin::fs_read_link_into(io, allocator, path, var out);

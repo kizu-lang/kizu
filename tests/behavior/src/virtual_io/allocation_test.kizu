@@ -1,0 +1,125 @@
+import std::fs;
+import std::mem;
+import std::string;
+import std::testing;
+import std::time;
+
+error VirtualFsError = fs::Error or testing::VirtualIoError;
+
+test "virtual io failed rename write and atomic replacement leave no partial state" {
+    var storage = [4096]u8{};
+    let buffer = storage.as_mut_bytes();
+    let fixed = mem::fixed_buffer(var buffer);
+    var owner = try testing::virtual_io_new(fixed, time::instant(0), time::unix(10));
+    defer owner.deinit(fixed);
+    let handle = testing::virtual_io(var owner);
+    try fs::write_file(handle, "item", "previous");
+    let before = try fs::file_metadata(handle, "item");
+    var large = [8192]u8{};
+    let bytes = large.as_mut_bytes();
+    for 0..mem::len(bytes) |index| {
+        bytes[index] = 'x';
+    }
+    if fs::rename(handle, "item", bytes) {
+        testing::fail("rename allocated outside its state");
+    } else |err| {
+        testing::expect(err == fs::Error::OutOfMemory);
+    }
+    testing::expect(!try fs::exists(handle, bytes));
+    var writer = try fs::open_append(handle, "item");
+    defer writer.deinit();
+    let _ = try writer.seek(handle, fs::SeekFrom::Start(1));
+    if writer.write(handle, bytes) |_| {
+        testing::fail("oversized append succeeded");
+    } else |err| {
+        testing::expect(err == fs::Error::OutOfMemory);
+    }
+    testing::expect_equal<i64>(1, try writer.seek(handle, fs::SeekFrom::Current(0)));
+    let allocator = mem::page_allocator();
+    if fs::write_file_atomic_alloc(handle, allocator, "item", bytes) {
+        testing::fail("oversized replacement succeeded");
+    } else |err| {
+        testing::expect(err == fs::Error::OutOfMemory);
+    }
+    let after = try fs::file_metadata(handle, "item");
+    testing::expect_equal<u64>(before.id.inode, after.id.inode);
+    let contents = try fs::read_file_alloc(handle, allocator, "item", mem::Limit::Unlimited);
+    defer contents.deinit(allocator);
+    testing::expect_equal<[]u8>("previous", contents.as_bytes());
+    let entries = try fs::read_dir_alloc(handle, allocator, ".");
+    defer entries.deinit(allocator);
+    testing::expect_equal<i64>(2, entries.len());
+    try fs::write_file_atomic_alloc(handle, allocator, "item", "small");
+}
+
+fn exercise_storage(var slab: mem::Slab) -> VirtualFsError!void {
+    let allocator = mem::slab_try_allocator(var slab);
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    for 0..32 |_| {
+        try fs::create_dir(handle, "dir");
+        try fs::write_file(handle, "dir/item", "contents");
+        let file = try fs::open(handle, "dir/item");
+        defer file.deinit();
+        let second = try fs::open(handle, "dir/item");
+        defer second.deinit();
+        let dir = try fs::open_dir(handle, "dir");
+        defer dir.deinit();
+        try fs::remove_dir_all_alloc(handle, allocator, "dir");
+        let info = try file.metadata(handle);
+        testing::expect_equal<u64>(8, info.size);
+    }
+    return;
+}
+
+test "virtual io releases unlinked files directories and handle arrays through their allocator" {
+    var slab = mem::slab(mem::page_backing());
+    defer slab.deinit();
+    try exercise_storage(var slab);
+    testing::expect_equal<i64>(0, slab.bytes_live());
+}
+unsafe struct Probe {
+    header: mem::AllocatorHeader,
+    handle: Io,
+    rejected: bool,
+}
+unsafe fn probe_alloc(var self: Probe, size: i64) -> ?ptr<u8> {
+    if fs::remove_file(self.handle, "item") {
+        testing::fail("reentrant modification succeeded");
+    } else |err| {
+        unsafe self.rejected = err == fs::Error::OperationFailed;
+    }
+    return null;
+}
+unsafe fn probe_free(var self: Probe, p: ptr<u8>, size: i64) -> void {
+    return;
+}
+
+fn probe_read(handle: Io, var probe: Probe) -> void {
+    let allocator = mem::allocator_from<Probe>(var probe, probe_alloc, probe_free);
+    var out = string::new_alloc(allocator);
+    defer out.deinit(allocator);
+    if fs::read_file_into_alloc(handle, allocator, "item", var out) {
+        testing::fail("refusing allocator accepted allocation");
+    } else |err| {
+        testing::expect(err == fs::Error::OutOfMemory);
+    }
+    testing::expect_equal<i64>(0, out.len());
+}
+
+fn check_reentry(handle: Io) -> void {
+    var probe = unsafe Probe { header: mem::allocator_header(), handle: handle, rejected: false };
+    probe_read(handle, var probe);
+    testing::expect(probe.rejected);
+}
+
+test "virtual io refuses allocator reentry and releases its borrow on error" {
+    let allocator = mem::page_allocator();
+    var owner = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer owner.deinit(allocator);
+    let handle = testing::virtual_io(var owner);
+    try fs::write_file(handle, "item", "data");
+    check_reentry(handle);
+    try fs::remove_file(handle, "item");
+}

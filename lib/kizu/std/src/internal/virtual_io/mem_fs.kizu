@@ -1,0 +1,469 @@
+pub error FsError {
+    InvalidPath,
+    NotFound,
+    PermissionDenied,
+    IsDirectory,
+    NotDirectory,
+    AlreadyExists,
+    DirectoryNotEmpty,
+    TooManyOpenFiles,
+    ReadFailed,
+    WriteFailed,
+    OutOfMemory,
+    OperationFailed,
+    LimitExceeded,
+}
+
+const root_id = 1;
+const owner_read = 0o400;
+const owner_write = 0o200;
+const owner_execute = 0o100;
+
+struct Node {
+    id: i64,
+    entry_id: i64,
+    directory: bool,
+    parent_id: i64,
+    name: std::string::String,
+    contents: std::string::String,
+    mode: i64,
+    created_ms: i64,
+    modified_ms: i64,
+    open_count: i64,
+    linked: bool,
+}
+
+pub fn (move self: Node) deinit(allocator: Allocator) -> void {
+    self.name.deinit(allocator);
+    self.contents.deinit(allocator);
+    return;
+}
+
+pub struct Stat {
+    pub id: i64,
+    pub directory: bool,
+    pub size: i64,
+    pub created_ms: i64,
+    pub modified_ms: i64,
+    parent_id: i64,
+    mode: i64,
+}
+
+fn (self: Stat) require_access(bits: i64) -> FsError!void {
+    if (self.mode & bits) != bits {
+        return FsError::PermissionDenied;
+    }
+    return;
+}
+
+fn (self: Stat) directory_access(bits: i64) -> FsError!void {
+    if !self.directory {
+        return FsError::NotDirectory;
+    }
+    return self.require_access(bits);
+}
+
+fn (self: Stat) file_access(bits: i64) -> FsError!void {
+    if self.directory {
+        return FsError::IsDirectory;
+    }
+    return self.require_access(bits);
+}
+
+pub struct MemFs {
+    allocator: Allocator,
+    nodes: std::array::Array<Node>,
+    open_files: std::array::Array<OpenFile>,
+    open_dirs: std::array::Array<OpenDir>,
+    next_inode: i64,
+    next_entry: i64,
+    next_temp_sequence: u64,
+    now: i64,
+}
+
+fn new_fs(allocator: Allocator, wall_ms: i64) -> MemFs {
+    return MemFs {
+        allocator: allocator,
+        nodes: std::array::new_alloc<Node>(allocator),
+        open_files: std::array::new_alloc<OpenFile>(allocator),
+        open_dirs: std::array::new_alloc<OpenDir>(allocator),
+        next_inode: root_id,
+        next_entry: 1,
+        next_temp_sequence: 0,
+        now: wall_ms,
+    };
+}
+
+fn (move self: MemFs) deinit(allocator: Allocator) -> void {
+    self.nodes.deinit(allocator);
+    self.open_files.deinit(allocator);
+    self.open_dirs.deinit(allocator);
+    return;
+}
+
+fn (var self: MemFs) initialize(now: i64) -> FsError!void {
+    if self.next_inode == root_id {
+        let _ = try self.insert(root_id, "", true);
+    }
+    if self.next_inode == root_id + 1 {
+        let _ = try self.insert(root_id, "tmp", true);
+    }
+    self.now = now;
+    return;
+}
+
+fn (self: MemFs) index_of(id: i64) -> i64 {
+    var index = 0;
+    while self.nodes.at(index) |node| {
+        if node.id == id {
+            return index;
+        }
+        index = index + 1;
+    }
+    std::internal::builtin::panic("missing virtual inode");
+    return -1;
+}
+
+fn (self: MemFs) stat(id: i64) -> Stat {
+    if self.nodes.at(self.index_of(id)) |node| {
+        return Stat {
+            id: node.id,
+            parent_id: node.parent_id,
+            directory: node.directory,
+            size: node.contents.len(),
+            created_ms: node.created_ms,
+            modified_ms: node.modified_ms,
+            mode: node.mode,
+        };
+    }
+    std::internal::builtin::panic("missing virtual inode");
+    return Stat { id: 0, parent_id: 0, directory: false, size: 0, created_ms: 0, modified_ms: 0, mode: 0 };
+}
+
+fn (var self: MemFs) touch(id: i64) -> void {
+    let index = self.index_of(id);
+    if self.nodes.at_mut(index) |var node| {
+        node.modified_ms = self.now;
+    }
+}
+
+fn (var self: MemFs) insert(parent: i64, name: []u8, directory: bool) -> FsError!i64 {
+    if self.next_inode == max_i64 or self.next_entry == max_i64 {
+        return FsError::OperationFailed;
+    }
+    let allocator = self.allocator;
+    self.nodes.reserve_alloc(allocator, 1) catch return FsError::OutOfMemory;
+    let owned = std::string::from_bytes_alloc(allocator, name) catch return FsError::OutOfMemory;
+    let id = self.next_inode;
+    let node = Node {
+        id: id,
+        entry_id: self.next_entry,
+        directory: directory,
+        parent_id: parent,
+        name: move owned,
+        contents: std::string::new_alloc(allocator),
+        mode: if directory { 0o777 } else { 0o666 },
+        created_ms: self.now,
+        modified_ms: self.now,
+        open_count: 0,
+        linked: true,
+    };
+    self.nodes.push_alloc(allocator, move node) catch std::internal::builtin::panic("reserved virtual inode");
+    self.next_inode = id + 1;
+    self.next_entry = self.next_entry + 1;
+    self.touch(parent);
+    return id;
+}
+
+pub fn (self: MemFs) metadata(path: []u8) -> FsError!Stat {
+    let id = try self.lookup(path);
+    return self.stat(id);
+}
+
+pub fn (var self: MemFs) set_permissions(path: []u8, mode: u32) -> FsError!void {
+    let id = try self.lookup(path);
+    let index = self.index_of(id);
+    if self.nodes.at_mut(index) |var node| {
+        node.mode = cast<i64>(mode) & 0o7777;
+    }
+    return;
+}
+
+pub fn (var self: MemFs) create_dir(path: []u8) -> FsError!void {
+    let place = try self.resolve(path);
+    if place.id != 0 {
+        return;
+    }
+    let parent = self.stat(place.parent_id);
+    try parent.directory_access(owner_write | owner_execute);
+    let _ = try self.insert(place.parent_id, path[place.start..place.end], true);
+    return;
+}
+
+fn (self: MemFs) has_children(id: i64) -> bool {
+    var index = 0;
+    while self.nodes.at(index) |node| {
+        if node.linked and node.parent_id == id and node.id != root_id {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn (var self: MemFs) discard_node(index: i64) -> void {
+    let last = self.nodes.len() - 1;
+    self.nodes.swap(index, last) catch std::internal::builtin::panic("missing virtual inode");
+    let removed = self.nodes.pop_or_panic();
+    removed.deinit(self.allocator);
+}
+
+fn (var self: MemFs) unlink(id: i64) -> void {
+    let index = self.index_of(id);
+    var discard = false;
+    if self.nodes.at_mut(index) |var node| {
+        node.linked = false;
+        discard = node.open_count == 0;
+    }
+    if discard {
+        self.discard_node(index);
+    }
+}
+
+pub fn (var self: MemFs) remove(path: []u8, directory: bool) -> FsError!void {
+    let info = try self.metadata(path);
+    if info.id == root_id {
+        return FsError::InvalidPath;
+    }
+    let parent = self.stat(info.parent_id);
+    try parent.directory_access(owner_write | owner_execute);
+    if directory {
+        try info.directory_access(0);
+        if self.has_children(info.id) {
+            return FsError::DirectoryNotEmpty;
+        }
+    } else {
+        try info.file_access(0);
+    }
+    self.unlink(info.id);
+    self.touch(info.parent_id);
+    return;
+}
+
+pub fn (var self: MemFs) rename(from: []u8, to: []u8) -> FsError!void {
+    try validate_path(to);
+    let source = try self.metadata(from);
+    let dest = try self.resolve(to);
+    if source.id == root_id or dest.id == root_id {
+        return FsError::InvalidPath;
+    }
+    let old_parent = self.stat(source.parent_id);
+    let new_parent = self.stat(dest.parent_id);
+    try old_parent.directory_access(owner_write | owner_execute);
+    try new_parent.directory_access(owner_write | owner_execute);
+    if source.id == dest.id {
+        return;
+    }
+    if source.directory {
+        var ancestor = dest.parent_id;
+        while ancestor != root_id {
+            if ancestor == source.id {
+                return FsError::InvalidPath;
+            }
+            let info = self.stat(ancestor);
+            ancestor = info.parent_id;
+        }
+    } else if dest.trailing {
+        return FsError::NotDirectory;
+    }
+    if dest.id != 0 {
+        let target = self.stat(dest.id);
+        if source.directory {
+            try target.directory_access(0);
+            if self.has_children(dest.id) {
+                return FsError::DirectoryNotEmpty;
+            }
+        } else {
+            try target.file_access(0);
+        }
+    }
+    if self.next_entry == max_i64 {
+        return FsError::OperationFailed;
+    }
+    let allocator = self.allocator;
+    var existing = std::string::new_alloc(allocator);
+    defer existing.deinit(allocator);
+    if dest.id != 0 {
+        if self.nodes.at(self.index_of(dest.id)) |node| {
+            existing.append_bytes_alloc(allocator, node.name.as_bytes()) catch return FsError::OutOfMemory;
+        }
+    }
+    let current = existing.as_bytes();
+    let name = if dest.id == 0 { to[dest.start..dest.end] } else { current };
+    let index = self.index_of(source.id);
+    if self.nodes.at_mut(index) |var node| {
+        let extra = std::mem::len(name) - node.name.len();
+        if extra > 0 {
+            node.name.reserve_alloc(allocator, extra) catch return FsError::OutOfMemory;
+        }
+        node.name.clear();
+        node.name.append_bytes_alloc(allocator, name) catch std::internal::builtin::panic("reserved virtual name");
+        node.parent_id = dest.parent_id;
+        node.entry_id = self.next_entry;
+    }
+    self.next_entry = self.next_entry + 1;
+    if dest.id != 0 {
+        self.unlink(dest.id);
+    }
+    self.touch(source.parent_id);
+    self.touch(dest.parent_id);
+    return;
+}
+
+pub fn (var self: MemFs) temp_sequence() -> FsError!u64 {
+    let sequence = self.next_temp_sequence;
+    if sequence == 18446744073709551615 {
+        return FsError::OperationFailed;
+    }
+    self.next_temp_sequence = sequence + 1;
+    return sequence;
+}
+
+fn (var self: MemFs) file_node(path: []u8, mode: i64) -> FsError!i64 {
+    let place = try self.resolve(path);
+    if place.id == 0 {
+        if mode == 0 {
+            return FsError::NotFound;
+        }
+        if place.trailing {
+            return FsError::NotDirectory;
+        }
+        let parent = self.stat(place.parent_id);
+        try parent.directory_access(owner_write | owner_execute);
+        return self.insert(place.parent_id, path[place.start..place.end], false);
+    }
+    if mode == 3 {
+        return FsError::AlreadyExists;
+    }
+    let info = self.stat(place.id);
+    try info.file_access(if mode == 0 { owner_read } else { owner_write });
+    if mode == 1 {
+        let index = self.index_of(info.id);
+        if self.nodes.at_mut(index) |var node| {
+            node.contents.clear();
+            node.modified_ms = self.now;
+        }
+    }
+    return info.id;
+}
+
+pub fn (self: MemFs) read_file(
+    allocator: Allocator, path: []u8, var out: std::string::String, limit: i64
+) -> FsError!void {
+    let info = try self.metadata(path);
+    try info.file_access(owner_read);
+    if limit >= 0 and info.size > limit {
+        return FsError::LimitExceeded;
+    }
+    if self.nodes.at(self.index_of(info.id)) |node| {
+        out.append_bytes_alloc(allocator, node.contents.as_bytes()) catch return FsError::OutOfMemory;
+    }
+    return;
+}
+
+fn (var self: MemFs) write_at(id: i64, offset: i64, data: []u8) -> FsError!i64 {
+    let count = std::mem::len(data);
+    if count == 0 {
+        return 0;
+    }
+    if offset > max_i64 - count {
+        return FsError::OperationFailed;
+    }
+    let end = offset + count;
+    let index = self.index_of(id);
+    let allocator = self.allocator;
+    if self.nodes.at_mut(index) |var node| {
+        let size = node.contents.len();
+        if end > size {
+            node.contents.reserve_alloc(allocator, end - size) catch return FsError::OutOfMemory;
+        }
+        if offset > size {
+            let zeros = [256]u8{};
+            let bytes = zeros.as_bytes();
+            var gap = offset - size;
+            while gap > 0 {
+                let part = if gap > 256 { 256 } else { gap };
+                node.contents.append_bytes_alloc(allocator, bytes[0..part]) catch
+                    std::internal::builtin::panic("reserved virtual file gap");
+                gap = gap - part;
+            }
+        }
+        var copied = 0;
+        if offset < size {
+            let dst = node.contents.as_mut_bytes();
+            while copied < count and offset + copied < size {
+                dst[offset + copied] = data[copied];
+                copied = copied + 1;
+            }
+        }
+        if copied < count {
+            node.contents.append_bytes_alloc(allocator, data[copied..count]) catch
+                std::internal::builtin::panic("reserved virtual file contents");
+        }
+        node.modified_ms = self.now;
+    }
+    return count;
+}
+
+pub fn (var self: MemFs) write_file(path: []u8, data: []u8) -> FsError!void {
+    let id = try self.file_node(path, 1);
+    let count = try self.write_at(id, 0, data);
+    if count != std::mem::len(data) {
+        return FsError::WriteFailed;
+    }
+    return;
+}
+
+pub struct Scan {
+    node_id: i64,
+    last_entry_id: i64,
+    upper_entry_id: i64,
+}
+
+pub fn (self: MemFs) scan(path: []u8) -> FsError!Scan {
+    let info = try self.metadata(path);
+    try info.directory_access(owner_read);
+    return Scan { node_id: info.id, last_entry_id: 0, upper_entry_id: self.next_entry - 1 };
+}
+
+fn (self: MemFs) next_entry_index(cursor: Scan) -> i64 {
+    var index = 0;
+    var result = -1;
+    var best = max_i64;
+    while self.nodes.at(index) |node| {
+        if node.linked and node.parent_id == cursor.node_id and node.id != root_id and
+            node.entry_id > cursor.last_entry_id and node.entry_id <= cursor.upper_entry_id and
+            node.entry_id < best {
+            result = index;
+            best = node.entry_id;
+        }
+        index = index + 1;
+    }
+    return result;
+}
+
+pub fn (self: MemFs) next_entry(
+    var cursor: Scan, allocator: Allocator, var name: std::string::String
+) -> FsError!i64 {
+    name.clear();
+    let index = self.next_entry_index(cursor);
+    if index < 0 {
+        return -1;
+    }
+    if self.nodes.at(index) |node| {
+        cursor.last_entry_id = node.entry_id;
+        name.append_bytes_alloc(allocator, node.name.as_bytes()) catch return FsError::OutOfMemory;
+        return if node.directory { 2 } else { 1 };
+    }
+    return FsError::OperationFailed;
+}
