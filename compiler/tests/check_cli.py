@@ -377,6 +377,24 @@ def exercise_virtual_io(invoke, root):
         '    let allocator = std::mem::page_allocator();\n'
         '    var state = try std::testing::virtual_io_new(allocator, std::time::instant(0), std::time::unix(0));\n'
     )
+    for target, operation, capability in (
+        ("wasm32-browser", 'try std::fs::write_file(handle, "out", "data");', "std::fs"),
+        ("wasm32-wasi", 'let file = try std::fs::create(handle, "out"); file.deinit();', "std::fs::File"),
+        ("wasm32-wasi", 'let dir = try std::fs::open_dir(handle, "."); dir.deinit();', "std::fs::ReadDir"),
+        ("wasm32-wasi", 'let _ = try std::fs::file_metadata(handle, ".");', "std::fs::FileMetadata"),
+        ("wasm32-wasi", 'try std::fs::write_file_atomic_alloc(handle, allocator, "out", "data");', "std::fs::File"),
+    ):
+        program.write_text(
+            'import std;\n'
+            'error Failure = std::testing::VirtualIoError or std::fs::Error;\n'
+            'fn main() -> Failure!void {\n' + setup +
+            '    defer state.deinit(allocator);\n'
+            '    let handle = std::testing::virtual_io(var state);\n'
+            f'    {operation}\n'
+            '    return;\n'
+            '}\n', encoding="utf-8",
+        )
+        invoke("build", "--target", target, program, error=f"target {target} does not support {capability}")
     program.write_text(
         'import std;\n'
         'fn leak() -> std::testing::VirtualIoError!Io {\n' + setup +

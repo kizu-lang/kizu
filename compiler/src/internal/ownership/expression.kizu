@@ -10,7 +10,11 @@ fn (var self: Engine) read_expr(var r: mem::Region, tree: ast::Ast, env: ScopeHa
             return false;
         }
     }
-    if self.read_expr_form(var r, tree, env, expression, var out) {
+    let outer_sources = self.source_base;
+    self.source_base = self.pending_sources.len();
+    let failed = self.read_expr_form(var r, tree, env, expression, var out);
+    self.source_base = outer_sources;
+    if failed {
         return self.locate_failure(var r, expression_span(tree, expression));
     }
     return false;
@@ -421,7 +425,11 @@ fn (var self: Engine) read_cast_expr(var r: mem::Region, tree: ast::Ast, env: Sc
 }
 
 fn (var self: Engine) move_expr(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, var out: Name) -> bool {
-    if self.move_expr_form(var r, tree, env, expression, var out) {
+    let outer_sources = self.source_base;
+    self.source_base = self.pending_sources.len();
+    let failed = self.move_expr_form(var r, tree, env, expression, var out);
+    self.source_base = outer_sources;
+    if failed {
         return self.locate_failure(var r, expression_span(tree, expression));
     }
     return false;
@@ -577,6 +585,7 @@ fn (var self: Engine) move_bound_ident(var r: mem::Region, tree: ast::Ast, env: 
     }
     out = type_name;
     if self.is_copy_type(var r, type_name) or (returned and self.optional_view_type(var r, type_name)) {
+        self.pend_moved_io_sources(var r, value, type_name, ident.span);
         return false;
     }
     if self.alloc_tied(value) and !capture_local {
@@ -595,6 +604,7 @@ fn (var self: Engine) move_bound_ident(var r: mem::Region, tree: ast::Ast, env: 
     if self.check_lazy_default_consume(var r, tree, self.store.binding_name(value), "handed off", ident.span) {
         return true;
     }
+    self.pend_moved_io_sources(var r, value, type_name, ident.span);
     self.store.set_moved(var r, value, true);
     self.store.set_moved_at(var r, value, place);
     if capture_local {
@@ -602,7 +612,7 @@ fn (var self: Engine) move_bound_ident(var r: mem::Region, tree: ast::Ast, env: 
         while self.borrow_target_at(value, index) |source| {
             index = index + 1;
             if same_name(self.store.binding_type(source.target), self.common.allocator_name) {
-                self.pending_alloc_taints.push(var r, AllocTaint { alloc: source.target, span: ident.span });
+                self.pending_sources.push(var r, PendingSource { source: source, span: ident.span });
             }
         }
     }
@@ -620,6 +630,9 @@ fn (var self: Engine) move_non_ident_expr(var r: mem::Region, tree: ast::Ast, en
             }
             if self.contains_atomic_cell(var r, out) {
                 return self.fail0(var r, index.span, "move error: cannot copy an indexed atomic cell");
+            }
+            if self.carries_io(var r, out) {
+                self.pend_io_argument(var r, tree, env, index.target);
             }
             return self.refuse_view_escape(var r, tree, env, expression, out);
         },
@@ -679,6 +692,9 @@ fn (var self: Engine) move_read_expr_and_check_escape(var r: mem::Region, tree: 
     if self.read_expr(var r, tree, env, expression, var out) {
         return true;
     }
+    if self.carries_io(var r, out) {
+        self.pend_io_argument(var r, tree, env, expression);
+    }
     return self.refuse_view_escape(var r, tree, env, expression, out);
 }
 
@@ -730,6 +746,7 @@ fn (var self: Engine) check_if_expr_value(var r: mem::Region, tree: ast::Ast, en
         return self.fail0(var r, ast::zero_span(), "move error: if expression requires else branch");
     let delta_base = self.delta_buf.len();
     let fields_base = self.delta_fields_buf.len();
+    let binding_mark = self.store.id_mark();
     let left_cp = self.store.begin_checkpoint(var r);
     let left_child = self.store.child(var r, env);
     var deferred = empty_deferred_field_deinit();
@@ -747,7 +764,7 @@ fn (var self: Engine) check_if_expr_value(var r: mem::Region, tree: ast::Ast, en
         self.store.undo_checkpoint(var r, left_cp);
         return true;
     }
-    if self.check_capture_payload_consumed(var r, tree, statement.capture, left_child) {
+    if self.check_pending_io_scope(var r, binding_mark) or self.check_capture_payload_consumed(var r, tree, statement.capture, left_child) {
         self.store.undo_checkpoint(var r, left_cp);
         return true;
     }
@@ -807,7 +824,8 @@ fn (var self: Engine) check_match_expr_value(var r: mem::Region, tree: ast::Ast,
     let pending = self.pending_owner_temps.len();
     let places = self.pending_moved_places.len();
     var value_type = empty_name();
-    if self.read_match_scrutinee(var r, tree, env, head.value, var value_type) {
+    var origins = array::new<PendingSource>(var r);
+    if self.read_match_scrutinee(var r, tree, env, head.value, var value_type, var origins) {
         return true;
     }
     value_type = self.names.borrowed_value(var r, value_type);
@@ -830,7 +848,7 @@ fn (var self: Engine) check_match_expr_value(var r: mem::Region, tree: ast::Ast,
         self.settle_owner_temps(var r, pending, places, void_type_3, null);
         let arm_start = self.delta_buf.len();
         var got = empty_name();
-        if self.check_match_expr_arm_value(var r, tree, env, arm, tags, consuming_union, owned_match, head.value, move_tail, var got) {
+        if self.check_match_expr_arm_value(var r, tree, env, arm, tags, consuming_union, owned_match, head.value, origins, move_tail, var got) {
             self.truncate_deltas(delta_base, fields_base);
             return true;
         }
@@ -877,7 +895,7 @@ fn (var self: Engine) check_match_expr_value(var r: mem::Region, tree: ast::Ast,
     return false;
 }
 
-fn (var self: Engine) check_match_expr_arm_value(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, arm: ast::MatchArm, tags: MatchTags, consuming_union: bool, owned_match: bool, value: ast::Expression, move_tail: bool, var out: Name) -> bool {
+fn (var self: Engine) check_match_expr_arm_value(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, arm: ast::MatchArm, tags: MatchTags, consuming_union: bool, owned_match: bool, value: ast::Expression, origins: array::Array<PendingSource>, move_tail: bool, var out: Name) -> bool {
     if arm.is_wildcard(tree) {
         if !text_empty(tree, arm.binding) {
             return self.fail0(var r, ast::zero_span(), "move error: wildcard match arm cannot bind payload");
@@ -887,9 +905,10 @@ fn (var self: Engine) check_match_expr_arm_value(var r: mem::Region, tree: ast::
             return self.fail1(var r, tree, ast::zero_span(), "move error: unknown match tag `%s`", Arg::Text(arm.tag));
         }
     }
+    let binding_mark = self.store.id_mark();
     let arm_cp = self.store.begin_checkpoint(var r);
     let child = self.store.child(var r, env);
-    if self.define_match_arm_payload(var r, tree, arm, tags, consuming_union, owned_match, value, child) {
+    if self.define_match_arm_payload(var r, tree, arm, tags, consuming_union, owned_match, value, child, origins) {
         self.store.undo_checkpoint(var r, arm_cp);
         return true;
     }
@@ -897,7 +916,7 @@ fn (var self: Engine) check_match_expr_arm_value(var r: mem::Region, tree: ast::
         self.store.undo_checkpoint(var r, arm_cp);
         return true;
     }
-    if self.check_arm_payload_consumed(var r, tree, arm, child) {
+    if self.check_pending_io_scope(var r, binding_mark) or self.check_arm_payload_consumed(var r, tree, arm, child) {
         self.store.undo_checkpoint(var r, arm_cp);
         return true;
     }
@@ -914,14 +933,13 @@ fn (var self: Engine) check_value_block(var r: mem::Region, tree: ast::Ast, env:
     }
     let defer_mark = self.live_defers.len();
     let err_defer_mark = self.live_err_defers.len();
-    if self.check_block_value_statements(var r, tree, env, block, move_tail, defer_mark, var out) {
-        self.restore_defers(defer_mark);
-        self.restore_err_defers(err_defer_mark);
-        return true;
-    }
+    let outer_sources = self.source_base;
+    self.source_base = self.pending_sources.len();
+    let failed = self.check_block_value_statements(var r, tree, env, block, move_tail, defer_mark, var out);
+    self.source_base = outer_sources;
     self.restore_defers(defer_mark);
     self.restore_err_defers(err_defer_mark);
-    return false;
+    return failed;
 }
 
 fn (var self: Engine) check_block_value_statements(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, block: ast::Block, move_tail: bool, defer_mark: i64, var out: Name) -> bool {
@@ -963,6 +981,9 @@ fn (var self: Engine) check_block_value_statements(var r: mem::Region, tree: ast
             return true;
         }
         last_terminates = self.stmt_terminates(tree, last);
+        if self.check_pending_io_scope(var r, binding_mark) {
+            return true;
+        }
         if self.names.is_view_type(out) or self.view_carrying_type(var r, out) {
             if self.check_block_local_view_escape(var r, tree, env, last, binding_mark) {
                 return true;
@@ -1207,7 +1228,11 @@ fn (var self: Engine) check_block_local_view_escape(var r: mem::Region, tree: as
 }
 
 fn (var self: Engine) check_value_stmt(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, statement: ast::Statement, move_tail: bool, var out: Name) -> bool {
-    if self.check_value_stmt_form(var r, tree, env, statement, move_tail, var out) {
+    let outer_sources = self.source_base;
+    self.source_base = self.pending_sources.len();
+    let failed = self.check_value_stmt_form(var r, tree, env, statement, move_tail, var out);
+    self.source_base = outer_sources;
+    if failed {
         return self.locate_failure(var r, tree.statement_span(statement));
     }
     return false;
@@ -1222,7 +1247,13 @@ fn (var self: Engine) check_value_stmt_form(var r: mem::Region, tree: ast::Ast, 
             if move_tail {
                 return self.move_expr(var r, tree, env, value.expr, var out);
             }
-            return self.read_expr(var r, tree, env, value.expr, var out);
+            if self.read_expr(var r, tree, env, value.expr, var out) {
+                return true;
+            }
+            if self.carries_io(var r, out) {
+                self.pend_io_argument(var r, tree, env, value.expr);
+            }
+            return false;
         },
         If(value) => {
             let copied = value;
@@ -1251,7 +1282,8 @@ fn (var self: Engine) check_value_stmt_form(var r: mem::Region, tree: ast::Ast, 
 fn (var self: Engine) check_match_expr_value_stmt(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, statement: ast::Statement, move_tail: bool, var out: Name) -> bool {
     let head = match_stmt_head(tree, statement) orelse return false;
     var value_type = empty_name();
-    if self.read_match_scrutinee(var r, tree, env, head.value, var value_type) {
+    var origins = array::new<PendingSource>(var r);
+    if self.read_match_scrutinee(var r, tree, env, head.value, var value_type, var origins) {
         return true;
     }
     value_type = self.names.borrowed_value(var r, value_type);
@@ -1272,7 +1304,7 @@ fn (var self: Engine) check_match_expr_value_stmt(var r: mem::Region, tree: ast:
     while arms.get(index) |arm| {
         let arm_start = self.delta_buf.len();
         var got = empty_name();
-        if self.check_match_expr_arm_value(var r, tree, env, arm, tags, consuming_union, owned_match, head.value, move_tail, var got) {
+        if self.check_match_expr_arm_value(var r, tree, env, arm, tags, consuming_union, owned_match, head.value, origins, move_tail, var got) {
             self.truncate_deltas(delta_base, fields_base);
             return true;
         }

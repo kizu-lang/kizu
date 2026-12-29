@@ -1,6 +1,7 @@
 /// An open file. Consume it with close to report errors or deinit to discard them.
 pub resource struct File {
     handle: i64,
+    origin: usize,
 }
 
 /// A signed offset in bytes relative to the start, current position, or end.
@@ -10,49 +11,131 @@ pub union SeekFrom {
     End(i64),
 }
 
+fn open_mode(io: Io, path: []u8, mode: i64) -> Error!File {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address == 0 {
+        let handle = try std::internal::builtin::fs_file_open(io, path, mode);
+        return File { handle: handle, origin: 0 };
+    }
+    var access = try virtual_access(address);
+    defer access.release();
+    let disk = access.borrow_mut();
+    if disk.open_file(path, mode) |handle| {
+        return File { handle: handle, origin: cast<usize>(address) };
+    } else |err| {
+        return virtual_error(err);
+    }
+}
+
+fn check_origin(io: Io, origin: usize) -> Error!void {
+    if cast<usize>(std::internal::builtin::io_virtual_address(io)) != origin {
+        if std::internal::virtual_io::is_failing(io) {
+            return Error::IoFailing;
+        }
+        return Error::IoMismatch;
+    }
+    return;
+}
+
+fn host_file(io: Io, origin: usize) -> bool {
+    return origin == 0 and std::internal::builtin::io_virtual_address(io) == 0;
+}
+
+fn virtual_read(io: Io, origin: usize, handle: i64, offset: ?u64, var buf: []u8) -> Error!i64 {
+    try check_origin(io, origin);
+    var access = try virtual_access(cast<i64>(origin));
+    defer access.release();
+    let disk = access.borrow_mut();
+    if disk.read(handle, offset, var buf) |count| {
+        return count;
+    } else |err| {
+        return virtual_error(err);
+    }
+}
+
+fn virtual_write(io: Io, origin: usize, handle: i64, data: []u8) -> Error!i64 {
+    try check_origin(io, origin);
+    var access = try virtual_access(cast<i64>(origin));
+    defer access.release();
+    let disk = access.borrow_mut();
+    if disk.write(handle, data) |count| {
+        return count;
+    } else |err| {
+        return virtual_error(err);
+    }
+}
+
+fn virtual_close(origin: usize, handle: i64) -> Error!void {
+    var access = try virtual_access(cast<i64>(origin));
+    defer access.release();
+    let disk = access.borrow_mut();
+    if disk.close_file(handle) {
+        return;
+    } else |err| {
+        return virtual_error(err);
+    }
+}
+
+fn (self: File) lock(io: Io, mode: i64) -> Error!i64 {
+    try check_origin(io, self.origin);
+    if self.origin != 0 {
+        return Error::IoFailing;
+    }
+    return std::internal::builtin::fs_file_lock(io, self.handle, mode);
+}
+
 /// Opens an existing file for reading.
 pub fn open(io: Io, path: []u8) -> Error!File {
-    let handle = try std::internal::builtin::fs_file_open(io, path, 0);
-    return File { handle: handle };
+    return open_mode(io, path, 0);
 }
 
 /// Opens a file for writing, creating it or truncating it to zero bytes.
 pub fn create(io: Io, path: []u8) -> Error!File {
-    let handle = try std::internal::builtin::fs_file_open(io, path, 1);
-    return File { handle: handle };
+    return open_mode(io, path, 1);
 }
 
 /// Opens a file for appending, creating it if absent. Writes always go to the end.
 pub fn open_append(io: Io, path: []u8) -> Error!File {
-    let handle = try std::internal::builtin::fs_file_open(io, path, 2);
-    return File { handle: handle };
+    return open_mode(io, path, 2);
 }
 
 fn create_new(io: Io, path: []u8) -> Error!File {
-    let handle = try std::internal::builtin::fs_file_open(io, path, 3);
-    return File { handle: handle };
+    return open_mode(io, path, 3);
 }
 
 /// Reads up to buf's length. Returns zero at EOF or for an empty buffer.
 pub fn (var self: File) read(io: Io, var buf: []u8) -> Error!i64 {
-    return std::internal::builtin::fs_file_read(io, self.handle, buf);
+    if host_file(io, self.origin) {
+        return std::internal::builtin::fs_file_read(io, self.handle, buf);
+    }
+    return virtual_read(io, self.origin, self.handle, null, var buf);
 }
 
 /// Reads up to buf's length starting at byte offset without changing the file position.
 /// Safe to call concurrently from multiple threads sharing the same File.
 /// Returns zero at EOF or for an empty buffer.
 pub fn (self: File) read_at(io: Io, offset: u64, var buf: []u8) -> Error!i64 {
-    return std::internal::builtin::fs_file_read_at(io, self.handle, offset, buf);
+    if host_file(io, self.origin) {
+        return std::internal::builtin::fs_file_read_at(io, self.handle, offset, buf);
+    }
+    return virtual_read(io, self.origin, self.handle, offset, var buf);
 }
 
 /// Writes up to data's length and returns the number of bytes written.
 pub fn (var self: File) write(io: Io, data: []u8) -> Error!i64 {
-    return std::internal::builtin::fs_file_write(io, self.handle, data);
+    if host_file(io, self.origin) {
+        return std::internal::builtin::fs_file_write(io, self.handle, data);
+    }
+    return virtual_write(io, self.origin, self.handle, data);
 }
 
 /// Writes all of data, retrying partial writes.
 pub fn (var self: File) write_all(io: Io, data: []u8) -> Error!void {
     let end = std::mem::len(data);
+    if end == 0 {
+        let _ = try self.write(io, data);
+        return;
+    }
     var start = 0;
     while start < end {
         let count = try self.write(io, data[start..end]);
@@ -66,11 +149,30 @@ pub fn (var self: File) write_all(io: Io, data: []u8) -> Error!void {
 
 /// Changes the file position and returns the new byte offset from the start.
 pub fn (var self: File) seek(io: Io, from: SeekFrom) -> Error!i64 {
-    return match from {
-        Start(offset) => std::internal::builtin::fs_file_seek(io, self.handle, offset, 0),
-        Current(offset) => std::internal::builtin::fs_file_seek(io, self.handle, offset, 1),
-        End(offset) => std::internal::builtin::fs_file_seek(io, self.handle, offset, 2),
+    try check_origin(io, self.origin);
+    var base = 0;
+    let offset = match from {
+        Start(value) => value,
+        Current(value) => {
+            base = 1;
+            value
+        },
+        End(value) => {
+            base = 2;
+            value
+        },
     };
+    if self.origin == 0 {
+        return std::internal::builtin::fs_file_seek(io, self.handle, offset, base);
+    }
+    var access = try virtual_access(cast<i64>(self.origin));
+    defer access.release();
+    let disk = access.borrow_mut();
+    if disk.seek(self.handle, offset, base) |position| {
+        return position;
+    } else |err| {
+        return virtual_error(err);
+    }
 }
 
 /// Flushes buffered writes and asks the operating system to persist the file's
@@ -78,6 +180,11 @@ pub fn (var self: File) seek(io: Io, from: SeekFrom) -> Error!i64 {
 /// tries F_FULLFSYNC); Windows uses FlushFileBuffers. Wasm targets reject calls
 /// at build time.
 pub fn (var self: File) sync_all(io: Io) -> Error!void {
+    if self.origin != 0 {
+        let _ = try self.metadata(io);
+        return;
+    }
+    try check_origin(io, self.origin);
     return std::internal::builtin::fs_file_sync(io, self.handle);
 }
 
@@ -89,7 +196,7 @@ pub fn (var self: File) sync_all(io: Io) -> Error!void {
 /// Windows; unlock before taking another one through the same File. Closing the
 /// File releases its lock. Wasm targets reject calls at build time.
 pub fn (var self: File) lock_exclusive(io: Io) -> Error!void {
-    let _ = try std::internal::builtin::fs_file_lock(io, self.handle, 2);
+    let _ = try self.lock(io, 2);
     return;
 }
 
@@ -97,39 +204,58 @@ pub fn (var self: File) lock_exclusive(io: Io) -> Error!void {
 /// coexist with each other and exclude exclusive ones; the platform rules of
 /// lock_exclusive apply.
 pub fn (var self: File) lock_shared(io: Io) -> Error!void {
-    let _ = try std::internal::builtin::fs_file_lock(io, self.handle, 1);
+    let _ = try self.lock(io, 1);
     return;
 }
 
 /// Takes an exclusive lock without waiting. Returns false when another lock
 /// conflicts; the platform rules of lock_exclusive apply.
 pub fn (var self: File) try_lock_exclusive(io: Io) -> Error!bool {
-    let acquired = try std::internal::builtin::fs_file_lock(io, self.handle, 6);
+    let acquired = try self.lock(io, 6);
     return acquired != 0;
 }
 
 /// Releases the lock this File holds.
 pub fn (var self: File) unlock(io: Io) -> Error!void {
-    let _ = try std::internal::builtin::fs_file_lock(io, self.handle, 0);
+    let _ = try self.lock(io, 0);
     return;
 }
 
 /// Closes the file, reporting failure to flush or close it.
 pub fn (move self: File) close(io: Io) -> Error!void {
-    if std::internal::builtin::io_virtual_address(io) != 0 {
+    if check_origin(io, self.origin) {
+        if self.origin != 0 {
+            return virtual_close(self.origin, self.handle);
+        }
+        return std::internal::builtin::fs_file_close(io, self.handle);
+    } else |err| {
         self.deinit();
-        return Error::IoFailing;
+        return err;
     }
-    return std::internal::builtin::fs_file_close(io, self.handle);
 }
 
 /// Closes the file and discards any close error.
 pub fn (move self: File) deinit() -> void {
+    if self.origin != 0 {
+        virtual_close(self.origin, self.handle) catch return;
+        return;
+    }
     std::internal::builtin::fs_file_discard(self.handle);
 }
 
 /// Reads kind, size, identity, and timestamps from the open file without another path lookup.
 pub fn (self: File) metadata(io: Io) -> Error!FileMetadata {
+    try check_origin(io, self.origin);
+    if self.origin != 0 {
+        var access = try virtual_access(cast<i64>(self.origin));
+        defer access.release();
+        let disk = access.borrow_mut();
+        if disk.file_metadata(self.handle) |info| {
+            return virtual_metadata(info);
+        } else |err| {
+            return virtual_error(err);
+        }
+    }
     var words = [64]u8{};
     try std::internal::builtin::fs_handle_metadata(io, self.handle, words.as_mut_bytes());
     return decode_file_metadata(words.as_bytes());

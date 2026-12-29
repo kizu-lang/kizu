@@ -1,0 +1,239 @@
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+import std::thread;
+import std::time;
+
+resource struct HandleBox<T> {
+    value: T,
+}
+
+pub fn (move self: HandleBox<T>) take() -> T {
+    return move self.value;
+}
+
+fn forward_handle<T>(move file: T) -> T {
+    return move file;
+}
+
+fn release_handle<T>(move file: T) -> void {
+    file.deinit();
+}
+
+fn open_output(handle: Io, path: []u8) -> fs::Error!fs::File {
+    return fs::create(handle, path);
+}
+
+test "virtual io handles follow their source through helpers moves and cleanup without retaining paths" {
+    let allocator = mem::page_allocator();
+    var state = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer state.deinit(allocator);
+    let handle = testing::virtual_io(var state);
+    let path = try string::from_bytes_alloc(allocator, "item");
+    errdefer path.deinit(allocator);
+    let file = try open_output(handle, path.as_bytes());
+    path.deinit(allocator);
+    let next = forward_handle<fs::File>(move file);
+    let box = HandleBox<fs::File> { value: move next };
+    var output = box.take();
+    errdefer output.deinit();
+    try output.write_all(handle, "contents");
+    release_handle<fs::File>(move output);
+    if fs::open_dir(handle, ".") |dir| {
+        var moved = forward_handle<fs::ReadDir>(move dir);
+        defer moved.deinit();
+        var name = string::new_alloc(allocator);
+        errdefer name.deinit(allocator);
+        testing::expect(try moved.next(handle, allocator, var name) != null);
+        name.deinit(allocator);
+        var second = string::new_alloc(allocator);
+        defer second.deinit(allocator);
+        testing::expect(try moved.next(handle, allocator, var second) != null);
+        testing::expect_equal<[]u8>("item", second.as_bytes());
+    } else |err| {
+        return err;
+    }
+}
+
+test "virtual io ownership checks keep host files shareable after temporary path and buffer cleanup" {
+    let allocator = mem::page_allocator();
+    var storage = [1024]u8{};
+    let bytes = storage.as_mut_bytes();
+    let fixed = mem::fixed_buffer(var bytes);
+    let path = try string::from_bytes_alloc(fixed, "examples/fixtures/config.txt");
+    errdefer path.deinit(fixed);
+    var file = try fs::open(io::blocking(), path.as_bytes());
+    defer file.deinit();
+    path.deinit(fixed);
+    {
+        var buf = [4]u8{};
+        let out = buf.as_mut_bytes();
+        let _ = try file.read(io::blocking(), var out);
+    }
+    let group = try thread::scope<fs::File>(io::blocking(), allocator, file);
+    group.deinit(allocator);
+}
+
+test "virtual io capture releases its borrow after cleanup on either branch" {
+    let allocator = mem::page_allocator();
+    var state = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    if fs::create(testing::virtual_io(var state), "a") |file| {
+        file.deinit();
+        state.deinit(allocator);
+    } else |err| {
+        state.deinit(allocator);
+        return err;
+    }
+}
+
+pub struct IoEnv {
+    handle: Io,
+}
+
+struct NestedIoEnv {
+    env: IoEnv,
+}
+
+union IoChoice {
+    Value(Io),
+    Empty,
+}
+
+fn open_from_env(env: IoEnv, path: []u8) -> fs::Error!fs::File {
+    return fs::open(env.handle, path);
+}
+
+error ShareError = fs::Error or thread::Error;
+
+struct IoRequest {
+    handle: Io,
+    path: []u8,
+}
+
+resource struct OptionalFile {
+    file: ?fs::File,
+}
+
+pub fn (move self: OptionalFile) deinit() -> void {
+    if self.file |file| {
+        file.deinit();
+    }
+}
+
+pub fn (env: IoEnv) open_path(path: []u8) -> fs::Error!fs::File {
+    return fs::open(env.handle, path);
+}
+
+fn share_host_file(request: IoRequest) -> ShareError!void {
+    let allocator = mem::page_allocator();
+    var env = IoEnv { handle: io::blocking() };
+    let file = try env.open_path(request.path);
+    let holder = OptionalFile { file: move file };
+    defer holder.deinit();
+    if holder.file |captured| {
+        let group = try thread::scope<fs::File>(io::blocking(), allocator, captured);
+        group.deinit(allocator);
+    }
+    return;
+}
+
+test "a host Io method does not retain the source of a path argument" {
+    let request = IoRequest { handle: io::blocking(), path: "examples/fixtures/config.txt" };
+    try share_host_file(request);
+}
+
+test "host Io survives aggregate projections without retaining paths" {
+    let allocator = mem::page_allocator();
+    var storage = [1024]u8{};
+    let bytes = storage.as_mut_bytes();
+    let fixed = mem::fixed_buffer(var bytes);
+    let path = try string::from_bytes_alloc(fixed, "examples/fixtures/config.txt");
+    errdefer path.deinit(fixed);
+    let outer = NestedIoEnv { env: IoEnv { handle: io::blocking() } };
+    let choice = IoChoice::Value(outer.env.handle);
+    let optional: ?Io = match choice {
+        Value(value) => value,
+        Empty => io::blocking(),
+    };
+    let host = optional orelse io::blocking();
+    let env = IoEnv { handle: host };
+    let file = try open_from_env(env, path.as_bytes());
+    defer file.deinit();
+    path.deinit(fixed);
+    let group = try thread::scope<fs::File>(io::blocking(), allocator, file);
+    group.deinit(allocator);
+}
+
+test "borrowed Io stays usable in a scoped aggregate" {
+    let allocator = mem::page_allocator();
+    var state = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer state.deinit(allocator);
+    {
+        let outer = NestedIoEnv { env: IoEnv { handle: testing::virtual_io(var state) } };
+        let handle = outer.env.handle;
+        var file = try fs::create(handle, "item");
+        defer file.deinit();
+        try file.write_all(handle, "contents");
+    }
+    let next = testing::virtual_io(var state);
+    testing::expect(try fs::exists(next, "item"));
+}
+
+fn set_env_handle(var env: IoEnv, handle: Io) -> void {
+    env.handle = handle;
+}
+
+fn copy_host_env(var dst: IoEnv, var src: IoEnv) -> void {
+    set_env_handle(var dst, src.handle);
+}
+
+pub fn (self: IoEnv) copy_into(var dst: IoEnv) -> void {
+    set_env_handle(var dst, self.handle);
+}
+
+fn set_box_host(var box: mem::Box<IoEnv>) -> void {
+    set_env_handle(var box.borrow_mut(), io::blocking());
+}
+
+test "a temporary mutable box borrow can receive a host Io" {
+    let allocator = mem::page_allocator();
+    var box = try mem::box<IoEnv>(allocator, IoEnv { handle: testing::failing_io() });
+    defer box.deinit(allocator);
+    set_box_host(var box);
+    let env = box.borrow();
+    testing::expect(try fs::exists(env.handle, "examples/fixtures/config.txt"));
+}
+
+test "copying host Io and updating it through a projection keeps files shareable" {
+    let allocator = mem::page_allocator();
+    var src = IoEnv { handle: testing::failing_io() };
+    var dst = IoEnv { handle: testing::failing_io() };
+    with src |var alias| {
+        set_env_handle(var alias, io::blocking());
+    }
+    with dst |var alias| {
+        copy_host_env(var alias, var src);
+    }
+    var copied = IoEnv { handle: testing::failing_io() };
+    with dst |source| {
+        source.copy_into(var copied);
+    }
+    let file = try fs::open(copied.handle, "examples/fixtures/config.txt");
+    defer file.deinit();
+    let group = try thread::scope<fs::File>(io::blocking(), allocator, file);
+    group.deinit(allocator);
+}
+
+fn has_item(var env: IoEnv) -> fs::Error!bool {
+    return fs::exists(env.handle, "item");
+}
+
+test "a single mutable argument keeps its local Io usable during a call" {
+    let allocator = mem::page_allocator();
+    var state = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer state.deinit(allocator);
+    var env = IoEnv { handle: testing::virtual_io(var state) };
+    testing::expect_equal<bool>(false, try has_item(var env));
+}

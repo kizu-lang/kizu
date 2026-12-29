@@ -1,13 +1,25 @@
 /// An unsorted directory stream. Consume it with close, including after EOF.
 pub resource struct ReadDir {
     handle: i64,
+    origin: usize,
     exhausted: bool,
 }
 
 /// Opens a directory for streaming enumeration in filesystem order.
 pub fn open_dir(io: Io, path: []u8) -> Error!ReadDir {
-    let handle = try std::internal::builtin::fs_dir_open(io, path);
-    return ReadDir { handle: handle, exhausted: false };
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address == 0 {
+        let handle = try std::internal::builtin::fs_dir_open(io, path);
+        return ReadDir { handle: handle, origin: 0, exhausted: false };
+    }
+    var access = try virtual_access(address);
+    defer access.release();
+    let disk = access.borrow_mut();
+    if disk.open_dir(path) |handle| {
+        return ReadDir { handle: handle, origin: cast<usize>(address), exhausted: false };
+    } else |err| {
+        return virtual_error(err);
+    }
 }
 
 /// Replaces name_out with the next basename, skipping dot and dot-dot entries.
@@ -18,11 +30,27 @@ pub fn open_dir(io: Io, path: []u8) -> Error!ReadDir {
 pub fn (var self: ReadDir) next(
     io: Io, allocator: Allocator, var name_out: std::string::String
 ) -> Error!?EntryKind {
+    try check_origin(io, self.origin);
     name_out.clear();
     if self.exhausted {
+        if std::internal::virtual_io::is_failing(io) {
+            return Error::IoFailing;
+        }
         return null;
     }
-    let kind = try std::internal::builtin::fs_dir_next(io, allocator, var name_out, self.handle);
+    var kind = -1;
+    if self.origin == 0 {
+        kind = try std::internal::builtin::fs_dir_next(io, allocator, var name_out, self.handle);
+    } else {
+        var access = try virtual_access(cast<i64>(self.origin));
+        defer access.release();
+        let disk = access.borrow_mut();
+        if disk.next(self.handle, allocator, var name_out) |value| {
+            kind = value;
+        } else |err| {
+            return virtual_error(err);
+        }
+    }
     if kind < 0 {
         self.exhausted = true;
         return null;
@@ -32,5 +60,17 @@ pub fn (var self: ReadDir) next(
 
 /// Releases the directory handle, including after EOF, discarding close errors.
 pub fn (move self: ReadDir) close(_io: Io) -> void {
-    std::internal::builtin::fs_dir_close(self.handle);
+    self.deinit();
+}
+
+pub fn (move self: ReadDir) deinit() -> void {
+    if self.origin == 0 {
+        std::internal::builtin::fs_dir_close(self.handle);
+        return;
+    }
+    var access = virtual_access(cast<i64>(self.origin)) catch return;
+    defer access.release();
+    let disk = access.borrow_mut();
+    disk.close_dir(self.handle) catch return;
+    return;
 }

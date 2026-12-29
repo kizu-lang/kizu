@@ -74,7 +74,7 @@ fn (var self: Engine) check_assign_stmt(var r: mem::Region, tree: ast::Ast, env:
     if self.check_assignment_borrow_conflict(var r, tree, env, statement.target) {
         return true;
     }
-    if self.direct_field_root(var r, tree, env, statement.target) |root| {
+    if self.storage_root(var r, tree, env, statement.target) |root| {
         if self.check_assign_region_escape(var r, tree, env, root.root, statement.value, false) {
             return true;
         }
@@ -253,19 +253,6 @@ fn indexed_borrow_root(tree: ast::Ast, expression: ast::Expression) -> ?ast::Exp
     return root;
 }
 
-fn indexed_place(tree: ast::Ast, expression: ast::Expression) -> ast::Expression {
-    var place = expression;
-    while true {
-        match tree.expressions.at(place.node) {
-            Index(value) => {
-                place = value.target;
-            },
-            _ => return place,
-        }
-    }
-    return place;
-}
-
 fn (var self: Engine) is_array_element_write(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, written: ast::Expression) -> bool {
     let target = element_write_target(tree, written);
     match tree.expressions.at(target.node) {
@@ -276,8 +263,7 @@ fn (var self: Engine) is_array_element_write(var r: mem::Region, tree: ast::Ast,
         },
         _ => return false,
     }
-    let place = indexed_place(tree, target);
-    let root = self.direct_field_root(var r, tree, env, place) orelse return false;
+    let root = self.storage_root(var r, tree, env, target) orelse return false;
     var place_type = self.names.borrowed_value(var r, self.store.binding_type(root.root));
     if !is_empty(root.path) {
         place_type = self.field_path_type(place_type, root.path) orelse return false;
@@ -318,7 +304,7 @@ fn (var self: Engine) check_array_element_assign(var r: mem::Region, tree: ast::
     if self.check_assignment_borrow_conflict(var r, tree, env, place) {
         return true;
     }
-    if self.direct_field_root(var r, tree, env, place) |root| {
+    if self.storage_root(var r, tree, env, place) |root| {
         self.note_thread_storage(var r, tree, env, root.root, statement.value);
         if self.func_uses_regions and self.check_assign_region_escape(var r, tree, env, root.root, statement.value, false) {
             return true;
@@ -1202,27 +1188,6 @@ fn (var self: Engine) define_capture(var r: mem::Region, tree: ast::Ast, name: a
     if self.tie_optional_owner_field_capture(var r, tree, env, var capture, condition, head.cond_type, in_loop, var is_field_capture, var deferred) {
         return true;
     }
-    if is_field_capture {
-        let handle = self.store.retain(var r, capture);
-        if self.func_uses_regions {
-            self.attach_region_provenance(var r, tree, env, handle, condition);
-        }
-        if self.expr_is_param_origin(tree, env, condition) {
-            self.store.set_param_origin(var r, handle, true);
-        }
-        let cap_t = self.store.binding_type(handle);
-        if !self.func_uses_regions {
-            if self.is_resource_type(cap_t) {
-                self.store.set_may_be_alloc(var r, handle, true);
-            } else if self.value_type_needs_consume(var r, cap_t) {
-                let has_alloc = self.expr_has_allocator_owner(var r, tree, env, condition, cap_t) or
-                    self.store.binding_param_origin(handle);
-                self.store.set_may_be_alloc(var r, handle, has_alloc);
-            }
-        }
-        let _ = self.define_retained(var r, body, handle);
-        return false;
-    }
     let handle = self.store.retain(var r, capture);
     self.note_thread_storage(var r, tree, env, handle, condition);
     if self.func_uses_regions {
@@ -1241,10 +1206,11 @@ fn (var self: Engine) define_capture(var r: mem::Region, tree: ast::Ast, name: a
             self.store.set_may_be_alloc(var r, handle, has_alloc);
         }
     }
-    if self.attach_alloc_provenance(var r, tree, handle) {
+    self.pend_io_payload(var r, tree, env, condition, cap_t);
+    if self.attach_pending_sources(var r, tree, handle) {
         return true;
     }
-    if self.tie_view_capture(var r, tree, env, handle, head.cond_type, condition) {
+    if !is_field_capture and self.tie_view_capture(var r, tree, env, handle, head.cond_type, condition) {
         return true;
     }
     return self.define_retained(var r, body, handle);
@@ -1677,7 +1643,8 @@ fn (var self: Engine) check_comptime_match_variants(
     let pending = self.pending_owner_temps.len();
     let places = self.pending_moved_places.len();
     var value_type = empty_name();
-    if self.read_match_scrutinee(var r, tree, env, statement.value, var value_type) {
+    var origins = array::new<PendingSource>(var r);
+    if self.read_match_scrutinee(var r, tree, env, statement.value, var value_type, var origins) {
         return true;
     }
     let void_type = self.common.void_name;
@@ -1705,7 +1672,7 @@ fn (var self: Engine) check_comptime_match_variants(
         let child = self.store.child(var r, env);
         let has_payload = !is_empty(variant.typ);
         if has_payload and has_binding {
-            if self.define_payload_binding(var r, tree, statement.binding, variant.typ, consuming_union, owned_match, statement.value, child) {
+            if self.define_payload_binding(var r, tree, statement.binding, variant.typ, consuming_union, owned_match, statement.value, child, origins) {
                 self.store.undo_checkpoint(var r, arm_cp);
                 self.truncate_deltas(delta_base, fields_base);
                 return true;
@@ -1825,12 +1792,15 @@ fn (var self: Engine) check_binding_payload_consumed(var r: mem::Region, tree: a
     return self.fail_leak_error(var r, tree, value, plain_exit());
 }
 
-fn (var self: Engine) define_payload_binding(var r: mem::Region, tree: ast::Ast, binding_text: ast::Text, payload: Name, consuming_union: bool, owned_match: bool, scrutinee: ast::Expression, child: ScopeHandle) -> bool {
+fn (var self: Engine) define_payload_binding(var r: mem::Region, tree: ast::Ast, binding_text: ast::Text, payload: Name, consuming_union: bool, owned_match: bool, scrutinee: ast::Expression, child: ScopeHandle, origins: array::Array<PendingSource>) -> bool {
     let name = self.names.intern_text(var r, tree, binding_text);
     var value = self.store.new_binding(name, payload);
     value.decl_span = expression_span(tree, scrutinee);
     let handle = self.store.retain(var r, value);
     self.note_thread_storage(var r, tree, child, handle, scrutinee);
+    if self.bind_match_io_payload(var r, tree, child, handle, scrutinee, payload, origins) {
+        return true;
+    }
     if self.func_uses_regions {
         self.attach_region_provenance(var r, tree, child, handle, scrutinee);
     }
@@ -1871,7 +1841,8 @@ fn (var self: Engine) check_match_stmt(var r: mem::Region, tree: ast::Ast, env: 
     let pending = self.pending_owner_temps.len();
     let places = self.pending_moved_places.len();
     var value_type = empty_name();
-    if self.read_match_scrutinee(var r, tree, env, head.value, var value_type) {
+    var origins = array::new<PendingSource>(var r);
+    if self.read_match_scrutinee(var r, tree, env, head.value, var value_type, var origins) {
         return true;
     }
     let void_type_3 = self.common.void_name;
@@ -1902,7 +1873,7 @@ fn (var self: Engine) check_match_stmt(var r: mem::Region, tree: ast::Ast, env: 
         owned_match: owned_match,
         meta_capture: head.meta_capture
     };
-    if self.check_match_stmt_arms(var r, tree, env, arms, arm_variants, context, var live_ranges) {
+    if self.check_match_stmt_arms(var r, tree, env, arms, arm_variants, context, origins, var live_ranges) {
         self.truncate_deltas(delta_base, fields_base);
         return true;
     }
@@ -1932,7 +1903,7 @@ struct MatchArmContext {
     meta_capture: ast::Text,
 }
 
-fn (var self: Engine) check_match_stmt_arms(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, arms: array::Array<ast::MatchArm>, arm_variants: array::Array<MetaField>, context: MatchArmContext, var live_ranges: array::Array<DeltaRange>) -> bool {
+fn (var self: Engine) check_match_stmt_arms(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, arms: array::Array<ast::MatchArm>, arm_variants: array::Array<MetaField>, context: MatchArmContext, origins: array::Array<PendingSource>, var live_ranges: array::Array<DeltaRange>) -> bool {
     let pending = self.pending_owner_temps.len();
     let places = self.pending_moved_places.len();
     var index = 0;
@@ -1951,7 +1922,7 @@ fn (var self: Engine) check_match_stmt_arms(var r: mem::Region, tree: ast::Ast, 
         }
         let arm_cp = self.store.begin_checkpoint(var r);
         let child = self.store.child(var r, env);
-        if self.define_match_arm_payload(var r, tree, arm, context.tags, context.consuming_union, context.owned_match, context.value, child) {
+        if self.define_match_arm_payload(var r, tree, arm, context.tags, context.consuming_union, context.owned_match, context.value, child, origins) {
             self.store.undo_checkpoint(var r, arm_cp);
             return true;
         }
@@ -2211,7 +2182,7 @@ fn (var self: Engine) match_moves_payload(var r: mem::Region, tree: ast::Ast, ar
     return false;
 }
 
-fn (var self: Engine) define_match_arm_payload(var r: mem::Region, tree: ast::Ast, arm: ast::MatchArm, tags: MatchTags, consuming_union: bool, owned_match: bool, scrutinee: ast::Expression, child: ScopeHandle) -> bool {
+fn (var self: Engine) define_match_arm_payload(var r: mem::Region, tree: ast::Ast, arm: ast::MatchArm, tags: MatchTags, consuming_union: bool, owned_match: bool, scrutinee: ast::Expression, child: ScopeHandle, origins: array::Array<PendingSource>) -> bool {
     let payload = self.union_payload_for_tag(tree, tags, arm.tag);
     if arm.is_wildcard(tree) or is_empty(payload) or text_empty(tree, arm.binding) {
         return false;
@@ -2221,6 +2192,9 @@ fn (var self: Engine) define_match_arm_payload(var r: mem::Region, tree: ast::As
     value.decl_span = expression_span(tree, scrutinee);
     let handle = self.store.retain(var r, value);
     self.note_thread_storage(var r, tree, child, handle, scrutinee);
+    if self.bind_match_io_payload(var r, tree, child, handle, scrutinee, payload, origins) {
+        return true;
+    }
     if self.func_uses_regions {
         self.attach_region_provenance(var r, tree, child, handle, scrutinee);
     }
@@ -2397,9 +2371,24 @@ fn (self: Engine) union_payload_for_tag(tree: ast::Ast, tags: MatchTags, tag: as
     return self.union_variant_payload(tags.type_name, bytes) orelse empty_name();
 }
 
-fn (var self: Engine) read_match_scrutinee(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, value: ast::Expression, var out: Name) -> bool {
+fn (var self: Engine) read_match_scrutinee(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, value: ast::Expression, var out: Name, var origins: array::Array<PendingSource>) -> bool {
+    let base = self.pending_sources.len();
     if move_expr(tree, value) |_| {
-        return self.move_expr(var r, tree, env, value, var out);
+        if self.move_expr(var r, tree, env, value, var out) {
+            return true;
+        }
+    } else if self.read_expr(var r, tree, env, value, var out) {
+        return true;
     }
-    return self.read_expr(var r, tree, env, value, var out);
+    var index = base;
+    while self.pending_sources.get(index) |pending| {
+        index = index + 1;
+        if !same_name(self.store.binding_type(pending.source.target), self.common.allocator_name) {
+            origins.push(var r, pending);
+        }
+    }
+    if origins.len() > 0 {
+        self.discard_io_sources(base);
+    }
+    return false;
 }

@@ -14,6 +14,7 @@ pub error Error {
     OperationFailed,
     IoFailing,
     LimitExceeded,
+    IoMismatch,
 }
 
 pub struct DirEntry {
@@ -33,6 +34,151 @@ pub struct Metadata {
     pub is_dir: bool,
 }
 
+fn virtual_error(err: std::internal::virtual_io::FsError) -> Error {
+    return match err {
+        std::internal::virtual_io::FsError::InvalidPath => Error::InvalidPath,
+        std::internal::virtual_io::FsError::NotFound => Error::NotFound,
+        std::internal::virtual_io::FsError::PermissionDenied => Error::PermissionDenied,
+        std::internal::virtual_io::FsError::IsDirectory => Error::IsDirectory,
+        std::internal::virtual_io::FsError::NotDirectory => Error::NotDirectory,
+        std::internal::virtual_io::FsError::AlreadyExists => Error::AlreadyExists,
+        std::internal::virtual_io::FsError::DirectoryNotEmpty => Error::DirectoryNotEmpty,
+        std::internal::virtual_io::FsError::TooManyOpenFiles => Error::TooManyOpenFiles,
+        std::internal::virtual_io::FsError::ReadFailed => Error::ReadFailed,
+        std::internal::virtual_io::FsError::WriteFailed => Error::WriteFailed,
+        std::internal::virtual_io::FsError::OutOfMemory => Error::OutOfMemory,
+        std::internal::virtual_io::FsError::OperationFailed => Error::OperationFailed,
+        std::internal::virtual_io::FsError::LimitExceeded => Error::LimitExceeded,
+    };
+}
+
+fn virtual_access(address: i64) -> Error!std::internal::virtual_io::Access {
+    if std::internal::virtual_io::acquire(address) |access| {
+        return move access;
+    } else |err| {
+        return virtual_error(err);
+    }
+}
+
+fn read_into(
+    io: Io, allocator: Allocator, path: []u8, var out: std::string::String, limit: i64
+) -> Error!void {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address == 0 {
+        return std::internal::builtin::fs_read_file_into(io, allocator, path, var out, limit);
+    }
+    var access = try virtual_access(address);
+    defer access.release();
+    let disk = access.borrow_mut();
+    if disk.read_file(allocator, path, var out, limit) {
+        return;
+    } else |err| {
+        return virtual_error(err);
+    }
+}
+
+fn resolve_into(
+    io: Io, allocator: Allocator, path: []u8, var out: std::string::String
+) -> Error!void {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address == 0 {
+        return std::internal::builtin::fs_real_path_into(io, allocator, path, var out);
+    }
+    var access = try virtual_access(address);
+    defer access.release();
+    let disk = access.borrow_mut();
+    if disk.real_path(allocator, path, var out) {
+        return;
+    } else |err| {
+        return virtual_error(err);
+    }
+}
+
+fn virtual_stat(address: i64, path: []u8) -> Error!std::internal::virtual_io::Stat {
+    var access = try virtual_access(address);
+    defer access.release();
+    let disk = access.borrow_mut();
+    if disk.metadata(path) |info| {
+        return info;
+    } else |err| {
+        return virtual_error(err);
+    }
+}
+
+fn virtual_metadata(info: std::internal::virtual_io::Stat) -> FileMetadata {
+    return FileMetadata {
+        kind: if info.directory { EntryKind::Directory } else { EntryKind::File },
+        size: cast<u64>(info.size),
+        id: FileId { device: 1, inode: cast<u64>(info.id) },
+        times: FileTimes {
+            modified: std::time::unix(info.modified_ms),
+            accessed: null,
+            created: std::time::unix(info.created_ms),
+        },
+    };
+}
+
+fn sort_last_entry(var entries: std::array::Array<DirEntry>) -> void {
+    var index = entries.len() - 1;
+    while index > 0 {
+        var swap = false;
+        if entries.at(index - 1) |prior| {
+            if entries.at(index) |next| {
+                swap = std::mem::compare(prior.name.as_bytes(), next.name.as_bytes()) > 0;
+            }
+        }
+        if !swap {
+            break;
+        }
+        entries.swap(index - 1, index) catch std::internal::builtin::panic("invalid virtual directory index");
+        index = index - 1;
+    }
+}
+
+fn append_entry(
+    disk: std::internal::virtual_io::MemFs,
+    var cursor: std::internal::virtual_io::Scan,
+    allocator: Allocator,
+    path: []u8,
+    var entries: std::array::Array<DirEntry>
+) -> Error!bool {
+    var name = std::string::new_alloc(allocator);
+    errdefer name.deinit(allocator);
+    if disk.next_entry(var cursor, allocator, var name) |kind| {
+        if kind < 0 {
+            name.deinit(allocator);
+            return false;
+        }
+        var full = std::string::new_alloc(allocator);
+        errdefer full.deinit(allocator);
+        try build_child_path(allocator, path, name.as_bytes(), var full);
+        entries.reserve_alloc(allocator, 1) catch return Error::OutOfMemory;
+        let entry = DirEntry { name: move name, path: move full, is_dir: kind == 2 };
+        entries.push_alloc(allocator, move entry) catch
+            std::internal::builtin::panic("reserved directory entry");
+        sort_last_entry(var entries);
+        return true;
+    } else |err| {
+        return virtual_error(err);
+    }
+}
+
+fn virtual_entries(
+    address: i64, allocator: Allocator, path: []u8
+) -> Error!std::array::Array<DirEntry> {
+    var access = try virtual_access(address);
+    defer access.release();
+    let disk = access.borrow_mut();
+    var entries = std::array::new_alloc<DirEntry>(allocator);
+    errdefer entries.deinit(allocator);
+    if disk.scan(path) |var cursor| {
+        while try append_entry(disk, var cursor, allocator, path, var entries) {}
+    } else |err| {
+        return virtual_error(err);
+    }
+    return move entries;
+}
+
 /// read_file reads a whole file into a String the caller owns. The allocator
 /// and the allocation ceiling are both explicit; limit overflow is
 /// LimitExceeded, not OutOfMemory, because the input was refused while memory
@@ -45,7 +191,7 @@ pub fn read_file_alloc(
 ) -> std::fs::Error!std::string::String {
     var out = std::string::new_alloc(allocator);
     errdefer out.deinit(allocator);
-    try std::internal::builtin::fs_read_file_into(
+    try read_into(
         io, allocator, path, var out, std::mem::limit_bytes(limit));
     return move out;
 }
@@ -58,7 +204,7 @@ pub fn read_file_into_alloc(
     path: []u8,
     var out: std::string::String
 ) -> std::fs::Error!void {
-    try std::internal::builtin::fs_read_file_into(
+    try read_into(
         io, allocator, path, var out, std::mem::limit_bytes(std::mem::Limit::Unlimited));
     return;
 }
@@ -72,26 +218,64 @@ pub fn real_path_alloc(
 ) -> std::fs::Error!std::string::String {
     var out = std::string::new_alloc(allocator);
     errdefer out.deinit(allocator);
-    try std::internal::builtin::fs_real_path_into(io, allocator, path, var out);
+    try resolve_into(io, allocator, path, var out);
     return move out;
 }
 
 pub fn write_file(io: Io, path: []u8, bytes: []u8) -> std::fs::Error!void {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        var access = try virtual_access(address);
+        defer access.release();
+        let disk = access.borrow_mut();
+        if disk.write_file(path, bytes) {
+            return;
+        } else |err| {
+            return virtual_error(err);
+        }
+    }
     try std::internal::builtin::fs_write_file(io, path, bytes);
     return;
 }
 
 pub fn rename(io: Io, from: []u8, to: []u8) -> std::fs::Error!void {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        var access = try virtual_access(address);
+        defer access.release();
+        let disk = access.borrow_mut();
+        if disk.rename(from, to) {
+            return;
+        } else |err| {
+            return virtual_error(err);
+        }
+    }
     try std::internal::builtin::fs_rename(io, from, to);
     return;
 }
 
 pub fn exists(io: Io, path: []u8) -> std::fs::Error!bool {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        if virtual_stat(address, path) |_| {
+            return true;
+        } else |err| {
+            if err == Error::NotFound {
+                return false;
+            }
+            return err;
+        }
+    }
     let found = try std::internal::builtin::fs_exists(io, path);
     return found;
 }
 
 pub fn metadata(io: Io, path: []u8) -> std::fs::Error!std::fs::Metadata {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        let info = try virtual_stat(address, path);
+        return Metadata { size: info.size, is_dir: info.directory };
+    }
     let info = try std::internal::builtin::fs_metadata(io, path);
     return info;
 }
@@ -101,21 +285,58 @@ pub fn read_dir_alloc(
     allocator: Allocator,
     path: []u8
 ) -> std::fs::Error!std::array::Array<std::fs::DirEntry> {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        return virtual_entries(address, allocator, path);
+    }
     let entries = try std::internal::builtin::fs_read_dir(io, allocator, path);
     return move entries;
 }
 
 pub fn create_dir(io: Io, path: []u8) -> std::fs::Error!void {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        var access = try virtual_access(address);
+        defer access.release();
+        let disk = access.borrow_mut();
+        if disk.create_dir(path) {
+            return;
+        } else |err| {
+            return virtual_error(err);
+        }
+    }
     try std::internal::builtin::fs_create_dir(io, path);
     return;
 }
 
 pub fn remove_dir(io: Io, path: []u8) -> std::fs::Error!void {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        var access = try virtual_access(address);
+        defer access.release();
+        let disk = access.borrow_mut();
+        if disk.remove(path, true) {
+            return;
+        } else |err| {
+            return virtual_error(err);
+        }
+    }
     try std::internal::builtin::fs_remove_dir(io, path);
     return;
 }
 
 pub fn remove_file(io: Io, path: []u8) -> std::fs::Error!void {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        var access = try virtual_access(address);
+        defer access.release();
+        let disk = access.borrow_mut();
+        if disk.remove(path, false) {
+            return;
+        } else |err| {
+            return virtual_error(err);
+        }
+    }
     try std::internal::builtin::fs_remove_file(io, path);
     return;
 }
@@ -129,7 +350,7 @@ pub fn read_file(
 ) -> std::fs::Error!std::string::String {
     var out = std::string::new(var r);
     let alloc = std::mem::region_allocator(var r);
-    try std::internal::builtin::fs_read_file_into(
+    try read_into(
         io, alloc, path, var out, std::mem::limit_bytes(limit)
     );
     return move out;
@@ -143,7 +364,7 @@ pub fn read_file_into(
     var out: std::string::String
 ) -> std::fs::Error!void {
     let alloc = std::mem::region_allocator(var r);
-    try std::internal::builtin::fs_read_file_into(
+    try read_into(
         io, alloc, path, var out, std::mem::limit_bytes(std::mem::Limit::Unlimited)
     );
     return;
@@ -157,7 +378,7 @@ pub fn real_path(
 ) -> std::fs::Error!std::string::String {
     var out = std::string::new(var r);
     let alloc = std::mem::region_allocator(var r);
-    try std::internal::builtin::fs_real_path_into(io, alloc, path, var out);
+    try resolve_into(io, alloc, path, var out);
     return move out;
 }
 
@@ -171,7 +392,7 @@ pub fn read_dir(
     var out = std::array::new<std::fs::DirEntry>(var r);
     region scratch(r) {
         let alloc = std::mem::region_allocator(var scratch);
-        var entries = try std::internal::builtin::fs_read_dir(io, alloc, path);
+        var entries = try read_dir_alloc(io, alloc, path);
         defer entries.deinit(alloc);
         var index = 0;
         while entries.at(index) |entry| {
@@ -232,6 +453,11 @@ pub struct FileMetadata {
 
 /// Looks up kind, size, identity, and timestamps, following symbolic links.
 pub fn file_metadata(io: Io, path: []u8) -> Error!FileMetadata {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        let info = try virtual_stat(address, path);
+        return virtual_metadata(info);
+    }
     var words = [64]u8{};
     try std::internal::builtin::fs_path_metadata(io, path, 1, words.as_mut_bytes());
     return decode_file_metadata(words.as_bytes());
@@ -240,6 +466,11 @@ pub fn file_metadata(io: Io, path: []u8) -> Error!FileMetadata {
 /// Looks up kind, size, identity, and timestamps without following the final symbolic link.
 /// On Windows, reparse points are reported as Symlink.
 pub fn symlink_metadata(io: Io, path: []u8) -> Error!FileMetadata {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        let info = try virtual_stat(address, path);
+        return virtual_metadata(info);
+    }
     var words = [64]u8{};
     try std::internal::builtin::fs_path_metadata(io, path, 0, words.as_mut_bytes());
     return decode_file_metadata(words.as_bytes());
@@ -258,6 +489,12 @@ pub fn symlink_times(io: Io, path: []u8) -> Error!FileTimes {
 }
 
 fn path_times(io: Io, path: []u8, follow: i64) -> Error!FileTimes {
+    let address = std::internal::builtin::io_virtual_address(io);
+    if address != 0 {
+        let info = try virtual_stat(address, path);
+        let metadata = virtual_metadata(info);
+        return metadata.times;
+    }
     var words = [64]u8{};
     try std::internal::builtin::fs_path_times(io, path, follow, words.as_mut_bytes());
     return decode_file_times(words.as_bytes());
