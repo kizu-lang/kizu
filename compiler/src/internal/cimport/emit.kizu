@@ -1,0 +1,235 @@
+import compiler::internal::fmt;
+import compiler::internal::stdfmt;
+import std::array;
+import std::map;
+import std::mem;
+import std::sort;
+import std::string;
+
+fn scalar_name(scalar: Scalar) -> []u8 {
+    match scalar {
+        Void => return "void",
+        Char => return "i8",
+        I8 => return "i8",
+        U8 => return "u8",
+        I16 => return "i16",
+        U16 => return "u16",
+        I32 => return "i32",
+        U32 => return "u32",
+        I64 => return "i64",
+        U64 => return "u64",
+        Isize => return "isize",
+        Usize => return "usize",
+        F32 => return "f32",
+        F64 => return "f64",
+        Unknown => return "",
+    }
+}
+
+fn write_type(
+    var r: mem::Region, src: Source, nodes: array::Array<Binding>,
+    type_id: i64, nullable: bool, var out: string::String
+) -> void {
+    var id = type_id;
+    var depth = 0;
+    while true {
+        let node = nodes.get_or_panic(id).node;
+        if node.kind != CTypeKind::Pointer {
+            if node.kind == CTypeKind::Record {
+                out.append_bytes(var r, src.word(node.token));
+            } else if node.kind == CTypeKind::Enumeration {
+                out.append_bytes(var r, "i32");
+            } else {
+                out.append_bytes(var r, scalar_name(node.scalar));
+            }
+            break;
+        }
+        if depth == 0 and nullable {
+            out.append_byte(var r, '?');
+        }
+        out.append_bytes(var r, "ptr<");
+        id = node.inner;
+        if nodes.get_or_panic(id).node.qualifiers.read_only {
+            out.append_bytes(var r, "const ");
+        }
+        depth = depth + 1;
+    }
+    while depth > 0 {
+        out.append_byte(var r, '>');
+        depth = depth - 1;
+    }
+    return;
+}
+
+fn reserve(var r: mem::Region, var names: map::Map<[]u8, i64>, candidate: string::String, index: i64) -> bool {
+    let key = candidate.as_bytes();
+    if names.contains(key) { return false; }
+    let _ = names.put(var r, key, index);
+    return true;
+}
+
+fn choose_name(
+    var r: mem::Region, var names: map::Map<[]u8, i64>, original: []u8, index: i64
+) -> string::String {
+    if names.get(original) |owner| {
+        if owner == index {
+            return string::from_bytes(var r, original);
+        }
+    }
+    var candidate = string::new(var r);
+    if mem::len(original) == 0 {
+        candidate.append_byte(var r, 'p');
+        stdfmt::append_i64(var r, var candidate, index + 1);
+    } else {
+        candidate.append_bytes(var r, original);
+        if reserved(original) { candidate.append_byte(var r, '_'); }
+    }
+    let base = candidate.len();
+    var suffix = 2;
+    while !reserve(var r, var names, candidate, index) {
+        if candidate.truncate(base) {} else |_| {}
+        stdfmt::append_i64(var r, var candidate, suffix);
+        suffix = suffix + 1;
+    }
+    return move candidate;
+}
+
+fn write_members(
+    var r: mem::Region, file: []u8, src: Source, nodes: array::Array<Binding>,
+    owner: []u8, members: array::Array<CMember>, fields: bool, var out: string::String, var report: ImportReport
+) -> void {
+    var names = map::new<[]u8, i64>(var r);
+    var i = 0;
+    while members.get(i) |p| {
+        let name = src.word(p.name);
+        if p.name >= 0 and !reserved(name) and !names.contains(name) {
+            let _ = names.put(var r, name, i);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while members.get(i) |p| {
+        if fields {
+            out.append_bytes(var r, "    ");
+        } else if i > 0 {
+            out.append_bytes(var r, ", ");
+        }
+        let original = src.word(p.name);
+        let name = choose_name(var r, var names, original, i);
+        let bytes = name.as_bytes();
+        if !mem::equal_bytes(bytes, original) {
+            let at = if p.name >= 0 { p.name } else { p.start };
+            let kind = if fields { "field" } else { "parameter" };
+            let span = src.span(at);
+            let rename = Rename {
+                declaration: string::from_bytes(var r, owner), kind: string::from_bytes(var r, kind),
+                original: string::from_bytes(var r, original), generated: string::from_bytes(var r, bytes),
+                line: span.line, column: span.column,
+            };
+            report.data.renames.push(var r, move rename);
+            var diag = diagnostic(var r, file, span, kind, original, Reason::Rename);
+            diag.action.clear();
+            diag.action.append_bytes(var r, "rename");
+            diag.reason.append_bytes(var r, " (");
+            diag.reason.append_bytes(var r, bytes);
+            diag.reason.append_byte(var r, ')');
+            report.data.diagnostics.push(var r, move diag);
+            report.data.counts.renamed = report.data.renames.len();
+        }
+        out.append_bytes(var r, bytes);
+        out.append_bytes(var r, ": ");
+        write_type(var r, src, nodes, p.type_id, fields, var out);
+        if fields { out.append_bytes(var r, ",\n"); }
+        i = i + 1;
+    }
+    return;
+}
+
+fn write_constant(var r: mem::Region, name: []u8, value: IntValue) -> string::String {
+    var line = string::from_bytes(var r, "pub const ");
+    line.append_bytes(var r, name);
+    line.append_bytes(var r, ": ");
+    line.append_bytes(var r, kind_spelling(value.kind));
+    line.append_bytes(var r, " = ");
+    if is_unsigned(value.kind) {
+        stdfmt::append_u64_in(var r, var line, value.bits);
+    } else {
+        stdfmt::append_i64(var r, var line, cast<i64>(value.bits));
+    }
+    line.append_byte(var r, ';');
+    return move line;
+}
+
+fn emit_decl(
+    var r: mem::Region, file: []u8, src: Source, unit: Unit, analysis: Analysis,
+    d: CDecl, decision: Decision, var lines: array::Array<string::String>, var report: ImportReport
+) -> void {
+    if decision.issue.present() or decision.merged {
+        record_decision(var r, file, src, unit, analysis, d, decision, var report);
+        return;
+    }
+    var i = d.start;
+    while i < d.end {
+        if src.is(i, "restrict") {
+            let note = diagnostic(var r, file, src.span(i), kind_name(d.kind), src.word(d.name), Reason::Restrict);
+            report.data.diagnostics.push(var r, move note);
+        }
+        i = i + 1;
+    }
+    let name = src.word(d.name);
+    if d.kind == DeclKind::Function {
+        var line = string::from_bytes(var r, "extern \"c\" fn ");
+        line.append_bytes(var r, name);
+        line.append_byte(var r, '(');
+        let node = analysis.nodes.get_or_panic(d.type_id).node;
+        if unit.types.signatures.at(node.signature) |sig| {
+            write_members(var r, file, src, analysis.nodes, name, sig.parameters, false, var line, var report);
+        }
+        line.append_bytes(var r, ") -> ");
+        write_type(var r, src, analysis.nodes, node.inner, true, var line);
+        lines.push(var r, move line);
+    } else if d.kind == DeclKind::Record {
+        var line = string::from_bytes(var r, "extern \"c\" struct ");
+        line.append_bytes(var r, name);
+        line.append_bytes(var r, " {\n");
+        write_members(var r, file, src, analysis.nodes, name, d.fields, true, var line, var report);
+        line.append_byte(var r, '}');
+        lines.push(var r, move line);
+    } else {
+        i = 0;
+        while decision.values.get(i) |value| {
+            let c = d.constants.get_or_panic(i);
+            let line = write_constant(var r, src.word(c.name), value);
+            lines.push(var r, move line);
+            i = i + 1;
+        }
+    }
+    return;
+}
+
+fn emit(var r: mem::Region, file: []u8, src: Source, unit: Unit, analysis: Analysis) -> ImportReport {
+    var report = new_report(var r);
+    var lines = array::new<string::String>(var r);
+    var i = 0;
+    while unit.decls.at(i) |d| {
+        if analysis.decisions.at(i) |decision| {
+            emit_decl(var r, file, src, unit, analysis, d, decision, var lines, var report);
+        }
+        i = i + 1;
+    }
+    report.data.counts.emitted = lines.len();
+    if lines.len() > 0 {
+        if sort::strings(var lines) {} else |_| {}
+        var raw = string::new(var r);
+        i = 0;
+        while lines.at(i) |line| {
+            raw.append_string(var r, line);
+            raw.append_byte(var r, '\n');
+            i = i + 1;
+        }
+        let bytes = raw.as_bytes();
+        let formatted = fmt::format(var r, bytes);
+        report.declarations.append_string(var r, formatted);
+    }
+    return move report;
+}

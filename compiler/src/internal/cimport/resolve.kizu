@@ -1,0 +1,502 @@
+import compiler::internal::token;
+import compiler::internal::types;
+import std::array;
+import std::map;
+import std::mem;
+
+struct Binding {
+    node: CTypeNode,
+    alias: i64,
+    tag: i64,
+}
+
+struct Analysis {
+    nodes: array::Array<Binding>,
+    decisions: array::Array<Decision>,
+}
+
+fn reserved(name: []u8) -> bool {
+    return token::lookup_ident(name) != token::Kind::Ident or
+        mem::equal_bytes(name, "type") or mem::equal_bytes(name, "in") or
+        mem::equal_bytes(name, "const") or mem::equal_bytes(name, "error") or
+        mem::equal_bytes(name, "_");
+}
+
+fn valid_symbol(name: []u8) -> bool {
+    return is_name(name) and token::lookup_ident(name) == token::Kind::Ident and !types::is_known_type(name) and
+        !types::is_known_generic_base(name) and !mem::equal_bytes(name, "kizu_runtime_storage") and
+        !mem::starts_with(name, "kizu_rt_machine_");
+}
+
+fn reject_collision(
+    var decisions: array::Array<Decision>, id: i64, at: i64, other: i64, reason: Reason
+) -> void {
+    if decisions.at_mut(id) |d| {
+        d.issue.reject(at, reason);
+        d.related = other;
+        d.merged = false;
+    }
+    return;
+}
+
+fn record_name(
+    var r: mem::Region, src: Source, unit: Unit, var names: map::Map<[]u8, i64>,
+    var decisions: array::Array<Decision>, at: i64, id: i64
+) -> bool {
+    if at < 0 { return false; }
+    let key = src.word(at);
+    if names.get(key) |other| {
+        if unit.decls.at(other) |first| {
+            reject_collision(var decisions, other, first.name, id, Reason::Duplicate);
+        }
+        reject_collision(var decisions, id, at, other, Reason::Duplicate);
+        return true;
+    }
+    let _ = names.put(var r, key, id);
+    return false;
+}
+
+fn bind_types(
+    var r: mem::Region, src: Source, unit: Unit, var analysis: Analysis
+) -> void {
+    var tags = map::new<[]u8, i64>(var r);
+    var i = 0;
+    while unit.decls.at(i) |d| {
+        let decision = new_decision(var r, d.issue);
+        analysis.decisions.push(var r, move decision);
+        let _ = record_name(var r, src, unit, var tags, var analysis.decisions, d.tag, i);
+        i = i + 1;
+    }
+    i = 0;
+    while unit.decls.at(i) |d| {
+        if d.kind == DeclKind::Forward and !tags.contains(src.word(d.name)) {
+            let _ = tags.put(var r, src.word(d.name), i);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while unit.types.nodes.get(i) |raw| {
+        var b = Binding { node: raw, alias: -1, tag: -1 };
+        if raw.kind == CTypeKind::Alias {
+            let key = src.word(raw.token);
+            if unit.types.aliases.get(key) |id| {
+                if unit.decls.at(id) |alias| {
+                    if alias.type_id >= 0 and alias.type_id < i and alias.alias < raw.token {
+                        let resolved = analysis.nodes.get_or_panic(alias.type_id);
+                        b.node = resolved.node;
+                        b.tag = resolved.tag;
+                        b.alias = id;
+                        b.node.qualifiers.read_only = b.node.qualifiers.read_only or raw.qualifiers.read_only;
+                        b.node.qualifiers.volatile = b.node.qualifiers.volatile or raw.qualifiers.volatile;
+                        b.node.qualifiers.restricted = b.node.qualifiers.restricted or raw.qualifiers.restricted;
+                    }
+                }
+            }
+            if b.alias < 0 {
+                b.node.kind = if raw.scalar == Scalar::Unknown { CTypeKind::Unsupported } else { CTypeKind::Scalar };
+            }
+        } else if raw.kind == CTypeKind::Record or raw.kind == CTypeKind::Enumeration or raw.kind == CTypeKind::Union {
+            if raw.inner >= 0 {
+                b.tag = raw.inner;
+            } else if tags.get(src.word(raw.token)) |id| {
+                if unit.decls.at(id) |target| {
+                    if (target.kind == DeclKind::Forward and raw.kind == unit.types.nodes.get_or_panic(target.type_id).kind) or
+                        (raw.kind == CTypeKind::Record and target.kind == DeclKind::Record) or
+                        (raw.kind == CTypeKind::Enumeration and target.kind == DeclKind::Enumeration) or
+                        (raw.kind == CTypeKind::Union and target.kind == DeclKind::Union) {
+                        b.tag = id;
+                    }
+                }
+            }
+        }
+        analysis.nodes.push(var r, b);
+        i = i + 1;
+    }
+    i = 0;
+    while unit.decls.at(i) |d| {
+        let id = i;
+        i = i + 1;
+        if d.alias < 0 { continue; }
+        if unit.types.aliases.get(src.word(d.alias)) |other| {
+            if other == id { continue; }
+            if unit.decls.at(other) |first| {
+                if !d.issue.present() and !first.issue.present() and
+                    same_type(analysis.nodes, first.type_id, d.type_id, false) {
+                    if d.kind == DeclKind::Alias {
+                        if analysis.decisions.at_mut(id) |decision| {
+                            decision.merged = true;
+                            decision.require(var r, other, Requirement::Identity);
+                        }
+                    }
+                } else {
+                    reject_collision(var analysis.decisions, id, d.alias, other, Reason::Duplicate);
+                    reject_collision(var analysis.decisions, other, first.alias, id, Reason::Duplicate);
+                }
+            }
+        }
+    }
+    return;
+}
+
+enum Use {
+    Alias,
+    Result,
+    Parameter,
+    Field,
+}
+
+fn check_type(
+    var r: mem::Region, nodes: array::Array<Binding>, var d: Decision, type_id: i64, use: Use
+) -> void {
+    var id = type_id;
+    var depth = 0;
+    var through_alias = false;
+    var volatile_at = -1;
+    while id >= 0 {
+        let b = nodes.get_or_panic(id);
+        let n = b.node;
+        if b.alias >= 0 {
+            if b.alias != b.tag { d.require(var r, b.alias, Requirement::Identity); }
+            through_alias = true;
+        }
+        if depth > 64 {
+            d.issue.reject(n.token, Reason::Limit);
+            return;
+        }
+        if n.kind == CTypeKind::Unsupported {
+            if !through_alias {
+                d.issue.reject(n.token, Reason::UnsupportedType);
+            }
+            return;
+        }
+        if depth > 0 and n.qualifiers.volatile {
+            volatile_at = n.token;
+        }
+        if depth == 0 and use == Use::Field and (n.qualifiers.read_only or n.qualifiers.volatile) {
+            d.issue.reject(n.token, Reason::FieldQualifier);
+            return;
+        }
+        if n.kind == CTypeKind::Pointer {
+            id = n.inner;
+            depth = depth + 1;
+            continue;
+        }
+        if volatile_at >= 0 {
+            d.issue.reject(volatile_at, Reason::Volatile);
+        } else if n.kind == CTypeKind::Array {
+            if !through_alias { d.issue.reject(n.token, Reason::Array); }
+        } else if n.kind == CTypeKind::Function {
+            if !through_alias { d.issue.reject(n.token, Reason::Callback); }
+        } else if n.kind == CTypeKind::Scalar {
+            if depth == 0 and n.scalar == Scalar::Void {
+                if use == Use::Parameter { d.issue.reject(n.token, Reason::VoidParameter); }
+                if use == Use::Field { d.issue.reject(n.token, Reason::Field); }
+            }
+        } else if b.tag < 0 {
+            if !through_alias {
+                if n.kind == CTypeKind::Union {
+                    d.issue.reject(n.token, Reason::Union);
+                } else if n.kind == CTypeKind::Enumeration {
+                    d.issue.reject(n.token, Reason::UnsupportedType);
+                } else {
+                    d.issue.reject(n.token, Reason::Incomplete);
+                }
+            }
+        } else {
+            let layout = depth == 0 and use != Use::Alias and n.kind != CTypeKind::Enumeration;
+            let need = if layout { Requirement::CompleteLayout } else { Requirement::Identity };
+            d.require(var r, b.tag, need);
+        }
+        return;
+    }
+    return;
+}
+
+fn check_decl(
+    var r: mem::Region, src: Source, unit: Unit, nodes: array::Array<Binding>,
+    id: i64, d: CDecl, var constants: Constants, var decision: Decision
+) -> void {
+    if d.kind == DeclKind::Enumeration or d.kind == DeclKind::Macro {
+        resolve_constants(var r, src, id, d, var constants, var decision);
+        return;
+    }
+    if decision.issue.present() {
+        return;
+    }
+    if d.kind == DeclKind::Record or d.kind == DeclKind::Function {
+        if !valid_symbol(src.word(d.name)) {
+            decision.issue.reject(d.name, Reason::Symbol);
+            return;
+        }
+    }
+    if d.kind == DeclKind::Function {
+        let node = nodes.get_or_panic(d.type_id).node;
+        check_type(var r, nodes, var decision, node.inner, Use::Result);
+        if unit.types.signatures.at(node.signature) |sig| {
+            var i = 0;
+            while sig.parameters.get(i) |p| {
+                check_type(var r, nodes, var decision, p.type_id, Use::Parameter);
+                i = i + 1;
+            }
+        }
+    } else if d.kind == DeclKind::Record {
+        var seen = map::new<[]u8, bool>(var r);
+        var i = 0;
+        while d.fields.get(i) |f| {
+            if seen.put(var r, src.word(f.name), true) |_| {
+                decision.issue.reject(f.name, Reason::DuplicateField);
+            }
+            check_type(var r, nodes, var decision, f.type_id, Use::Field);
+            i = i + 1;
+        }
+    } else if d.kind == DeclKind::Alias or d.kind == DeclKind::Forward {
+        let b = nodes.get_or_panic(d.type_id);
+        if d.kind == DeclKind::Forward and b.tag == id {
+            decision.issue.reject(d.name, if b.node.kind == CTypeKind::Union { Reason::Union } else { Reason::Incomplete });
+        } else {
+            check_type(var r, nodes, var decision, d.type_id, Use::Alias);
+        }
+    }
+    return;
+}
+
+fn same_type(nodes: array::Array<Binding>, first: i64, second: i64, ignore_outer: bool) -> bool {
+    var left = first;
+    var right = second;
+    var outer = ignore_outer;
+    while left != right {
+        let a = nodes.get_or_panic(left);
+        let b = nodes.get_or_panic(right);
+        if a.node.kind != b.node.kind or a.node.scalar != b.node.scalar or a.tag != b.tag {
+            return false;
+        }
+        if !outer and (a.node.qualifiers.read_only != b.node.qualifiers.read_only or
+            a.node.qualifiers.volatile != b.node.qualifiers.volatile or
+            a.node.qualifiers.restricted != b.node.qualifiers.restricted) {
+            return false;
+        }
+        if a.node.kind != CTypeKind::Pointer {
+            return a.node.kind == CTypeKind::Scalar or a.tag >= 0;
+        }
+        outer = false;
+        left = a.node.inner;
+        right = b.node.inner;
+    }
+    return true;
+}
+
+fn same_signature(unit: Unit, nodes: array::Array<Binding>, a: CDecl, b: CDecl) -> bool {
+    let first = nodes.get_or_panic(a.type_id).node;
+    let second = nodes.get_or_panic(b.type_id).node;
+    if !same_type(nodes, first.inner, second.inner, true) {
+        return false;
+    }
+    if unit.types.signatures.at(first.signature) |left| {
+        if unit.types.signatures.at(second.signature) |right| {
+            if left.variadic != right.variadic or left.parameters.len() != right.parameters.len() {
+                return false;
+            }
+            var i = 0;
+            while left.parameters.get(i) |p| {
+                let q = right.parameters.get_or_panic(i);
+                if !same_type(nodes, p.type_id, q.type_id, true) { return false; }
+                i = i + 1;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn check_prototypes(
+    var r: mem::Region, src: Source, unit: Unit, nodes: array::Array<Binding>,
+    var decisions: array::Array<Decision>
+) -> void {
+    var functions = map::new<[]u8, i64>(var r);
+    var i = 0;
+    while unit.decls.at(i) |d| {
+        let id = i;
+        i = i + 1;
+        if d.kind != DeclKind::Function or d.name < 0 or d.issue.reason == Reason::Inline {
+            continue;
+        }
+        let key = src.word(d.name);
+        if functions.get(key) |other| {
+            if unit.decls.at(other) |first| {
+                if !d.issue.present() and !first.issue.present() and same_signature(unit, nodes, first, d) {
+                    if decisions.at_mut(id) |decision| {
+                        decision.merged = true;
+                        decision.require(var r, other, Requirement::Identity);
+                    }
+                } else {
+                    reject_collision(var decisions, id, d.name, other, Reason::Conflict);
+                    reject_collision(var decisions, other, first.name, id, Reason::Conflict);
+                }
+            }
+        } else {
+            let _ = functions.put(var r, key, id);
+        }
+    }
+    return;
+}
+
+fn check_symbols(var r: mem::Region, src: Source, unit: Unit, var decisions: array::Array<Decision>) -> bool {
+    var symbols = map::new<[]u8, i64>(var r);
+    var collided = false;
+    var i = 0;
+    while unit.decls.at(i) |d| {
+        let id = i;
+        i = i + 1;
+        if decisions.at(id) |decision| {
+            if decision.issue.present() or decision.merged { continue; }
+        }
+        if d.kind == DeclKind::Record or d.kind == DeclKind::Function {
+            if record_name(var r, src, unit, var symbols, var decisions, d.name, id) {
+                collided = true;
+            }
+        }
+        var j = 0;
+        while d.constants.get(j) |value| {
+            if record_name(var r, src, unit, var symbols, var decisions, value.name, id) {
+                collided = true;
+            }
+            j = j + 1;
+        }
+    }
+    return collided;
+}
+
+struct Visit {
+    id: i64,
+    next: i64,
+}
+
+fn edge_at(decisions: array::Array<Decision>, id: i64, index: i64, reverse: bool) -> ?Dependency {
+    if decisions.at(id) |d| {
+        if reverse {
+            return d.dependents.get(index);
+        }
+        return d.dependencies.get(index);
+    }
+    return null;
+}
+
+fn check_layouts(var r: mem::Region, unit: Unit, var decisions: array::Array<Decision>) -> void {
+    var state = array::new<i64>(var r);
+    var stack = array::new<Visit>(var r);
+    var root = 0;
+    while root < decisions.len() {
+        state.push(var r, 0);
+        root = root + 1;
+    }
+    root = 0;
+    while root < decisions.len() {
+        let id = root;
+        root = root + 1;
+        if state.get_or_panic(id) != 0 { continue; }
+        let _ = state.replace(id, 1);
+        stack.push(var r, Visit { id: id, next: 0 });
+        while stack.pop() |frame| {
+            if edge_at(decisions, frame.id, frame.next, false) |edge| {
+                stack.push(var r, Visit { id: frame.id, next: frame.next + 1 });
+                if edge.requirement != Requirement::CompleteLayout { continue; }
+                let color = state.get_or_panic(edge.target);
+                if color == 0 {
+                    let _ = state.replace(edge.target, 1);
+                    stack.push(var r, Visit { id: edge.target, next: 0 });
+                } else if color == 1 {
+                    if decisions.at_mut(frame.id) |d| {
+                        if unit.decls.at(frame.id) |decl| {
+                            d.issue.reject(decl.name, Reason::Cycle);
+                            d.related = edge.target;
+                        }
+                    }
+                }
+            } else {
+                let _ = state.replace(frame.id, 2);
+            }
+        }
+    }
+    return;
+}
+
+fn dependency_reason(need: Requirement) -> Reason {
+    if need == Requirement::CompleteLayout { return Reason::DependencyLayout; }
+    if need == Requirement::ConstantValue { return Reason::DependencyConstant; }
+    return Reason::DependencyType;
+}
+
+fn index_dependents(var r: mem::Region, var decisions: array::Array<Decision>) -> void {
+    var id = 0;
+    while id < decisions.len() {
+        var i = 0;
+        while edge_at(decisions, id, i, false) |edge| {
+            i = i + 1;
+            if decisions.at_mut(edge.target) |target| {
+                target.dependents.push(var r, Dependency { target: id, requirement: edge.requirement });
+            }
+        }
+        id = id + 1;
+    }
+    return;
+}
+
+fn propagate(var r: mem::Region, unit: Unit, var decisions: array::Array<Decision>) -> void {
+    var queue = array::new<i64>(var r);
+    var id = 0;
+    while decisions.at(id) |d| {
+        if d.issue.present() { queue.push(var r, id); }
+        id = id + 1;
+    }
+    var head = 0;
+    while queue.get(head) |failed| {
+        head = head + 1;
+        var conflict = Reason::None;
+        if decisions.at(failed) |source| {
+            conflict = source.issue.reason;
+        }
+        var i = 0;
+        while edge_at(decisions, failed, i, true) |edge| {
+            i = i + 1;
+            if decisions.at_mut(edge.target) |d| {
+                if !d.issue.present() {
+                    if unit.decls.at(edge.target) |decl| {
+                        if d.merged and (conflict == Reason::Conflict or conflict == Reason::Duplicate) {
+                            d.issue.reject(decl.name, conflict);
+                            d.related = failed;
+                        } else {
+                            d.issue.reject(decl.name, dependency_reason(edge.requirement));
+                            d.cause = failed;
+                        }
+                    }
+                    queue.push(var r, edge.target);
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn resolve(var r: mem::Region, src: Source, unit: Unit) -> Analysis {
+    var analysis = Analysis {
+        nodes: array::new<Binding>(var r),
+        decisions: array::new<Decision>(var r),
+    };
+    bind_types(var r, src, unit, var analysis);
+    var constants = new_constants(var r);
+    var i = 0;
+    while unit.decls.at(i) |d| {
+        if analysis.decisions.at_mut(i) |decision| {
+            check_decl(var r, src, unit, analysis.nodes, i, d, var constants, var decision);
+        }
+        i = i + 1;
+    }
+    check_prototypes(var r, src, unit, analysis.nodes, var analysis.decisions);
+    check_layouts(var r, unit, var analysis.decisions);
+    index_dependents(var r, var analysis.decisions);
+    propagate(var r, unit, var analysis.decisions);
+    if check_symbols(var r, src, unit, var analysis.decisions) {
+        propagate(var r, unit, var analysis.decisions);
+    }
+    return move analysis;
+}

@@ -46,11 +46,15 @@ struct Caller {
     ret: string::String,
 }
 
-/// One outcome: the diagnostic classes the pipeline may report (empty: it must
-/// accept), and, when has_decls, the declarations the importer writes.
+struct Skip {
+    name: string::String,
+    code: string::String,
+}
+
 struct Prediction {
     expect: array::Array<string::String>,
-    has_decls: bool,
+    status: string::String,
+    skips: array::Array<Skip>,
     decls: string::String,
 }
 
@@ -123,6 +127,17 @@ fn main() -> Failure!void {
         seen: map::new_alloc<[]u8, i64>(allocator),
     };
     defer sampler.deinit(allocator);
+    if holds(options.model, "spec/cimport/cimport.koto") {
+        try sampler.sample(handle, allocator, options, dir_path, "initFixed", 1);
+        if sampler.cases.len() != 844 {
+            return bad_trace(handle, "initFixed", "expected 844 distinct regression programs");
+        }
+        try sampler.sample(handle, allocator, options, dir_path, "initDependencies", 1);
+        if sampler.cases.len() != 848 {
+            return bad_trace(handle, "initDependencies", "missing a dependency scenario");
+        }
+    }
+    let fixed_count = sampler.cases.len();
     var modes = array::new_alloc<string::String>(allocator);
     defer modes.deinit(allocator);
     try split_into(allocator, var modes, "initGuided,initOneMistake,initFree,initReadonly", cast<u8>(44));
@@ -137,7 +152,7 @@ fn main() -> Failure!void {
         }
     }
 
-    var kept = try sampler.kept(allocator, options.per);
+    var kept = try sampler.kept(allocator, options.per, fixed_count);
     defer kept.deinit(allocator);
     var text = string::new_alloc(allocator);
     defer text.deinit(allocator);
@@ -282,7 +297,9 @@ fn (var self: Sampler) sample(
     try append_hex(allocator, var seed_text, cast<u64>(seed), 1);
     var samples = string::new_alloc(allocator);
     defer samples.deinit(allocator);
-    try fmt::append_i64_alloc(allocator, var samples, options.samples);
+    let fixed = mem::equal_bytes(init, "initFixed");
+    let count = if fixed { 1 } else if mem::equal_bytes(init, "initDependencies") { 32 } else { options.samples };
+    try fmt::append_i64_alloc(allocator, var samples, count);
     var out_itf = string::new_alloc(allocator);
     defer out_itf.deinit(allocator);
     try out_itf.append_string_alloc(allocator, traces);
@@ -298,7 +315,13 @@ fn (var self: Sampler) sample(
     defer command.deinit(allocator);
     try command.arg(allocator, "sim");
     let model = options.model.as_bytes();
-    try command.arg(allocator, model);
+    if fixed {
+        try command.arg(allocator, "spec/cimport/regressions.koto");
+        try command.arg(allocator, "--step");
+        try command.arg(allocator, "nextFixed");
+    } else {
+        try command.arg(allocator, model);
+    }
     let main_module = options.main_module.as_bytes();
     if mem::len(main_module) > 0 and !mem::equal_bytes(main_module, "spec") {
         try command.arg(allocator, "--mutant");
@@ -315,7 +338,7 @@ fn (var self: Sampler) sample(
     try command.arg(allocator, "--n-traces");
     try command.arg(allocator, samples_bytes);
     try command.arg(allocator, "--max-steps");
-    try command.arg(allocator, "1");
+    try command.arg(allocator, if fixed { "844" } else { "1" });
     try command.arg(allocator, "--out-itf");
     let out_itf_bytes = out_itf.as_bytes();
     try command.arg(allocator, out_itf_bytes);
@@ -354,44 +377,46 @@ fn (var self: Sampler) sample(
         let path = entry.path.as_bytes();
         let name = entry.name.as_bytes();
         if ends_with(name, ".itf.json") {
-            try self.file(handle, allocator, path);
+            try self.file(handle, allocator, path, fixed);
         }
         try fs::remove_file(handle, path);
     }
     return;
 }
 
-/// Files the program of one trace, if it finished and is new.
-fn (var self: Sampler) file(handle: Io, allocator: Allocator, path: []u8) -> Failure!void {
+fn (var self: Sampler) file(handle: Io, allocator: Allocator, path: []u8, fixed: bool) -> Failure!void {
     let data = try fs::read_file_alloc(handle, allocator, path, mem::Limit::Unlimited);
     defer data.deinit(allocator);
     let bytes = data.as_bytes();
-    var trace = try json::decode_ignore_unknown_alloc<Trace>(allocator, bytes);
-    defer trace.deinit(allocator);
-    let count = trace.states.len();
-    if count == 0 {
-        return;
-    }
-    if trace.states.at(count - 1) |last| {
-        if state_var(last, "done") |done| {
-            match done {
-                Bool(finished) => {
-                    if !finished {
-                        return;
-                    }
-                },
-                _ => return bad_trace(handle, path, "done is not a bool"),
+    region r(mem::page_backing()) {
+        let trace = try json::decode_ignore_unknown<Trace>(var r, bytes);
+        let count = trace.states.len();
+        if count == 0 { return bad_trace(handle, path, "empty trace"); }
+        var i = if fixed { 0 } else { count - 1 };
+        while trace.states.at(i) |state| {
+            i = i + 1;
+            if state_var(state, "done") |done| {
+                if !bool_of(done) { return bad_trace(handle, path, "unfinished trace"); }
+            } else {
+                return bad_trace(handle, path, "no state variable done");
             }
-        } else {
-            return bad_trace(handle, path, "no state variable done");
+            var c = try read_case(handle, allocator, path, state);
+            errdefer c.deinit(allocator);
+            if fixed {
+                var actual = string::new_alloc(allocator);
+                defer actual.deinit(allocator);
+                let key = c.key.as_bytes();
+                try append_hex(allocator, var actual, hash_key(key), 16);
+                if !holds(actual, member_text(state, "original")) {
+                    return bad_trace(handle, key, "fixed header or caller did not round trip");
+                }
+            }
+            if try self.mark(allocator, c.key) {
+                try self.cases.push_alloc(allocator, move c);
+            } else {
+                c.deinit(allocator);
+            }
         }
-        var c = try read_case(handle, allocator, path, last);
-        errdefer c.deinit(allocator);
-        if !try self.mark(allocator, c.key) {
-            c.deinit(allocator);
-            return;
-        }
-        try self.cases.push_alloc(allocator, move c);
     }
     return;
 }
@@ -539,7 +564,8 @@ fn append_set(allocator: Allocator, var out: array::Array<string::String>, set: 
 fn new_prediction(allocator: Allocator) -> Prediction {
     return Prediction {
         expect: array::new_alloc<string::String>(allocator),
-        has_decls: false,
+        status: string::new_alloc(allocator),
+        skips: array::new_alloc<Skip>(allocator),
         decls: string::new_alloc(allocator),
     };
 }
@@ -633,10 +659,21 @@ fn predict(allocator: Allocator, var out: Prediction, outcome: json::Value) -> F
         try append_set(allocator, var out.expect, errs);
     }
     try sort::strings(var out.expect);
+    let status = if member_bool(outcome, "fatal") { "fatal" }
+    else if member_length(outcome, "skipped") > 0 { "partial" } else { "complete" };
+    try out.status.append_bytes_alloc(allocator, status);
+    var n = 0;
+    while member_element(outcome, "diagnostics", n) |d| {
+        n = n + 1;
+        let name = try string::from_bytes_alloc(allocator, member_text(d, "name"));
+        errdefer name.deinit(allocator);
+        let code = try string::from_bytes_alloc(allocator, member_text(d, "code"));
+        errdefer code.deinit(allocator);
+        try out.skips.push_alloc(allocator, Skip { name: move name, code: move code });
+    }
     if member_length(outcome, "decls") == 0 {
         return;
     }
-    out.has_decls = true;
     var lines = array::new_alloc<string::String>(allocator);
     defer lines.deinit(allocator);
     var index = 0;
@@ -680,8 +717,16 @@ fn same_prediction(a: Prediction, b: Prediction) -> bool {
         }
         index = index + 1;
     }
-    if a.has_decls != b.has_decls {
-        return false;
+    let status = a.status.as_bytes();
+    if !holds(b.status, status) or a.skips.len() != b.skips.len() { return false; }
+    index = 0;
+    while a.skips.at(index) |skip| {
+        if b.skips.at(index) |other| {
+            let name = skip.name.as_bytes();
+            let code = skip.code.as_bytes();
+            if !holds(other.name, name) or !holds(other.code, code) { return false; }
+        }
+        index = index + 1;
     }
     let left_decls = a.decls.as_bytes();
     let right_decls = b.decls.as_bytes();
@@ -716,6 +761,14 @@ fn append_bucket(
     hdr: json::Value,
     u: json::Value
 ) -> mem::Error!void {
+    try out.append_string_alloc(allocator, c.spec.status);
+    var i = 0;
+    while c.spec.skips.at(i) |skip| {
+        try out.append_byte_alloc(allocator, '/');
+        try out.append_string_alloc(allocator, skip.code);
+        i = i + 1;
+    }
+    try out.append_byte_alloc(allocator, '/');
     try append_classes(allocator, var out, c.spec.expect);
     if c.has_implemented {
         try out.append_bytes_alloc(allocator, "/impl:");
@@ -841,7 +894,25 @@ fn render_header(allocator: Allocator, var out: string::String, hdr: json::Value
         } else if mem::equal_bytes(kind, "typedef") {
             try out.append_bytes_alloc(allocator, "typedef int my_int;");
         } else if mem::equal_bytes(kind, "struct") {
-            try out.append_bytes_alloc(allocator, "struct point { int x; };");
+            if member_length(d, "params") == 0 {
+                try out.append_bytes_alloc(allocator, "struct point { int x; };");
+            } else {
+                try out.append_bytes_alloc(allocator, "struct ");
+                try out.append_bytes_alloc(allocator, member_text(d, "name"));
+                try out.append_bytes_alloc(allocator, " { ");
+                var i = 0;
+                while member_element(d, "params", i) |field| {
+                    i = i + 1;
+                    try render_param(allocator, var out, field);
+                    if mem::equal_bytes(member_text(field, "form"), "bitfield") {
+                        try out.append_bytes_alloc(allocator, " : 1");
+                    }
+                    try out.append_bytes_alloc(allocator, "; ");
+                }
+                try out.append_bytes_alloc(allocator, "};");
+            }
+        } else if mem::equal_bytes(kind, "union") {
+            try out.append_bytes_alloc(allocator, "union Data { int x; };");
         } else if mem::equal_bytes(kind, "enum") {
             try out.append_bytes_alloc(allocator, "enum color { RED };");
         } else if mem::equal_bytes(kind, "var") {
@@ -1162,7 +1233,7 @@ fn (self: Sampler) bucket_count(allocator: Allocator) -> mem::Error!i64 {
 /// name order and, in each, programs in hash order. A hash of the program, not
 /// the order koto found it in, picks the kept ones, so a bucket keeps long
 /// programs as well as short ones.
-fn (self: Sampler) kept(allocator: Allocator, per: i64) -> Failure!array::Array<i64> {
+fn (self: Sampler) kept(allocator: Allocator, per: i64, fixed: i64) -> Failure!array::Array<i64> {
     // Each case's sort key is its bucket, a zero byte (below every byte of a
     // name, so a bucket sorts before one it is a prefix of) and its hash in
     // fixed-width hex, so byte order is bucket order and then hash order.
@@ -1170,7 +1241,7 @@ fn (self: Sampler) kept(allocator: Allocator, per: i64) -> Failure!array::Array<
     defer keys.deinit(allocator);
     var positions = map::new_alloc<[]u8, i64>(allocator);
     defer positions.deinit(allocator);
-    var index = 0;
+    var index = fixed;
     while self.cases.at(index) |c| {
         var key = string::new_alloc(allocator);
         errdefer key.deinit(allocator);
@@ -1179,7 +1250,7 @@ fn (self: Sampler) kept(allocator: Allocator, per: i64) -> Failure!array::Array<
         let program = c.key.as_bytes();
         try append_hex(allocator, var key, hash_key(program), 16);
         try keys.push_alloc(allocator, move key);
-        if keys.at(index) |stored| {
+        if keys.at(index - fixed) |stored| {
             let key_bytes = stored.as_bytes();
             let _ = try positions.put_alloc(allocator, key_bytes, index);
         }
@@ -1192,6 +1263,11 @@ fn (self: Sampler) kept(allocator: Allocator, per: i64) -> Failure!array::Array<
     var bucket = string::new_alloc(allocator);
     defer bucket.deinit(allocator);
     var in_bucket = 0;
+    index = 0;
+    while index < fixed {
+        try kept.push_alloc(allocator, index);
+        index = index + 1;
+    }
     index = 0;
     while keys.at(index) |key| {
         index = index + 1;
@@ -1264,10 +1340,22 @@ fn write_case(var encoder: json::Encoder, c: Case) -> mem::Error!void {
 /// Writes the members of a prediction and closes the object begun for it.
 fn write_prediction(var encoder: json::Encoder, p: Prediction) -> mem::Error!void {
     try write_strings_field(var encoder, "expect", p.expect);
-    if p.has_decls {
-        let decls = p.decls.as_bytes();
-        try encoder.write_bytes_field("decls", decls);
+    let status = p.status.as_bytes();
+    try encoder.write_bytes_field("status", status);
+    let decls = p.decls.as_bytes();
+    try encoder.write_bytes_field("decls", decls);
+    try encoder.begin_array_field("skips");
+    var i = 0;
+    while p.skips.at(i) |skip| {
+        i = i + 1;
+        try encoder.begin_object();
+        let name = skip.name.as_bytes();
+        try encoder.write_bytes_field("name", name);
+        let code = skip.code.as_bytes();
+        try encoder.write_bytes_field("code", code);
+        try encoder.end_object();
     }
+    try encoder.end_array();
     return encoder.end_object();
 }
 

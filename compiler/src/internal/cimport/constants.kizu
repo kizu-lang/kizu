@@ -1,0 +1,529 @@
+import std::map;
+import std::mem;
+import std::string;
+
+struct Constants {
+    prior: map::Map<[]u8, IntValue>,
+    local: map::Map<[]u8, IntValue>,
+    owners: map::Map<[]u8, i64>,
+}
+
+fn new_constants(var r: mem::Region) -> Constants {
+    return Constants {
+        prior: map::new<[]u8, IntValue>(var r),
+        local: map::new<[]u8, IntValue>(var r),
+        owners: map::new<[]u8, i64>(var r),
+    };
+}
+
+struct ExprCursor {
+    pos: i64,
+    failed: bool,
+    depth: i64,
+}
+
+fn eval_constant(env: Constants, text: []u8) -> ?IntValue {
+    var cursor = ExprCursor { pos: 0, failed: false, depth: 0 };
+    let value = parse_or(env, text, var cursor);
+    skip_blank(text, var cursor);
+    if cursor.failed or cursor.pos < mem::len(text) {
+        return null;
+    }
+    return value;
+}
+
+fn parse_or(env: Constants, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_xor(env, text, var c);
+    while !c.failed and at_operator(text, var c, "|", "|=") {
+        let right = parse_xor(env, text, var c);
+        left = apply_binary(var c, '|', left, right);
+    }
+    return left;
+}
+
+fn parse_xor(env: Constants, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_and(env, text, var c);
+    while !c.failed and at_operator(text, var c, "^", "=") {
+        let right = parse_and(env, text, var c);
+        left = apply_binary(var c, '^', left, right);
+    }
+    return left;
+}
+
+fn parse_and(env: Constants, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_shift(env, text, var c);
+    while !c.failed and at_operator(text, var c, "&", "&=") {
+        let right = parse_shift(env, text, var c);
+        left = apply_binary(var c, '&', left, right);
+    }
+    return left;
+}
+
+fn parse_shift(env: Constants, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_additive(env, text, var c);
+    while !c.failed {
+        if at_operator(text, var c, "<<", "=") {
+            let right = parse_additive(env, text, var c);
+            left = apply_shift(var c, true, left, right);
+        } else if at_operator(text, var c, ">>", "=") {
+            let right = parse_additive(env, text, var c);
+            left = apply_shift(var c, false, left, right);
+        } else {
+            break;
+        }
+    }
+    return left;
+}
+
+fn parse_additive(env: Constants, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_multiplicative(env, text, var c);
+    while !c.failed {
+        if at_operator(text, var c, "+", "+=") {
+            let right = parse_multiplicative(env, text, var c);
+            left = apply_binary(var c, '+', left, right);
+        } else if at_operator(text, var c, "-", "-=") {
+            let right = parse_multiplicative(env, text, var c);
+            left = apply_binary(var c, '-', left, right);
+        } else {
+            break;
+        }
+    }
+    return left;
+}
+
+fn parse_multiplicative(env: Constants, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_unary(env, text, var c);
+    while !c.failed {
+        var op: u8 = 0;
+        if at_operator(text, var c, "*", "=") {
+            op = '*';
+        } else if at_operator(text, var c, "/", "=") {
+            op = '/';
+        } else if at_operator(text, var c, "%", "=") {
+            op = '%';
+        } else {
+            break;
+        }
+        let right = parse_unary(env, text, var c);
+        left = apply_binary(var c, op, left, right);
+    }
+    return left;
+}
+
+fn parse_unary(env: Constants, text: []u8, var c: ExprCursor) -> IntValue {
+    if c.depth >= 128 {
+        return expr_failure(var c);
+    }
+    c.depth = c.depth + 1;
+    let result = unary_operand(env, text, var c);
+    c.depth = c.depth - 1;
+    return result;
+}
+
+fn unary_operand(env: Constants, text: []u8, var c: ExprCursor) -> IntValue {
+    if at_operator(text, var c, "-", "-=") {
+        let operand = parse_unary(env, text, var c);
+        return apply_binary(var c, '-', IntValue { bits: 0, kind: operand.kind }, operand);
+    }
+    if at_operator(text, var c, "+", "+=") {
+        return parse_unary(env, text, var c);
+    }
+    if at_operator(text, var c, "~", "=") {
+        let operand = parse_unary(env, text, var c);
+        let all: u64 = 18446744073709551615;
+        return IntValue { bits: normalize(operand.bits ^ all, operand.kind), kind: operand.kind };
+    }
+    return parse_primary(env, text, var c);
+}
+
+fn parse_primary(env: Constants, text: []u8, var c: ExprCursor) -> IntValue {
+    skip_blank(text, var c);
+    let length = mem::len(text);
+    if c.failed or c.pos >= length {
+        return expr_failure(var c);
+    }
+    let byte = text[c.pos];
+    if byte == '(' {
+        c.pos = c.pos + 1;
+        let inner = parse_or(env, text, var c);
+        if !at_operator(text, var c, ")", "") {
+            return expr_failure(var c);
+        }
+        return inner;
+    }
+    if byte >= '0' and byte <= '9' {
+        return parse_literal(text, var c);
+    }
+    let end = name_end(text, c.pos);
+    if end == c.pos {
+        return expr_failure(var c);
+    }
+    let name = text[c.pos..end];
+    c.pos = end;
+    if env.local.get(name) |value| {
+        return value;
+    }
+    if env.prior.get(name) |value| {
+        return value;
+    }
+    return expr_failure(var c);
+}
+
+fn parse_literal(text: []u8, var c: ExprCursor) -> IntValue {
+    let length = mem::len(text);
+    var pos = c.pos;
+    var base: u64 = 10;
+    if starts_at(text, pos, "0x") or starts_at(text, pos, "0X") {
+        base = 16;
+        pos = pos + 2;
+    } else if text[pos] == '0' {
+        base = 8;
+    }
+    let max: u64 = 18446744073709551615;
+    var value: u64 = 0;
+    var digits = 0;
+    while pos < length {
+        let digit = digit_value(text[pos]);
+        if digit >= base {
+            break;
+        }
+        if value > (max - digit) / base {
+            return expr_failure(var c);
+        }
+        value = value * base + digit;
+        digits = digits + 1;
+        pos = pos + 1;
+    }
+    var unsigned_suffix = false;
+    var long_suffix = 0;
+    while pos < length {
+        let byte = text[pos];
+        if (byte == 'u' or byte == 'U') and !unsigned_suffix {
+            unsigned_suffix = true;
+        } else if (byte == 'l' or byte == 'L') and long_suffix < 2 {
+            long_suffix = long_suffix + 1;
+        } else {
+            break;
+        }
+        pos = pos + 1;
+    }
+    if digits == 0 or (pos < length and (is_name_byte(text[pos]) or text[pos] == '.')) {
+        return expr_failure(var c);
+    }
+    c.pos = pos;
+    let decimal = base == 10;
+    let int_max: u64 = 2147483647;
+    let uint_max: u64 = 4294967295;
+    let long_max: u64 = 9223372036854775807;
+    var kind = -1;
+    if unsigned_suffix {
+        kind = if long_suffix == 0 and value <= uint_max { 1 } else { 3 };
+    } else if long_suffix == 0 and value <= int_max {
+        kind = 0;
+    } else if long_suffix == 0 and !decimal and value <= uint_max {
+        kind = 1;
+    } else if value <= long_max {
+        kind = 2;
+    } else if !decimal {
+        kind = 3;
+    }
+    if kind < 0 {
+        return expr_failure(var c);
+    }
+    return IntValue { bits: value, kind: kind };
+}
+
+fn digit_value(byte: u8) -> u64 {
+    if byte >= '0' and byte <= '9' {
+        return cast<u64>(byte - '0');
+    }
+    if byte >= 'a' and byte <= 'f' {
+        return cast<u64>(byte - 'a') + 10;
+    }
+    if byte >= 'A' and byte <= 'F' {
+        return cast<u64>(byte - 'A') + 10;
+    }
+    return 16;
+}
+
+fn apply_binary(var c: ExprCursor, op: u8, a: IntValue, b: IntValue) -> IntValue {
+    if c.failed {
+        return expr_failure(var c);
+    }
+    let kind = common_kind(a.kind, b.kind);
+    let x = normalize(a.bits, kind);
+    let y = normalize(b.bits, kind);
+    if op == '&' {
+        return IntValue { bits: x & y, kind: kind };
+    }
+    if op == '|' {
+        return IntValue { bits: x | y, kind: kind };
+    }
+    if op == '^' {
+        return IntValue { bits: x ^ y, kind: kind };
+    }
+    if is_unsigned(kind) {
+        let zero: u64 = 0;
+        if (op == '/' or op == '%') and y == zero {
+            return expr_failure(var c);
+        }
+        var bits = zero;
+        if op == '+' {
+            bits = x + y;
+        } else if op == '-' {
+            bits = x - y;
+        } else if op == '*' {
+            bits = x * y;
+        } else if op == '/' {
+            bits = x / y;
+        } else {
+            bits = x % y;
+        }
+        return IntValue { bits: normalize(bits, kind), kind: kind };
+    }
+    let sx = cast<i64>(x);
+    let sy = cast<i64>(y);
+    let low = kind_min(kind);
+    let high = kind_max(kind);
+    var result = 0;
+    if op == '+' {
+        if (sy > 0 and sx > high - sy) or (sy < 0 and sx < low - sy) {
+            return expr_failure(var c);
+        }
+        result = sx + sy;
+    } else if op == '-' {
+        if (sy < 0 and sx > high + sy) or (sy > 0 and sx < low + sy) {
+            return expr_failure(var c);
+        }
+        result = sx - sy;
+    } else if op == '*' {
+        let wide_min = kind_min(2);
+        if sx != 0 and sy != 0 {
+            if (sx == -1 and sy == wide_min) or (sy == -1 and sx == wide_min) {
+                return expr_failure(var c);
+            }
+            result = sx * sy;
+            if result / sy != sx or result < low or result > high {
+                return expr_failure(var c);
+            }
+        }
+    } else {
+        if sy == 0 or (sx == low and sy == -1) {
+            return expr_failure(var c);
+        }
+        result = if op == '/' { sx / sy } else { sx % sy };
+    }
+    return IntValue { bits: cast<u64>(result), kind: kind };
+}
+
+fn apply_shift(var c: ExprCursor, left: bool, a: IntValue, b: IntValue) -> IntValue {
+    if c.failed {
+        return expr_failure(var c);
+    }
+    let kind = a.kind;
+    let width: u64 = if kind < 2 { 32 } else { 64 };
+    if !is_unsigned(b.kind) and cast<i64>(b.bits) < 0 {
+        return expr_failure(var c);
+    }
+    if b.bits >= width {
+        return expr_failure(var c);
+    }
+    if is_unsigned(kind) {
+        let bits = if left { a.bits << b.bits } else { a.bits >> b.bits };
+        return IntValue { bits: normalize(bits, kind), kind: kind };
+    }
+    let value = cast<i64>(a.bits);
+    let count = cast<i64>(b.bits);
+    if value < 0 or (left and value > (kind_max(kind) >> count)) {
+        return expr_failure(var c);
+    }
+    let result = if left { value << count } else { value >> count };
+    return IntValue { bits: cast<u64>(result), kind: kind };
+}
+
+fn expr_failure(var c: ExprCursor) -> IntValue {
+    c.failed = true;
+    return IntValue { bits: 0, kind: 0 };
+}
+
+fn at_operator(text: []u8, var c: ExprCursor, op: []u8, not_after: []u8) -> bool {
+    skip_blank(text, var c);
+    if c.failed or !starts_at(text, c.pos, op) {
+        return false;
+    }
+    let after = c.pos + mem::len(op);
+    if mem::byte_at(text, after) |next| {
+        if find_byte(not_after, 0, next) < mem::len(not_after) {
+            return false;
+        }
+    }
+    c.pos = after;
+    return true;
+}
+
+fn skip_blank(text: []u8, var c: ExprCursor) -> void {
+    let length = mem::len(text);
+    while c.pos < length {
+        let width = space_width(text, c.pos);
+        if width == 0 {
+            return;
+        }
+        c.pos = c.pos + width;
+    }
+    return;
+}
+
+fn common_kind(a: i64, b: i64) -> i64 {
+    if a == b {
+        return a;
+    }
+    if is_unsigned(a) == is_unsigned(b) {
+        return if a > b { a } else { b };
+    }
+    let unsigned_kind = if is_unsigned(a) { a } else { b };
+    let signed_kind = if is_unsigned(a) { b } else { a };
+    if unsigned_kind / 2 >= signed_kind / 2 {
+        return unsigned_kind;
+    }
+    return signed_kind;
+}
+
+fn normalize(bits: u64, kind: i64) -> u64 {
+    let low_mask: u64 = 4294967295;
+    let low = bits & low_mask;
+    if kind == 1 {
+        return low;
+    }
+    if kind == 0 {
+        let sign: u64 = 2147483648;
+        let high: u64 = 18446744069414584320;
+        if low >= sign {
+            return low | high;
+        }
+        return low;
+    }
+    return bits;
+}
+
+fn is_unsigned(kind: i64) -> bool {
+    return kind == 1 or kind == 3;
+}
+
+fn kind_min(kind: i64) -> i64 {
+    if kind == 0 {
+        return -2147483648;
+    }
+    return -9223372036854775807 - 1;
+}
+
+fn kind_max(kind: i64) -> i64 {
+    if kind == 0 {
+        return 2147483647;
+    }
+    return 9223372036854775807;
+}
+
+fn kind_spelling(kind: i64) -> []u8 {
+    if kind == 0 { return "i32"; }
+    if kind == 1 { return "u32"; }
+    if kind == 2 { return "i64"; }
+    return "u64";
+}
+
+fn find_byte(bytes: []u8, start: i64, byte: u8) -> i64 {
+    let length = mem::len(bytes);
+    var index = start;
+    while index < length {
+        if bytes[index] == byte {
+            return index;
+        }
+        index = index + 1;
+    }
+    return length;
+}
+
+fn evaluate_value(
+    var r: mem::Region, src: Source, env: Constants, expr: CValue, var decision: Decision
+) -> ?IntValue {
+    var text = string::new(var r);
+    var i = expr.start;
+    while i < expr.end {
+        let word = src.word(i);
+        if is_name(word) and !env.local.contains(word) {
+            if env.owners.get(word) |owner| {
+                decision.require(var r, owner, Requirement::ConstantValue);
+                if !env.prior.contains(word) {
+                    decision.issue.reject(expr.name, Reason::DependencyConstant);
+                    decision.cause = owner;
+                    return null;
+                }
+            }
+        }
+        if i > expr.start and src.span(i - 1).end != src.span(i).start {
+            text.append_byte(var r, ' ');
+        }
+        text.append_bytes(var r, word);
+        i = i + 1;
+    }
+    let bytes = text.as_bytes();
+    return eval_constant(env, bytes);
+}
+
+fn resolve_constants(
+    var r: mem::Region, src: Source, id: i64, d: CDecl, var env: Constants, var decision: Decision
+) -> void {
+    var i = 0;
+    var next = 0;
+    while d.constants.get(i) |expr| {
+        if decision.issue.present() {
+            break;
+        }
+        let name = src.word(expr.name);
+        if !valid_symbol(name) {
+            decision.issue.reject(expr.name, Reason::Symbol);
+            break;
+        }
+        if env.local.contains(name) {
+            decision.issue.reject(expr.name, Reason::Duplicate);
+            break;
+        }
+        var value = IntValue { bits: cast<u64>(next), kind: 0 };
+        if expr.start < expr.end {
+            if evaluate_value(var r, src, env, expr, var decision) |parsed| {
+                value = parsed;
+            } else {
+                let reason = if d.kind == DeclKind::Macro { Reason::Macro } else { Reason::EnumValue };
+                decision.issue.reject(expr.name, reason);
+                break;
+            }
+        }
+        if d.kind == DeclKind::Enumeration {
+            let number = cast<i64>(value.bits);
+            if number < -2147483648 or number > 2147483647 or
+                (is_unsigned(value.kind) and value.bits > 2147483647) {
+                decision.issue.reject(expr.name, Reason::EnumValue);
+                break;
+            }
+            value.kind = 0;
+            next = number + 1;
+        }
+        decision.values.push(var r, value);
+        let _ = env.local.put(var r, name, value);
+        i = i + 1;
+    }
+    i = d.constants.len();
+    while i > 0 {
+        i = i - 1;
+        let expr = d.constants.get_or_panic(i);
+        let name = src.word(expr.name);
+        if env.local.remove(var r, name) |value| {
+            if !decision.issue.present() {
+                let _ = env.prior.put(var r, name, value);
+            }
+        }
+        if !decision.issue.present() or !env.prior.contains(name) {
+            let _ = env.owners.put(var r, name, id);
+        }
+    }
+    return;
+}
