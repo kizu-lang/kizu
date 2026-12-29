@@ -395,6 +395,21 @@ fn (var self: Engine) thread_storage_needs_origin(var r: mem::Region, type_name:
         self.names.is(type_name, "std::mem::Backing") or self.value_type_needs_consume(var r, type_name);
 }
 
+fn (var self: Engine) mark_unknown_thread_storage(var r: mem::Region, binding: BindingHandle) -> void {
+    let id = self.store.binding_id(binding);
+    if self.unknown_thread_storage.contains(id) {
+        return;
+    }
+    let _ = self.unknown_thread_storage.put(var r, id, true);
+    var index = 0;
+    while self.borrow_target_at(binding, index) |source| {
+        index = index + 1;
+        if !same_name(self.store.binding_type(source.target), self.common.allocator_name) {
+            self.mark_unknown_thread_storage(var r, source.target);
+        }
+    }
+}
+
 fn (var self: Engine) note_thread_storage(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, binding: BindingHandle, expression: ast::Expression) -> void {
     let subject = self.store.binding_type(binding);
     if !self.checks_thread_storage or !self.thread_storage_needs_origin(var r, subject) {
@@ -406,90 +421,81 @@ fn (var self: Engine) note_thread_storage(var r: mem::Region, tree: ast::Ast, en
         self.thread_storage_unknown(var r, tree, env, expression)
     };
     if unknown {
-        let _ = self.unknown_thread_storage.put(var r, self.store.binding_id(binding), true);
+        self.mark_unknown_thread_storage(var r, binding);
     }
 }
 
 fn (var self: Engine) io_handle_storage_unknown(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> bool {
     let call = call_expr(tree, unwrap_expression_markers(tree, expression)) orelse
         return self.thread_storage_unknown(var r, tree, env, expression);
-    var receiver: ?ast::Expression = null;
-    var result = empty_name();
-    let producer = self.resolve_borrow_call(var r, tree, env, call, var receiver, var result) orelse
-        return self.thread_storage_unknown(var r, tree, env, expression);
-    if receiver |value| {
-        if self.thread_storage_unknown(var r, tree, env, value) {
-            return true;
-        }
-    }
-    return self.io_arguments_unknown(var r, tree, env, call.args, producer.function, receiver);
+    return self.thread_call_inputs_unknown(var r, tree, env, call, null, true);
 }
 
-fn (var self: Engine) io_arguments_unknown(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, args: ast::ExpressionList, function: FunctionHandle, receiver: ?ast::Expression) -> bool {
+fn (var self: Engine) thread_call_inputs_unknown(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr, destination: ?ast::Expression, io: bool) -> bool {
+    var receiver: ?ast::Expression = null;
+    var producer: ?CalledFunction = null;
+    if io {
+        receiver = call_receiver(tree, call);
+        if receiver |value| {
+            if !is_call_destination(destination, value) and self.thread_storage_unknown(var r, tree, env, value) {
+                return true;
+            }
+        }
+        var result = empty_name();
+        producer = self.resolve_borrow_call(var r, tree, env, call, var receiver, var result);
+    }
     var index = 0;
-    while arg_at(tree, args, index) |arg| {
+    while arg_at(tree, call.args, index) |arg| {
         let position = index;
         index = index + 1;
-        if !self.io_free_view_param(var r, tree, env, function, receiver, position) and
-            self.thread_storage_unknown(var r, tree, env, arg) {
+        if is_call_destination(destination, arg) {
+            continue;
+        }
+        if producer |called| {
+            if self.io_free_view_param(var r, tree, env, called.function, receiver, position) {
+                continue;
+            }
+        }
+        if self.thread_storage_unknown(var r, tree, env, arg) {
             return true;
         }
     }
     return false;
 }
 
-fn (var self: Engine) note_thread_storage_write(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr, root: BindingHandle) -> void {
+fn is_call_destination(destination: ?ast::Expression, value: ast::Expression) -> bool {
+    let target = destination orelse return false;
+    return target.node == value.node;
+}
+
+fn (var self: Engine) note_thread_storage_write(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr, root: BindingHandle, destination: ast::Expression) -> void {
     let subject = self.store.binding_type(root);
     if self.names.is_io_handle(subject) or !self.thread_storage_needs_origin(var r, subject) {
         return;
     }
-    if self.carries_io(var r, subject) {
-        var receiver: ?ast::Expression = null;
-        var result = empty_name();
-        if self.resolve_borrow_call(var r, tree, env, call, var receiver, var result) |producer| {
-            if !self.io_arguments_unknown(var r, tree, env, call.args, producer.function, receiver) {
-                return;
-            }
-        }
+    let io = self.carries_io(var r, subject);
+    if self.thread_call_inputs_unknown(var r, tree, env, call, destination, io) {
+        self.mark_unknown_thread_storage(var r, root);
     }
-    let _ = self.unknown_thread_storage.put(var r, self.store.binding_id(root), true);
 }
 
 fn (var self: Engine) note_thread_call_storage(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr) -> void {
-    if !self.checks_thread_storage {
+    if !self.checks_thread_storage or arg_count(tree, call.args) == 0 {
         return;
     }
-    var unknown = false;
-    var index = 0;
-    while arg_at(tree, call.args, index) |arg| {
-        if self.thread_storage_unknown(var r, tree, env, arg) {
-            unknown = true;
-            break;
-        }
-        index = index + 1;
-    }
-    if !unknown {
-        return;
-    }
-    var callee = call.callee;
-    if type_apply_expr(tree, callee) |apply| {
-        callee = apply.callee;
-    }
-    if field_expr(tree, callee) |field| {
-        if !field.namespace {
-            if self.direct_field_root(var r, tree, env, field.receiver) |place| {
-                if self.mutable_place(place.root) {
-                    self.note_thread_storage_write(var r, tree, env, call, place.root);
-                }
+    if call_receiver(tree, call) |receiver| {
+        if self.storage_root(var r, tree, env, receiver) |place| {
+            if self.mutable_place(place.root) {
+                self.note_thread_storage_write(var r, tree, env, call, place.root, receiver);
             }
         }
     }
-    index = 0;
+    var index = 0;
     while arg_at(tree, call.args, index) |arg| {
         index = index + 1;
-        if borrow_prefix(tree, arg) |prefix| {
-            if self.direct_field_root(var r, tree, env, prefix.right) |place| {
-                self.note_thread_storage_write(var r, tree, env, call, place.root);
+        if mutable_call_place(tree, arg) |expression| {
+            if self.storage_root(var r, tree, env, expression) |place| {
+                self.note_thread_storage_write(var r, tree, env, call, place.root, arg);
             }
         }
     }
@@ -527,10 +533,21 @@ fn (var self: Engine) thread_storage_unknown(var r: mem::Region, tree: ast::Ast,
     match tree.expressions.at(expression.node) {
         Ident(_) => {
             let value = self.lookup_ident(tree, env, expression) orelse return false;
-            return (self.unknown_thread_storage.get(self.store.binding_id(value)) orelse false) or
-                self.alloc_tied(value) or self.names.is(self.store.binding_type(value), "std::testing::VirtualIo") or
-                (self.has_borrow_targets(value) and (self.capability_return(self.store.binding_type(value)) or
-                self.carries_io(var r, self.store.binding_type(value))));
+            let subject = self.store.binding_type(value);
+            if self.unknown_thread_storage.contains(self.store.binding_id(value)) or self.alloc_tied(value) or
+                self.names.is(subject, "std::testing::VirtualIo") {
+                return true;
+            }
+            if !self.has_borrow_targets(value) {
+                return false;
+            }
+            if self.carries_io(var r, subject) {
+                if self.independent_io_projection(var r, value) |owner| {
+                    return self.unknown_thread_storage.contains(self.store.binding_id(owner));
+                }
+                return true;
+            }
+            return self.capability_return(subject);
         },
         Int(_) => return false,
         Float(_) => return false,
@@ -553,12 +570,8 @@ fn (var self: Engine) thread_storage_unknown(var r: mem::Region, tree: ast::Ast,
         Deref(deref) => return self.thread_storage_unknown(var r, tree, env, deref.receiver),
         Index(index) => return self.thread_storage_unknown(var r, tree, env, index.target),
         Call(call) => {
-            var callee = call.callee;
-            if type_apply_expr(tree, callee) |apply| {
-                callee = apply.callee;
-            }
-            if field_expr(tree, callee) |field| {
-                if !field.namespace and self.thread_storage_unknown(var r, tree, env, field.receiver) {
+            if call_receiver(tree, call) |receiver| {
+                if self.thread_storage_unknown(var r, tree, env, receiver) {
                     return true;
                 }
             }
