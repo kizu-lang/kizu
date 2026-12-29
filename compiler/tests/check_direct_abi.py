@@ -551,9 +551,12 @@ def cross_imports(compiler, header):
         bindings = import_bindings(compiler, header, target)
         source.write_text('import std::mem;\n' + bindings + CIMPORT_KIZU, encoding="utf-8")
         obj = header.with_name(target + ".o")
+        env = dict(os.environ)
+        if "darwin" in target and not env.get("MACOSX_DEPLOYMENT_TARGET"):
+            env["MACOSX_DEPLOYMENT_TARGET"] = "17.0"
         subprocess.run(
             [compiler, "build", "--target", "native", "--triple", target, "--emit", "unit-obj", "-o", obj, source],
-            check=True, timeout=60,
+            env=env, check=True, timeout=60,
         )
         data = obj.read_bytes()
         arm = target.startswith("aarch64-")
