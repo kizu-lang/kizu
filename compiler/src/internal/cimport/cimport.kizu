@@ -2,10 +2,13 @@ import compiler::internal::ast;
 import compiler::internal::lexer;
 import compiler::internal::ownership;
 import compiler::internal::parser;
+import compiler::internal::sha256;
 import compiler::internal::stdtarget;
 import compiler::internal::types;
 import std::array;
+import std::io;
 import std::mem;
+import std::string;
 
 pub union ImportResult {
     Complete(ImportReport),
@@ -30,35 +33,68 @@ pub fn import_header_in(var r: mem::Region, header: []u8) -> ImportResult {
     return import_for_target_in(var r, "", header, stdtarget::host());
 }
 
+pub enum SourceMode {
+    Direct,
+    Preprocess,
+    Preprocessed,
+}
+
+pub struct ImportOptions {
+    pub target: stdtarget::Target,
+    pub mode: SourceMode,
+    pub includes: array::Array<string::String>,
+    pub flags: array::Array<string::String>,
+    pub sysroot: string::String,
+    pub cwd: string::String,
+    pub link_library: string::String,
+    pub link_framework: string::String,
+    pub public: bool,
+}
+
+pub fn options_for(var r: mem::Region, target: stdtarget::Target) -> ImportOptions {
+    return ImportOptions {
+        target: target, mode: SourceMode::Direct,
+        includes: array::new<string::String>(var r), flags: array::new<string::String>(var r),
+        sysroot: string::new(var r), cwd: string::new(var r), link_library: string::new(var r), link_framework: string::new(var r), public: false,
+    };
+}
+
 pub fn import_for_target_in(
     var r: mem::Region, file: []u8, header: []u8, target: stdtarget::Target
 ) -> ImportResult {
-    let abi = abi_for(target);
-    var src = Source { text: header, tokens: array::new<CToken>(var r) };
+    let options = options_for(var r, target);
+    return import_with_options_in(io::blocking(), var r, file, header, options);
+}
+
+pub fn import_with_options_in(
+    io: Io, var r: mem::Region, file: []u8, input: []u8, options: ImportOptions
+) -> ImportResult {
+    let abi = abi_for(options.target);
+    var report = new_report(var r, abi);
+    let mode = match options.mode {
+        Direct => "direct",
+        Preprocess => "preprocess",
+        Preprocessed => "preprocessed",
+    };
+    report.data.provenance.mode.append_bytes(var r, mode);
     if mem::len(abi.triple()) == 0 {
-        return fatal(var r, file, abi, Fault { reason: Reason::Target, span: src.span(-1) });
+        abort_report(var r, var report, file_location(file), "header", Reason::Target, "");
+        return ImportResult::Fatal(move report);
     }
-    if lex_header(var r, var src) |failure| {
-        return fatal(var r, file, abi, failure);
-    }
-    var unit = new_unit(var r);
-    if parse_header(var r, src, var unit) |failure| {
-        return fatal(var r, file, abi, failure);
-    }
-    let analysis = resolve(var r, src, var unit, abi);
-    if analysis.mismatch >= 0 {
-        return fatal(var r, file, abi, Fault { reason: Reason::AbiMismatch, span: src.span(analysis.mismatch) });
-    }
-    var report = emit(var r, file, src, unit, analysis);
-    var valid = true;
-    if report.declarations.len() > 0 {
-        let bytes = report.declarations.as_bytes();
-        region scratch(r) {
-            valid = valid_bindings(var scratch, bytes, target);
+    sha256::append_hex_digest_in(var r, input, var report.data.provenance.input_sha256);
+    if options.mode == SourceMode::Preprocess {
+        if preprocess(io, var r, file, options, abi, var report) |expanded| {
+            let bytes = expanded.as_bytes();
+            translate(var r, file, bytes, options, abi, var report);
         }
+    } else {
+        translate(var r, file, input, options, abi, var report);
     }
-    if !valid {
-        return fatal(var r, file, abi, Fault { reason: Reason::Generated, span: src.span(-1) });
+    if mem::equal_bytes(report.data.status.as_bytes(), "fatal") {
+        return ImportResult::Fatal(move report);
+    }
+    with report.declarations.as_bytes() |bytes| {
+        sha256::append_hex_digest_in(var r, bytes, var report.data.provenance.output_sha256);
     }
     if report.data.counts.skipped > 0 or mem::equal_bytes(report.data.status.as_bytes(), "partial") {
         report.data.status.clear();
@@ -66,4 +102,58 @@ pub fn import_for_target_in(
         return ImportResult::Partial(move report);
     }
     return ImportResult::Complete(move report);
+}
+
+fn translate(
+    var r: mem::Region, file: []u8, header: []u8, options: ImportOptions, abi: TargetAbi, var report: ImportReport
+) -> void {
+    if options.mode != SourceMode::Direct {
+        sha256::append_hex_digest_in(var r, header, var report.data.provenance.preprocessed_sha256);
+    }
+    let prefix = if mem::equal_bytes(stdtarget::os_name(options.target), "darwin") { "_" } else { "" };
+    var src = Source {
+        text: header, symbol_prefix: prefix, origins: array::new<Origin>(var r), tokens: array::new<CToken>(var r),
+    };
+    let initial = Origin {
+        file: string::from_bytes(var r, file), key: file_key(var r, options.cwd.as_bytes(), file),
+        selected: options.mode == SourceMode::Direct, system: false, extern_c: false,
+    };
+    src.origins.push(var r, move initial);
+    if lex_header(var r, var src, options) |failure| {
+        return source_failure(var r, var report, src, failure);
+    }
+    if select_includes(var r, var src, options) |missing| {
+        if options.includes.at(missing) |name| {
+            let requested = name.as_bytes();
+            return abort_report(var r, var report, file_location(requested), "header", Reason::MissingInclude, "");
+        }
+    }
+    var unit = new_unit(var r);
+    if parse_header(var r, src, var unit) |failure| {
+        return source_failure(var r, var report, src, failure);
+    }
+    if options.mode != SourceMode::Direct {
+        if check_predefines(var r, src, unit, abi, options.mode, var report.data.provenance) |failure| {
+            return source_failure(var r, var report, src, failure);
+        }
+    }
+    let analysis = resolve(var r, src, var unit, abi);
+    if analysis.mismatch >= 0 {
+        return source_failure(var r, var report, src, Fault { reason: Reason::AbiMismatch, span: src.span(analysis.mismatch) });
+    }
+    emit(var r, src, unit, analysis, options, var report);
+    var valid = true;
+    if report.declarations.len() > 0 {
+        let bytes = report.declarations.as_bytes();
+        region scratch(r) {
+            valid = valid_bindings(var scratch, bytes, options.target);
+        }
+    }
+    if !valid {
+        report.declarations.clear();
+        report.data.counts.emitted = 0;
+        report.data.counts.opaque = 0;
+        return source_failure(var r, var report, src, Fault { reason: Reason::Generated, span: empty_span() });
+    }
+    return;
 }

@@ -1,0 +1,248 @@
+import compiler::internal::cimport;
+import compiler::internal::stdtarget;
+import std::array;
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+
+struct ImportArgs {
+    options: cimport::ImportOptions,
+    target: string::String,
+    file: string::String,
+    out: string::String,
+    json: bool,
+    problem: string::String,
+}
+
+fn (var self: ImportArgs) reject(var r: mem::Region, flag: []u8, reason: []u8) -> void {
+    if self.problem.len() == 0 {
+        self.problem.append_bytes(var r, flag);
+        self.problem.append_bytes(var r, reason);
+    }
+    return;
+}
+
+fn valid_link_name(name: []u8) -> bool {
+    if mem::len(name) == 0 { return false; }
+    for 0..mem::len(name) |i| {
+        let ch = name[i];
+        if (ch >= 'A' and ch <= 'Z') or (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '_' {
+            continue;
+        }
+        if i == 0 or (ch != '.' and ch != '+' and ch != '-') { return false; }
+    }
+    return true;
+}
+
+fn import_flag(var r: mem::Region, var args: ImportArgs, flag: []u8, value: []u8) -> void {
+    if mem::len(value) == 0 {
+        return args.reject(var r, flag, " requires a value");
+    }
+    if mem::equal_bytes(flag, "--report") {
+        if args.json or !mem::equal_bytes(value, "json") { args.reject(var r, flag, " accepts json once"); }
+        args.json = args.json or mem::equal_bytes(value, "json");
+    } else if mem::equal_bytes(flag, "--target") {
+        if args.target.len() > 0 { return args.reject(var r, flag, " may only be specified once"); }
+        args.target.append_bytes(var r, value);
+    } else if mem::equal_bytes(flag, "--out") {
+        if args.out.len() > 0 { return args.reject(var r, flag, " may only be specified once"); }
+        args.out.append_bytes(var r, value);
+    } else if mem::equal_bytes(flag, "--include") {
+        let include = string::from_bytes(var r, value);
+        args.options.includes.push(var r, move include);
+    } else if mem::equal_bytes(flag, "--sysroot") {
+        if args.options.sysroot.len() > 0 { return args.reject(var r, flag, " may only be specified once"); }
+        args.options.sysroot.append_bytes(var r, value);
+    } else if mem::equal_bytes(flag, "--link-library") {
+        if args.options.link_library.len() > 0 { return args.reject(var r, flag, " may only be specified once"); }
+        if !valid_link_name(value) { return args.reject(var r, flag, " requires a library name"); }
+        args.options.link_library.append_bytes(var r, value);
+    } else if mem::equal_bytes(flag, "--link-framework") {
+        if args.options.link_framework.len() > 0 { return args.reject(var r, flag, " may only be specified once"); }
+        if !valid_link_name(value) { return args.reject(var r, flag, " requires a framework name"); }
+        args.options.link_framework.append_bytes(var r, value);
+    } else if mem::equal_bytes(flag, "-I") or mem::equal_bytes(flag, "-D") {
+        if mem::equal_bytes(flag, "-D") and !cimport::valid_definition(value) {
+            return args.reject(var r, flag, " requires name or name=value");
+        }
+        var option = string::from_bytes(var r, flag);
+        option.append_bytes(var r, value);
+        args.options.flags.push(var r, move option);
+    } else {
+        args.reject(var r, flag, " is not a cimport option");
+    }
+    return;
+}
+
+fn parse_import_args(var r: mem::Region, args: array::Array<[]u8>, has_packages: bool) -> ImportArgs {
+    var parsed = ImportArgs {
+        options: cimport::options_for(var r, stdtarget::host()),
+        target: string::new(var r), file: string::new(var r), out: string::new(var r),
+        json: false, problem: string::new(var r),
+    };
+    if has_packages { parsed.reject(var r, "--package", " is not supported"); }
+    var i = 1;
+    var positional = false;
+    while args.get(i) |arg| {
+        i = i + 1;
+        if positional or !starts_with_dash(arg) or mem::equal_bytes(arg, "-") {
+            if parsed.file.len() > 0 or mem::len(arg) == 0 {
+                parsed.reject(var r, "", "takes one file");
+            } else {
+                parsed.file.append_bytes(var r, arg);
+            }
+        } else if mem::equal_bytes(arg, "--") {
+            positional = true;
+        } else if mem::equal_bytes(arg, "--preprocess") or mem::equal_bytes(arg, "--preprocessed") {
+            if parsed.options.mode != cimport::SourceMode::Direct {
+                parsed.reject(var r, "", "accepts only one of --preprocess and --preprocessed");
+            }
+            parsed.options.mode = if mem::equal_bytes(arg, "--preprocess") {
+                cimport::SourceMode::Preprocess
+            } else {
+                cimport::SourceMode::Preprocessed
+            };
+        } else if mem::equal_bytes(arg, "--public") {
+            if parsed.options.public { parsed.reject(var r, arg, " may only be specified once"); }
+            parsed.options.public = true;
+        } else if mem::len(arg) > 2 and (mem::starts_with(arg, "-I") or mem::starts_with(arg, "-D")) {
+            import_flag(var r, var parsed, arg[0..2], arg[2..mem::len(arg)]);
+        } else if i < args.len() and !starts_with_dash(args.get_or_panic(i)) {
+            import_flag(var r, var parsed, arg, args.get_or_panic(i));
+            i = i + 1;
+        } else {
+            parsed.reject(var r, arg, " is unknown or missing a value");
+        }
+    }
+    return move parsed;
+}
+
+fn (self: ImportArgs) error_message() -> []u8 {
+    if self.file.len() == 0 { return "takes one file"; }
+    if mem::equal_bytes(self.file.as_bytes(), "-") and self.options.mode != cimport::SourceMode::Preprocessed {
+        return "stdin requires --preprocessed";
+    }
+    if self.options.mode == cimport::SourceMode::Preprocess {
+        if self.target.len() == 0 { return "--preprocess requires an explicit --target"; }
+    } else if self.options.flags.len() > 0 or self.options.sysroot.len() > 0 {
+        return "-I, -D and --sysroot require --preprocess";
+    }
+    if self.options.mode == cimport::SourceMode::Direct and self.options.includes.len() > 0 {
+        return "--include requires --preprocess or --preprocessed";
+    }
+    if self.options.link_library.len() > 0 or self.options.link_framework.len() > 0 {
+        if !stdtarget::is_native(self.options.target) { return "link attributes require a native target"; }
+        if self.options.link_framework.len() > 0 and !mem::equal_bytes(stdtarget::os_name(self.options.target), "darwin") {
+            return "--link-framework requires a Darwin target";
+        }
+    }
+    return "";
+}
+
+fn same_import_file(io: Io, input: []u8, output: []u8) -> bool {
+    if mem::len(output) == 0 or mem::equal_bytes(input, "-") { return false; }
+    if mem::equal_bytes(input, output) { return true; }
+    let other = fs::file_metadata(io, output) catch return false;
+    let original = fs::file_metadata(io, input) catch return false;
+    return original.id.device == other.id.device and original.id.inode == other.id.inode;
+}
+
+fn import_input(io: Io, var r: mem::Region, file: []u8) -> SourceRead {
+    if mem::equal_bytes(file, "-") {
+        if io::read_stdin(io, var r, mem::Limit::Bytes(67108864)) |text| {
+            return SourceRead::Text(move text);
+        } else |_| {
+            return SourceRead::Failed(string::from_bytes(var r, "cannot read preprocessed input from stdin"));
+        }
+    }
+    return read_source_file(io, var r, file);
+}
+
+fn import_c_header_command(
+    io: Io, var r: mem::Region, args: array::Array<[]u8>, has_packages: bool
+) -> CliError!i64 {
+    var parsed = parse_import_args(var r, args, has_packages);
+    if parsed.target.len() > 0 {
+        if cimport::parse_target(var r, parsed.target.as_bytes()) |target| {
+            parsed.options.target = target;
+        } else {
+            let result = cimport::target_failure(var r, parsed.file.as_bytes(), parsed.target.as_bytes());
+            return write_import_report(io, var r, move result, parsed, 2);
+        }
+    }
+    let problem = parsed.error_message();
+    if parsed.problem.len() > 0 or mem::len(problem) > 0 or same_import_file(io, parsed.file.as_bytes(), parsed.out.as_bytes()) {
+        var message = string::from_bytes(var r, args.get_or_panic(0));
+        message.append_byte(var r, ' ');
+        if parsed.problem.len() > 0 {
+            message.append_string(var r, parsed.problem);
+        } else {
+            message.append_bytes(var r, if mem::len(problem) > 0 { problem } else { "--out must not refer to the input file" });
+        }
+        let result = cimport::input_failure(var r, parsed.file.as_bytes(), message.as_bytes(), true, parsed.options.target);
+        return write_import_report(io, var r, move result, parsed, 2);
+    }
+    if parsed.options.mode != cimport::SourceMode::Direct {
+        if fs::real_path(io, var r, ".") |cwd| {
+            parsed.options.cwd.append_string(var r, cwd);
+        } else |_| {
+            let result = cimport::input_failure(var r, parsed.file.as_bytes(), "cannot resolve working directory", false, parsed.options.target);
+            return write_import_report(io, var r, move result, parsed, 1);
+        }
+    }
+    let read = import_input(io, var r, parsed.file.as_bytes());
+    match read {
+        Failed(message) => {
+            let result = cimport::input_failure(var r, parsed.file.as_bytes(), message.as_bytes(), false, parsed.options.target);
+            return write_import_report(io, var r, move result, parsed, 1);
+        },
+        Text(source_text) => {
+            let result = cimport::import_with_options_in(io, var r, parsed.file.as_bytes(), source_text.as_bytes(), parsed.options);
+            match result {
+                Complete(report) => return write_import_report(io, var r, move report, parsed, 0),
+                Partial(report) => return write_import_report(io, var r, move report, parsed, 3),
+                Fatal(report) => return write_import_report(io, var r, move report, parsed, 1),
+            }
+        },
+    }
+}
+
+fn save_bindings(io: Io, var r: mem::Region, file: []u8, bytes: []u8) -> fs::Error!void {
+    if fs::file_metadata(io, file) |info| {
+        if info.kind != fs::EntryKind::File { return fs::Error::InvalidPath; }
+        if info.size == cast<u64>(mem::len(bytes)) {
+            region scratch(r) {
+                let old = try fs::read_file(io, var scratch, file, mem::Limit::Bytes(mem::len(bytes)));
+                if mem::equal_bytes(old.as_bytes(), bytes) { return; }
+            }
+        }
+    } else |failure| {
+        if failure != fs::Error::NotFound { return failure; }
+    }
+    return fs::write_file_atomic(io, var r, file, bytes);
+}
+
+fn write_import_report(
+    io: Io, var r: mem::Region, move result: cimport::ImportReport, args: ImportArgs, code: i64
+) -> CliError!i64 {
+    var report = move result;
+    var status = code;
+    if report.declarations.len() > 0 and args.out.len() > 0 {
+        if save_bindings(io, var r, args.out.as_bytes(), report.declarations.as_bytes()) {} else |_| {
+            report.output_failure(var r, args.out.as_bytes());
+            status = 1;
+        }
+    }
+    if args.json {
+        let encoded = report.json_in(var r);
+        try io::write_stderr_line(io, encoded.as_bytes());
+    } else {
+        let text = report.text_in(var r);
+        if text.len() > 0 { try io::write_stderr(io, text.as_bytes()); }
+    }
+    if report.declarations.len() > 0 and args.out.len() == 0 {
+        try io::write_stdout(io, report.declarations.as_bytes());
+    }
+    return status;
+}

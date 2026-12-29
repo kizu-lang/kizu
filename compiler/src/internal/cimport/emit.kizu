@@ -114,7 +114,7 @@ fn choose_name(
 }
 
 fn write_members(
-    var r: mem::Region, file: []u8, src: Source, unit: Unit, nodes: array::Array<Binding>,
+    var r: mem::Region, src: Source, unit: Unit, nodes: array::Array<Binding>,
     owner: []u8, members: array::Array<CMember>, fields: bool, var out: string::String, var report: ImportReport
 ) -> void {
     var names = map::new<[]u8, i64>(var r);
@@ -141,12 +141,13 @@ fn write_members(
             let kind = if fields { "field" } else { "parameter" };
             let span = src.span(at);
             let rename = Rename {
+                file: string::from_bytes(var r, src.location(span).file),
                 declaration: string::from_bytes(var r, owner), kind: string::from_bytes(var r, kind),
                 original: string::from_bytes(var r, original), generated: string::from_bytes(var r, bytes),
                 line: span.line, column: span.column,
             };
             report.data.renames.push(var r, move rename);
-            var diag = diagnostic(var r, file, span, kind, original, Reason::Rename);
+            var diag = diagnostic(var r, src.location(span), kind, original, Reason::Rename);
             diag.action.clear();
             diag.action.append_bytes(var r, "rename");
             diag.reason.append_bytes(var r, " (");
@@ -179,12 +180,23 @@ fn write_constant(var r: mem::Region, name: []u8, value: IntValue) -> string::St
     return move line;
 }
 
+fn link_attribute(var r: mem::Region, var out: string::String, kind: []u8, name: []u8) -> void {
+    if mem::len(name) == 0 { return; }
+    out.append_byte(var r, '@');
+    out.append_bytes(var r, kind);
+    out.append_bytes(var r, "(\"");
+    out.append_bytes(var r, name);
+    out.append_bytes(var r, "\")\n");
+    return;
+}
+
 fn emit_decl(
-    var r: mem::Region, file: []u8, src: Source, unit: Unit, analysis: Analysis,
+    var r: mem::Region, options: ImportOptions, src: Source, unit: Unit, analysis: Analysis,
     d: CDecl, decision: Decision, var lines: array::Array<string::String>, var report: ImportReport
 ) -> void {
+    if !decision.selected { return; }
     if decision.issue.present() or decision.merged {
-        record_decision(var r, file, src, unit, analysis, d, decision, var report);
+        record_decision(var r, src, unit, analysis, d, decision, var report);
         if !decision.opaque { return; }
     }
     if decision.opaque {
@@ -196,35 +208,43 @@ fn emit_decl(
         return;
     }
     if decision.callback_export >= 0 {
-        let note = diagnostic(var r, file, src.span(decision.callback_export), kind_name(d.kind), src.word(d.name), Reason::CallbackExport);
+        let span = src.span(decision.callback_export);
+        let note = diagnostic(var r, src.location(span), kind_name(d.kind), src.word(d.name), Reason::CallbackExport);
         report.data.diagnostics.push(var r, move note);
     }
     var i = d.start;
     while i < d.end {
         if src.is(i, "restrict") {
-            let note = diagnostic(var r, file, src.span(i), kind_name(d.kind), src.word(d.name), Reason::Restrict);
+            let span = src.span(i);
+            let note = diagnostic(var r, src.location(span), kind_name(d.kind), src.word(d.name), Reason::Restrict);
             report.data.diagnostics.push(var r, move note);
         }
         i = i + 1;
     }
     let name = src.word(d.name);
     if d.kind == DeclKind::Function {
-        var line = string::from_bytes(var r, "extern \"c\" fn ");
+        var line = string::new(var r);
+        link_attribute(var r, var line, "link_library", options.link_library.as_bytes());
+        link_attribute(var r, var line, "link_framework", options.link_framework.as_bytes());
+        if options.public { line.append_bytes(var r, "pub "); }
+        line.append_bytes(var r, "extern \"c\" fn ");
         line.append_bytes(var r, name);
         line.append_byte(var r, '(');
         let node = analysis.nodes.get_or_panic(d.type_id).node;
         if unit.types.signatures.at(node.signature) |sig| {
-            write_members(var r, file, src, unit, analysis.nodes, name, sig.parameters, false, var line, var report);
+            write_members(var r, src, unit, analysis.nodes, name, sig.parameters, false, var line, var report);
             if sig.variadic { line.append_bytes(var r, ", ..."); }
         }
         line.append_bytes(var r, ") -> ");
         write_type(var r, src, unit, analysis.nodes, node.inner, Use::Result, false, var line);
         lines.push(var r, move line);
     } else if d.kind == DeclKind::Record {
-        var line = string::from_bytes(var r, "extern \"c\" struct ");
+        var line = string::new(var r);
+        if options.public { line.append_bytes(var r, "pub "); }
+        line.append_bytes(var r, "extern \"c\" struct ");
         line.append_bytes(var r, name);
         line.append_bytes(var r, " {\n");
-        write_members(var r, file, src, unit, analysis.nodes, name, d.fields, true, var line, var report);
+        write_members(var r, src, unit, analysis.nodes, name, d.fields, true, var line, var report);
         line.append_byte(var r, '}');
         lines.push(var r, move line);
     } else if decision.literal_kind != LiteralKind::None {
@@ -244,21 +264,24 @@ fn emit_decl(
         i = 0;
         while decision.values.get(i) |value| {
             let c = d.constants.get_or_panic(i);
-            let line = write_constant(var r, src.word(c.name), value);
-            lines.push(var r, move line);
+            if src.selected(c.name) {
+                let line = write_constant(var r, src.word(c.name), value);
+                lines.push(var r, move line);
+            }
             i = i + 1;
         }
     }
     return;
 }
 
-fn emit(var r: mem::Region, file: []u8, src: Source, unit: Unit, analysis: Analysis) -> ImportReport {
-    var report = new_report(var r, analysis.abi);
+fn emit(
+    var r: mem::Region, src: Source, unit: Unit, analysis: Analysis, options: ImportOptions, var report: ImportReport
+) -> void {
     var lines = array::new<string::String>(var r);
     var i = 0;
     while unit.decls.at(i) |d| {
         if analysis.decisions.at(i) |decision| {
-            emit_decl(var r, file, src, unit, analysis, d, decision, var lines, var report);
+            emit_decl(var r, options, src, unit, analysis, d, decision, var lines, var report);
         }
         i = i + 1;
     }
@@ -276,5 +299,5 @@ fn emit(var r: mem::Region, file: []u8, src: Source, unit: Unit, analysis: Analy
         let formatted = fmt::format(var r, bytes);
         report.declarations.append_string(var r, formatted);
     }
-    return move report;
+    return;
 }
