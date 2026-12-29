@@ -1,8 +1,9 @@
 import compiler::internal::ast;
+import std::array;
 import std::mem;
 
 fn (var self: Engine) pend_moved_io_sources(var r: mem::Region, value: BindingHandle, result: Name, span: ast::Span) -> void {
-    if !self.has_borrow_targets(value) or !self.contains_io_handle(var r, result) {
+    if !self.has_borrow_targets(value) or !self.carries_io(var r, result) {
         return;
     }
     var index = 0;
@@ -23,7 +24,7 @@ fn (var self: Engine) check_pending_io_scope(var r: mem::Region, mark: i64) -> b
             index = index + 1;
             continue;
         }
-        if !same_name(subject, self.common.io_name) or !self.has_borrow_targets(target) {
+        if !self.has_borrow_targets(target) or !self.contains_io_owner(var r, subject) or self.contains_io_state(var r, subject) {
             return self.fail0(var r, pending.span, "borrow error: a value tied to local Io state cannot escape");
         }
         var offset = 0;
@@ -43,48 +44,140 @@ fn (var self: Engine) check_pending_io_scope(var r: mem::Region, mark: i64) -> b
     return false;
 }
 
-fn (var self: Engine) bind_io_payload(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, handle: BindingHandle, value: ast::Expression, payload: Name) -> bool {
+fn (var self: Engine) pend_io_payload(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, value: ast::Expression, payload: Name) -> void {
     let expression = unwrap_expression_markers(tree, value);
-    let place = self.direct_field_root(var r, tree, env, expression) orelse return false;
-    if !self.has_borrow_targets(place.root) or !self.contains_io_handle(var r, payload) {
-        return false;
+    if !self.carries_io(var r, payload) {
+        return;
     }
-    self.pend_moved_io_sources(var r, place.root, payload, expression_span(tree, expression));
-    return self.attach_pending_sources(var r, tree, handle);
+    if self.direct_field_root(var r, tree, env, expression) |place| {
+        if self.has_borrow_targets(place.root) {
+            self.pend_moved_io_sources(var r, place.root, payload, expression_span(tree, expression));
+        } else {
+            self.pend_io_place(var r, tree, env, expression, false);
+        }
+    } else {
+        self.pend_io_argument(var r, tree, env, expression);
+    }
 }
 
-fn (var self: Engine) check_io_storage(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr, base: i64) -> bool {
-    var index = base;
-    while self.pending_sources.get(index) |pending| {
-        if !same_name(self.store.binding_type(pending.source.target), self.common.allocator_name) {
-            break;
-        }
-        index = index + 1;
+fn (var self: Engine) bind_match_io_payload(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, handle: BindingHandle, value: ast::Expression, payload: Name, origins: array::Array<PendingSource>) -> bool {
+    if !self.carries_io(var r, payload) {
+        return false;
     }
-    let pending = self.pending_sources.get(index) orelse return false;
+    let outer_sources = self.source_base;
+    self.source_base = self.pending_sources.len();
+    if origins.len() > 0 {
+        for 0..origins.len() |index| {
+            self.pending_sources.push(var r, origins.get_or_panic(index));
+        }
+    } else {
+        self.pend_io_payload(var r, tree, env, value, payload);
+    }
+    let failed = self.attach_pending_sources(var r, tree, handle);
+    self.source_base = outer_sources;
+    return failed;
+}
+
+fn (var self: Engine) io_place_type(var r: mem::Region, place: DirectFieldRoot) -> Name {
+    let root_type = self.store.binding_type(place.root);
+    if is_empty(place.path) {
+        return root_type;
+    }
+    return self.instantiated_field_path_type(var r, root_type, place.path) orelse root_type;
+}
+
+fn (var self: Engine) io_free_view_param(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, function: FunctionHandle, receiver: ?ast::Expression, index: i64) -> bool {
+    let position = if receiver == null { index } else { index + 1 };
+    let param = self.param_at(function, position) orelse return false;
+    var subject = param.type_name;
+    if receiver |value| {
+        let place = self.direct_field_root(var r, tree, env, value) orelse return false;
+        let instance = self.io_place_type(var r, place);
+        subject = self.substitute_struct_field(var r, instance, subject);
+    }
+    return self.names.is_view_type(subject) and !self.carries_io(var r, subject);
+}
+
+fn (var self: Engine) call_has_io_storage(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, receiver: ?ast::Expression, args: ast::ExpressionList) -> bool {
+    if receiver |expression| {
+        if self.direct_field_root(var r, tree, env, expression) |place| {
+            let subject = self.io_place_type(var r, place);
+            if !self.store.binding_moved(place.root) and !self.names.is_io_handle(subject) and self.carries_io(var r, subject) {
+                return true;
+            }
+        }
+    }
+    var index = 0;
+    while arg_at(tree, args, index) |arg| {
+        index = index + 1;
+        let prefix = borrow_prefix(tree, arg) orelse continue;
+        if self.direct_field_root(var r, tree, env, prefix.right) |place| {
+            let subject = self.io_place_type(var r, place);
+            if self.carries_io(var r, subject) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn (var self: Engine) check_io_call(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr, result: Name, base: i64) -> bool {
+    let retained = self.carries_io(var r, result);
+    if !retained and self.pending_sources.len() == base and arg_count(tree, call.args) == 0 {
+        return false;
+    }
     var callee = call.callee;
     if type_apply_expr(tree, callee) |apply| {
         callee = apply.callee;
     }
+    var receiver: ?ast::Expression = null;
     if field_expr(tree, callee) |field| {
         if !field.namespace {
-            if self.direct_field_root(var r, tree, env, field.receiver) |place| {
-                let subject = self.store.binding_type(place.root);
-                if !self.store.binding_moved(place.root) and !self.names.is_io_handle(subject) and self.contains_io_handle(var r, subject) {
-                    return self.fail0(var r, pending.span, "borrow error: a handle tied to an Io cannot escape through mutable storage");
+            receiver = field.receiver;
+        }
+    }
+    let storage = self.call_has_io_storage(var r, tree, env, receiver, call.args);
+    let arguments = self.pending_sources.len();
+    var index = 0;
+    if retained or storage {
+        var declared = empty_name();
+        let producer = self.resolve_borrow_call(var r, tree, env, call, var receiver, var declared);
+        while arg_at(tree, call.args, index) |arg| {
+            let position = index;
+            index = index + 1;
+            if borrow_prefix(tree, arg) |_| {
+                continue;
+            }
+            if producer |called| {
+                if self.io_free_view_param(var r, tree, env, called.function, receiver, position) {
+                    continue;
                 }
             }
+            self.pend_io_argument(var r, tree, env, arg);
         }
+    }
+    if storage {
+        index = base;
+        while self.pending_sources.get(index) |pending| {
+            let forwarded = index >= arguments and self.param_rooted_binding(pending.source.target);
+            index = index + 1;
+            if !forwarded and !same_name(self.store.binding_type(pending.source.target), self.common.allocator_name) {
+                return self.fail0(var r, pending.span, "borrow error: a handle tied to an Io cannot escape through mutable storage");
+            }
+        }
+    }
+    if !retained {
+        self.discard_io_sources(base);
+        return false;
+    }
+    if receiver |expression| {
+        self.pend_io_place(var r, tree, env, expression, true);
     }
     index = 0;
     while arg_at(tree, call.args, index) |arg| {
         index = index + 1;
         if borrow_prefix(tree, arg) |prefix| {
-            if self.direct_field_root(var r, tree, env, prefix.right) |place| {
-                if self.contains_io_handle(var r, self.store.binding_type(place.root)) {
-                    return self.fail0(var r, pending.span, "borrow error: a handle tied to an Io cannot escape through mutable storage");
-                }
-            }
+            self.pend_io_place(var r, tree, env, prefix.right, true);
         }
     }
     return false;
@@ -107,70 +200,37 @@ fn (var self: Engine) discard_io_sources(base: i64) -> void {
     }
 }
 
-fn (var self: Engine) pend_io_sources(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr) -> void {
-    var callee = call.callee;
-    if type_apply_expr(tree, callee) |apply| {
-        callee = apply.callee;
+fn (var self: Engine) pend_io_place(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, borrowed: bool) -> void {
+    let place = self.direct_field_root(var r, tree, env, expression) orelse return;
+    if self.store.binding_moved(place.root) {
+        return;
     }
-    if field_expr(tree, callee) |field| {
-        if !field.namespace {
-            self.pend_io_owner(var r, tree, env, field.receiver);
+    let subject = self.io_place_type(var r, place);
+    let sequence = self.names.is_view_type(subject) or self.names.is_buffer_type(subject);
+    if !self.contains_io_owner(var r, subject) and !(sequence and self.contains_io_handle(var r, subject)) {
+        return;
+    }
+    if !self.has_borrow_targets(place.root) and !self.store.binding_param_origin(place.root) {
+        if !borrowed or !self.contains_io_state(var r, subject) {
+            return;
         }
     }
-    var index = 0;
-    while arg_at(tree, call.args, index) |arg| {
-        index = index + 1;
-        self.pend_io_argument(var r, tree, env, arg);
-    }
-}
-
-fn (var self: Engine) pend_io_owner(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> void {
-    let place = self.direct_field_root(var r, tree, env, expression) orelse return;
-    let root_type = self.store.binding_type(place.root);
-    let subject = if is_empty(place.path) { root_type } else { self.instantiated_field_path_type(var r, root_type, place.path) orelse root_type };
-    if self.contains_io_owner(var r, subject) {
-        let source = BorrowSource { target: place.root, field: place.path };
-        self.pending_sources.push(var r, PendingSource { source: source, span: expression_span(tree, expression) });
-    }
+    let source = BorrowSource { target: place.root, field: place.path };
+    self.pending_sources.push(var r, PendingSource { source: source, span: expression_span(tree, expression) });
 }
 
 fn (var self: Engine) pend_io_argument(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, arg: ast::Expression) -> void {
     let source = unwrap_expression_markers(tree, arg);
-    if self.direct_assignment_root(tree, env, source) |bound| {
-        if same_name(self.store.binding_type(bound), self.common.io_name) and
-            (self.has_borrow_targets(bound) or self.store.binding_param_origin(bound)) {
-            let target = BorrowSource { target: bound, field: empty_name() };
-            self.pending_sources.push(var r, PendingSource { source: target, span: expression_span(tree, arg) });
-        }
-        return;
-    }
-    if borrow_prefix(tree, source) |prefix| {
-        return self.pend_io_owner(var r, tree, env, prefix.right);
-    }
     match tree.expressions.at(source.node) {
         Call(inner) => {
-            var receiver: ?ast::Expression = null;
-            var ret = empty_name();
-            if self.resolve_borrow_call(var r, tree, env, inner, var receiver, var ret) |_| {
-                if same_name(self.names.after_bang(var r, ret), self.common.io_name) {
-                    self.pend_io_sources(var r, tree, env, inner);
+            if field_expr(tree, inner.callee) |field| {
+                if !field.namespace and is_view_method_name(tree, field.name) {
+                    self.pend_io_argument(var r, tree, env, field.receiver);
                 }
             }
         },
-        If(branch) => {
-            self.pend_io_block(var r, tree, env, branch.consequence);
-            if branch.alternative |other| {
-                self.pend_io_block(var r, tree, env, other);
-            }
-        },
-        Match(_) => {
-            let arms = match_expr_arms_in(var r, tree, source);
-            var index = 0;
-            while arms.get(index) |arm| {
-                index = index + 1;
-                self.pend_io_statement(var r, tree, env, arm.body);
-            }
-        },
+        Index(index) => return self.pend_io_argument(var r, tree, env, index.target),
+        Cast(cast) => return self.pend_io_argument(var r, tree, env, cast.value),
         Binary(binary) => {
             if text_equals(tree, binary.operator, "catch") or text_equals(tree, binary.operator, "orelse") {
                 self.pend_io_argument(var r, tree, env, binary.left);
@@ -179,32 +239,29 @@ fn (var self: Engine) pend_io_argument(var r: mem::Region, tree: ast::Ast, env: 
         },
         CatchGuard(guard) => return self.pend_io_argument(var r, tree, env, guard.condition),
         OrelseGuard(guard) => return self.pend_io_argument(var r, tree, env, guard.condition),
+        Ident(_) => return self.pend_io_place(var r, tree, env, source, false),
         Field(field) => {
             if !field.namespace {
-                self.pend_io_owner(var r, tree, env, source);
+                if indexed_borrow_root(tree, source) |root| {
+                    return self.pend_io_argument(var r, tree, env, root);
+                }
+                self.pend_io_place(var r, tree, env, source, false);
             }
         },
-        _ => return,
-    }
-}
-
-fn (var self: Engine) pend_io_block(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, block: ast::Block) -> void {
-    let count = block_len(tree, block);
-    if count > 0 {
-        if block_statement_at(tree, block, count - 1) |last| {
-            self.pend_io_statement(var r, tree, env, last);
-        }
-    }
-}
-
-fn (var self: Engine) pend_io_statement(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, statement: ast::Statement) -> void {
-    match tree.statements.at(statement.node) {
-        Expr(value) => {
-            if !value.semicolon {
-                self.pend_io_argument(var r, tree, env, value.expr);
+        StructLiteral(literal) => {
+            var index = 0;
+            while literal.fields.at(index) |field| {
+                index = index + 1;
+                self.pend_io_argument(var r, tree, env, field.value);
             }
         },
-        Block(_) => return self.pend_io_block(var r, tree, env, ast::Block { node: statement.node, location: null }),
+        BufferLiteral(literal) => {
+            var index = 0;
+            while literal.elements.get(index) |element| {
+                index = index + 1;
+                self.pend_io_argument(var r, tree, env, element);
+            }
+        },
         _ => return,
     }
 }

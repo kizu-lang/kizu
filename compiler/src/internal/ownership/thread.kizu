@@ -382,7 +382,7 @@ fn (var self: Engine) thread_storage_needs_origin(var r: mem::Region, type_name:
         self.names.generic_base_is(type_name, "std::sync::Shared") {
         return false;
     }
-    if self.names.is_io_handle(type_name) or (self.names.is_view_type(type_name) and self.contains_io_handle(var r, type_name)) {
+    if self.carries_io(var r, type_name) {
         return true;
     }
     let owned = self.names.copy(var r, type_name);
@@ -400,29 +400,59 @@ fn (var self: Engine) note_thread_storage(var r: mem::Region, tree: ast::Ast, en
     if !self.checks_thread_storage or !self.thread_storage_needs_origin(var r, subject) {
         return;
     }
-    if self.names.is_io_handle(subject) {
-        if call_expr(tree, unwrap_expression_markers(tree, expression)) |call| {
-            var receiver: ?ast::Expression = null;
-            var result = empty_name();
-            if self.resolve_borrow_call(var r, tree, env, call, var receiver, var result) |producer| {
-                if receiver == null {
-                    var index = 0;
-                    while arg_at(tree, call.args, index) |arg| {
-                        let param = self.param_at(producer.function, index) orelse break;
-                        index = index + 1;
-                        if !self.names.is_view_type(param.type_name) and self.thread_storage_unknown(var r, tree, env, arg) {
-                            let _ = self.unknown_thread_storage.put(var r, self.store.binding_id(binding), true);
-                            return;
-                        }
-                    }
-                    return;
-                }
+    let unknown = if self.names.is_io_handle(subject) {
+        self.io_handle_storage_unknown(var r, tree, env, expression)
+    } else {
+        self.thread_storage_unknown(var r, tree, env, expression)
+    };
+    if unknown {
+        let _ = self.unknown_thread_storage.put(var r, self.store.binding_id(binding), true);
+    }
+}
+
+fn (var self: Engine) io_handle_storage_unknown(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> bool {
+    let call = call_expr(tree, unwrap_expression_markers(tree, expression)) orelse
+        return self.thread_storage_unknown(var r, tree, env, expression);
+    var receiver: ?ast::Expression = null;
+    var result = empty_name();
+    let producer = self.resolve_borrow_call(var r, tree, env, call, var receiver, var result) orelse
+        return self.thread_storage_unknown(var r, tree, env, expression);
+    if receiver |value| {
+        if self.thread_storage_unknown(var r, tree, env, value) {
+            return true;
+        }
+    }
+    return self.io_arguments_unknown(var r, tree, env, call.args, producer.function, receiver);
+}
+
+fn (var self: Engine) io_arguments_unknown(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, args: ast::ExpressionList, function: FunctionHandle, receiver: ?ast::Expression) -> bool {
+    var index = 0;
+    while arg_at(tree, args, index) |arg| {
+        let position = index;
+        index = index + 1;
+        if !self.io_free_view_param(var r, tree, env, function, receiver, position) and
+            self.thread_storage_unknown(var r, tree, env, arg) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (var self: Engine) note_thread_storage_write(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr, root: BindingHandle) -> void {
+    let subject = self.store.binding_type(root);
+    if self.names.is_io_handle(subject) or !self.thread_storage_needs_origin(var r, subject) {
+        return;
+    }
+    if self.carries_io(var r, subject) {
+        var receiver: ?ast::Expression = null;
+        var result = empty_name();
+        if self.resolve_borrow_call(var r, tree, env, call, var receiver, var result) |producer| {
+            if !self.io_arguments_unknown(var r, tree, env, call.args, producer.function, receiver) {
+                return;
             }
         }
     }
-    if self.thread_storage_unknown(var r, tree, env, expression) {
-        let _ = self.unknown_thread_storage.put(var r, self.store.binding_id(binding), true);
-    }
+    let _ = self.unknown_thread_storage.put(var r, self.store.binding_id(root), true);
 }
 
 fn (var self: Engine) note_thread_call_storage(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr) -> void {
@@ -448,9 +478,8 @@ fn (var self: Engine) note_thread_call_storage(var r: mem::Region, tree: ast::As
     if field_expr(tree, callee) |field| {
         if !field.namespace {
             if self.direct_field_root(var r, tree, env, field.receiver) |place| {
-                if self.mutable_place(place.root) and !self.names.is_io_handle(self.store.binding_type(place.root)) and
-                    self.thread_storage_needs_origin(var r, self.store.binding_type(place.root)) {
-                    let _ = self.unknown_thread_storage.put(var r, self.store.binding_id(place.root), true);
+                if self.mutable_place(place.root) {
+                    self.note_thread_storage_write(var r, tree, env, call, place.root);
                 }
             }
         }
@@ -460,10 +489,7 @@ fn (var self: Engine) note_thread_call_storage(var r: mem::Region, tree: ast::As
         index = index + 1;
         if borrow_prefix(tree, arg) |prefix| {
             if self.direct_field_root(var r, tree, env, prefix.right) |place| {
-                if !self.names.is_io_handle(self.store.binding_type(place.root)) and
-                    self.thread_storage_needs_origin(var r, self.store.binding_type(place.root)) {
-                    let _ = self.unknown_thread_storage.put(var r, self.store.binding_id(place.root), true);
-                }
+                self.note_thread_storage_write(var r, tree, env, call, place.root);
             }
         }
     }
@@ -504,7 +530,7 @@ fn (var self: Engine) thread_storage_unknown(var r: mem::Region, tree: ast::Ast,
             return (self.unknown_thread_storage.get(self.store.binding_id(value)) orelse false) or
                 self.alloc_tied(value) or self.names.is(self.store.binding_type(value), "std::testing::VirtualIo") or
                 (self.has_borrow_targets(value) and (self.capability_return(self.store.binding_type(value)) or
-                self.contains_io_handle(var r, self.store.binding_type(value))));
+                self.carries_io(var r, self.store.binding_type(value))));
         },
         Int(_) => return false,
         Float(_) => return false,
@@ -655,28 +681,42 @@ enum ThreadMember {
     Shared,
     IoHandle,
     IoOwner,
+    IoState,
+}
+
+fn (var self: Engine) carries_io(var r: mem::Region, subject: Name) -> bool {
+    return self.contains_io_owner(var r, subject) or self.contains_io_handle(var r, subject);
+}
+
+fn (var self: Engine) contains_io_state(var r: mem::Region, subject: Name) -> bool {
+    return self.contains_io_member(var r, subject, ThreadMember::IoState, 1 << 23);
 }
 
 fn (var self: Engine) contains_io_owner(var r: mem::Region, subject: Name) -> bool {
-    var seen = map::new<i64, bool>(var r);
-    return self.walk_thread_member(var r, subject, var seen, 0, ThreadMember::IoOwner);
+    if same_name(subject, self.common.io_name) {
+        return true;
+    }
+    return self.contains_io_member(var r, subject, ThreadMember::IoOwner, 1 << 21);
 }
 
 fn (var self: Engine) contains_io_handle(var r: mem::Region, subject: Name) -> bool {
     if self.names.is_io_handle(subject) {
         return true;
     }
+    return self.contains_io_member(var r, subject, ThreadMember::IoHandle, 1 << 19);
+}
+
+fn (var self: Engine) contains_io_member(var r: mem::Region, subject: Name, kind: ThreadMember, known: i64) -> bool {
     if is_empty(subject) or (self.names.is_trivial_copy(subject) and !self.names.is_view_type(subject)) {
         return false;
     }
-    let known = 1 << 19;
-    let present = 1 << 20;
+    let present = known << 1;
     let bits = self.type_prop_bits(subject);
     if (bits & known) != 0 {
         return (bits & present) != 0;
     }
     var seen = map::new<i64, bool>(var r);
-    let found = self.walk_thread_member(var r, subject, var seen, 0, ThreadMember::IoHandle);
+    let found = self.walk_thread_member(var r, subject, var seen, 0, kind);
     if self.plain_data_ready {
         self.set_type_prop_bit(var r, subject, known | if found { present } else { 0 });
     }
@@ -697,8 +737,9 @@ fn (var self: Engine) walk_thread_member(var r: mem::Region, subject: Name, var 
     }
     if (member_kind == ThreadMember::Shared and self.is_shared_type(subject)) or
         (member_kind == ThreadMember::IoHandle and self.names.is_io_handle(subject)) or
-        (member_kind == ThreadMember::IoOwner and (self.names.is(subject, "std::testing::VirtualIo") or
-        self.names.is(subject, "std::io::Loop") or same_name(subject, self.common.io_name))) {
+        (member_kind == ThreadMember::IoOwner and same_name(subject, self.common.io_name)) or
+        ((member_kind == ThreadMember::IoOwner or member_kind == ThreadMember::IoState) and
+        (self.names.is(subject, "std::testing::VirtualIo") or self.names.is(subject, "std::io::Loop"))) {
         return true;
     }
     if self.names.is_function_pointer(subject) or self.is_enum(subject) or self.is_error_set(subject) {

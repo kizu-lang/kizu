@@ -87,3 +87,96 @@ test "virtual io capture releases its borrow after cleanup on either branch" {
         return err;
     }
 }
+
+struct IoEnv {
+    handle: Io,
+}
+
+struct NestedIoEnv {
+    env: IoEnv,
+}
+
+union IoChoice {
+    Value(Io),
+    Empty,
+}
+
+fn open_from_env(env: IoEnv, path: []u8) -> fs::Error!fs::File {
+    return fs::open(env.handle, path);
+}
+
+error ShareError = fs::Error or thread::Error;
+
+struct IoRequest {
+    handle: Io,
+    path: []u8,
+}
+
+resource struct OptionalFile {
+    file: ?fs::File,
+}
+
+pub fn (move self: OptionalFile) deinit() -> void {
+    if self.file |file| {
+        file.deinit();
+    }
+}
+
+pub fn (env: IoEnv) open_path(path: []u8) -> fs::Error!fs::File {
+    return fs::open(env.handle, path);
+}
+
+fn share_host_file(request: IoRequest) -> ShareError!void {
+    let allocator = mem::page_allocator();
+    var env = IoEnv { handle: io::blocking() };
+    let file = try env.open_path(request.path);
+    let holder = OptionalFile { file: move file };
+    defer holder.deinit();
+    if holder.file |captured| {
+        let group = try thread::scope<fs::File>(io::blocking(), allocator, captured);
+        group.deinit(allocator);
+    }
+    return;
+}
+
+test "a host Io method does not retain the source of a path argument" {
+    let request = IoRequest { handle: io::blocking(), path: "examples/fixtures/config.txt" };
+    try share_host_file(request);
+}
+
+test "host Io survives aggregate projections without retaining paths" {
+    let allocator = mem::page_allocator();
+    var storage = [1024]u8{};
+    let bytes = storage.as_mut_bytes();
+    let fixed = mem::fixed_buffer(var bytes);
+    let path = try string::from_bytes_alloc(fixed, "examples/fixtures/config.txt");
+    errdefer path.deinit(fixed);
+    let outer = NestedIoEnv { env: IoEnv { handle: io::blocking() } };
+    let choice = IoChoice::Value(outer.env.handle);
+    let optional: ?Io = match choice {
+        Value(value) => value,
+        Empty => io::blocking(),
+    };
+    let host = optional orelse io::blocking();
+    let env = IoEnv { handle: host };
+    let file = try open_from_env(env, path.as_bytes());
+    defer file.deinit();
+    path.deinit(fixed);
+    let group = try thread::scope<fs::File>(io::blocking(), allocator, file);
+    group.deinit(allocator);
+}
+
+test "borrowed Io stays usable in a scoped aggregate" {
+    let allocator = mem::page_allocator();
+    var state = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer state.deinit(allocator);
+    {
+        let outer = NestedIoEnv { env: IoEnv { handle: testing::virtual_io(var state) } };
+        let handle = outer.env.handle;
+        var file = try fs::create(handle, "item");
+        defer file.deinit();
+        try file.write_all(handle, "contents");
+    }
+    let next = testing::virtual_io(var state);
+    testing::expect(try fs::exists(next, "item"));
+}
