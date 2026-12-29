@@ -1,9 +1,11 @@
-import compiler::internal::ir;
 import std::array;
+import std::map;
 import std::mem;
 
 pub struct Flow {
     pub count: i64,
+    closed_loop: i64,
+    exit_arm: array::Array<i64>,
     pub first: array::Array<i64>,
     pub second: array::Array<i64>,
     pub exits: array::Array<bool>,
@@ -14,16 +16,10 @@ pub struct Flow {
     pub loop_exits: array::Array<i64>,
 }
 
-struct Context {
-    loop_header: i64,
-    loop_exit: i64,
-    follow: i64,
-}
-
-fn block_index(module: ir::Module, node: ir::FunctionNode, name: ir::Name) -> i64 {
+fn gpu_block_index(module: Module, node: FunctionNode, name: Name) -> i64 {
     var index = 0;
     while node.blocks.get(index) |block| {
-        if ir::same_name(module.block_name(block), name) {
+        if same_name(module.block_name(block), name) {
             return index;
         }
         index = index + 1;
@@ -31,10 +27,12 @@ fn block_index(module: ir::Module, node: ir::FunctionNode, name: ir::Name) -> i6
     return -1;
 }
 
-pub fn analyze_flow(var r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> Flow {
+pub fn analyze_flow(var r: mem::Region, module: Module, node: FunctionNode) -> Flow {
     let count = node.blocks.len();
     var flow = Flow {
         count: count,
+        closed_loop: -1,
+        exit_arm: array::with_capacity<i64>(var r, count),
         first: array::with_capacity<i64>(var r, count),
         second: array::with_capacity<i64>(var r, count),
         exits: array::with_capacity<bool>(var r, count),
@@ -51,14 +49,14 @@ pub fn analyze_flow(var r: mem::Region, module: ir::Module, node: ir::FunctionNo
         var first: i64 = -1;
         var second: i64 = -1;
         var exits = false;
-        if terminator.op == ir::TermOp::Jump {
-            first = block_index(module, node, terminator.target);
+        if terminator.op == TermOp::Jump {
+            first = gpu_block_index(module, node, terminator.target);
         }
-        if terminator.op == ir::TermOp::Branch {
-            first = block_index(module, node, terminator.target);
-            second = block_index(module, node, terminator.else_target);
+        if terminator.op == TermOp::Branch {
+            first = gpu_block_index(module, node, terminator.target);
+            second = gpu_block_index(module, node, terminator.else_target);
         }
-        if terminator.op == ir::TermOp::Return or terminator.op == ir::TermOp::Unreachable {
+        if terminator.op == TermOp::Return or terminator.op == TermOp::Unreachable {
             exits = true;
         }
         flow.first.push(var r, first);
@@ -68,11 +66,12 @@ pub fn analyze_flow(var r: mem::Region, module: ir::Module, node: ir::FunctionNo
         flow.ipdom.push(var r, -1);
         flow.header.push(var r, false);
         flow.loop_exit.push(var r, -1);
+        flow.exit_arm.push(var r, -1);
         flow.loop_exits.push(var r, 0);
     }
     flow.compute_dominators(var r, false);
     flow.compute_dominators(var r, true);
-    flow.find_loops(var r);
+    flow.find_loops(var r, module, node);
     return move flow;
 }
 
@@ -246,7 +245,46 @@ fn (self: Flow) dominates(upper: i64, lower: i64) -> bool {
     return false;
 }
 
-fn (var self: Flow) find_loops(var r: mem::Region) -> void {
+fn possible_gpu_exit(
+    var r: mem::Region, module: Module, function: FunctionNode, body: array::Array<bool>, index: i64, arm: i64
+) -> bool {
+    let term = module.block_terminator(function.blocks.get_or_panic(index));
+    if term.op != TermOp::Branch {
+        return true;
+    }
+    var defs = map::new<i64, Instr>(var r);
+    for 0..function.blocks.len() |bi| {
+        let block = module.blocks.at(function.blocks.get_or_panic(bi).node);
+        var ii = 0;
+        while block.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Const and same_name(node.result.name, term.cond.name) {
+                return module.names.is(node.immediate, if arm == 0 { "true" } else { "false" });
+            }
+            if body.get_or_panic(bi) and !is_empty(node.result.name) {
+                let _ = defs.put(var r, name_id(node.result.name), instr);
+            }
+        }
+    }
+    var pending = array::new<Name>(var r);
+    pending.push(var r, term.cond.name);
+    while pending.pop() |value| {
+        let instr = defs.remove(var r, name_id(value)) orelse continue;
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::Phi or op_traits(node.op).mem != MemEffect::None {
+            return true;
+        }
+        var ai = 0;
+        while node.args.get(ai) |arg| {
+            ai = ai + 1;
+            pending.push(var r, arg.name);
+        }
+    }
+    return false;
+}
+
+fn (var self: Flow) find_loops(var r: mem::Region, module: Module, function: FunctionNode) -> void {
     for 0..self.count |header| {
         region scratch(r) {
             var body = array::with_capacity<bool>(var scratch, self.count);
@@ -280,6 +318,7 @@ fn (var self: Flow) find_loops(var r: mem::Region) -> void {
             }
             var exit: i64 = -1;
             var exits = 0;
+            var can_leave = false;
             var seen_exit = array::with_capacity<bool>(var scratch, self.count);
             for 0..self.count |_| {
                 seen_exit.push(var scratch, false);
@@ -290,12 +329,22 @@ fn (var self: Flow) find_loops(var r: mem::Region) -> void {
                 }
                 for 0..2 |which| {
                     let target = self.successor(node, which);
-                    if target >= 0 and !body.get_or_panic(target) and !seen_exit.get_or_panic(target) {
+                    if target >= 0 and !body.get_or_panic(target) {
+                        if self.successor(node, 1) >= 0 {
+                            self.exit_arm[node] = which;
+                        }
+                        can_leave = can_leave or possible_gpu_exit(var scratch, module, function, body, node, which);
+                        if seen_exit.get_or_panic(target) {
+                            continue;
+                        }
                         seen_exit[target] = true;
                         exit = target;
                         exits = exits + 1;
                     }
                 }
+            }
+            if !can_leave and self.idom.get_or_panic(header) >= 0 {
+                self.closed_loop = header;
             }
             if exits > 1 {
                 let chosen = self.choose_loop_exit(var scratch, header, body);

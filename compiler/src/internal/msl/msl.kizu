@@ -384,7 +384,14 @@ struct Instance {
     spaces: string::String,
 }
 
+struct Context {
+    loop_header: i64,
+    loop_exit: i64,
+    follow: i64,
+}
+
 struct Emitter {
+    usage: ir::GpuUsage,
     out: string::String,
     prototypes: string::String,
     helpers: string::String,
@@ -400,6 +407,7 @@ struct Emitter {
     reads_view_lengths: map::Map<i64, bool>,
     kernel_views: array::Array<i64>,
     role: Role,
+    vote_pending: bool,
     unchecked: bool,
     returns_value: bool,
     uses_simdgroup_matrix: bool,
@@ -409,6 +417,8 @@ struct Emitter {
     uses_dp4a_su8: bool,
     space_widened: bool,
     reads_failed: bool,
+    defer_checks: bool,
+    group_checks: bool,
     reads_ids: bool,
     generation: i64,
 }
@@ -481,7 +491,12 @@ pub fn emit_in_region_opt(
     var out: string::String,
     unchecked: bool
 ) -> ?diagnostic::Diagnostic {
+    var usage = ir::new_gpu_usage(var r);
+    if usage.analyze(var r, module) |problem| {
+        return move problem;
+    }
     var emitter = Emitter {
+        usage: move usage,
         out: string::new(var r),
         prototypes: string::new(var r),
         helpers: string::new(var r),
@@ -497,6 +512,7 @@ pub fn emit_in_region_opt(
         reads_view_lengths: map::new<i64, bool>(var r),
         kernel_views: array::new<i64>(var r),
         role: Role::Kernel,
+        vote_pending: false,
         unchecked: unchecked,
         returns_value: false,
         uses_simdgroup_matrix: false,
@@ -506,6 +522,8 @@ pub fn emit_in_region_opt(
         uses_dp4a_su8: false,
         space_widened: false,
         reads_failed: false,
+        defer_checks: false,
+        group_checks: false,
         reads_ids: false,
         generation: 0
     };
@@ -538,7 +556,7 @@ pub fn emit_in_region_opt(
         emitter.helpers.append_string(var r, emitter.out);
     }
     let no_shared = array::new<i64>(var r);
-    append_signature_comments(var r, var out, module, no_shared);
+    append_signature_comments(var r, var out, module, emitter.usage, no_shared);
     append_line(var r, var out, "#include <metal_stdlib>");
     if emitter.uses_simdgroup_matrix {
         append_line(var r, var out, "#include <metal_simdgroup_matrix>");
@@ -560,7 +578,7 @@ pub fn emit_in_region_opt(
     if emitter.uses_dp4a_su8 {
         append_line(var r, var out, "static inline int kz_dp4a_su8(uint a, uint b, int acc) { int4 va = int4(as_type<char4>(a)); int4 vb = int4(as_type<uchar4>(b)); return acc + va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w; }");
     }
-    append_line(var r, var out, "struct KzIds { uint3 thread_id; uint3 group_id; uint local_id; uint3 local_xyz; uint simdgroup_id; uint lane_id; };");
+    append_line(var r, var out, "struct KzIds { uint3 thread_id; uint3 group_id; uint local_id; uint3 local_xyz; uint simdgroup_id; uint lane_id; uint3 workgroup; uint simd_size; uint simd_count; };");
     out.append_string(var r, emitter.prototypes);
     out.append_string(var r, emitter.helpers);
     out.append_string(var r, emitter.kernels);
@@ -697,7 +715,7 @@ fn (var self: Emitter) emit_packed_guard(
     }
     self.text(var r, ") {");
     self.end_line(var r);
-    self.emit_fail_action(var r, "                ");
+    self.emit_check_failure(var r);
     self.line(var r, "            ", "}");
     return;
 }
@@ -920,6 +938,8 @@ fn (var self: Emitter) emit_function(
 ) -> ?diagnostic::Diagnostic {
     self.reset();
     self.role = role;
+    self.defer_checks = !self.unchecked and self.usage.defers_failure(node.name);
+    self.group_checks = !self.unchecked and self.usage.has_barrier(node.name);
     self.returns_value = !module.names.is(node.return_type, "void");
     if self.assign_param_spaces(var r, module, node, param_spaces) |failed| {
         return move failed;
@@ -1319,13 +1339,27 @@ fn (var self: Emitter) emit_signature(
         self.number(var r, position + 1);
         self.text(var r, ")]], uint3 kz_thread [[thread_position_in_grid]], uint3 kz_group [[threadgroup_position_in_grid]], ");
         self.text(var r, "uint kz_local [[thread_index_in_threadgroup]], uint3 kz_local_xyz [[thread_position_in_threadgroup]], ");
-        self.text(var r, "uint kz_simdgroup [[simdgroup_index_in_threadgroup]], uint kz_lane [[thread_index_in_simdgroup]])");
+        self.text(var r, "uint kz_simdgroup [[simdgroup_index_in_threadgroup]], uint kz_lane [[thread_index_in_simdgroup]], ");
+        self.text(var r, "uint3 kz_workgroup [[threads_per_threadgroup]], uint kz_simd_size [[threads_per_simdgroup]], ");
+        self.text(var r, "uint kz_simd_count [[simdgroups_per_threadgroup]])");
     } else if self.unchecked {
         self.text(var r, "KzIds kz_ids)");
     } else {
-        self.text(var r, "thread bool &kz_failed, KzIds kz_ids)");
+        if self.group_checks {
+            self.text(var r, "threadgroup atomic_uint *kz_group_failed, ");
+        }
+        self.text(var r, "thread uint &kz_failed, KzIds kz_ids)");
     }
     return null;
+}
+
+fn (var self: Emitter) emit_check_failure(var r: mem::Region) -> void {
+    if self.defer_checks {
+        self.line(var r, "                ", "kz_failed = 1u;");
+    } else {
+        self.emit_fail_action(var r, "                ");
+    }
+    return;
 }
 
 fn (var self: Emitter) emit_fail_action(var r: mem::Region, indent: []u8) -> void {
@@ -1336,8 +1370,8 @@ fn (var self: Emitter) emit_fail_action(var r: mem::Region, indent: []u8) -> voi
         self.line(var r, indent, "return;");
         return;
     }
-    if !self.unchecked {
-        self.line(var r, indent, "kz_failed = true;");
+    if !self.unchecked and !self.defer_checks {
+        self.line(var r, indent, "kz_failed = 1u;");
     }
     if self.returns_value {
         self.line(var r, indent, "return {};");
@@ -1349,7 +1383,7 @@ fn (var self: Emitter) emit_fail_action(var r: mem::Region, indent: []u8) -> voi
 
 fn (var self: Emitter) emit_body(var r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> ?diagnostic::Diagnostic {
     let body_at = self.out.len();
-    self.reads_failed = false;
+    self.reads_failed = self.defer_checks;
     self.reads_ids = false;
     if self.role == Role::Kernel and !self.unchecked {
         var view_index = 0;
@@ -1367,7 +1401,7 @@ fn (var self: Emitter) emit_body(var r: mem::Region, module: ir::Module, node: i
         return move failed;
     }
     region flow_r(r) {
-        let flow = analyze_flow(var flow_r, module, node);
+        let flow = ir::analyze_flow(var flow_r, module, node);
         var header = 0;
         while header < flow.count {
             if flow.header.get_or_panic(header) and flow.loop_exits.get_or_panic(header) > 1 {
@@ -1409,10 +1443,16 @@ fn (var self: Emitter) declare_kernel_state(var r: mem::Region, body_at: i64) ->
     }
     let _ = self.out.truncate(body_at);
     if self.reads_failed {
-        self.line(var r, "    ", "bool kz_failed = false;");
+        self.line(var r, "    ", "uint kz_failed = 0u;");
+    }
+    if self.group_checks {
+        self.line(var r, "    ", "threadgroup atomic_uint kz_failed_slot;");
+        self.line(var r, "    ", "threadgroup atomic_uint *kz_group_failed = &kz_failed_slot;");
+        self.line(var r, "    ", "if (kz_local == 0u) atomic_store_explicit(kz_group_failed, 0u, memory_order_relaxed);");
+        self.line(var r, "    ", "threadgroup_barrier(mem_flags::mem_threadgroup);");
     }
     if self.reads_ids {
-        self.line(var r, "    ", "KzIds kz_ids = { kz_thread, kz_group, kz_local, kz_local_xyz, kz_simdgroup, kz_lane };");
+        self.line(var r, "    ", "KzIds kz_ids = { kz_thread, kz_group, kz_local, kz_local_xyz, kz_simdgroup, kz_lane, kz_workgroup, kz_simd_size, kz_simd_count };");
     }
     if any_view {
         var view_index = 0;
@@ -1659,7 +1699,7 @@ fn (var self: Emitter) emit_matrix_bounds_check_rect(var r: mem::Region, slice: 
     self.value(var r, offset);
     self.text(var r, ") {");
     self.end_line(var r);
-    self.emit_fail_action(var r, "                ");
+    self.emit_check_failure(var r);
     self.line(var r, "            ", "}");
     return;
 }
@@ -1707,7 +1747,53 @@ fn (var self: Emitter) emit_mma16_tile(
     return;
 }
 
+fn (var self: Emitter) begin_guard(var r: mem::Region, node: ir::InstrNode) -> void {
+    if !self.defer_checks {
+        return;
+    }
+    if self.vote_pending {
+        self.line(var r, "            ", "kz_failed = uint(simd_any(kz_failed != 0u));");
+    }
+    if node.op == ir::Op::RefLoad or node.op == ir::Op::SliceIndex or node.op == ir::Op::GpuLoadPacked or
+        node.op == ir::Op::GpuSimdMatrixLoadF16 {
+        self.text(var r, "            if (kz_failed) { ");
+        self.value(var r, node.result.name);
+        self.line(var r, "", " = {}; } else {");
+    } else {
+        self.line(var r, "            ", "if (!kz_failed) {");
+    }
+    return;
+}
+
 fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if !self.defer_checks {
+        return self.emit_instr_body(var r, module, node);
+    }
+    let op = node.op;
+    let internal = op == ir::Op::GpuLoadPacked or op == ir::Op::GpuStorePacked or
+        op == ir::Op::GpuSimdMatrixLoadF16 or op == ir::Op::GpuSimdMatrixStoreF32;
+    var guard = op == ir::Op::SliceIndex or op == ir::Op::SliceStore;
+    if op == ir::Op::RefLoad or op == ir::Op::RefStore {
+        let value = if op == ir::Op::RefLoad { node.result } else { node.args.get_or_panic(1) };
+        if msl_shape_named(module, value.type_name) |shape| {
+            guard = shape.form == Form::Value;
+        }
+    }
+    if guard {
+        self.begin_guard(var r, node);
+    } else if !internal and self.vote_pending {
+        self.line(var r, "            ", "kz_failed = uint(simd_any(kz_failed != 0u));");
+    }
+    if self.emit_instr_body(var r, module, node) |failed| {
+        return move failed;
+    }
+    if guard or internal {
+        self.line(var r, "            ", "}");
+    }
+    return null;
+}
+
+fn (var self: Emitter) emit_instr_body(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let result = node.result.name;
     match node.op {
         CondFail => {
@@ -1718,7 +1804,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             self.value(var r, node.args.get_or_panic(0).name);
             self.text(var r, ") {");
             self.end_line(var r);
-            self.emit_fail_action(var r, "                ");
+            self.emit_check_failure(var r);
             self.line(var r, "            ", "}");
             return null;
         },
@@ -1750,7 +1836,17 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             }
         },
         GpuBarrier => {
+            if self.group_checks {
+                self.line(var r, "            ", "if (kz_failed) atomic_store_explicit(kz_group_failed, 1u, memory_order_relaxed);");
+            }
             self.line(var r, "            ", "threadgroup_barrier(mem_flags::mem_threadgroup);");
+            if self.group_checks {
+                self.line(var r, "            ", "kz_failed = 2u * atomic_load_explicit(kz_group_failed, memory_order_relaxed);");
+                self.line(var r, "            ", "threadgroup_barrier(mem_flags::mem_threadgroup);");
+                self.line(var r, "            ", "if (kz_failed) {");
+                self.emit_fail_action(var r, "                ");
+                self.line(var r, "            ", "}");
+            }
             return null;
         },
         GpuSimdMatrixLoadF16 => {
@@ -1775,6 +1871,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 if !bounds_ok {
                     self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name, if src_is_i32 { 8 } else { 16 });
                 }
+                self.begin_guard(var r, node);
                 self.text(var r, "            { const ");
                 self.text(var r, space_spelling(space));
                 self.text(var r, " char *kz_mp = (const ");
@@ -1806,6 +1903,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                         self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name, 16);
                     }
                 }
+                self.begin_guard(var r, node);
                 self.text(var r, "            { const ");
                 self.text(var r, space_spelling(space));
                 self.text(var r, " half *kz_mp = (const ");
@@ -1837,6 +1935,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             if !bounds_ok {
                 self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name, 8);
             }
+            self.begin_guard(var r, node);
             self.text(var r, "            simdgroup_load(");
             self.value(var r, result);
             self.text(var r, ", (const ");
@@ -1919,6 +2018,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 if !bounds_ok {
                     self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 16);
                 }
+                self.begin_guard(var r, node);
                 self.text(var r, "            { ");
                 self.text(var r, space_spelling(space));
                 self.text(var r, " int *kz_dp = ");
@@ -1937,6 +2037,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 if !bounds_ok {
                     self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 16);
                 }
+                self.begin_guard(var r, node);
                 self.text(var r, "            { ");
                 self.text(var r, space_spelling(space));
                 if is_f16 {
@@ -1970,6 +2071,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             if !bounds_ok {
                 self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 8);
             }
+            self.begin_guard(var r, node);
             self.text(var r, "            simdgroup_store(");
             self.value(var r, acc.name);
             self.text(var r, ", ");
@@ -1995,6 +2097,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let space = self.space_of(src.name) orelse Space::Device;
             let byte_granular = byte_granular_pack(space, elem_bytes, pack_bytes, node.check_flags);
             self.emit_packed_guard(var r, space, src.name, offset.name, elem_count, pack_bytes, node.check_flags, byte_granular);
+            self.begin_guard(var r, node);
             if byte_granular {
                 self.emit_byte_packed_load(var r, space, src.name, offset.name, result, dst_shape.element, pack_bytes);
                 return null;
@@ -2027,6 +2130,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let space = self.space_of(dst.name) orelse Space::Device;
             let byte_granular = byte_granular_pack(space, elem_bytes, pack_bytes, node.check_flags);
             self.emit_packed_guard(var r, space, dst.name, offset.name, elem_count, pack_bytes, node.check_flags, byte_granular);
+            self.begin_guard(var r, node);
             if byte_granular {
                 self.emit_byte_packed_store(var r, space, dst.name, offset.name, val.name, pack_bytes);
                 return null;
@@ -2168,8 +2272,11 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             self.value(var r, result);
             self.text(var r, " = ");
             self.value(var r, node.args.get_or_panic(0).name);
-            self.text(var r, " + ");
+            self.text(var r, if self.defer_checks { " + (kz_failed ? 0 : " } else { " + " });
             self.value(var r, node.args.get_or_panic(1).name);
+            if self.defer_checks {
+                self.text(var r, ")");
+            }
             self.text(var r, ";");
             self.end_line(var r);
             return null;
@@ -2198,9 +2305,9 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             self.view_pointer(var r, result);
             self.text(var r, " = ");
             self.view_pointer(var r, view);
-            self.text(var r, " + ");
+            self.text(var r, if self.defer_checks { " + (kz_failed ? 0 : " } else { " + " });
             self.value(var r, low);
-            self.text(var r, "; ");
+            self.text(var r, if self.defer_checks { "); " } else { "; " });
             self.view_length(var r, result);
             self.text(var r, " = ");
             self.value(var r, high);
@@ -2304,11 +2411,17 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
             self.end_line(var r);
         } else {
             self.reads_failed = true;
+            let barrier = self.usage.has_barrier(node.operand);
+            if barrier {
+                self.text(var r, "kz_group_failed, ");
+            }
             self.ids_text(var r, "kz_failed, kz_ids);");
             self.end_line(var r);
-            self.line(var r, "            ", "if (kz_failed) {");
-            self.emit_fail_action(var r, "                ");
-            self.line(var r, "            ", "}");
+            if !self.defer_checks or barrier {
+                self.line(var r, "            ", if barrier { "if (kz_failed == 2u) {" } else { "if (kz_failed) {" });
+                self.emit_fail_action(var r, "                ");
+                self.line(var r, "            ", "}");
+            }
         }
     }
     return null;
@@ -2359,6 +2472,12 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
                 self.ids_text(var r, "kz_ids.local_xyz.y)");
             } else if module.names.is(node.immediate, "local_z") {
                 self.ids_text(var r, "kz_ids.local_xyz.z)");
+            } else if module.names.is(node.immediate, "workgroup_size") {
+                self.ids_text(var r, "kz_ids.workgroup.x * kz_ids.workgroup.y * kz_ids.workgroup.z)");
+            } else if module.names.is(node.immediate, "simdgroup_size") {
+                self.ids_text(var r, "kz_ids.simd_size)");
+            } else if module.names.is(node.immediate, "simdgroup_count") {
+                self.ids_text(var r, "kz_ids.simd_count)");
             } else if module.names.is(node.immediate, "simdgroup") {
                 self.ids_text(var r, "kz_ids.simdgroup_id)");
             } else {
@@ -2510,6 +2629,11 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
             self.value(var r, node.args.get_or_panic(0).name);
             self.text(var r, ")");
         },
+        GpuSimdScan => {
+            self.text(var r, "simd_prefix_exclusive_sum(");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, ")");
+        },
         GpuSimdReduceInt => {
             if module.names.is(node.immediate, "sum") {
                 self.text(var r, "simd_sum(");
@@ -2647,7 +2771,7 @@ fn (var self: Emitter) emit_from(
     var r: mem::Region,
     module: ir::Module,
     function: ir::FunctionNode,
-    flow: Flow,
+    flow: ir::Flow,
     start: i64,
     context: Context
 ) -> ?diagnostic::Diagnostic {
@@ -2683,7 +2807,7 @@ fn (var self: Emitter) emit_block(
     var r: mem::Region,
     module: ir::Module,
     function: ir::FunctionNode,
-    flow: Flow,
+    flow: ir::Flow,
     index: i64,
     context: Context
 ) -> ?diagnostic::Diagnostic {
@@ -2700,12 +2824,14 @@ fn (var self: Emitter) emit_block(
         }
     }
     instr_index = 0;
+    var varying = index != 0 or self.role == Role::Helper;
     while block_node.instrs.get(instr_index) |instr| {
         instr_index = instr_index + 1;
         let instr_node = module.instrs.at(instr.node);
         if instr_node.op == ir::Op::Phi {
             continue;
         }
+        self.vote_pending = self.defer_checks and ir::gpu_failure_vote(instr_node, var varying);
         if self.emit_instr(var r, module, instr_node) |failed| {
             return move failed;
         }
@@ -2713,6 +2839,9 @@ fn (var self: Emitter) emit_block(
     let terminator = block_node.terminator;
     match terminator.op {
         Return => {
+            if self.role == Role::Kernel and self.defer_checks {
+                self.line(var r, "            ", "if (kz_failed) atomic_store_explicit(kz_status, 1u, memory_order_relaxed);");
+            }
             self.text(var r, "            return");
             if self.role == Role::Helper and self.returns_value {
                 self.text(var r, " ");
@@ -2736,7 +2865,17 @@ fn (var self: Emitter) emit_block(
             let else_target = flow.successor(index, 1);
             let merge = flow.ipdom.get_or_panic(index);
             let arms = Context { loop_header: context.loop_header, loop_exit: context.loop_exit, follow: merge };
+            var guard: []u8 = "";
+            if self.defer_checks {
+                if self.usage.failure_exit(function.name, index, varying) |exit| {
+                    if exit.vote {
+                        self.line(var r, "            ", "kz_failed = uint(simd_any(kz_failed != 0u));");
+                    }
+                    guard = if exit.on_true { "kz_failed || " } else { "!kz_failed && " };
+                }
+            }
             self.text(var r, "            if (");
+            self.text(var r, guard);
             self.value(var r, terminator.cond.name);
             self.text(var r, ") {");
             self.end_line(var r);

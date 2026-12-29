@@ -51,8 +51,10 @@ struct HelperReq {
 }
 
 struct Emitter {
+    usage: ir::GpuUsage,
     sm: i64,
     isa: i64,
+    vote_pending: bool,
     unchecked: bool,
     decls: string::String,
     helpers: string::String,
@@ -69,6 +71,8 @@ struct Emitter {
     n_loc: i64,
     n_lbl: i64,
     status_reg: i64,
+    pending_reg: i64,
+    skip_label: i64,
     val_regs: map::Map<i64, i64>,
     phi_regs: map::Map<i64, i64>,
     val_spaces: map::Map<i64, i64>,
@@ -730,6 +734,71 @@ fn (var self: Emitter) emit_mov_val(var r: mem::Region, vt: ValType, dst: i64, s
     return;
 }
 
+fn (var self: Emitter) local_failure_flag(var r: mem::Region) -> i64 {
+    let id = self.alloc_loc();
+    self.locals.append_bytes(var r, "    .local .align 4 .u32 kz_pending_");
+    append_int(var r, var self.locals, id);
+    self.locals.append_bytes(var r, ";\n");
+    let pointer = self.alloc_rd();
+    self.b_str(var r, "    cvta.local.u64 ");
+    self.b_rd(var r, pointer);
+    self.b_str(var r, ", kz_pending_");
+    self.b_int(var r, id);
+    self.b_str(var r, ";\n    st.u32 [");
+    self.b_rd(var r, pointer);
+    self.b_str(var r, "], 0;\n");
+    return pointer;
+}
+
+fn (var self: Emitter) failure_predicate(var r: mem::Region, pending: i64) -> i64 {
+    let value = self.alloc_r();
+    let pred = self.alloc_p();
+    self.b_str(var r, "    ld.u32 ");
+    self.b_r(var r, value);
+    self.b_str(var r, ", [");
+    self.b_rd(var r, pending);
+    self.b_str(var r, "];\n    setp.ne.u32 ");
+    self.b_p(var r, pred);
+    self.b_str(var r, ", ");
+    self.b_r(var r, value);
+    self.b_str(var r, ", 0;\n");
+    return pred;
+}
+
+fn (var self: Emitter) vote_failure(var r: mem::Region) -> void {
+    let pending = self.pending_reg;
+    let failed = self.failure_predicate(var r, pending);
+    let any_failed = self.alloc_p();
+    self.b_str(var r, "    vote.sync.any.pred ");
+    self.b_p(var r, any_failed);
+    self.b_str(var r, ", ");
+    self.b_p(var r, failed);
+    self.b_str(var r, ", 0xffffffff;\n    @");
+    self.b_p(var r, any_failed);
+    self.b_str(var r, " st.u32 [");
+    self.b_rd(var r, pending);
+    self.b_str(var r, "], 1;\n");
+    return;
+}
+
+fn (var self: Emitter) emit_barrier(var r: mem::Region) -> void {
+    let pending = self.pending_reg;
+    if pending == 0 {
+        self.b_str(var r, "    bar.sync 0;\n");
+        return;
+    }
+    let failed = self.failure_predicate(var r, pending);
+    let abort = self.alloc_p();
+    self.b_str(var r, "    bar.red.or.pred ");
+    self.b_p(var r, abort);
+    self.b_str(var r, ", 0, ");
+    self.b_p(var r, failed);
+    self.b_str(var r, ";\n    @");
+    self.b_p(var r, abort);
+    self.b_str(var r, " exit;\n");
+    return;
+}
+
 fn (var self: Emitter) emit_fail_when(var r: mem::Region, pred_reg: i64) -> void {
     if self.unchecked {
         return;
@@ -737,11 +806,21 @@ fn (var self: Emitter) emit_fail_when(var r: mem::Region, pred_reg: i64) -> void
     let st_reg = self.status_reg;
     self.b_str(var r, "    @");
     self.b_p(var r, pred_reg);
-    self.b_str(var r, " st.global.wt.u32 [");
+    let old = self.alloc_r();
+    self.b_str(var r, " atom.global.exch.b32 ");
+    self.b_r(var r, old);
+    self.b_str(var r, ", [");
     self.b_rd(var r, st_reg);
     self.b_str(var r, "], 1;\n    @");
     self.b_p(var r, pred_reg);
-    self.b_str(var r, " exit;\n");
+    let pending = self.pending_reg;
+    if pending != 0 {
+        self.b_str(var r, " st.u32 [");
+        self.b_rd(var r, pending);
+        self.b_str(var r, "], 1;\n");
+    } else {
+        self.b_str(var r, " exit;\n");
+    }
     return;
 }
 
@@ -1098,6 +1177,7 @@ fn append_func_proto(
     node: ir::FunctionNode,
     ptx_name: []u8,
     unchecked: bool,
+    deferred: bool,
     ret_mat_role: i64
 ) -> ?diagnostic::Diagnostic {
     out.append_bytes(var r, ".func ");
@@ -1177,6 +1257,9 @@ fn append_func_proto(
             out.append_bytes(var r, ",\n");
         }
         out.append_bytes(var r, "    .param .u64 kz_status");
+        if deferred {
+            out.append_bytes(var r, ",\n    .param .u64 kz_pending");
+        }
     }
     out.append_bytes(var r, "\n)");
     return null;
@@ -1205,6 +1288,8 @@ fn (var self: Emitter) emit_function(
     self.n_loc = 0;
     self.n_lbl = 0;
     self.status_reg = 0;
+    self.pending_reg = 0;
+    let deferred = !self.unchecked and self.usage.defers_failure(node.name);
 
     self.analyze_function(var r, module, node, sig_bytes);
     if self.prealloc_phis(var r, module, node) |failed| {
@@ -1310,7 +1395,7 @@ fn (var self: Emitter) emit_function(
             self.b_str(var r, "];\n");
         }
     } else {
-        if append_func_proto(var r, var header, module, node, ptx_name, self.unchecked, ret_mat_role) |failed| {
+        if append_func_proto(var r, var header, module, node, ptx_name, self.unchecked, deferred, ret_mat_role) |failed| {
             return move failed;
         }
         {
@@ -1412,6 +1497,17 @@ fn (var self: Emitter) emit_function(
             self.b_str(var r, ", [kz_status];\n");
         }
     }
+    if deferred {
+        if role == Role::Kernel {
+            self.pending_reg = self.local_failure_flag(var r);
+        } else {
+            let pending = self.alloc_rd();
+            self.pending_reg = pending;
+            self.b_str(var r, "    ld.param.u64 ");
+            self.b_rd(var r, pending);
+            self.b_str(var r, ", [kz_pending];\n");
+        }
+    }
 
     var b_idx: i64 = 0;
     while node.blocks.get(b_idx) |block| {
@@ -1420,6 +1516,7 @@ fn (var self: Emitter) emit_function(
         self.b_int(var r, b_idx);
         self.b_str(var r, ":\n");
         self.emit_block_phi_defs(var r, module, bn);
+        var varying = b_idx != 0 or role == Role::Helper;
         var i_idx: i64 = 0;
         while bn.instrs.get(i_idx) |instr| {
             i_idx = i_idx + 1;
@@ -1427,8 +1524,16 @@ fn (var self: Emitter) emit_function(
             if in_node.op == ir::Op::Phi {
                 continue;
             }
+            self.vote_pending = self.pending_reg != 0 and ir::gpu_failure_vote(in_node, var varying);
+            self.skip_label = -1;
             if self.emit_instr(var r, module, in_node) |failed| {
                 return move failed;
+            }
+            if self.skip_label >= 0 {
+                let label = self.skip_label;
+                self.b_str(var r, "$L_checked");
+                self.b_int(var r, label);
+                self.b_str(var r, ":\n");
             }
         }
         let term = bn.terminator;
@@ -1448,6 +1553,20 @@ fn (var self: Emitter) emit_function(
                 let cond_reg = self.reg_of(term.cond.name);
                 let t_id = self.block_ids.get(ir::name_id(term.target)) orelse 0;
                 let f_id = self.block_ids.get(ir::name_id(term.else_target)) orelse 0;
+                if self.pending_reg != 0 {
+                    if self.usage.failure_exit(node.name, b_idx, varying) |exit| {
+                        if exit.vote {
+                            self.vote_failure(var r);
+                        }
+                        let pending = self.pending_reg;
+                        let failed = self.failure_predicate(var r, pending);
+                        self.b_str(var r, "    @");
+                        self.b_p(var r, failed);
+                        self.b_str(var r, " bra $L_bb");
+                        self.b_int(var r, if exit.on_true { t_id } else { f_id });
+                        self.b_str(var r, ";\n");
+                    }
+                }
                 self.b_str(var r, "    @");
                 self.b_p(var r, cond_reg);
                 self.b_str(var r, " bra $L_bb");
@@ -1603,9 +1722,15 @@ pub fn emit_in_region_opt(
     gpu_arch: []u8
 ) -> ?diagnostic::Diagnostic {
     let target = parse_gpu_arch(gpu_arch) orelse return unsupported_gpu_arch(var r, gpu_arch);
+    var usage = ir::new_gpu_usage(var r);
+    if usage.analyze(var r, module) |problem| {
+        return move problem;
+    }
     var emitter = Emitter {
+        usage: move usage,
         sm: target.sm,
         isa: target.isa,
+        vote_pending: false,
         unchecked: unchecked,
         decls: string::new(var r),
         helpers: string::new(var r),
@@ -1622,6 +1747,8 @@ pub fn emit_in_region_opt(
         n_loc: 0,
         n_lbl: 0,
         status_reg: 0,
+        pending_reg: 0,
+        skip_label: -1,
         val_regs: map::new<i64, i64>(var r),
         phi_regs: map::new<i64, i64>(var r),
         val_spaces: map::new<i64, i64>(var r),
@@ -1682,7 +1809,7 @@ pub fn emit_in_region_opt(
         }
     }
 
-    msl::append_signature_comments(var r, var out, module, emitter.entry_shared);
+    msl::append_signature_comments(var r, var out, module, emitter.usage, emitter.entry_shared);
     var raw = string::new(var r);
     raw.append_bytes(var r, ".version ");
     append_int(var r, var raw, emitter.isa / 10);

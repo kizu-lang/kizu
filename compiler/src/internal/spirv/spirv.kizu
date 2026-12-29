@@ -59,6 +59,7 @@ struct Context {
 }
 
 struct Emitter {
+    usage: ir::GpuUsage,
     next: i64,
     annotations: array::Array<u32>,
     globals: array::Array<u32>,
@@ -113,12 +114,18 @@ struct Emitter {
     kernel_wg_z: array::Array<i64>,
     kernel_names: string::String,
     signature_records: string::String,
+    workgroup_size: i64,
     spec_wg_width: i64,
     spec_wg_one: i64,
+    builtin_wg: bool,
     globals_used: array::Array<Pair>,
     calls: array::Array<Pair>,
     glsl: i64,
     failed: i64,
+    aborted: i64,
+    group_failed: i64,
+    defer_checks: bool,
+    vote: bool,
     function: i64,
     role: Role,
     returns_value: bool,
@@ -126,6 +133,7 @@ struct Emitter {
     open: bool,
     push: i64,
     status_member: i64,
+    status_scope: i64,
     mark: i64,
     global_mark: i64,
     produced: i64,
@@ -141,6 +149,7 @@ struct Emitter {
     coop_matrix: bool,
     dot_product: bool,
     return_matrix_role: i64,
+    vote_pending: bool,
     unchecked: bool,
 }
 
@@ -166,7 +175,13 @@ pub fn emit_in_region_opt(
     var out: string::String,
     unchecked: bool
 ) -> ?diagnostic::Diagnostic {
+    var usage = ir::new_gpu_usage(var r);
+    if usage.analyze(var r, module) |problem| {
+        return move problem;
+    }
+    let records = msl::signature_records(var r, module, usage);
     var emitter = Emitter {
+        usage: move usage,
         next: 1,
         annotations: array::new<u32>(var r),
         globals: array::new<u32>(var r),
@@ -220,13 +235,19 @@ pub fn emit_in_region_opt(
         kernel_wg_y: array::new<i64>(var r),
         kernel_wg_z: array::new<i64>(var r),
         kernel_names: string::new(var r),
-        signature_records: msl::signature_records(var r, module),
+        signature_records: move records,
+        workgroup_size: 0,
         spec_wg_width: 0,
         spec_wg_one: 0,
+        builtin_wg: false,
         globals_used: array::new<Pair>(var r),
         calls: array::new<Pair>(var r),
         glsl: 0,
         failed: 0,
+        aborted: 0,
+        group_failed: 0,
+        defer_checks: false,
+        vote: false,
         function: 0,
         role: Role::Kernel,
         returns_value: false,
@@ -234,6 +255,7 @@ pub fn emit_in_region_opt(
         open: false,
         push: 0,
         status_member: 0,
+        status_scope: 0,
         mark: 0,
         global_mark: 0,
         produced: 0,
@@ -249,6 +271,7 @@ pub fn emit_in_region_opt(
         coop_matrix: false,
         dot_product: false,
         return_matrix_role: 0,
+        vote_pending: false,
         unchecked: unchecked
     };
     emitter.glsl = emitter.fresh();
@@ -269,6 +292,7 @@ pub fn emit_in_region_opt(
     }
     if !any_explicit_wg {
         emitter.declare_workgroup_size(var r);
+        emitter.builtin_wg = true;
     } else if any_default_wg {
         emitter.declare_spec_workgroup_dims(var r);
     }
@@ -302,6 +326,16 @@ pub fn emit_in_region_opt(
         if emitter.emit_function(var r, module, node, Role::Helper, codes, id) |failed| {
             return move failed;
         }
+    }
+    if emitter.status_scope != 0 {
+        let word_type = emitter.int_type(var r, 32);
+        let scope = emitter.status_scope;
+        let value: i64 = if emitter.coop_matrix { 5 } else { 1 };
+        emitter.global_start(var r);
+        emitter.global_put(var r, word_type);
+        emitter.global_put(var r, scope);
+        emitter.global_put(var r, value);
+        emitter.global_end(43);
     }
     region scratch(r) {
         var words = array::new<u32>(var scratch);
@@ -896,6 +930,8 @@ fn (var self: Emitter) declare_workgroup_size(var r: mem::Region) -> void {
     self.global_put(var r, one);
     self.global_end(51);
     self.decorate_value(var r, size, 11, 25);
+    self.spec_wg_width = width;
+    self.spec_wg_one = one;
     return;
 }
 
@@ -928,6 +964,99 @@ fn (var self: Emitter) failed_flag(var r: mem::Region) -> i64 {
     let failed = self.failed;
     self.use_global(var r, failed);
     return failed;
+}
+
+fn (var self: Emitter) aborted_flag(var r: mem::Region) -> i64 {
+    if self.aborted == 0 {
+        let type_id = self.bool_type(var r);
+        let initial = self.bool_constant(var r, false);
+        self.aborted = self.global_variable(var r, 6, type_id, initial);
+    }
+    let flag = self.aborted;
+    self.use_global(var r, flag);
+    return flag;
+}
+
+fn (var self: Emitter) group_flag(var r: mem::Region) -> i64 {
+    if self.group_failed == 0 {
+        let word_type = self.int_type(var r, 32);
+        self.group_failed = self.global_variable(var r, 4, word_type, 0);
+    }
+    let flag = self.group_failed;
+    self.use_global(var r, flag);
+    return flag;
+}
+
+fn (var self: Emitter) pending_failure(var r: mem::Region) -> i64 {
+    let flag = self.failed_flag(var r);
+    let type_id = self.bool_type(var r);
+    return self.load(var r, type_id, flag);
+}
+
+fn (var self: Emitter) vote_failure(var r: mem::Region) -> void {
+    self.subgroup = true;
+    self.vote = true;
+    let type_id = self.bool_type(var r);
+    let scope = self.int_constant(var r, 32, 3);
+    let failed = self.pending_failure(var r);
+    let any_failed = self.op2(var r, 335, type_id, scope, failed);
+    let flag = self.failed_flag(var r);
+    self.store(var r, flag, any_failed);
+    return;
+}
+
+fn (var self: Emitter) group_barrier(var r: mem::Region) -> void {
+    let scope = self.int_constant(var r, 32, 2);
+    let semantics = self.int_constant(var r, 32, 264);
+    self.start(var r);
+    self.put(var r, scope);
+    self.put(var r, scope);
+    self.put(var r, semantics);
+    self.end(224);
+    return;
+}
+
+fn (var self: Emitter) init_group_flag(var r: mem::Region) -> void {
+    let flag = self.group_flag(var r);
+    let zero = self.int_constant(var r, 32, 0);
+    let local = self.builtin_value(var r, 29, false, 0);
+    let bool_id = self.bool_type(var r);
+    let first = self.op2(var r, 170, bool_id, local, zero);
+    let init = self.fresh();
+    let merge = self.fresh();
+    self.selection(var r, first, init, merge, merge);
+    self.label(var r, init);
+    self.store(var r, flag, zero);
+    self.branch(var r, merge);
+    self.label(var r, merge);
+    self.group_barrier(var r);
+    return;
+}
+
+fn (var self: Emitter) checked_barrier(var r: mem::Region) -> void {
+    let flag = self.group_flag(var r);
+    let scope = self.int_constant(var r, 32, 2);
+    let zero = self.int_constant(var r, 32, 0);
+    let one = self.int_constant(var r, 32, 1);
+    let word_type = self.int_type(var r, 32);
+    let failed = self.pending_failure(var r);
+    let value = self.op3(var r, 169, word_type, failed, one, zero);
+    let old = self.fresh();
+    self.start(var r);
+    self.put(var r, word_type);
+    self.put(var r, old);
+    self.put(var r, flag);
+    self.put(var r, scope);
+    self.put(var r, zero);
+    self.put(var r, value);
+    self.end(241);
+    self.group_barrier(var r);
+    let result = self.op3(var r, 227, word_type, flag, scope, zero);
+    self.group_barrier(var r);
+    let bool_id = self.bool_type(var r);
+    let abort = self.op2(var r, 171, bool_id, result, zero);
+    self.abort_when(var r, abort);
+    return;
 }
 
 fn (var self: Emitter) function_variable(var r: mem::Region, type_id: i64) -> i64 {
@@ -986,7 +1115,56 @@ fn (var self: Emitter) store(var r: mem::Region, pointer: i64, value: i64) -> vo
     return;
 }
 
+fn (var self: Emitter) begin_access(var r: mem::Region, collective: bool) -> Pair {
+    if !self.defer_checks {
+        return Pair { from: 0, to: 0 };
+    }
+    if collective and self.vote_pending {
+        self.vote_failure(var r);
+    }
+    let failed = self.pending_failure(var r);
+    let skip = self.current_label;
+    let run = self.fresh();
+    let merge = self.fresh();
+    self.selection(var r, failed, merge, run, merge);
+    self.label(var r, run);
+    return Pair { from: skip, to: merge };
+}
+
+fn (var self: Emitter) end_access(var r: mem::Region, guard: Pair) -> void {
+    if guard.to != 0 {
+        self.branch(var r, guard.to);
+        self.label(var r, guard.to);
+    }
+    return;
+}
+
+fn (var self: Emitter) end_load(var r: mem::Region, guard: Pair, type_id: i64, loaded: i64) -> i64 {
+    if guard.to == 0 {
+        return loaded;
+    }
+    let pred = self.current_label;
+    self.end_access(var r, guard);
+    let zero = self.null_constant(var r, type_id);
+    let result = self.fresh();
+    self.start(var r);
+    self.put(var r, type_id);
+    self.put(var r, result);
+    self.put(var r, zero);
+    self.put(var r, guard.from);
+    self.put(var r, loaded);
+    self.put(var r, pred);
+    self.end(245);
+    return result;
+}
+
 fn (var self: Emitter) load_access(var r: mem::Region, access: Access) -> i64 {
+    let guard = self.begin_access(var r, false);
+    let loaded = self.load_raw(var r, access);
+    return self.end_load(var r, guard, access.element_type, loaded);
+}
+
+fn (var self: Emitter) load_raw(var r: mem::Region, access: Access) -> i64 {
     if access.aligned == 0 {
         return self.load(var r, access.element_type, access.pointer);
     }
@@ -1002,6 +1180,7 @@ fn (var self: Emitter) load_access(var r: mem::Region, access: Access) -> i64 {
 }
 
 fn (var self: Emitter) store_access(var r: mem::Region, access: Access, value: i64) -> void {
+    let guard = self.begin_access(var r, false);
     self.start(var r);
     self.put(var r, access.pointer);
     self.put(var r, value);
@@ -1010,6 +1189,7 @@ fn (var self: Emitter) store_access(var r: mem::Region, access: Access, value: i
         self.put(var r, access.aligned);
     }
     self.end(62);
+    self.end_access(var r, guard);
     return;
 }
 
@@ -1150,6 +1330,7 @@ fn (var self: Emitter) emit_function(
     self.reset();
     self.function = id;
     self.role = role;
+    self.defer_checks = !self.unchecked and self.usage.defers_failure(node.name);
     self.returns_value = !module.names.is(node.return_type, "void");
     self.return_matrix_role = 0;
     if self.returns_value {
@@ -1245,8 +1426,20 @@ fn (var self: Emitter) emit_function(
             }
         }
     }
+    if self.usage.needs_workgroup_size(node.name) {
+        if role == Role::Helper {
+            let size_type = self.int_type(var r, 32);
+            param_types.push(var r, size_type);
+            self.workgroup_size = self.fresh();
+            param_ids.push(var r, self.workgroup_size);
+        } else if node.workgroup_x > 0 {
+            self.workgroup_size = self.int_constant(var r, 32, node.workgroup_x * node.workgroup_y * node.workgroup_z);
+        } else {
+            self.workgroup_size = self.spec_wg_width;
+        }
+    }
     region flow_r(r) {
-        let flow = msl::analyze_flow(var flow_r, module, node);
+        let flow = ir::analyze_flow(var flow_r, module, node);
         self.study_ssa_escapes(var r, module, node, flow);
         if self.declare_values(var r, module, node) |failed| {
             return move failed;
@@ -1277,6 +1470,9 @@ fn (var self: Emitter) emit_function(
         if role == Role::Kernel {
             if self.load_push_params(var r, module, node) |failed| {
                 return move failed;
+            }
+            if self.defer_checks and self.usage.has_barrier(node.name) {
+                self.init_group_flag(var r);
             }
         } else {
             self.store_helper_params(var r, module, node, param_ids);
@@ -1611,7 +1807,7 @@ fn (var self: Emitter) study_from(
     var r: mem::Region,
     module: ir::Module,
     function: ir::FunctionNode,
-    flow: msl::Flow,
+    flow: ir::Flow,
     var parents: array::Array<i64>,
     start: i64,
     context: Context,
@@ -1655,7 +1851,7 @@ fn (var self: Emitter) study_block(
     var r: mem::Region,
     module: ir::Module,
     function: ir::FunctionNode,
-    flow: msl::Flow,
+    flow: ir::Flow,
     var parents: array::Array<i64>,
     index: i64,
     context: Context,
@@ -1730,7 +1926,7 @@ fn (var self: Emitter) study_block(
     return;
 }
 
-fn (var self: Emitter) study_ssa_escapes(var r: mem::Region, module: ir::Module, node: ir::FunctionNode, flow: msl::Flow) -> void {
+fn (var self: Emitter) study_ssa_escapes(var r: mem::Region, module: ir::Module, node: ir::FunctionNode, flow: ir::Flow) -> void {
     var parents = array::new<i64>(var r);
     parents.push(var r, -1);
     var pos = 0;
@@ -2264,7 +2460,17 @@ fn (var self: Emitter) fail_action(var r: mem::Region) -> void {
         let pointer_type = self.pointer_type(var r, 5349, word_type);
         let pointer = self.op1(var r, 120, pointer_type, address);
         let one = self.int_constant(var r, 32, 1);
-        self.store_access(var r, Access { pointer: pointer, element_type: word_type, aligned: 4 }, one);
+        let relaxed = self.int_constant(var r, 32, 0);
+        if self.status_scope == 0 {
+            self.status_scope = self.fresh();
+        }
+        let scope = self.status_scope;
+        self.start(var r);
+        self.put(var r, pointer);
+        self.put(var r, scope);
+        self.put(var r, relaxed);
+        self.put(var r, one);
+        self.end(228);
         self.start(var r);
         self.end(253);
         self.open = false;
@@ -2273,6 +2479,10 @@ fn (var self: Emitter) fail_action(var r: mem::Region) -> void {
     let flag = self.failed_flag(var r);
     let truth = self.bool_constant(var r, true);
     self.store(var r, flag, truth);
+    if self.defer_checks {
+        let aborted = self.aborted_flag(var r);
+        self.store(var r, aborted, truth);
+    }
     if self.returns_value {
         let return_type = self.return_type;
         let empty = self.null_constant(var r, return_type);
@@ -2288,6 +2498,19 @@ fn (var self: Emitter) fail_action(var r: mem::Region) -> void {
 }
 
 fn (var self: Emitter) fail_when(var r: mem::Region, condition: i64) -> void {
+    if !self.defer_checks {
+        self.abort_when(var r, condition);
+        return;
+    }
+    let flag = self.failed_flag(var r);
+    let bool_id = self.bool_type(var r);
+    let pending = self.load(var r, bool_id, flag);
+    let failed = self.op2(var r, 166, bool_id, pending, condition);
+    self.store(var r, flag, failed);
+    return;
+}
+
+fn (var self: Emitter) abort_when(var r: mem::Region, condition: i64) -> void {
     let fail_label = self.fresh();
     let merge_label = self.fresh();
     self.selection(var r, condition, fail_label, merge_label, merge_label);
@@ -2297,7 +2520,7 @@ fn (var self: Emitter) fail_when(var r: mem::Region, condition: i64) -> void {
     return;
 }
 
-fn (var self: Emitter) emit_body(var r: mem::Region, module: ir::Module, node: ir::FunctionNode, flow: msl::Flow) -> ?diagnostic::Diagnostic {
+fn (var self: Emitter) emit_body(var r: mem::Region, module: ir::Module, node: ir::FunctionNode, flow: ir::Flow) -> ?diagnostic::Diagnostic {
     var header = 0;
     while header < flow.count {
         if flow.header.get_or_panic(header) and flow.loop_exits.get_or_panic(header) > 1 {
@@ -2597,7 +2820,7 @@ fn (var self: Emitter) emit_from(
     var r: mem::Region,
     module: ir::Module,
     function: ir::FunctionNode,
-    flow: msl::Flow,
+    flow: ir::Flow,
     start: i64,
     context: Context
 ) -> ?diagnostic::Diagnostic {
@@ -2878,7 +3101,7 @@ fn spirv_find_instr(module: ir::Module, function: ir::FunctionNode, name: ir::Na
     return null;
 }
 
-fn should_unroll_spirv_loop(module: ir::Module, function: ir::FunctionNode, flow: msl::Flow, header_idx: i64) -> bool {
+fn should_unroll_spirv_loop(module: ir::Module, function: ir::FunctionNode, flow: ir::Flow, header_idx: i64) -> bool {
     let exit_idx = flow.loop_exit.get_or_panic(header_idx);
     let header_blk = function.blocks.get_or_panic(header_idx);
     let header_name = module.block_name(header_blk);
@@ -2917,7 +3140,7 @@ fn should_unroll_spirv_loop(module: ir::Module, function: ir::FunctionNode, flow
             while bnode.instrs.get(ii) |ins| {
                 ii = ii + 1;
                 let inode = module.instrs.at(ins.node);
-                if inode.op == ir::Op::GpuBarrier {
+                if ir::gpu_collective(inode.op) or inode.op == ir::Op::Call or inode.op == ir::Op::CallIndirect {
                     return false;
                 }
                 body_instrs = body_instrs + 1;
@@ -3015,7 +3238,7 @@ fn (var self: Emitter) emit_block(
     var r: mem::Region,
     module: ir::Module,
     function: ir::FunctionNode,
-    flow: msl::Flow,
+    flow: ir::Flow,
     index: i64,
     context: Context,
     skip_phis: bool
@@ -3026,12 +3249,14 @@ fn (var self: Emitter) emit_block(
         self.bind_arrival(var r, module, function, index);
     }
     var instr_index = 0;
+    var varying = index != 0 or self.role == Role::Helper;
     while block_node.instrs.get(instr_index) |instr| {
         instr_index = instr_index + 1;
         let instr_node = module.instrs.at(instr.node);
         if instr_node.op == ir::Op::Phi {
             continue;
         }
+        self.vote_pending = self.defer_checks and ir::gpu_failure_vote(instr_node, var varying);
         if self.emit_instr(var r, module, instr_node) |failed| {
             return move failed;
         }
@@ -3039,6 +3264,10 @@ fn (var self: Emitter) emit_block(
     let terminator = block_node.terminator;
     match terminator.op {
         Return => {
+            if self.role == Role::Kernel and self.defer_checks {
+                let failed = self.pending_failure(var r);
+                self.abort_when(var r, failed);
+            }
             if self.role == Role::Helper and self.returns_value {
                 let value = self.read(var r, terminator.value.name);
                 self.start(var r);
@@ -3072,7 +3301,18 @@ fn (var self: Emitter) emit_block(
                 continue_label: context.continue_label,
                 merge_label: context.merge_label
             };
-            let condition = self.read(var r, terminator.cond.name);
+            var condition = self.read(var r, terminator.cond.name);
+            if self.defer_checks {
+                if self.usage.failure_exit(function.name, index, varying) |exit| {
+                    if exit.vote {
+                        self.vote_failure(var r);
+                    }
+                    let failed = self.pending_failure(var r);
+                    let leave = self.bool_constant(var r, exit.on_true);
+                    let bool_id = self.bool_type(var r);
+                    condition = self.op3(var r, 169, bool_id, failed, leave, condition);
+                }
+            }
             let then_label = self.fresh();
             let else_label = self.fresh();
             let merge_label = self.fresh();
@@ -3170,6 +3410,10 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
     if !ir::is_empty(result) and self.direct.contains(self.key(result)) {
         return null;
     }
+    if self.vote_pending and
+        node.op != ir::Op::GpuSimdMatrixLoadF16 and node.op != ir::Op::GpuSimdMatrixStoreF32 {
+        self.vote_failure(var r);
+    }
     match node.op {
         CondFail => {
             if self.unchecked {
@@ -3182,13 +3426,11 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         GpuGroupArray => return null,
         Const => return null,
         GpuBarrier => {
-            let scope = self.int_constant(var r, 32, 2);
-            let semantics = self.int_constant(var r, 32, 264);
-            self.start(var r);
-            self.put(var r, scope);
-            self.put(var r, scope);
-            self.put(var r, semantics);
-            self.end(224);
+            if self.defer_checks {
+                self.checked_barrier(var r);
+            } else {
+                self.group_barrier(var r);
+            }
             return null;
         },
         GpuSimdMatrixZeroF32 => {
@@ -3396,6 +3638,7 @@ fn (var self: Emitter) emit_coop_load_raw(
     stride32: i64,
     layout: i64
 ) -> i64 {
+    let guard = self.begin_access(var r, true);
     let layout_id = self.int_constant(var r, 32, layout);
     let id = self.fresh();
     self.start(var r);
@@ -3409,7 +3652,7 @@ fn (var self: Emitter) emit_coop_load_raw(
         self.put(var r, access.aligned);
     }
     self.end(4457);
-    return id;
+    return self.end_load(var r, guard, mat_type, id);
 }
 
 fn coop_load_bounds_dims(mshape: MatrixShape, src_is_i32: bool, use_kind: i64, transpose: bool) -> Pair {
@@ -3598,6 +3841,7 @@ fn (var self: Emitter) emit_coop_matrix_store(var r: mem::Region, module: ir::Mo
     let acc_val = self.read(var r, acc.name);
     let stride32 = self.read_i32(var r, module, stride_arg);
     let layout_id = self.int_constant(var r, 32, 0);
+    let guard = self.begin_access(var r, true);
     self.start(var r);
     self.put(var r, access.pointer);
     self.put(var r, acc_val);
@@ -3608,6 +3852,7 @@ fn (var self: Emitter) emit_coop_matrix_store(var r: mem::Region, module: ir::Mo
         self.put(var r, access.aligned);
     }
     self.end(4458);
+    self.end_access(var r, guard);
     return null;
 }
 
@@ -4002,6 +4247,9 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
             }
             arguments.push(var scratch, self.read(var r, arg.name));
         }
+        if self.usage.needs_workgroup_size(callee_node.name) {
+            arguments.push(var scratch, self.workgroup_size);
+        }
         var dual_ret = false;
         var ret_mshape_dim: i64 = 0;
         var ret_mshape_elem: i64 = 0;
@@ -4055,12 +4303,7 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
         if !ir::is_empty(node.result.name) and !module.names.is(node.result.type_name, "void") {
             self.write(var r, node.result.name, id);
         }
-        if !self.unchecked {
-            let flag = self.failed_flag(var r);
-            let bool_id = self.bool_type(var r);
-            let failed = self.load(var r, bool_id, flag);
-            self.fail_when(var r, failed);
-        }
+        self.check_call(var r, node.operand);
         if dual_ret {
             let _ = codes.pop();
             codes.push(var scratch, 2);
@@ -4079,9 +4322,26 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
             self.end(57);
             self.calls.push(var r, Pair { from: caller, to: callee_id_b });
             self.write_second(var r, node.result.name, id_b);
+            self.check_call(var r, node.operand);
         }
     }
     return null;
+}
+
+fn (var self: Emitter) check_call(var r: mem::Region, callee: ir::Name) -> void {
+    if self.unchecked {
+        return;
+    }
+    if !self.defer_checks {
+        let failed = self.pending_failure(var r);
+        self.abort_when(var r, failed);
+    } else if self.usage.has_barrier(callee) {
+        let flag = self.aborted_flag(var r);
+        let bool_id = self.bool_type(var r);
+        let aborted = self.load(var r, bool_id, flag);
+        self.abort_when(var r, aborted);
+    }
+    return;
 }
 
 fn (self: Emitter) instance_end(position: i64) -> i64 {
@@ -4206,6 +4466,16 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
                 code = 27;
                 component = 2;
             }
+            if module.names.is(node.immediate, "simdgroup_size") {
+                code = 36;
+                vector = false;
+                self.subgroup = true;
+            }
+            if module.names.is(node.immediate, "simdgroup_count") {
+                code = 38;
+                vector = false;
+                self.subgroup = true;
+            }
             if module.names.is(node.immediate, "simdgroup") {
                 code = 40;
                 vector = false;
@@ -4216,7 +4486,11 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
                 vector = false;
                 self.subgroup = true;
             }
-            let value = self.builtin_value(var r, code, vector, component);
+            let value = if module.names.is(node.immediate, "workgroup_size") {
+                self.workgroup_size
+            } else {
+                self.builtin_value(var r, code, vector, component)
+            };
             if module.names.is(node.result.type_name, "i32") or module.names.is(node.result.type_name, "u32") {
                 self.produced = value;
             } else {
@@ -4254,6 +4528,13 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
             let value = self.read(var r, node.args.get_or_panic(0).name);
             let scope = self.int_constant(var r, 32, 3);
             self.produced = self.op3(var r, 350, float_id, scope, 0, value);
+            self.subgroup = true;
+            self.arithmetic = true;
+        },
+        GpuSimdScan => {
+            let value = self.read(var r, node.args.get_or_panic(0).name);
+            let scope = self.int_constant(var r, 32, 3);
+            self.produced = self.op3(var r, 349, word_type, scope, 2, value);
             self.subgroup = true;
             self.arithmetic = true;
         },
@@ -4918,7 +5199,7 @@ fn (self: Emitter) assemble(var r: mem::Region, var out: array::Array<u32>) -> v
                 let wy = self.kernel_wg_y.get_or_panic(cur_idx);
                 let wz = self.kernel_wg_z.get_or_panic(cur_idx);
                 execution_mode_local_size(var r, var modes, function, wx, wy, wz);
-            } else if self.spec_wg_width > 0 {
+            } else if !self.builtin_wg {
                 let sw = self.spec_wg_width;
                 let so = self.spec_wg_one;
                 execution_mode_local_size_id(var r, var modes, function, sw, so, so);
@@ -4950,6 +5231,9 @@ fn (self: Emitter) assemble(var r: mem::Region, var out: array::Array<u32>) -> v
     }
     if self.subgroup {
         capability(var r, var out, 61);
+    }
+    if self.vote {
+        capability(var r, var out, 62);
     }
     if self.arithmetic {
         capability(var r, var out, 63);

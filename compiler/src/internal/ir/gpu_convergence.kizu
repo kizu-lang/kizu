@@ -1,0 +1,501 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import std::array;
+import std::map;
+import std::mem;
+
+enum GpuScope {
+    Workgroup,
+    Subgroup,
+    Varying,
+}
+
+struct GpuFact {
+    scope: GpuScope,
+    inputs: u64,
+}
+
+fn gpu_fact(scope: GpuScope) -> GpuFact {
+    return GpuFact { scope: scope, inputs: 0 };
+}
+
+fn (self: GpuFact) join(other: GpuFact) -> GpuFact {
+    if self.scope == GpuScope::Varying or other.scope == GpuScope::Varying {
+        return gpu_fact(GpuScope::Varying);
+    }
+    let subgroup = self.scope == GpuScope::Subgroup or other.scope == GpuScope::Subgroup;
+    return GpuFact {
+        scope: if subgroup { GpuScope::Subgroup } else { GpuScope::Workgroup },
+        inputs: self.inputs | other.inputs
+    };
+}
+
+fn (self: GpuFact) differs(other: GpuFact) -> bool {
+    return self.scope != other.scope or self.inputs != other.inputs;
+}
+
+struct GpuSummary {
+    result: GpuFact,
+    unproven: ?ast::Span,
+    barrier: bool,
+    deferred: bool,
+    subgroup: bool,
+    workgroup_size: bool,
+    barrier_inputs: u64,
+    subgroup_inputs: u64,
+}
+
+fn empty_gpu_summary() -> GpuSummary {
+    return GpuSummary {
+        result: gpu_fact(GpuScope::Workgroup),
+        unproven: null,
+        barrier: false,
+        deferred: false,
+        subgroup: false,
+        workgroup_size: false,
+        barrier_inputs: 0,
+        subgroup_inputs: 0
+    };
+}
+
+pub struct GpuLoopExit {
+    function: Name,
+    block: i64,
+    pub on_true: bool,
+    pub vote: bool,
+}
+
+pub struct GpuUsage {
+    summaries: map::Map<i64, GpuSummary>,
+    exits: array::Array<GpuLoopExit>,
+}
+
+pub fn new_gpu_usage(var r: mem::Region) -> GpuUsage {
+    return GpuUsage {
+        summaries: map::new<i64, GpuSummary>(var r),
+        exits: array::new<GpuLoopExit>(var r)
+    };
+}
+
+pub fn (self: GpuUsage) failure_exit(name: Name, block: i64, varying: bool) -> ?GpuLoopExit {
+    var index = 0;
+    while self.exits.get(index) |edge| {
+        index = index + 1;
+        if same_name(edge.function, name) and edge.block == block {
+            var exit = edge;
+            exit.vote = exit.vote and varying;
+            return exit;
+        }
+    }
+    return null;
+}
+
+fn (self: GpuUsage) summary(name: Name) -> GpuSummary {
+    return self.summaries.get(name_id(name)) orelse empty_gpu_summary();
+}
+
+pub fn (self: GpuUsage) needs_workgroup_size(name: Name) -> bool {
+    return self.summary(name).workgroup_size;
+}
+
+pub fn (self: GpuUsage) has_barrier(name: Name) -> bool {
+    return self.summary(name).barrier;
+}
+
+pub fn (self: GpuUsage) needs_full_subgroups(name: Name) -> bool {
+    return self.summary(name).subgroup;
+}
+
+pub fn (self: GpuUsage) defers_failure(name: Name) -> bool {
+    return self.summary(name).deferred;
+}
+
+pub fn gpu_collective(op: Op) -> bool {
+    return op == Op::GpuBarrier or op == Op::GpuSimdScan or op == Op::GpuSimdSum or
+        op == Op::GpuSimdMax or op == Op::GpuSimdReduceInt or op == Op::GpuShuffle or
+        op == Op::GpuShuffleXor or op == Op::GpuSimdMatrixZeroF32 or
+        op == Op::GpuSimdMatrixLoadF16 or op == Op::GpuSimdMatrixStoreF32 or
+        op == Op::GpuSimdMatrixMmaF16 or op == Op::GpuWarpMma or op == Op::GpuLdMatrix or op == Op::GpuStMatrix;
+}
+
+pub fn gpu_failure_vote(node: InstrNode, var varying: bool) -> bool {
+    let op = node.op;
+    if op == Op::GpuBarrier {
+        varying = false;
+        return false;
+    }
+    if op == Op::CondFail or op == Op::Call or op == Op::GpuCpAsync or op == Op::GpuMbarrier or
+        op == Op::GpuLoadPacked or op == Op::GpuStorePacked {
+        varying = true;
+    }
+    if !gpu_collective(op) {
+        return false;
+    }
+    let memory = op == Op::GpuSimdMatrixLoadF16 or op == Op::GpuSimdMatrixStoreF32 or
+        op == Op::GpuLdMatrix or op == Op::GpuStMatrix;
+    let check_align = op == Op::GpuLdMatrix or op == Op::GpuStMatrix;
+    let vote = varying or (memory and (node.check_flags & check_bounds_proven()) == 0) or
+        (check_align and (node.check_flags & check_align_proven()) == 0);
+    varying = false;
+    return vote;
+}
+
+struct GpuProblem {
+    span: ast::Span,
+    scope: GpuScope,
+}
+
+fn (self: GpuProblem) diagnostic(var r: mem::Region) -> diagnostic::Diagnostic {
+    let message = match self.scope {
+        Workgroup => "workgroup barrier requires workgroup-uniform control flow",
+        Subgroup => "SIMD collective requires subgroup-uniform control flow",
+        Varying => "cannot prove convergence of GPU control flow",
+    };
+    return diagnostic::new_in(var r, diagnostic::Severity::Error, "gpu", self.span, message);
+}
+
+pub fn (var self: GpuUsage) analyze(var r: mem::Region, module: Module) -> ?diagnostic::Diagnostic {
+    region scratch(r) {
+        var functions = map::new<i64, Function>(var scratch);
+        var active = map::new<i64, bool>(var scratch);
+        var index = 0;
+        while module.functions.get(index) |function| {
+            index = index + 1;
+            let _ = functions.put(var scratch, name_id(module.function_name(function)), function);
+        }
+        index = 0;
+        while module.functions.get(index) |function| {
+            index = index + 1;
+            let node = module.function_nodes.at(function.node);
+            if module.names.is(node.export_abi, "gpu") {
+                if self.visit(var r, var scratch, module, functions, var active, function) |problem| {
+                    return problem.diagnostic(var r);
+                }
+                let summary = self.summary(node.name);
+                if summary.barrier or summary.subgroup {
+                    if summary.unproven |span| {
+                        let problem = GpuProblem { span: span, scope: GpuScope::Varying };
+                        return problem.diagnostic(var r);
+                    }
+                    self.defer_failures(var r, module, functions, function);
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn (var self: GpuUsage in r) defer_failures(
+    var r: mem::Region, module: Module, functions: map::Map<i64, Function>, function: Function
+) -> void {
+    let node = module.function_nodes.at(function.node);
+    var summary = self.summary(node.name);
+    if summary.deferred {
+        return;
+    }
+    summary.deferred = true;
+    let _ = self.summaries.put(var r, name_id(node.name), summary);
+    var bi = 0;
+    while node.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let body = module.blocks.at(block.node);
+        var ii = 0;
+        while body.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let op = module.instrs.at(instr.node);
+            if op.op == Op::Call {
+                if functions.get(name_id(op.operand)) |child| {
+                    self.defer_failures(var r, module, functions, child);
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn (var self: GpuUsage in r) visit(
+    var r: mem::Region, var scratch: mem::Region, module: Module, functions: map::Map<i64, Function>,
+    var active: map::Map<i64, bool> in scratch, function: Function
+) -> ?GpuProblem {
+    let node = module.function_nodes.at(function.node);
+    let id = name_id(node.name);
+    if self.summaries.contains(id) {
+        return null;
+    }
+    let _ = active.put(var scratch, id, true);
+    var bi = 0;
+    while node.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let body = module.blocks.at(block.node);
+        var ii = 0;
+        while body.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let op = module.instrs.at(instr.node);
+            if op.op == Op::Call {
+                let callee = name_id(op.operand);
+                if active.get(callee) orelse false {
+                    continue;
+                }
+                if functions.get(callee) |child| {
+                    if self.visit(var r, var scratch, module, functions, var active, child) |problem| {
+                        return problem;
+                    }
+                }
+            }
+        }
+    }
+    let _ = active.put(var scratch, id, false);
+    var summary = empty_gpu_summary();
+    region local(scratch) {
+        let flow = analyze_flow(var local, module, node);
+        if flow.closed_loop >= 0 {
+            summary.unproven = module.block_terminator(node.blocks.get_or_panic(flow.closed_loop)).span;
+        }
+        var state = gpu_uniformity(var local, module, function, flow, self);
+        if state.check(module, node, flow, self, var summary) |problem| {
+            return problem;
+        }
+        for 0..flow.count |block| {
+            let arm = flow.exit_arm.get_or_panic(block);
+            if arm < 0 {
+                continue;
+            }
+            let fact = state.edge(module, node, block);
+            let vote = fact.scope == GpuScope::Subgroup and summary.subgroup and
+                (fact.inputs & summary.subgroup_inputs) == fact.inputs;
+            if fact.scope == GpuScope::Varying or vote {
+                self.exits.push(var r, GpuLoopExit { function: node.name, block: block, on_true: arm == 0, vote: vote });
+            }
+        }
+    }
+    let _ = self.summaries.put(var r, id, summary);
+    return null;
+}
+
+fn immutable_gpu_views(var r: mem::Region, module: Module, function: Function) -> map::Map<i64, Name> {
+    var views = map::new<i64, Name>(var r);
+    region scratch(r) {
+        var scan = new_slot_scan(var scratch);
+        scan_slot_defs(var scratch, module, function, var scan);
+        if scan.slots.len() > 0 {
+            scan_slot_uses(var scratch, module, function, var scan);
+            var index = 0;
+            while scan.reads.get(index) |read| {
+                index = index + 1;
+                let slot = scan.slots.get_or_panic(read.root);
+                if read.len != 0 or slot.escaped or !module.names.starts_with(read.result.type_name, "[]") {
+                    continue;
+                }
+                var write_index = 0;
+                while scan.writes.get(write_index) |write| {
+                    if write.root == read.root {
+                        break;
+                    }
+                    write_index = write_index + 1;
+                }
+                if write_index == scan.writes.len() {
+                    let _ = views.put(var r, name_id(read.result.name), slot.init.name);
+                }
+            }
+        }
+    }
+    return move views;
+}
+
+struct GpuUniformity {
+    values: map::Map<i64, GpuFact>,
+    views: map::Map<i64, Name>,
+    control: array::Array<GpuFact>,
+}
+
+fn (self: GpuUniformity) value(name: Name) -> GpuFact {
+    return self.values.get(name_id(name)) orelse gpu_fact(GpuScope::Workgroup);
+}
+
+fn (self: GpuUniformity) arguments(node: InstrNode, inputs: u64) -> GpuFact {
+    var fact = gpu_fact(GpuScope::Workgroup);
+    var i = 0;
+    while node.args.get(i) |arg| {
+        if i >= 64 or (inputs & (cast<u64>(1) << cast<u64>(i))) != 0 {
+            fact = fact.join(self.value(arg.name));
+        }
+        i = i + 1;
+    }
+    return fact;
+}
+
+fn (self: GpuUniformity) edge(module: Module, function: FunctionNode, from: i64) -> GpuFact {
+    let control = self.control.get_or_panic(from);
+    let term = module.block_terminator(function.blocks.get_or_panic(from));
+    if term.op == TermOp::Branch {
+        return control.join(self.value(term.cond.name));
+    }
+    return control;
+}
+
+fn (self: GpuUniformity) infer(module: Module, function: FunctionNode, node: InstrNode, usage: GpuUsage) -> GpuFact {
+    match node.op {
+        GpuIndex => {
+            if gpu_workgroup_uniform_index(module, node.immediate) {
+                return gpu_fact(GpuScope::Workgroup);
+            }
+            if module.names.is(node.immediate, "simdgroup") {
+                return gpu_fact(GpuScope::Subgroup);
+            }
+            return gpu_fact(GpuScope::Varying);
+        },
+        RefLoad => {
+            let init = self.views.get(name_id(node.result.name)) orelse return gpu_fact(GpuScope::Varying);
+            return self.value(init);
+        },
+        GpuSimdSum => return gpu_fact(GpuScope::Subgroup),
+        GpuSimdMax => return gpu_fact(GpuScope::Subgroup),
+        GpuSimdReduceInt => return gpu_fact(GpuScope::Subgroup),
+        Call => {
+            let callee = usage.summaries.get(name_id(node.operand)) orelse return gpu_fact(GpuScope::Varying);
+            let args = self.arguments(node, callee.result.inputs);
+            return gpu_fact(callee.result.scope).join(args);
+        },
+        Phi => {
+            var fact = gpu_fact(GpuScope::Workgroup);
+            var i = 0;
+            while node.incoming.get(i) |incoming| {
+                i = i + 1;
+                let from = gpu_block_index(module, function, incoming.block);
+                if from < 0 {
+                    return gpu_fact(GpuScope::Varying);
+                }
+                fact = fact.join(self.value(incoming.value.name)).join(self.edge(module, function, from));
+            }
+            return fact;
+        },
+        _ => {},
+    }
+    if op_traits(node.op).mem != MemEffect::None and node.op != Op::SliceLen and
+        node.op != Op::BufferAsBytes and node.op != Op::GpuGroupArray and node.op != Op::LocalSlot {
+        return gpu_fact(GpuScope::Varying);
+    }
+    return self.arguments(node, 18446744073709551615);
+}
+
+fn gpu_uniformity(
+    var r: mem::Region, module: Module, source: Function, flow: Flow, usage: GpuUsage
+) -> GpuUniformity {
+    let function = module.function_nodes.at(source.node);
+    var state = GpuUniformity {
+        values: map::new<i64, GpuFact>(var r),
+        views: immutable_gpu_views(var r, module, source),
+        control: array::with_capacity<GpuFact>(var r, flow.count)
+    };
+    var index = 0;
+    while function.params.get(index) |param| {
+        var fact = gpu_fact(GpuScope::Workgroup);
+        if !module.names.is(function.export_abi, "gpu") {
+            if index < 64 {
+                fact.inputs = cast<u64>(1) << cast<u64>(index);
+            } else {
+                fact.scope = GpuScope::Varying;
+            }
+        }
+        let _ = state.values.put(var r, name_id(param.name), fact);
+        index = index + 1;
+    }
+    for 0..flow.count |_| {
+        state.control.push(var r, gpu_fact(GpuScope::Workgroup));
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for 0..flow.count |bi| {
+            let block = module.blocks.at(function.blocks.get_or_panic(bi).node);
+            var ii = 0;
+            while block.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                if is_empty(node.result.name) {
+                    continue;
+                }
+                let old = state.value(node.result.name);
+                let next = old.join(state.infer(module, function, node, usage));
+                if old.differs(next) {
+                    let _ = state.values.put(var r, name_id(node.result.name), next);
+                    changed = true;
+                }
+            }
+            if block.terminator.op != TermOp::Branch {
+                continue;
+            }
+            let branch = state.edge(module, function, bi);
+            let join = flow.ipdom.get_or_panic(bi);
+            for 0..2 |arm| {
+                var cur = flow.successor(bi, arm);
+                while cur >= 0 and cur != join {
+                    let old = state.control.get_or_panic(cur);
+                    let next = old.join(branch);
+                    if old.differs(next) {
+                        state.control[cur] = next;
+                        changed = true;
+                    }
+                    cur = flow.ipdom.get_or_panic(cur);
+                }
+            }
+        }
+    }
+    return move state;
+}
+
+fn (self: GpuUniformity) check(
+    module: Module, function: FunctionNode, flow: Flow, usage: GpuUsage, var summary: GpuSummary
+) -> ?GpuProblem {
+    for 0..flow.count |bi| {
+        let block = module.blocks.at(function.blocks.get_or_panic(bi).node);
+        let control = self.control.get_or_panic(bi);
+        if block.terminator.op == TermOp::Return {
+            summary.result = summary.result.join(control).join(self.value(block.terminator.value.name));
+        }
+        var ii = 0;
+        while block.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            var effect = empty_gpu_summary();
+            if node.op == Op::CallIndirect {
+                summary.unproven = node.span;
+            } else if node.op == Op::Call {
+                effect = usage.summary(node.operand);
+                if !usage.summaries.contains(name_id(node.operand)) {
+                    summary.unproven = node.span;
+                }
+                if effect.unproven |span| {
+                    summary.unproven = span;
+                }
+            } else {
+                effect.workgroup_size = node.op == Op::GpuIndex and module.names.is(node.immediate, "workgroup_size");
+                effect.barrier = node.op == Op::GpuBarrier;
+                effect.subgroup = !effect.barrier and gpu_collective(node.op);
+                if node.op == Op::GpuSimdMatrixLoadF16 {
+                    effect.subgroup_inputs = 14;
+                } else if node.op == Op::GpuSimdMatrixStoreF32 {
+                    effect.subgroup_inputs = 12;
+                }
+            }
+            summary.workgroup_size = summary.workgroup_size or effect.workgroup_size;
+            if effect.barrier {
+                let required = control.join(self.arguments(node, effect.barrier_inputs));
+                if required.scope != GpuScope::Workgroup {
+                    return GpuProblem { span: node.span, scope: GpuScope::Workgroup };
+                }
+                summary.barrier = true;
+                summary.barrier_inputs = summary.barrier_inputs | required.inputs;
+            }
+            if effect.subgroup {
+                let required = control.join(self.arguments(node, effect.subgroup_inputs));
+                if required.scope == GpuScope::Varying {
+                    return GpuProblem { span: node.span, scope: GpuScope::Subgroup };
+                }
+                summary.subgroup = true;
+                summary.subgroup_inputs = summary.subgroup_inputs | required.inputs;
+            }
+        }
+    }
+    return null;
+}
