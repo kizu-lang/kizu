@@ -318,6 +318,7 @@ class Ctx:
     def __init__(self, query):
         self.query = query
         self.prov = {}
+        self.bounds = {}
         self.counter = 0
         self.budget = INSTRUCTION_BUDGET
 
@@ -511,8 +512,22 @@ def tag_of(address):
 
 
 class Memory:
-    def __init__(self, ctx):
+    def __init__(self, ctx, bounds=None):
         self.ctx = ctx
+        self.bounds = bounds or {}
+
+    def in_bounds(self, tag, address, size):
+        bound = self.bounds.get(tag)
+        if bound is None:
+            return "true"
+        base, length = bound
+        if size > length:
+            return "false"
+        value = num(address)
+        if value is not None:
+            return "true" if 0 <= value - base <= length - size else "false"
+        offset = op2("bvsub", address, bits(base, 64), 64)
+        return f"(bvule {offset} {bits(length - size, 64)})"
 
     def element_index(self, region, address):
         init = region.init
@@ -536,7 +551,7 @@ class Memory:
         value = num(address)
         if value is not None:
             region = state.mem.get(tag_of(value))
-            if region is None:
+            if region is None or self.in_bounds(region.tag, address, size) == "false":
                 return bits(0, 8 * size), "true"
             if region.elements is not None and size == region.init.size:
                 index, aligned = self.element_index(region, address)
@@ -552,7 +567,7 @@ class Memory:
         inside = []
         faults = []
         for region in candidates:
-            hit = self.within(address, region.tag)
+            hit = and_(self.within(address, region.tag), self.in_bounds(region.tag, address, size))
             inside.append(hit)
             if region.elements is not None and size % region.init.size == 0:
                 index, aligned = self.element_index(region, address)
@@ -578,7 +593,7 @@ class Memory:
         parts = [extract(8 * i + 7, 8 * i, data) for i in range(size)]
         if value is not None:
             region = state.mem.get(tag_of(value))
-            if region is None or not region.writable:
+            if region is None or not region.writable or self.in_bounds(region.tag, address, size) == "false":
                 return "true"
             if region.elements is not None and size == region.init.size:
                 index, aligned = self.element_index(region, address)
@@ -604,7 +619,7 @@ class Memory:
         inside = []
         faults = []
         for region in candidates:
-            hit = self.within(address, region.tag)
+            hit = and_(self.within(address, region.tag), self.in_bounds(region.tag, address, size))
             inside.append(hit)
             if region.elements is not None and size % region.init.size == 0:
                 index, aligned = self.element_index(region, address)
@@ -717,7 +732,7 @@ class Machine:
         self.ctx = ctx
         self.lifter = lifter
         self.bound = bound
-        self.mem = Memory(ctx)
+        self.mem = Memory(ctx, ctx.bounds)
         self.bad = []
         self.cyclic = False
         self.depth = 0

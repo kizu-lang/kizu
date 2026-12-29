@@ -1,0 +1,181 @@
+import compiler::internal::ir;
+import std::array;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn add_tuple_identity(var r: mem::Region, var module: ir::Module, name: ir::Name, ty: ir::Name, passing: ir::Passing) -> ir::Block {
+    let param = ir::Param { name: module.names.intern(var r, "value"), type_name: ty, passing: passing };
+    var params = array::new<ir::Param>(var r);
+    params.push(var r, param);
+    let function = add_test_fn(var r, var module, name, move params, ty);
+    let entry = module.names.intern(var r, "entry");
+    let block = module.add_block(var r, function, entry);
+    module.set_terminator(block, ir::return_terminator(param.value()));
+    return block;
+}
+
+test "internal aggregate ABI reuses one ICF plan and propagates exclusions in either order" {
+    for 0..2 |order| {
+        region r(mem::page_backing()) {
+            var module = ir::new_module(var r);
+            module.optimized = true;
+            module.optimize_for_speed = true;
+            let a = module.names.intern(var r, "alpha");
+            let b = module.names.intern(var r, "beta");
+            let ty = module.names.intern(var r, "[32]u8");
+            let first = if order == 0 { a } else { b };
+            let second = if order == 0 { b } else { a };
+            let _ = add_tuple_identity(var r, var module, first, ty, ir::Passing::Value);
+            let _ = add_tuple_identity(var r, var module, second, ty, ir::Passing::Value);
+            let borrowed = module.names.intern(var r, "borrowed");
+            let _ = add_tuple_identity(var r, var module, borrowed, ty, ir::Passing::CopyAddress);
+            testing::expect(ir::compute_pre_opt_icf_in_region(var r, var module) == 1);
+            testing::expect(ir::same_name(module.icf_canonical(second), first));
+            var sel = new_selector(var r, Arch::Amd64);
+            sel.prepare_functions(var r, module, Format::Elf, false);
+            testing::expect(sel.abi.by_name.get_or_panic(ir::name_id(a)) == sel.abi.by_name.get_or_panic(ir::name_id(b)));
+            testing::expect(sel.abi.plan(a).eligible and sel.abi.plan(b).result.count == 4);
+            testing::expect(sel.abi.param(sel.abi.plan(borrowed), 0).kind == AbiKind::Address);
+            let _ = module.unsafe_functions.put(var r, ir::name_id(second), true);
+            sel.prepare_functions(var r, module, Format::Elf, false);
+            testing::expect(!sel.abi.plan(first).eligible and sel.abi.plan(second).result.kind == AbiKind::HiddenResult);
+            testing::expect(sel.abi.plan(borrowed).eligible);
+        }
+    }
+}
+
+test "internal aggregate ABI rejects mismatched call signatures for the entire callee" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        module.optimized = true;
+        module.optimize_for_speed = true;
+        let a = module.names.intern(var r, "callee");
+        let b = module.names.intern(var r, "caller");
+        let ty = module.names.intern(var r, "[32]u8");
+        let _ = add_tuple_identity(var r, var module, a, ty, ir::Passing::Value);
+        let block = add_tuple_identity(var r, var module, b, ty, ir::Passing::Value);
+        let arg = ir::Value { name: module.names.intern(var r, "value"), type_name: ty };
+        let out = ir::Value { name: module.names.intern(var r, "out"), type_name: ty };
+        let call = module.emit_instr1(var r, block, out, ir::Op::Call, a, ir::empty_name(), arg);
+        var sel = new_selector(var r, Arch::Arm64);
+        sel.prepare_functions(var r, module, Format::MachO, false);
+        testing::expect(sel.abi.plan(a).eligible and sel.abi.plan(a).result.count == 4);
+        module.set_variadic_fixed(call, 1);
+        sel.prepare_functions(var r, module, Format::MachO, false);
+        testing::expect(!sel.abi.plan(a).eligible and sel.abi.plan(a).result.kind == AbiKind::HiddenResult);
+        module.set_variadic_fixed(call, 0);
+        module.add_call_param(var r, call, ir::Param { name: arg.name, type_name: ty, passing: ir::Passing::CallerStorage });
+        sel.prepare_functions(var r, module, Format::MachO, false);
+        testing::expect(!sel.abi.plan(a).eligible and sel.abi.plan(b).eligible);
+        sel.prepare_functions(var r, module, Format::MachO, true);
+        testing::expect(!sel.abi.plan(b).eligible);
+    }
+}
+
+fn check_abi_input_digest(var r: mem::Region, module: ir::Module, sel: Selector, index: i64) -> string::String in r {
+    var sc = new_cg_scratch(var r, module.names.id_limit());
+    var fast = string::new(var r);
+    var slow = string::new(var r);
+    cg_fn_input_digest_fast(var r, "test", module, sel, index, false, false, var sc, var fast);
+    cg_fn_input_digest(var r, "test", module, sel, index, false, var slow);
+    testing::expect(fast.len() == 64 and mem::equal_bytes(fast.as_bytes(), slow.as_bytes()));
+    return move fast;
+}
+
+test "internal aggregate ABI includes deferred lazy dependencies in both cache digests" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        module.optimized = true;
+        module.optimize_for_speed = true;
+        let ty = module.names.intern(var r, "[32]u8");
+        let a = module.names.intern(var r, "callee");
+        let b = module.names.intern(var r, "callback");
+        let c = module.names.intern(var r, "lazy");
+        let _ = add_tuple_identity(var r, var module, a, ty, ir::Passing::Value);
+        let _ = add_tuple_identity(var r, var module, b, ty, ir::Passing::Value);
+        let params = array::new<ir::Param>(var r);
+        let _ = add_test_fn(var r, var module, c, move params, ty);
+        module.lazy_store.active = true;
+        module.lazy_store.names.push(var r, a);
+        module.lazy_store.names.push(var r, b);
+        for 0..ir::name_id(c) |_i| {
+            module.lazy_store.by_name_id.push(var r, -1);
+        }
+        module.lazy_store.by_name_id.push(var r, 0);
+        module.lazy_store.infos.push(var r, ir::LazyFnInfo {
+            frag_idx: 0, blocks_start: 0, body_end: 0, call_start: 0, call_len: 1,
+            addr_start: 1, addr_len: 1, ext_start: 2, ext_len: 0, err_start: 2, err_len: 0,
+            ct_secret: false, ct_declassify: false, hydrated: false
+        });
+        var sel = new_selector(var r, Arch::Amd64);
+        sel.prepare_functions(var r, module, Format::Elf, false);
+        testing::expect(!sel.abi.plan(a).eligible and !sel.abi.plan(b).eligible and !sel.abi.plan(c).eligible);
+        testing::expect(!sel.is_address_taken(a) and sel.is_address_taken(b));
+        let original = check_abi_input_digest(var r, module, sel, 2);
+        let _ = module.unsafe_functions.put(var r, ir::name_id(a), true);
+        sel.prepare_functions(var r, module, Format::Elf, false);
+        let changed = check_abi_input_digest(var r, module, sel, 2);
+        testing::expect(!mem::equal_bytes(original.as_bytes(), changed.as_bytes()));
+        let _ = module.unsafe_functions.put(var r, ir::name_id(b), true);
+        sel.prepare_functions(var r, module, Format::Elf, false);
+        let callback = check_abi_input_digest(var r, module, sel, 2);
+        testing::expect(!mem::equal_bytes(changed.as_bytes(), callback.as_bytes()));
+    }
+}
+
+test "internal aggregate ABI keeps externs distinct from internal bodies during ICF" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        module.optimized = true;
+        module.optimize_for_speed = true;
+        let ty = module.names.intern(var r, "[32]u8");
+        let a = module.names.intern(var r, "external");
+        let b = module.names.intern(var r, "internal");
+        let _ = add_tuple_identity(var r, var module, a, ty, ir::Passing::Value);
+        let _ = add_tuple_identity(var r, var module, b, ty, ir::Passing::Value);
+        let abi = module.names.intern(var r, "c");
+        module.set_extern(var r, a, ir::Extern { abi: abi, library: ir::empty_name(), framework: ir::empty_name() });
+        testing::expect(ir::compute_pre_opt_icf_in_region(var r, var module) == 0);
+        var sel = new_selector(var r, Arch::Arm64);
+        sel.prepare_functions(var r, module, Format::Elf, false);
+        testing::expect(!sel.abi.plan(a).eligible and sel.abi.plan(b).eligible);
+    }
+}
+
+test "internal aggregate ABI keeps optional payloads guarded with mutable borrows" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        module.optimized = true;
+        module.optimize_for_speed = true;
+        let name = module.names.intern(var r, "transfer");
+        let number = module.names.intern(var r, "i64");
+        let ty = module.names.intern(var r, "?[3]u64");
+        let state = module.names.intern(var r, "state");
+        let value = module.names.intern(var r, "value");
+        var params = array::new<ir::Param>(var r);
+        params.push(var r, ir::Param { name: state, type_name: number, passing: ir::Passing::CallerStorage });
+        params.push(var r, ir::Param { name: value, type_name: ty, passing: ir::Passing::Value });
+        let function = add_test_fn(var r, var module, name, move params, ty);
+        if module.function_nodes.at_mut(function.node) |node| {
+            node.var_params = 1;
+        }
+        let entry = module.names.intern(var r, "entry");
+        let block = module.add_block(var r, function, entry);
+        module.set_terminator(block, ir::return_terminator(ir::Value { name: value, type_name: ty }));
+        var sel = new_selector(var r, Arch::Arm64);
+        sel.prepare_functions(var r, module, Format::Elf, false);
+        let plan = sel.abi.plan(name);
+        testing::expect(plan.eligible and plan.result.count == 4);
+        testing::expect(sel.abi.param(plan, 0).kind == AbiKind::Address);
+        let part = sel.abi.param(plan, 1);
+        testing::expect(part.kind == AbiKind::WordTuple and part.mask == 1 and part.guard_count == 1);
+        let guard = sel.abi.guards.get_or_panic(part.guards);
+        testing::expect(guard.offset == 0 and guard.width == 1 and guard.tag == 1 and guard.mask == 0xffffff00);
+        module.has_ct_secrets = true;
+        sel.prepare_functions(var r, module, Format::Elf, false);
+        let guarded = sel.abi.plan(name);
+        testing::expect(guarded.result.kind == AbiKind::HiddenResult);
+        testing::expect(sel.abi.param(guarded, 1).kind == AbiKind::IndirectAggregate);
+    }
+}

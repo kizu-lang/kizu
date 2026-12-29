@@ -43,10 +43,7 @@ fn dump_module_mir(
     var selector = new_selector(var mem_r, arch);
     selector.cpu = cpu;
     selector.dotprod = !is_x86(arch) and (format == Format::MachO or stdtarget::is_aarch64_dotprod(cpu));
-    selector.index_functions(var mem_r, module);
-    selector.shapes.cover(var mem_r, module);
-    selector.stacks_variadics = format == Format::MachO and !is_x86(arch);
-    selector.words_variadics = format == Format::Coff and !is_x86(arch);
+    selector.prepare_functions(var mem_r, module, format, false);
     if arch == Arch::Amd64Windows {
         let _ = selector.syms.intern(var mem_r, "____chkstk_ms");
     }
@@ -102,7 +99,7 @@ fn dump_selected(
                 order.push(var scratch, index);
             }
             let saved = array::new<i64>(var scratch);
-            append_mir_header(var mem_r, var text, func, saved, false, 0 - 1, selector.syms, symbol);
+            append_mir_header(var mem_r, var text, func, saved, false, 0 - 1, selector, symbol);
             append_mir_blocks(var mem_r, var text, func, order, selector.syms);
             return;
         }
@@ -115,11 +112,9 @@ fn dump_selected(
         if out.optimized {
             remove_allocated_jump_stubs(var scratch, var func, var allocation.order, allocation.split_entry);
             duplicate_tiny_latches(var scratch, var func, allocation.order, allocation.split_entry);
-            if func.slots.len() > first_spill and func.ret_words > 0 and arch != Arch::Amd64Windows {
-                reuse_return_spills(var func, allocation.order, first_spill, arch);
-            }
+            reuse_return_spills(var func, allocation.order, first_spill, arch);
         }
-        append_mir_function(var mem_r, var text, func, allocation, selector.syms, symbol);
+        append_mir_function(var mem_r, var text, func, allocation, selector, symbol);
     }
     return;
 }
@@ -129,11 +124,11 @@ fn append_mir_function(
     var text: string::String,
     func: MFunction,
     allocation: Allocation,
-    syms: SymTable,
+    selector: Selector,
     symbol: Sym
 ) -> void {
-    append_mir_header(var mem_r, var text, func, allocation.saved, allocation.deferred.entry >= 0, allocation.split_entry, syms, symbol);
-    append_mir_blocks(var mem_r, var text, func, allocation.order, syms);
+    append_mir_header(var mem_r, var text, func, allocation.saved, allocation.deferred.entry >= 0, allocation.split_entry, selector, symbol);
+    append_mir_blocks(var mem_r, var text, func, allocation.order, selector.syms);
     return;
 }
 
@@ -144,11 +139,11 @@ fn append_mir_header(
     saved: array::Array<i64>,
     deferred: bool,
     split_entry: i64,
-    syms: SymTable,
+    selector: Selector,
     symbol: Sym
 ) -> void {
     text.append_bytes(var mem_r, "fn ");
-    text.append_bytes(var mem_r, sym_text(syms, symbol));
+    text.append_bytes(var mem_r, sym_text(selector.syms, symbol));
     text.append_bytes(var mem_r, " slots=");
     append_i64(var mem_r, var text, func.slots.len());
     text.append_bytes(var mem_r, " out_words=");
@@ -157,6 +152,8 @@ fn append_mir_header(
         text.append_bytes(var mem_r, " calls");
     }
     append_mir_field(var mem_r, var text, "ret_words", func.ret_words);
+    append_mir_field(var mem_r, var text, "ret_fp", func.ret_fp);
+    append_abi_header(var mem_r, var text, selector);
     append_mir_flag(var mem_r, var text, "c_return", func.c_return);
     append_mir_flag(var mem_r, var text, "is_main", func.is_main);
     append_mir_flag(var mem_r, var text, "ext_args", func.extended_args);
@@ -361,5 +358,70 @@ fn append_mir_term(var mem_r: mem::Region, var text: string::String, block: MBlo
         _ => {},
     }
     text.append_byte(var mem_r, '\n');
+    return;
+}
+
+fn abi_kind_name(kind: AbiKind) -> []u8 {
+    return match kind {
+        Void => "void",
+        Scalar => "scalar",
+        Address => "address",
+        SlicePair => "slice",
+        HomogeneousFloat => "hfa",
+        WordTuple => "tuple",
+        IndirectAggregate => "indirect",
+        HiddenResult => "hidden",
+    };
+}
+
+fn append_abi_part(var r: mem::Region, var text: string::String, part: AbiPart, limit: i64, arch: Arch) -> void {
+    text.append_bytes(var r, abi_kind_name(part.kind));
+    text.append_byte(var r, ':');
+    append_i64(var r, var text, part.size);
+    text.append_byte(var r, ':');
+    append_i64(var r, var text, part.align);
+    let fp = part.kind == AbiKind::HomogeneousFloat;
+    for 0..part.count |i| {
+        let index = part.first + i;
+        let width = if fp { part.size / part.count } else if part.kind == AbiKind::IndirectAggregate { 8 } else { min(8, part.size - i * 8) };
+        text.append_byte(var r, ':');
+        append_i64(var r, var text, if fp { i * width } else { i * 8 });
+        text.append_byte(var r, '+');
+        append_i64(var r, var text, width);
+        if fp {
+            text.append_byte(var r, 'f');
+            append_i64(var r, var text, index);
+        } else if index >= limit {
+            text.append_byte(var r, 's');
+            append_i64(var r, var text, (index - limit) * 8);
+        } else {
+            text.append_byte(var r, 'r');
+            append_i64(var r, var text, arg_register(arch, index));
+        }
+    }
+    return;
+}
+
+fn append_abi_header(var r: mem::Region, var text: string::String, selector: Selector) -> void {
+    let plan = selector.abi.plan(selector.fn_name);
+    append_mir_field(var r, var text, "abi", internal_abi_epoch());
+    append_mir_flag(var r, var text, "eligible", plan.eligible);
+    append_mir_field(var r, var text, "gp_limit", plan.gp_limit);
+    append_mir_field(var r, var text, "gp_used", plan.gp_used);
+    append_mir_field(var r, var text, "fp_used", plan.fp_used);
+    append_mir_field(var r, var text, "stack_words", plan.stack_words);
+    append_mir_field(var r, var text, "sret", if plan.result.kind == AbiKind::HiddenResult { 8 } else { -1 });
+    text.append_bytes(var r, " result=");
+    append_abi_part(var r, var text, plan.result, 4, selector.arch);
+    text.append_bytes(var r, " params=");
+    if plan.param_count == 0 {
+        text.append_byte(var r, '-');
+    }
+    for 0..plan.param_count |i| {
+        if i > 0 {
+            text.append_byte(var r, ',');
+        }
+        append_abi_part(var r, var text, selector.abi.param(plan, i), plan.gp_limit, selector.arch);
+    }
     return;
 }

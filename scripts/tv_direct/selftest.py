@@ -339,7 +339,52 @@ def mir_bug(short, name, edit):
     return ("mir", short, name, edit, "cases", "baseline")
 
 
-SELF_TESTS = [
+def before_return(*instructions):
+    def edit(lines):
+        out = []
+        for line in lines:
+            if line.strip() == "-> Return":
+                out.extend("    " + inst for inst in instructions)
+            out.append(line)
+        return out if out != lines else None
+    return edit
+
+
+def stack_argument(offset, replacement):
+    def edit(lines):
+        for i, line in enumerate(lines):
+            found = re.fullmatch(r"    Load rd=(r\d+) rn=inarg(?: imm=(\d+))?(?: width=8)?", line)
+            if found and int(found[2] or 0) == offset:
+                return lines[:i] + ["    " + replacement.format(rd=found[1])] + lines[i + 1:]
+        return None
+    return edit
+
+
+def abi_bug(short, name, edit):
+    return [("mir", short, name, edit, "abi_aggregate", "baseline")]
+
+
+ABI_TESTS = [
+    ("lost fourth return word", abi_bug("aarch64-linux", "fourth", before_return("MovImm rd=r3"))),
+    ("exchanged second and third return words", abi_bug("x86_64-linux", "rotate", before_return(
+        "Mov rd=r16 rn=r1", "Mov rd=r1 rn=r2", "Mov rd=r2 rn=r16"))),
+    ("truncated final partial word", abi_bug("aarch64-darwin", "partial", before_return(
+        "AndImm rd=r0 rn=r0 imm=65535"))),
+    ("Win64 stack argument shifted by shadow space", abi_bug("x86_64-windows", "fifth", stack_argument(
+        0, "Load rd={rd} rn=inarg imm=32"))),
+    ("SysV ninth argument aliases hidden result", abi_bug("x86_64-linux", "hidden", stack_argument(
+        16, "Mov rd={rd} rn=r8"))),
+    ("misplaced error success payload", abi_bug("aarch64-linux", "checked", before_return(
+        "Mov rd=r1 rn=r2", "Mov rd=r2 rn=r3"))),
+]
+
+
+def read_past_tail(lines):
+    return lines[:2] + ["    Load rd=r16 rn=r0 width=8"] + lines[2:]
+
+
+SELF_TESTS = ABI_TESTS + [
+    ("wide read past aggregate tail", abi_bug("aarch64-linux", "byte_pair", read_past_tail)),
     ("signed condition read as unsigned", [
         obj_bug("x86_64-linux", "clamp_add", signed_condition),
         obj_bug("aarch64-linux", "clamp_add", signed_condition),

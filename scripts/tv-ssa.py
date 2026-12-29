@@ -169,6 +169,7 @@ class Module:
     structs: dict = field(default_factory=dict)
     unions: dict = field(default_factory=dict)
     enums: dict = field(default_factory=dict)
+    errors: set = field(default_factory=set)
     combined: dict = field(default_factory=dict)
 
 
@@ -297,6 +298,8 @@ def parse_header(module, line):
                 tag, _, value = part.partition(" = ")
                 tags[tag.strip()] = literal(value.strip())
             module.enums[name] = tags
+            if keyword == "error ":
+                module.errors.add(name)
             return True
     return False
 

@@ -3934,7 +3934,9 @@ test "two-word integer struct stored into StructNew uses register params on x86-
         if sel.select_function(var mem_r, module, func) |_| {
             testing::expect(false);
         }
-        testing::expect(sel.val(pp).kind == ValKind::Pair);
+        let held = sel.val(pp);
+        testing::expect(held.kind == ValKind::WordTuple and held.imm == 2);
+        testing::expect(held.reg != held.reg2 and held.reg2 != reg_none());
     }
 }
 
@@ -6100,5 +6102,131 @@ test "reassociate_add_chains preserves balanced add trees and balances skewed ch
             }
         }
         testing::expect_equal<i64>(4, dtab.get_or_panic(acc - first_vreg()));
+    }
+}
+
+test "internal aggregate ABI protects the fourth GP and FP returns" {
+    region r(mem::page_backing()) {
+        var func = new_function(var r);
+        let entry = func.add_block(var r);
+        func.end(entry, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        for 1..5 |words| {
+            func.ret_words = words;
+            func.ret_kind = AbiKind::WordTuple;
+            if func.blocks.at(entry) |block| {
+                testing::expect_equal<i64>((1 << words) - 1, term_uses(func, block));
+            } else {
+                testing::expect(false);
+            }
+            let copy = clone_function(var r, func);
+            testing::expect(copy.ret_words == words and copy.ret_kind == AbiKind::WordTuple);
+        }
+        func.ret_kind = AbiKind::HomogeneousFloat;
+        func.ret_words = 0;
+        func.ret_fp = 4;
+        testing::expect_equal<i64>(15 << 32, func.return_mask(Arch::Arm64));
+        testing::expect_equal<i64>(15 << 45, func.return_mask(Arch::Amd64));
+        testing::expect_equal<i64>(15 << 50, func.return_mask(Arch::Amd64Windows));
+        func.ret_words = 4;
+        if verify_mir(var r, func, "test") |_| {} else { testing::expect(false); }
+    }
+}
+
+test "internal aggregate ABI captures extended SysV arguments before scratch use" {
+    region r(mem::page_backing()) {
+        for 7..10 |words| {
+            var func = new_function(var r);
+            func.entry_gp = words;
+            func.extended_args = true;
+            let entry = func.add_block(var r);
+            for 0..words |i| {
+                let tmp = func.new_vreg();
+                func.emit(var r, entry, tail_test_mov(tmp, arg_register(Arch::Amd64, i)));
+            }
+            func.end(entry, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+            capture_extended_arguments(var func);
+            if func.blocks.at(entry) |block| {
+                for 0..words - 6 |i| {
+                    let copy = block.insts.get_or_panic(i);
+                    testing::expect_equal<i64>(if i == 2 { 8 } else { 16 + i }, copy.rn);
+                }
+            } else {
+                testing::expect(false);
+            }
+            let cloned = clone_function(var r, func);
+            testing::expect(cloned.entry_gp == words and cloned.extended_args);
+            func.ret_words = 0;
+            func.ret_kind = AbiKind::HiddenResult;
+            if verify_mir(var r, func, "test") |_| {} else { testing::expect(false); }
+        }
+    }
+}
+
+test "internal aggregate ABI breaks return cycles only with a dead caller saved operand" {
+    region r(mem::page_backing()) {
+        var out = array::new<MInst>(var r);
+        var op = blank(MOp::Eor);
+        op.rd = 0;
+        op.rn = 0;
+        op.rm = 3;
+        out.push(var r, op);
+        testing::expect(retarget_tuple_cycle(var out, 0, 4, 6) == reg_none());
+        testing::expect(retarget_tuple_cycle(var out, 0, 3, 3) == reg_none());
+        testing::expect(retarget_tuple_cycle(var out, 2, 3, 6) == reg_none());
+        testing::expect(retarget_tuple_cycle(var out, 0, 3, 6) == 3);
+        testing::expect(out.get_or_panic(0).rd == 3);
+        op.op = MOp::Sub;
+        out[0] = op;
+        testing::expect(retarget_tuple_cycle(var out, 0, 3, 6) == reg_none());
+    }
+}
+
+test "internal aggregate ABI marks unused outputs of inlined parallel copies as clobbers" {
+    region r(mem::page_backing()) {
+        var func = new_function(var r);
+        let entry = func.add_block(var r);
+        var copies = blank(MOp::ParCopy);
+        copies.slot = 0;
+        copies.imm = 4;
+        for 0..4 |i| {
+            let src = func.new_vreg();
+            func.copies.push(var r, Copy { dst: i, src: src, imm: 0, src_imm: false });
+        }
+        func.emit(var r, entry, copies);
+        var consume = blank(MOp::Mov);
+        consume.rd = func.new_vreg();
+        consume.rn = 0;
+        func.emit(var r, entry, consume);
+        var marks = array::new<i64>(var r);
+        marks.push(var r, 0);
+        marks.push(var r, 0);
+        if func.blocks.at(entry) |block| {
+            mark_live_physical_args(func, entry, block, 0, Arch::Amd64, 15, var marks);
+        }
+        for 0..4 |i| {
+            testing::expect((marks.get_or_panic(0) & (2 << (2 * (i + 1)))) != 0);
+        }
+    }
+}
+
+test "internal aggregate ABI places a call free four word return before a framed alternative" {
+    region r(mem::page_backing()) {
+        var func = new_function(var r);
+        func.ret_kind = AbiKind::WordTuple;
+        func.ret_words = 4;
+        func.calls = true;
+        let entry = func.add_block(var r);
+        let slow = func.add_block(var r);
+        let fast = func.add_block(var r);
+        func.end(entry, Term::Flags, Cond::Lt, reg_none(), slow, fast);
+        func.emit(var r, slow, blank(MOp::Call));
+        func.end(slow, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        func.end(fast, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        let cold = array::new<bool>(var r);
+        var order = array::new<i64>(var r);
+        var depth = array::new<i64>(var r);
+        layout(var r, func, cold, var order, var depth);
+        testing::expect(order.get_or_panic(1) == fast);
+        testing::expect(order.get_or_panic(2) == slow);
     }
 }

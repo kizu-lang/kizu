@@ -1619,11 +1619,15 @@ fn (var self: Selector) select_field(var mem_r: mem::Region, module: ir::Module,
         },
         Value => {
             let held = self.val(source.name);
+            if self.tuple_field(var mem_r, held, place.offset, place.shape) |projected| {
+                self.set_val(var mem_r, node.result.name, projected);
+                return null;
+            }
             if held.kind == ValKind::FloatTuple and place.shape.class == Class::Float and place.shape.size == held.float and
                 place.offset >= 0 and place.offset % held.float == 0 {
                 let idx = place.offset / held.float;
                 if idx >= 0 and idx < held.imm {
-                    self.set_val(var mem_r, node.result.name, reg_val(float_tuple_reg(held, idx)));
+                    self.set_val(var mem_r, node.result.name, reg_val(tuple_reg(held, idx)));
                     return null;
                 }
             }
@@ -1868,7 +1872,7 @@ fn (var self: Selector) note_build(var mem_r: mem::Region, module: ir::Module, n
 
 fn (self: Selector) built_in_place(name: ir::Name) -> bool {
     let held = self.build(name) orelse return false;
-    return !ir::is_empty(held.into) and self.uses(name) == 1;
+    return !ir::is_empty(held.into) and self.uses(name) == 1 and !self.tuple_child(held);
 }
 
 fn (self: Selector) in_build_tree(name: ir::Name, root: ir::Name) -> bool {
@@ -2561,6 +2565,10 @@ fn (var self: Selector) select_struct_new(var mem_r: mem::Region, module: ir::Mo
             to_sret = b.to_sret;
         }
         if !to_sret {
+            if self.struct_tuple(var mem_r, module, node, struct_bytes, shape) |tuple| {
+                self.set_val(var mem_r, node.result.name, tuple);
+                return null;
+            }
             let fp_info = fp_struct_info(module, node.result.type_name, shape);
             if fp_info.count >= 2 and node.fields.len() == fp_info.count {
                 var r0 = reg_none();
@@ -2905,6 +2913,12 @@ fn (var self: Selector) select_error_ok(var mem_r: mem::Region, module: ir::Modu
     if !self.built_in_place(node.result.name) {
         if node.args.get(0) |value| {
             let payload = self.shapes.success(module, node.result.type_name);
+            if self.tagged_return(node.result.type_name) {
+                let zero = self.imm_reg_nz(var mem_r, 0);
+                if self.tagged_tuple(var mem_r, module, node, zero, error_payload_offset(payload), value) {
+                    return null;
+                }
+            }
             if shape.size == 16 and error_payload_offset(payload) == 8 and payload.class == Class::Scalar {
                 let reg = self.reg_nz(var mem_r, module, value) orelse return self.fail_op(var mem_r, module, node);
                 let zero = self.imm_reg_nz(var mem_r, 0);
@@ -2944,6 +2958,9 @@ fn (var self: Selector) select_error_error(var mem_r: mem::Region, module: ir::M
         return null;
     }
     let code_reg = self.reg(var mem_r, module, code) orelse return self.fail_op(var mem_r, module, node);
+    if self.tagged_tuple(var mem_r, module, node, code_reg, 8, null) {
+        return null;
+    }
     if !self.built_in_place(node.result.name) {
         let payload = self.shapes.success(module, node.result.type_name);
         if shape.size == 16 and error_payload_offset(payload) == 8 and payload.class == Class::Scalar {
@@ -2961,7 +2978,7 @@ fn (var self: Selector) select_error_error(var mem_r: mem::Region, module: ir::M
 
 fn (var self: Selector) error_code_reg(var mem_r: mem::Region, module: ir::Module, value: ir::Value) -> ?i64 {
     let held = self.val(value.name);
-    if held.kind == ValKind::Reg or held.kind == ValKind::Pair or held.kind == ValKind::Triple {
+    if held.kind == ValKind::Reg or held.kind == ValKind::Pair or held.kind == ValKind::Triple or held.kind == ValKind::WordTuple {
         return held.reg;
     }
     if held.kind == ValKind::Const {
@@ -2995,6 +3012,10 @@ fn (var self: Selector) select_error_value(var mem_r: mem::Region, module: ir::M
     let source = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
     let payload = self.shapes.success(module, source.type_name);
     let held = self.val(source.name);
+    if self.tuple_payload(var mem_r, module, held, node.result.type_name, payload, error_payload_offset(payload)) |value| {
+        self.set_val(var mem_r, node.result.name, value);
+        return null;
+    }
     if held.kind == ValKind::Pair and (payload.class == Class::Scalar or (payload.class == Class::Float and payload.size == 8)) and error_payload_offset(payload) == 8 {
         let normalized = self.normalize(var mem_r, held.reg2, payload);
         self.set_val(var mem_r, node.result.name, reg_val(normalized));
@@ -3051,7 +3072,8 @@ fn (var self: Selector) select_error_try(var mem_r: mem::Region, module: ir::Mod
         }
     }
     var address = reg_none();
-    if !coded and !direct_pair and !direct_triple {
+    let tuple = self.tuple_payload(var mem_r, module, source_held, node.result.type_name, payload, error_payload_offset(payload));
+    if !coded and !direct_pair and !direct_triple and tuple == null {
         address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     }
     let code = self.error_code_reg(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
@@ -3073,6 +3095,10 @@ fn (var self: Selector) select_error_try(var mem_r: mem::Region, module: ir::Mod
     self.start_block(cont);
     if coded {
         self.set_val(var mem_r, node.result.name, no_val());
+        return null;
+    }
+    if tuple |value| {
+        self.set_val(var mem_r, node.result.name, value);
         return null;
     }
     if direct_pair {
@@ -3235,7 +3261,13 @@ fn (var self: Selector) run_cleanups(var mem_r: mem::Region, module: ir::Module,
                 types.push(var mem_r, inner_name);
                 continue;
             }
-            vals.push(var mem_r, self.val(arg.name));
+            var held = self.val(arg.name);
+            if arg_index == 1 and held.kind == ValKind::WordTuple and
+                (cleanup.op == ir::Op::ArrayDeinit or cleanup.op == ir::Op::ArenaDeinit or cleanup.op == ir::Op::MapDeinit) {
+                let shape = self.shapes.of(module, arg.type_name);
+                held = agg_val(self.tuple_address(var mem_r, arg.name, held, shape));
+            }
+            vals.push(var mem_r, held);
             types.push(var mem_r, arg.type_name);
         }
         if cleanup.op == ir::Op::ArrayDeinit or cleanup.op == ir::Op::ArenaDeinit {
@@ -3296,80 +3328,26 @@ fn (var self: Selector) run_cleanups(var mem_r: mem::Region, module: ir::Module,
         }
         let callee = self.callee(module, cleanup.operand) orelse return self.fail(var mem_r, module, "cleanup call", cleanup.operand);
         let callee_node = module.function_nodes.at(callee.node);
-        let reg_params = self.uses_register_params(module, callee_node);
-        let fp_ok = self.allows_internal_fp_abi(module, callee_node);
-        let max_fp = fp_arg_regs(self.arch);
+        let plan = self.abi.plan(callee_node.name);
         var words = array::new<i64>(var mem_r);
         var fp_regs = array::new<i64>(var mem_r);
         var fp_widths = array::new<i64>(var mem_r);
-        var value_index = 0;
-        while vals.get(value_index) |held| {
-            let type_name = types.get_or_panic(value_index);
-            var takes_address = false;
-            var agg_words = 0;
-            var fp_info = no_fp_struct();
-            if callee_node.params.get(value_index) |param| {
-                takes_address = takes_address_of(module, param, type_name);
-                if !takes_address {
-                    let param_shape = self.shapes.of(module, param.type_name);
-                    if fp_ok {
-                        fp_info = self.fp_struct_param_info(module, param, param_shape, fp_regs.len(), max_fp);
-                    }
-                    if fp_info.count == 0 and reg_params {
-                        agg_words = aggregate_param_words(module, param, param_shape);
-                    }
-                }
-            }
-            value_index = value_index + 1;
-            if takes_address and held.kind == ValKind::Agg {
-                words.push(var mem_r, held.reg);
-                continue;
-            }
-            if takes_address and held.kind == ValKind::Pair {
-                let slot = self.func.add_slot(var mem_r, 16, 8);
-                let reg = self.frame_addr(var mem_r, slot, 0);
-                self.store(var mem_r, held.reg, reg, 0, 8);
-                self.store(var mem_r, held.reg2, reg, 8, 8);
-                words.push(var mem_r, reg);
-                continue;
-            }
-            if takes_address and held.kind == ValKind::Triple {
-                let slot = self.func.add_slot(var mem_r, 24, 8);
-                let reg = self.frame_addr(var mem_r, slot, 0);
-                self.store(var mem_r, held.reg, reg, 0, 8);
-                self.store(var mem_r, held.reg2, reg, 8, 8);
-                self.store(var mem_r, held.reg3, reg, 16, 8);
-                words.push(var mem_r, reg);
-                continue;
-            }
-            if takes_address and held.kind == ValKind::FloatTuple {
-                let reg = self.float_tuple_slot(var mem_r, held);
-                words.push(var mem_r, reg);
-                continue;
-            }
-            if takes_address {
-                return self.fail(var mem_r, module, "cleanup argument", type_name);
-            }
-            if fp_info.count > 0 {
-                if !self.push_fp_struct_val(var mem_r, held, fp_info, var fp_regs, var fp_widths) {
-                    return self.fail(var mem_r, module, "cleanup argument", type_name);
-                }
-                continue;
-            }
-            if agg_words > 0 {
-                if !self.push_agg_param_words(var mem_r, module, held, type_name, agg_words, var words) {
-                    return self.fail(var mem_r, module, "cleanup argument", type_name);
-                }
-                continue;
-            }
-            if !self.push_val_words(var mem_r, module, held, type_name, var words) {
-                return self.fail(var mem_r, module, "cleanup argument", type_name);
+        for 0..vals.len() |value_index| {
+            let held = vals.get_or_panic(value_index);
+            let ty = types.get_or_panic(value_index);
+            let param = callee_node.params.get(value_index) orelse return self.fail_op(var mem_r, module, node);
+            let source = module.cleanup_arg(cleanup, value_index) orelse return self.fail_op(var mem_r, module, node);
+            let arg = ir::Value { name: source.name, type_name: ty };
+            let part = self.abi.param(plan, value_index);
+            if !self.push_abi_argument(var mem_r, module, part, arg, held, takes_address_of(module, param, ty),
+                var words, var fp_regs, var fp_widths) {
+                return self.fail(var mem_r, module, "cleanup argument", ty);
             }
         }
-        let count = self.place_internal_words(var mem_r, module, callee_node, words);
+        let count = self.place_words_at(var mem_r, words, plan.gp_limit);
         self.emit_fp_args(var mem_r, fp_regs, fp_widths);
         let symbol = self.function_symbol(var mem_r, module, cleanup.operand);
-        self.call_sym(var mem_r, symbol, count, reg_none());
+        self.call_internal(var mem_r, symbol, count, reg_none(), plan);
     }
     return null;
 }
@@ -3620,7 +3598,7 @@ fn (var self: Selector) select_return(var mem_r: mem::Region, module: ir::Module
                 if held.kind == ValKind::FloatTuple and held.imm == fp_count and held.float == fp_width {
                     for 0..fp_count |i| {
                         var inst = blank(MOp::FArg);
-                        inst.rn = float_tuple_reg(held, i);
+                        inst.rn = tuple_reg(held, i);
                         inst.imm = i;
                         inst.width = fp_width;
                         self.inst(var mem_r, inst);
@@ -3641,29 +3619,16 @@ fn (var self: Selector) select_return(var mem_r: mem::Region, module: ir::Module
                         self.inst(var mem_r, inst);
                     }
                 }
-            } else if self.func.ret_words == 2 and held.kind == ValKind::Pair {
-                self.mov(var mem_r, 0, held.reg);
-                self.mov(var mem_r, 1, held.reg2);
-            } else if self.func.ret_words == 3 and held.kind == ValKind::Triple {
-                self.mov(var mem_r, 0, held.reg);
-                self.mov(var mem_r, 1, held.reg2);
-                self.mov(var mem_r, 2, held.reg3);
+            } else if self.func.ret_kind == AbiKind::WordTuple {
+                let part = self.abi.plan(self.fn_name).result;
+                let tuple = self.as_tuple(var mem_r, held, part) orelse return self.fail(var mem_r, module, "return value", value.type_name);
+                self.return_tuple(var mem_r, tuple);
             } else {
                 let address = self.addr(var mem_r, module, value) orelse return self.fail(var mem_r, module, "return value", value.type_name);
-                if self.func.ret_words > 0 {
-                    var regs = array::new<i64>(var mem_r);
-                    for 0..self.func.ret_words |word| {
-                        let value_reg = self.func.new_vreg();
-                        self.load(var mem_r, value_reg, address, word * 8, 8, false);
-                        regs.push(var mem_r, value_reg);
-                    }
-                    for 0..self.func.ret_words |word| {
-                        self.mov(var mem_r, word, regs.get_or_panic(word));
-                    }
-                } else if address != self.sret {
-                    let sret_arg_3 = self.sret;
-                    let ret_size_arg_4 = self.ret.size;
-                    self.copy_bytes(var mem_r, sret_arg_3, address, ret_size_arg_4);
+                if address != self.sret {
+                    let dest = self.sret;
+                    let size = self.ret.size;
+                    self.copy_bytes(var mem_r, dest, address, size);
                 }
             }
         } else {

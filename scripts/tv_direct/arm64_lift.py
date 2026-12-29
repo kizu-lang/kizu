@@ -395,6 +395,18 @@ class Block:
 
 class Arm64Lifter:
     arch = "arm64"
+    sret_register = "x8"
+
+    def gp_argument(self, index):
+        if index >= 8:
+            raise Unsupported("unsupported_abi", "more than eight GP arguments")
+        return f"x{index}"
+
+    def stack_arguments(self, top):
+        return top
+
+    def return_registers(self, c_return):
+        return ("x0", "x1", "x2", "x3")
     opaque = None
 
     def __init__(self, obj, darwin):
@@ -1037,6 +1049,7 @@ class Arm64Lifter:
             state.regs[a[0]] = ctx.bind(zext(total, 8, 128), "(_ BitVec 128)")
 
     def call(self, machine, state, path, insn):
+        machine.violate(path, not_(E.eq_(extract(3, 0, state.regs["sp"], 64), bits(0, 4))))
         function = self.obj.by_address.get(insn.target)
         if function is None:
             name = self.obj.extern_name(insn.target) or f"{insn.target:#x}"

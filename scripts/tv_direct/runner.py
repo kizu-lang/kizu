@@ -15,7 +15,7 @@ from .ssa import tv, ROOT
 from . import engine as E
 from .engine import Unsupported, bits, and_, or_, not_, ite, eq_, op2, extract, zext, sext
 from .obj_reader import parse, IMAGE
-from .abstract import DIVIDE, abstract
+from .abstract import DIVIDE, abstract, parse as parse_smt
 from .loop_cutpoint import prove_loop
 from .arrays import flatten
 from .mir_lift import parse_mir, MirLifter, INARG_BASE
@@ -30,7 +30,8 @@ DESCRIPTION = (
     "write the same memory, trap on the same inputs, and keep the calling convention."
 )
 CORPUS = ROOT / "scripts/tv-direct"
-CI_SOURCES = [CORPUS / "cases.kizu", CORPUS / "floats.kizu", tv.CORPUS / "slp.kizu"]
+ABI_CORPUS = CORPUS / "abi_aggregate.kizu"
+CI_SOURCES = [ABI_CORPUS, CORPUS / "cases.kizu", CORPUS / "floats.kizu", tv.CORPUS / "slp.kizu"]
 CUT_PLAN = [
     (CORPUS / "loops.kizu", [("aarch64-linux", "aarch64-dotprod")], {"sum_i32"}),
     (CORPUS / "loops.kizu", [("x86_64-linux", "baseline")], {"xor_bytes"}),
@@ -105,10 +106,6 @@ def tiered(targets):
     return out
 
 
-SYSV = {0: "rdi", 1: "rsi", 2: "rdx", 3: "rcx", 4: "r8", 5: "r9", 8: "rax", 16: "r10", 17: "r11",
-        19: "rbx", 20: "r12", 21: "r13", 22: "r14", 23: "r15", 24: "rbp", 29: "rbp"}
-WIN64 = {0: "rcx", 1: "rdx", 2: "r8", 3: "r9", 8: "rax", 16: "r10", 17: "r11",
-         19: "rbx", 20: "r12", 21: "r13", 22: "r14", 23: "r15", 24: "rdi", 25: "rsi", 29: "rbp"}
 SAVED_SYSV = ["rbx", "rbp", "r12", "r13", "r14", "r15"]
 SAVED_WIN64 = SAVED_SYSV + ["rdi", "rsi"] + [f"xmm{n}" for n in range(6, 16)]
 SAVED_ARM = [f"x{n}" for n in range(19, 30)] + [f"v{n}" for n in range(8, 16)]
@@ -122,15 +119,6 @@ def arg_register(target, word):
     if target.mir == "amd64" and word >= 6:
         return 8 if word == 8 else 16 + word - 6
     return word
-
-
-def physical(target, logical):
-    if target.arm:
-        return f"x{logical}"
-    found = (WIN64 if target.windows else SYSV).get(logical)
-    if found is None:
-        raise Unsupported("unsupported_abi", f"r{logical} has no register on {target.short}")
-    return found
 
 
 def mangle(name):
@@ -159,7 +147,21 @@ class Layout:
             return ty[1] // 8, ty[1] // 8
         if kind == "bool":
             return 1, 1
-        if kind in ("slice",):
+        if kind == "void":
+            return 0, 1
+        if kind == "enum":
+            count = len(self.types.module.enums[ty[1]])
+            width = 8 if ty[1] in self.types.module.errors else 1 if count <= 256 else 2 if count <= 65536 else 4
+            return width, width
+        if kind == "arr":
+            size, align = self.of(ty[2])
+            return size * ty[1], align
+        if kind == "union":
+            sizes = [self.of(sub) for _, sub in self.types.variants(ty[1]) if sub]
+            if any(align > 8 for _, align in sizes):
+                raise Unsupported("unsupported_abi", "over-aligned union")
+            return round_up(8 + max((size for size, _ in sizes), default=0), 8), 8
+        if kind == "slice":
             return 16, 8
         if kind == "ref":
             return 8, 8
@@ -192,9 +194,138 @@ class Layout:
             offset += size
         return out
 
+    def hfa(self, ty):
+        if ty[0] == "struct":
+            fields = [sub for sub, _, _ in self.fields(ty)]
+            if 2 <= len(fields) <= 4 and fields[0][0] == "float" and len(set(fields)) == 1:
+                return len(fields)
+        return 0
+
+    def word_fields(self, ty):
+        if ty[0] != "struct":
+            return 0
+        fields = self.fields(ty)
+        if all(sub[0] in SCALARS and size == 8 for sub, _, (size, _) in fields):
+            return len(fields)
+        return 0
+
+    def old_return(self, ty):
+        size, align = self.of(ty)
+        if ty[0] == "struct" and 0 < self.word_fields(ty) <= 3:
+            return size < 24 or sum(sub[0] == "float" for sub, _, _ in self.fields(ty)) <= 1
+        if ty[0] in ("opt", "err") and align == 8:
+            payload = ty[-1]
+            return (size == 16 and payload[0] in SCALARS or
+                    size == 24 and (payload[0] == "slice" or self.word_fields(payload) == 2))
+        return False
+
+
+SCALARS = {"int", "float", "enum", "bool", "ref"}
+
 
 @dataclass
-class VectorArg:
+class Part:
+    kind: str
+    size: int
+    align: int
+    count: int
+    first: int = 0
+
+    def describe(self, target, limit):
+        pieces = [self.kind, str(self.size), str(self.align)]
+        for n in range(self.count):
+            index = self.first + n
+            if self.kind == "hfa":
+                width = self.size // self.count
+                pieces.append(f"{n * width}+{width}f{index}")
+            else:
+                width = 8 if self.kind in ("indirect", "address") else min(8, self.size - 8 * n)
+                place = f"r{arg_register(target, index)}" if index < limit else f"s{(index - limit) * 8}"
+                pieces.append(f"{8 * n}+{width}{place}")
+        return ":".join(pieces)
+
+
+class Abi:
+    def __init__(self, case, target, speed):
+        layout = case.layout
+        arg_limit = arg_regs(target)
+        fp_limit = 4 if target.windows else 8
+        self.params = []
+        fp = gp = 0
+        for ty in case.param_types:
+            size, align = layout.of(ty)
+            hfa = layout.hfa(ty)
+            if ty[0] == "void":
+                part = Part("void", size, align, 0)
+            elif ty[0] == "ref" and ty[1][0] in ("arr", "union"):
+                part = Part("address", size, align, 1)
+            elif ty[0] in SCALARS:
+                part = Part("scalar", size, align, 1)
+            elif ty[0] == "slice":
+                part = Part("slice", size, align, 2)
+            elif hfa and fp + hfa <= fp_limit:
+                part = Part("hfa", size, align, hfa, fp)
+                fp += hfa
+            else:
+                part = Part("indirect", size, align, 1)
+            self.params.append(part)
+            if part.kind != "hfa":
+                gp += part.count
+        ty = case.ret_ty
+        size, align = layout.of(ty)
+        if ty[0] == "void":
+            self.result = Part("void", size, align, 0)
+        elif ty[0] in SCALARS:
+            self.result = Part("scalar", size, align, 1)
+        elif ty[0] == "slice":
+            self.result = Part("slice", size, align, 2)
+        elif layout.hfa(ty):
+            self.result = Part("hfa", size, align, layout.hfa(ty))
+        elif layout.old_return(ty) or speed and 0 < size <= 32 and ty[0] != "vec":
+            self.result = Part("tuple", size, align, (size + 7) // 8)
+        else:
+            self.result = Part("hidden", size, align, 0)
+        self.sret = self.result.kind == "hidden"
+        extended = target.mir == "amd64" and len(self.params) >= 4 and not self.sret
+        limit = 9 if extended else arg_limit
+        legacy = {name for (name, _), ty, part in zip(case.function.params, case.param_types, self.params)
+                  if part.kind == "indirect" and layout.word_fields(ty) in (1, 2)}
+        projects = any(inst.op.startswith("field.") and inst.args[0][0] in legacy
+                       for block in case.function.blocks for inst in block.instrs)
+        if projects and gp + sum(part.size // 8 - 1 for (name, _), part in zip(case.function.params, self.params)
+                                 if name in legacy) <= (4 if target.windows else 6):
+            for (name, _), part in zip(case.function.params, self.params):
+                if name in legacy:
+                    part.kind, part.count = "tuple", part.size // 8
+                    gp += part.count - 1
+        first = 0
+        for part, ty in zip(self.params, case.param_types):
+            if part.kind == "hfa":
+                continue
+            count = (part.size + 7) // 8
+            if (speed and part.kind == "indirect" and 0 < part.size <= 32 and ty[0] != "vec"
+                    and gp + count - 1 <= limit):
+                part.kind, part.count = "tuple", count
+                gp += count - 1
+            part.first = first
+            first += part.count
+        self.limit = max(8, gp) if extended and 6 < gp <= 9 else arg_limit
+        self.fp_ret = self.result.count if self.result.kind == "hfa" else 0
+        self.gp_ret = 0 if self.fp_ret else self.result.count
+        self.metadata = dict(abi=1, eligible=int(speed), gp_limit=self.limit, gp_used=min(gp, self.limit),
+                             fp_used=fp, stack_words=max(0, gp - self.limit), sret=8 if self.sret else -1,
+                             ret_words=self.gp_ret, ret_fp=self.fp_ret, ext_args=int(self.limit > arg_limit),
+                             result=self.result.describe(target, 4),
+                             params=",".join(p.describe(target, self.limit) for p in self.params) or "-")
+
+    def check(self, header):
+        for key, expected in self.metadata.items():
+            if header.get(key) != str(expected):
+                raise Unsupported("malformed_mir", f"ABI {key}: expected {expected}, got {header.get(key)}")
+
+
+@dataclass
+class IndirectArg:
     elem: tuple
     value: str
     cell: bool = True
@@ -207,12 +338,12 @@ class Placement:
         self.layout = layout
         self.bases = {}
 
-    def vector_pointer(self, ctx, value, ty):
+    def indirect_pointer(self, ctx, value, ty):
         tag = 2 + len(self.bases)
         if tag >= SRET_TAG:
             raise Unsupported("too_large", "too many memory regions")
         base = (tag << 56) + 0x10000
-        self.bases[f"vec{tag}"] = (tag, base, VectorArg(ty, value))
+        self.bases[f"vec{tag}"] = (tag, base, IndirectArg(ty, value))
         return ctx.tag(bits(base, 64), tag)
 
     def region_base(self, rid):
@@ -262,6 +393,23 @@ class Placement:
             out.append((offset, 8, self.pointer(ctx, value), guard))
         elif kind == "vec":
             out.append((offset, ty[1] * ty[2] // 8, value, guard))
+        elif kind == "enum":
+            size, _ = self.layout.of(ty)
+            out.append((offset, size, extract(8 * size - 1, 0, value, 64), guard))
+        elif kind == "void":
+            return out
+        elif kind == "arr":
+            size, _ = self.layout.of(ty[2])
+            values = self.shared.inputs.values
+            for i in range(ty[1]):
+                leaves = [f"(select {leaf} {bits(i, 64)})" for leaf in value[1]]
+                self.pieces(ctx, values.unflatten(leaves, ty[2]), ty[2], offset + i * size, guard, out)
+        elif kind == "union":
+            out.append((offset, 8, value[1], guard))
+            for i, (_, sub) in enumerate(self.layout.types.variants(ty[1])):
+                if sub:
+                    active = and_(guard, eq_(value[1], bits(i, 64)))
+                    self.pieces(ctx, value[2][i], sub, offset + 8, active, out)
         elif kind == "struct":
             for item, (sub, at, _) in zip(value[1], self.layout.fields(ty)):
                 self.pieces(ctx, item, sub, offset + at, guard, out)
@@ -277,8 +425,27 @@ class Placement:
             raise Unsupported("unsupported_abi", f"{tv.type_text(ty)} in memory")
         return out
 
-    def words(self, ctx, value, ty):
+    def bytes_of(self, ctx, value, ty):
+        size, _ = self.layout.of(ty)
+        if size > 4096:
+            raise Unsupported("too_large", "aggregate argument larger than 4096 bytes")
+        cells = [ctx.fresh("(_ BitVec 8)", "padding") for _ in range(size)]
+        for offset, width, term, guard in self.pieces(ctx, value, ty, 0, "true", []):
+            for i in range(width):
+                byte = extract(8 * i + 7, 8 * i, term, width * 8)
+                cells[offset + i] = ctx.bind(ite(guard, byte, cells[offset + i]), "(_ BitVec 8)")
+        return cells
+
+    def words(self, ctx, value, ty, part=None):
         kind = ty[0]
+        if part and part.kind == "tuple":
+            cells = self.bytes_of(ctx, value, ty)
+            cells += [bits(0, 8)] * (-len(cells) % 8)
+            return [ctx.bind(E.concat(*reversed(cells[i:i + 8]))) for i in range(0, len(cells), 8)]
+        if part and part.kind == "hfa":
+            return [zext(field, 8 * part.size // part.count, 64) for field in value[1]]
+        if part and part.kind == "indirect" and kind != "vec":
+            return [self.indirect_pointer(ctx, value, ty)]
         if kind == "int":
             return [(sext if ty[2] else zext)(value, ty[1], 64)]
         if kind == "float":
@@ -294,7 +461,7 @@ class Placement:
         if kind == "vec":
             if ty[3] == "f":
                 raise Unsupported("float_arith", f"{tv.type_text(ty)} parameter")
-            return [self.vector_pointer(ctx, value, ty)]
+            return [self.indirect_pointer(ctx, value, ty)]
         if kind == "void":
             return []
         raise Unsupported("unsupported_abi", f"{tv.type_text(ty)} parameter")
@@ -303,21 +470,20 @@ class Placement:
         regions = {}
         for rid in list(self.bases):
             tag, base, region = self.bases[rid]
-            if isinstance(region, VectorArg):
-                size = region.elem[1] * region.elem[2] // 8
-                cells = {base + i: ctx.bind(extract(8 * i + 7, 8 * i, region.value), "(_ BitVec 8)") for i in range(size)}
+            if isinstance(region, IndirectArg):
+                ctx.bounds[tag] = (base, self.layout.of(region.elem)[0])
+                cells = {base + i: cell for i, cell in enumerate(self.bytes_of(ctx, region.value, region.elem))}
                 regions[tag] = E.Region(tag, E.BytesInit(cells, E.FreshInit(f"pad{tag}_")), writable=False)
                 continue
             content = memory[rid]
             if region.cell:
-                out = self.pieces(ctx, content, region.elem, 0, "true", [])
-                cells = {}
-                for offset, size, term, _ in out:
-                    for i in range(size):
-                        cells[base + offset + i] = ctx.bind(extract(8 * i + 7, 8 * i, term), "(_ BitVec 8)")
+                ctx.bounds[tag] = (base, self.layout.of(region.elem)[0])
+                cells = {base + i: cell for i, cell in enumerate(self.bytes_of(ctx, content, region.elem))}
                 init = E.BytesInit(cells, E.FreshInit(f"pad{tag}_"))
             else:
                 size = self.element_size(region)
+                if region.count is not None:
+                    ctx.bounds[tag] = (base, region.count * size)
                 init = E.ElementInit(base, size, content[0], 8 * size)
             regions[tag] = E.Region(tag, init)
         return regions
@@ -386,12 +552,20 @@ class Case:
         side = tv.Side(module, "a", steps, self.shared)
         self.pre = side.run_top(self.function, self.args, self.memory)
         self.cyclic = side.cyclic
-        self.words = []
-        for value, ty in zip(self.args, self.param_types):
-            self.words.extend(self.place.words(self.ctx, value, ty))
         for rid, region in self.shared.regions.items():
             if region.observable:
                 self.place.region_base(rid)
+
+    def prepare(self, stage, header):
+        boundary = any(inst.extern or inst.op == "buffer.as_bytes" for block in self.function.blocks for inst in block.instrs)
+        self.abi = Abi(self, stage.target, stage.level == "opt" and not boundary)
+        if stage.strict:
+            self.abi.check(header)
+        self.words = []
+        self.fp = []
+        for value, ty, part in zip(self.args, self.param_types, self.abi.params):
+            group = self.fp if part.kind == "hfa" else self.words
+            group.extend(self.place.words(self.ctx, value, ty, part))
 
     def ret_pieces(self):
         if self.ret_ty[0] == "void":
@@ -404,13 +578,6 @@ class Case:
 def layout_ok(header):
     if header.get("is_main") == "1":
         raise Unsupported("unsupported_abi", "main")
-
-
-def placement(target, header, count_words):
-    count = arg_regs(target)
-    if header.get("ext_args") == "1":
-        count = count_words
-    return count
 
 
 SORTED = re.compile(r"^\((?:declare-const|define-fun) (\S+) (?:\(\) )?\(_ BitVec (\d+)\)")
@@ -593,36 +760,42 @@ def compare_return(case, ctx, state, words, sret):
         got = zext(extract(width - 1, 0, words[0], 64), width, 64)
         return eq_(got, expected), (expected, got)
     if words is not None:
+        width = case.abi.result.size * 8
+        total = len(words) * 64
+        if case.abi.fp_ret:
+            lane = width // case.abi.fp_ret
+            words = [extract(lane - 1, 0, register, 64) for register in words]
+            total = width
+        if total < width:
+            raise Unsupported("malformed_mir", "return larger than its registers")
+        raw = E.concat(*reversed(words))
+        if width < total:
+            terms.append(eq_(extract(total - 1, width, raw, total), bits(0, total - width)))
         for offset, size, term, guard in pieces:
-            index = offset // 8
-            low = offset % 8
-            if index >= len(words) or low + size > 8:
-                raise Unsupported("unsupported_abi", "a register return that splits a field")
-            value = extract(8 * (low + size) - 1, 8 * low, words[index])
+            value = extract(8 * (offset + size) - 1, 8 * offset, raw, total)
             terms.append(or_(not_(guard), eq_(value, term)))
         return and_(*terms), shown
+    for offset in (-8, case.abi.result.size):
+        at = ctx.tag(bits(sret + offset, 64), SRET_TAG)
+        value, _ = post_bytes(ctx, state, at, 8)
+        terms.append(eq_(value, bits(0xCFEAD04758B72139, 64)))
     for offset, size, term, guard in pieces:
         value, _ = post_bytes(ctx, state, ctx.tag(bits(sret + offset, 64), SRET_TAG), size)
         terms.append(or_(not_(guard), eq_(value, term)))
     return and_(*terms), shown
 
 
-def return_words(case, header):
-    words = int(header.get("ret_words", "1"))
-    kind = case.ret_ty[0]
-    if kind == "void":
-        return 0, False
-    if kind in ("int", "bool", "enum", "float"):
-        return 1, False
-    if kind == "slice":
-        return 2, False
-    if kind == "vec":
-        if case.ret_ty[3] == "f":
-            raise Unsupported("float_arith", f"{tv.type_text(case.ret_ty)} result")
-        return 0, True
-    if words == 0:
-        return 0, True
-    return words, False
+def result_region(ctx, base, size):
+    ctx.bounds[SRET_TAG] = (base, size)
+    cells = {base + at + i: bits((0xCFEAD04758B72139 >> (8 * i)) & 255, 8)
+             for at in (-8, size) for i in range(8)}
+    return E.Region(SRET_TAG, E.BytesInit(cells, E.FreshInit("sret")))
+
+
+def return_words(case):
+    if case.ret_ty[0] == "vec" and case.ret_ty[3] == "f":
+        raise Unsupported("float_arith", f"{tv.type_text(case.ret_ty)} result")
+    return case.abi.gp_ret + case.abi.fp_ret, case.abi.sret
 
 
 class MirStage:
@@ -632,8 +805,10 @@ class MirStage:
     def feasible(self, case):
         return Feasible(self.solver, case) if self.solver is not None else None
 
-    def __init__(self, target, text):
+    def __init__(self, target, text, level="opt", strict=False):
         self.target = target
+        self.level = level
+        self.strict = strict
         self.functions = parse_mir(text)
 
     def has(self, name):
@@ -653,7 +828,10 @@ class MirStage:
         regs = {f"r{n}": ctx.fresh("(_ BitVec 64)", f"r{n}_") for n in range(31)}
         regs["sp"] = bits(MIR_SP, 64)
         stack = {}
-        count = placement(target, header, len(case.words))
+        case.prepare(self, header)
+        count = case.abi.limit
+        for index, word in enumerate(case.fp):
+            regs[f"fa{index}"] = word
         for index, word in enumerate(case.words):
             if index < count:
                 regs[f"r{arg_register(target, index)}"] = word
@@ -661,19 +839,19 @@ class MirStage:
                 at = INARG_BASE + 8 * (index - count)
                 for i in range(8):
                     stack[at + i] = extract(8 * i + 7, 8 * i, word)
-        nwords, sret = return_words(case, header)
+        nwords, sret = return_words(case)
         mem = case.place.initial(ctx, case.memory)
         mem[E.TAG_STACK] = E.Region(E.TAG_STACK, E.BytesInit(stack, E.FreshInit("stk")))
         sret_base = (SRET_TAG << 56) + 0x1000
         if sret:
             regs["r8"] = bits(sret_base, 64)
-            mem[SRET_TAG] = E.Region(SRET_TAG, E.FreshInit("sret"))
+            mem[SRET_TAG] = result_region(ctx, sret_base, case.abi.result.size)
         flags = {flag: ctx.fresh("Bool", f"{flag}_") for flag in ("N", "Z", "C", "V")}
         regs[WORLD] = case.world
         state = E.State(regs, flags, mem)
         program = lifter.program(mangle(name))
         return SimpleNamespace(lifter=lifter, program=program, function=function, state=state, nwords=nwords,
-                               sret=sret, sret_base=sret_base)
+                               fp=case.abi.fp_ret, sret=sret, sret_base=sret_base)
 
     def cut_state(self, case, setup):
         ctx = case.ctx
@@ -684,14 +862,15 @@ class MirStage:
         mem = case.place.initial(ctx, case.memory)
         mem[E.TAG_STACK] = E.Region(E.TAG_STACK, E.FreshInit("stk"))
         if setup.sret:
-            mem[SRET_TAG] = E.Region(SRET_TAG, E.FreshInit("sret"))
+            mem[SRET_TAG] = result_region(ctx, setup.sret_base, case.abi.result.size)
         flags = {flag: ctx.fresh("Bool", f"{flag}_") for flag in ("N", "Z", "C", "V")}
         return E.State(regs, flags, mem)
 
     def returned_words(self, setup, final):
         if setup.sret:
             return None
-        return [final.regs.get(f"r{i}", bits(0, 64)) for i in range(setup.nwords)]
+        prefix = "fa" if setup.fp else "r"
+        return [final.regs[f"{prefix}{i}"] for i in range(setup.nwords)]
 
     def check(self, case, name, steps):
         ctx = case.ctx
@@ -702,7 +881,7 @@ class MirStage:
         guard_vector_loops(machine, program, lifter, self.feasible(case))
         outcome = machine.run(program, state)
         final = outcome.state if outcome.state is not None else state
-        words = [final.regs.get(f"r{i}", bits(0, 64)) for i in range(nwords)] if not sret else None
+        words = self.returned_words(setup, final)
         same_ret, shown = compare_return(case, ctx, final, words, sret_base)
         same_memory = compare_memory(case, ctx, final, "true")
         post = PostResult(outcome.returned, outcome.trap, same_ret, same_memory, shown)
@@ -738,17 +917,17 @@ class ObjStage:
         lifter.opaque = case.shared.opaque
         function = self.obj.functions[mangle(name).lstrip("_")]
         program = lifter.program(function)
-        count = placement(target, header, len(case.words))
+        case.prepare(self.mir, header)
+        count = case.abi.limit
+        stack_args = lifter.stack_arguments(STACK_TOP)
         if target.arm:
             sp0 = STACK_TOP
-            stack_args = sp0
             names = [f"x{n}" for n in range(31)]
             vectors = [f"v{n}" for n in range(32)]
             flag_names = ("N", "Z", "C", "V")
             saved = SAVED_ARM
         else:
             sp0 = STACK_TOP - 8
-            stack_args = sp0 + 8 + (32 if target.windows else 0)
             names = list(REGS)
             vectors = [f"xmm{n}" for n in range(32 if target.vector_bits == 512 else 16)]
             flag_names = FLAGS
@@ -761,10 +940,12 @@ class ObjStage:
             regs[reg] = ctx.fresh(lifter.sort(reg), f"{reg}_")
         regs["sp" if target.arm else "rsp"] = bits(sp0, 64)
         stack = {}
+        for index, word in enumerate(case.fp):
+            regs[vectors[index]] = zext(word, 64, 128 if target.arm else target.vector_bits)
         stack_words = 0
         for index, word in enumerate(case.words):
             if index < count:
-                regs[physical(target, arg_register(target, index))] = word
+                regs[lifter.gp_argument(index)] = word
             else:
                 at = stack_args + 8 * (index - count)
                 stack_words += 1
@@ -779,14 +960,14 @@ class ObjStage:
         if target.windows:
             top = max(top, sp0 + 40)
         lifter.frame = SimpleNamespace(sp0=sp0, top=top, redzone=0 if (target.arm or target.windows) else 128)
-        nwords, sret = return_words(case, header)
+        nwords, sret = return_words(case)
         mem = case.place.initial(ctx, case.memory)
         mem[E.TAG_STACK] = E.Region(E.TAG_STACK, E.BytesInit(stack, E.FreshInit("stk")))
         mem[IMAGE >> 56] = E.Region(IMAGE >> 56, ImageInit(self.obj, lifter.islands), writable=False)
         sret_base = (SRET_TAG << 56) + 0x1000
         if sret:
-            regs[physical(target, 8)] = bits(sret_base, 64)
-            mem[SRET_TAG] = E.Region(SRET_TAG, E.FreshInit("sret"))
+            regs[lifter.sret_register] = bits(sret_base, 64)
+            mem[SRET_TAG] = result_region(ctx, sret_base, case.abi.result.size)
         regs[WORLD] = case.world
         initial = dict(regs)
         flags = {name: ctx.fresh("Bool", f"{name}_") for name in flag_names}
@@ -811,13 +992,13 @@ class ObjStage:
             sp_name = "sp" if target.arm else "rsp"
             expected_sp = sp0 if target.arm else sp0 + 8
             ok.append(eq_(final.regs[sp_name], bits(expected_sp, 64)))
-        if header.get("c_return") == "1" and not target.arm:
-            return_regs = ["rax", "rdx"]
-        else:
-            return_regs = [physical(target, i) for i in range(2)] if not target.arm else ["x0", "x1", "x2"]
-            if not target.arm and nwords > 2:
-                return_regs = [physical(target, i) for i in range(nwords)]
-        words = [final.regs[return_regs[i]] for i in range(nwords)] if not sret else None
+        words = None
+        if case.abi.fp_ret:
+            width = 128 if target.arm else target.vector_bits
+            words = [extract(63, 0, final.regs[vectors[i]], width) for i in range(nwords)]
+        elif not sret:
+            names = lifter.return_registers(header.get("c_return") == "1")
+            words = [final.regs[names[i]] for i in range(nwords)]
         same_ret, shown = compare_return(case, ctx, final, words, sret_base)
         same_memory = compare_memory(case, ctx, final, "true")
         post = PostResult(outcome.returned, outcome.trap, same_ret, same_memory, shown)
@@ -960,8 +1141,50 @@ def prove(solver, problem):
     return found
 
 
+def split_sum_return(script, check):
+    equality = next((line for line in script if line.startswith("(define-fun same_ret () Bool (= ")), None)
+    if not equality or "(not same_ret)" not in check:
+        return None
+    sums = {}
+    for line in script:
+        if line.startswith("(define-fun ") and "(bvadd " in line:
+            definition = parse_smt(line)[0]
+            body = definition[-1]
+            if body[0] == "bvadd" and len(body) == 3:
+                sums[definition[1]] = body
+
+    def terms(root):
+        pending = [root]
+        result = []
+        while pending:
+            part = pending.pop()
+            node = sums.get(part) if isinstance(part, str) else part
+            if node and node[0] == "bvadd" and len(node) == 3:
+                pending.extend(node[1:])
+                if len(result) + len(pending) > 16:
+                    return []
+            elif isinstance(part, str):
+                result.append(part)
+            else:
+                return []
+        return result
+
+    left, right = map(terms, parse_smt(equality)[0][-1][1:])
+    if len(left) < 3 or len(left) != len(right):
+        return None
+    stronger = and_(*(eq_(a, b) for a, b in zip(left, right)))
+    return check.replace("(not same_ret)", not_(stronger))
+
+
 def prove_uncached(solver, problem):
-    products = check_command(problem.script) == PORTFOLIO
+    command = check_command(problem.script)
+    if command == BIT_BLAST and not problem.bounded:
+        stronger = split_sum_return(problem.script, problem.check)
+        if stronger is not None:
+            verdict, errors = run_concrete(solver, problem.script, stronger)
+            if verdict == "unsat" and not errors:
+                return "unsat", {}
+    products = command == PORTFOLIO
     divides = any(head in line for line in problem.script for head in DIVIDE)
     abstracted = abstract(problem.script, problem.check) if divides or products else None
     if abstracted is not None and not divides and len(abstracted[0]) - len(problem.script) > PRODUCT_ABSTRACT_ASSERT_LIMIT:
@@ -1055,7 +1278,7 @@ class Build:
 
 
 def stages(build, source, level, target, layers):
-    mir = MirStage(target, build.mir(source, level, target))
+    mir = MirStage(target, build.mir(source, level, target), level, Path(source).resolve() == ABI_CORPUS)
     out = []
     if "mir" in layers:
         out.append(mir)
@@ -1066,6 +1289,10 @@ def stages(build, source, level, target, layers):
 
 def run_source(solver, build, source, levels, targets, layers, steps, totals, verbose, cut=None, cuts=None,
                checks=True):
+    expected = None
+    exact_abi = 0
+    if Path(source).resolve() == ABI_CORPUS:
+        expected = set(re.findall(r"^(?:pub )?fn (\w+)\(", ABI_CORPUS.read_text(), re.M))
     for level in levels:
         for target in targets:
             ssa_text = build.ssa(source, level, target)
@@ -1073,6 +1300,15 @@ def run_source(solver, build, source, levels, targets, layers, steps, totals, ve
                 key = (target.name, stage.layer)
                 if checks:
                     report = check_stage(solver, ssa_text, stage, steps, f"{target.name}/{stage.layer} --{level}")
+                    if expected is not None:
+                        missing = expected - {title.split()[0] for title in report.proved}
+                        if (not expected or missing or report.bounded or report.refuted or report.unknown
+                                or report.skipped):
+                            tv.print_report(str(source), report, steps, True)
+                            detail = ", ".join(sorted(missing)) or tv.summary(report)
+                            raise Unsupported("malformed_mir", f"{target.name}/{stage.layer} --{level}: "
+                                              f"aggregate ABI proof failure: {detail}")
+                        exact_abi += len(report.proved)
                     if verbose or report.refuted or report.unknown:
                         tv.print_report(f"{source} {target.name}/{stage.layer} --{level}", report, steps, verbose)
                     totals.setdefault(key, tv.Report()).extend(report)
@@ -1086,6 +1322,7 @@ def run_source(solver, build, source, levels, targets, layers, steps, totals, ve
                     record.failed += found.failed
                     record.skipped += found.skipped
                     record.steps |= found.steps
+    return exact_abi
 
 
 def check_cutpoints(solver, ssa_text, stage, steps, label, names):
@@ -1157,10 +1394,12 @@ def main(argv=None):
         if args.ci:
             plan += [(source, planned(targets, tiers), args.layer or ["obj"], None, True) for source, tiers in CI_PLAN]
             plan += [(source, planned(targets, tiers), ["mir"], names, False) for source, tiers, names in CUT_PLAN]
+        exact_abi = 0
         for source, chosen, picked, cut, checks in plan:
             try:
-                run_source(solver, build, source, levels, chosen, picked, args.steps, totals, args.verbose, cut, cuts,
-                           checks)
+                modes = LEVELS if not args.level and Path(source).resolve() == ABI_CORPUS else levels
+                exact_abi += run_source(solver, build, source, modes, chosen, picked, args.steps, totals,
+                                        args.verbose, cut, cuts, checks)
             except Unsupported as error:
                 if Path(source).resolve().parent == CORPUS:
                     print(f"tv-direct: {error.detail}", file=sys.stderr)
@@ -1169,6 +1408,10 @@ def main(argv=None):
                 print(f"tv-direct: SKIP:{error.reason} {source}: {error.detail}")
                 if error.reason in ("does_not_compile", "malformed_mir"):
                     hard_fail = True
+        if exact_abi:
+            print(f"tv-direct aggregate ABI: {exact_abi} exact proofs")
+            if args.ci and args.min_proved is None:
+                floor += exact_abi
         total = tv.Report()
         for (short, layer), report in totals.items():
             print(f"tv-direct [{short}/{layer}]: {tv.summary(report)}")

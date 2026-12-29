@@ -388,7 +388,7 @@ fn niche_word_offset(module: ir::Module, elem: []u8) -> ?NicheWord {
                 continue;
             }
             offset = round_up(offset, inner.align);
-            if has_niche(module, field_bytes) {
+            if ir::has_abi_niche(module, field_bytes) {
                 let within = niche_word_offset(module, field_bytes) orelse return null;
                 return NicheWord { offset: offset + within.offset, size: within.size };
             }
@@ -396,7 +396,7 @@ fn niche_word_offset(module: ir::Module, elem: []u8) -> ?NicheWord {
         }
         return null;
     }
-    if has_niche(module, elem) {
+    if ir::has_abi_niche(module, elem) {
         let shape = shape_of_bytes(module, elem, 1);
         return NicheWord { offset: 0, size: shape.size };
     }
@@ -417,6 +417,12 @@ fn (var self: Selector) select_optional(var mem_r: mem::Region, module: ir::Modu
                 return null;
             }
             if !layout.niche and layout.shape.class == Class::Aggregate {
+                if self.tagged_return(node.result.type_name) {
+                    let zero = self.imm_reg_nz(var mem_r, 0);
+                    if self.tagged_tuple(var mem_r, module, node, zero, layout.offset, null) {
+                        return null;
+                    }
+                }
                 let dest = self.build_dest(var mem_r, module, node.result.name) orelse return self.fail_op(var mem_r, module, node);
                 self.zero_bytes_at(var mem_r, dest.base, dest.offset, layout.shape.size);
                 self.finish_build(var mem_r, node.result.name, dest);
@@ -433,8 +439,11 @@ fn (var self: Selector) select_optional(var mem_r: mem::Region, module: ir::Modu
                 self.set_val(var mem_r, node.result.name, self.val(value.name));
                 return null;
             }
-            let dest = self.build_dest(var mem_r, module, node.result.name) orelse return self.fail_op(var mem_r, module, node);
             let one = self.imm_reg_nz(var mem_r, 1);
+            if self.tagged_tuple(var mem_r, module, node, one, layout.offset, value) {
+                return null;
+            }
+            let dest = self.build_dest(var mem_r, module, node.result.name) orelse return self.fail_op(var mem_r, module, node);
             self.store(var mem_r, one, dest.base, dest.offset, 1);
             if !self.built_in_place(value.name) {
                 let payload = self.shapes.of(module, value.type_name);
@@ -461,7 +470,7 @@ fn (var self: Selector) select_optional(var mem_r: mem::Region, module: ir::Modu
                     tested = self.func.new_vreg();
                     self.load(var mem_r, tested, address, layout.word, layout.word_size, false);
                 }
-            } else if source_held.kind == ValKind::Pair or source_held.kind == ValKind::Triple {
+            } else if source_held.kind == ValKind::Pair or source_held.kind == ValKind::Triple or source_held.kind == ValKind::WordTuple {
                 tested = self.func.new_vreg();
                 self.op_imm(var mem_r, MOp::AndImm, tested, source_held.reg, 255);
             } else {
@@ -484,6 +493,10 @@ fn (var self: Selector) select_optional(var mem_r: mem::Region, module: ir::Modu
             }
             let source_held = self.val(source.name);
             let result_shape = self.shapes.of(module, node.result.type_name);
+            if self.tuple_payload(var mem_r, module, source_held, node.result.type_name, result_shape, layout.offset) |value| {
+                self.set_val(var mem_r, node.result.name, value);
+                return null;
+            }
             if source_held.kind == ValKind::Pair and layout.offset == 8 and
                 (result_shape.class == Class::Scalar or (result_shape.class == Class::Float and result_shape.size == 8)) {
                 let normalized = self.normalize(var mem_r, source_held.reg2, result_shape);
@@ -515,8 +528,11 @@ fn (var self: Selector) select_union(var mem_r: mem::Region, module: ir::Module,
                 return self.fail_op(var mem_r, module, node);
             }
             let variant = module.union_variant(node.result.type_name, node.immediate) orelse return self.fail_op(var mem_r, module, node);
-            let dest = self.build_dest(var mem_r, module, node.result.name) orelse return self.fail_op(var mem_r, module, node);
             let tag = self.imm_reg(var mem_r, variant.index);
+            if self.tagged_tuple(var mem_r, module, node, tag, 8, node.args.get(0)) {
+                return null;
+            }
+            let dest = self.build_dest(var mem_r, module, node.result.name) orelse return self.fail_op(var mem_r, module, node);
             self.store(var mem_r, tag, dest.base, dest.offset, 8);
             if node.args.get(0) |payload| {
                 if !self.built_in_place(payload.name) {
@@ -538,6 +554,11 @@ fn (var self: Selector) select_union(var mem_r: mem::Region, module: ir::Module,
         },
         UnionTag => {
             let source = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
+            let held = self.val(source.name);
+            if held.kind == ValKind::WordTuple {
+                self.set_val(var mem_r, node.result.name, reg_val(held.reg));
+                return null;
+            }
             let base = if module.names.is_reference_type(source.type_name) {
                 self.reg_nz(var mem_r, module, source)
             } else {
@@ -799,34 +820,9 @@ fn (var self: Selector) select_array_swap(var mem_r: mem::Region, module: ir::Mo
     return null;
 }
 
-fn has_niche(module: ir::Module, typ_name: []u8) -> bool {
-    if mem::starts_with(typ_name, "&") or typ::is_func_spelling(typ_name) or
-        has_prefix_generic(typ_name, "std::mem::Box<") or has_prefix_generic(typ_name, "std::arena::Handle<") {
-        return true;
-    }
-    if typ::optional_elem(typ_name) |_| {
-        return false;
-    }
-    if module.zero_niche_base(typ_name) |_| {
-        return true;
-    }
-    if module.structs.at(typ_name) |declared| {
-        var index = 0;
-        while declared.fields.at(index) |field| {
-            index = index + 1;
-            let field_type = ir::name_text(module.names, field.type_name);
-            let field_bytes = field_type.as_bytes();
-            if has_niche(module, field_bytes) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 fn niche_optional_elem(module: ir::Module, name: []u8) -> ?[]u8 {
     if typ::optional_elem(name) |elem| {
-        if has_niche(module, elem) {
+        if ir::has_abi_niche(module, elem) {
             return elem;
         }
     }

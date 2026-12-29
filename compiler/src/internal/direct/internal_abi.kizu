@@ -1,0 +1,493 @@
+import compiler::internal::hostabi;
+import compiler::internal::ir;
+import std::array;
+import std::mem;
+
+pub fn internal_abi_epoch() -> i64 {
+    return 1;
+}
+
+enum AbiKind {
+    Void,
+    Scalar,
+    Address,
+    SlicePair,
+    HomogeneousFloat,
+    WordTuple,
+    IndirectAggregate,
+    HiddenResult,
+}
+
+struct AbiPart {
+    kind: AbiKind,
+    size: i64,
+    align: i64,
+    first: i64,
+    count: i64,
+    mask: i64,
+    guards: i64,
+    guard_count: i64,
+}
+
+struct InternalAbiPlan {
+    eligible: bool,
+    result: AbiPart,
+    params: i64,
+    param_count: i64,
+    gp_limit: i64,
+    gp_used: i64,
+    fp_used: i64,
+    stack_words: i64,
+}
+
+struct InternalAbi {
+    by_name: array::Array<i64>,
+    plans: array::Array<InternalAbiPlan>,
+    parts: array::Array<AbiPart>,
+    guards: array::Array<AbiGuard>,
+}
+
+fn new_internal_abi(var r: mem::Region) -> InternalAbi {
+    return InternalAbi {
+        by_name: array::new<i64>(var r),
+        plans: array::new<InternalAbiPlan>(var r),
+        parts: array::new<AbiPart>(var r),
+        guards: array::new<AbiGuard>(var r)
+    };
+}
+
+fn (self: InternalAbi) clone(var r: mem::Region) -> InternalAbi {
+    return InternalAbi {
+        by_name: self.by_name.clone(var r),
+        plans: self.plans.clone(var r),
+        parts: self.parts.clone(var r),
+        guards: self.guards.clone(var r)
+    };
+}
+
+fn (self: InternalAbi) plan(name: ir::Name) -> InternalAbiPlan {
+    return self.plans.get_or_panic(self.by_name.get_or_panic(ir::name_id(name)) - 1);
+}
+
+fn (self: InternalAbi) param(plan: InternalAbiPlan, index: i64) -> AbiPart {
+    return self.parts.get_or_panic(plan.params + index);
+}
+
+fn (var self: InternalAbi) import_part(var r: mem::Region, other: InternalAbi, part: AbiPart) -> AbiPart {
+    var local = part;
+    local.guards = self.guards.len();
+    for 0..part.guard_count |i| {
+        self.guards.push(var r, other.guards.get_or_panic(part.guards + i));
+    }
+    return local;
+}
+
+fn (var self: InternalAbi) import_name(var r: mem::Region, other: InternalAbi, global_id: i64) -> void {
+    let slot = other.by_name.get(global_id) orelse 0;
+    if slot == 0 {
+        self.by_name.push(var r, 0);
+        return;
+    }
+    let plan = other.plans.get_or_panic(slot - 1);
+    var local = plan;
+    local.result = self.import_part(var r, other, plan.result);
+    local.params = self.parts.len();
+    for 0..plan.param_count |i| {
+        let part = self.import_part(var r, other, other.param(plan, i));
+        self.parts.push(var r, part);
+    }
+    self.plans.push(var r, local);
+    self.by_name.push(var r, self.plans.len());
+    return;
+}
+
+fn abi_part(kind: AbiKind, shape: Shape, count: i64) -> AbiPart {
+    return AbiPart {
+        kind: kind,
+        size: shape.size,
+        align: shape.align,
+        first: 0,
+        count: count,
+        mask: 0,
+        guards: 0,
+        guard_count: 0
+    };
+}
+
+fn (self: AbiPart) fp_info() -> FpStructInfo {
+    if self.kind == AbiKind::HomogeneousFloat {
+        return FpStructInfo { count: self.count, width: self.size / self.count };
+    }
+    return no_fp_struct();
+}
+
+fn (self: AbiPart) gp_count() -> i64 {
+    if self.kind == AbiKind::HomogeneousFloat or self.kind == AbiKind::HiddenResult {
+        return 0;
+    }
+    return self.count;
+}
+
+fn internal_abi_target(arch: Arch, format: Format) -> bool {
+    return (arch == Arch::Amd64 and format == Format::Elf) or
+        (arch == Arch::Amd64Windows and format == Format::Coff) or
+        (arch == Arch::Arm64 and (format == Format::Elf or format == Format::MachO));
+}
+
+fn (var self: Selector) prepare_functions(var r: mem::Region, module: ir::Module, format: Format, runtime: bool) -> void {
+    self.stacks_variadics = format == Format::MachO and !is_x86(self.arch);
+    self.words_variadics = format == Format::Coff and !is_x86(self.arch);
+    self.shapes.cover(var r, module);
+    self.collect_functions(var r, module);
+    let enable = module.optimized and module.optimize_for_speed and !module.debug_info and
+        !runtime and !self.freestanding and internal_abi_target(self.arch, format);
+    self.plan_internal_abi(var r, module, enable);
+    return;
+}
+
+pub fn (var self: Selector) index_functions(var r: mem::Region, module: ir::Module) -> void {
+    let format = if self.arch == Arch::Amd64Windows { Format::Coff } else { Format::Elf };
+    return self.prepare_functions(var r, module, format, false);
+}
+
+fn abi_matches_arg(module: ir::Module, param: ir::Param, arg: ir::Name, declared: ?ir::Param) -> bool {
+    if declared |signature| {
+        if param.passing != signature.passing or !ir::same_name(param.type_name, signature.type_name) {
+            return false;
+        }
+    }
+    return ir::same_name(param.type_name, arg) or takes_address_of(module, param, arg);
+}
+
+fn abi_matches_call(module: ir::Module, node: ir::InstrNode, callee: ir::FunctionNode) -> bool {
+    if node.op != ir::Op::Call or node.variadic_fixed != 0 or !ir::is_empty(node.extern_abi) or
+        !ir::same_name(node.result.type_name, callee.return_type) or node.args.len() != callee.params.len() or
+        (node.call_params.len() != 0 and node.call_params.len() != callee.params.len()) {
+        return false;
+    }
+    for 0..node.args.len() |i| {
+        if !abi_matches_arg(module, callee.params.get_or_panic(i), node.args.get_or_panic(i).type_name, node.call_params.get(i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn abi_matches_cleanup(module: ir::Module, cleanup: ir::Cleanup, callee: ir::FunctionNode) -> bool {
+    if cleanup.op != ir::Op::Call or cleanup.variadic_fixed != 0 or !ir::is_empty(cleanup.extern_abi) or
+        !module.names.is(callee.return_type, "void") or cleanup.args_len != callee.params.len() or
+        (cleanup.params_len != 0 and cleanup.params_len != callee.params.len()) {
+        return false;
+    }
+    for 0..cleanup.args_len |i| {
+        let arg = module.cleanup_arg(cleanup, i) orelse return false;
+        var ty = arg.type_name;
+        if ir::cleanup_loads(cleanup, i) {
+            let text = ir::name_text(module.names, ty);
+            let bytes = text.as_bytes();
+            ty = module.names.lookup(deref_bytes(bytes)) orelse return false;
+        }
+        if !abi_matches_arg(module, callee.params.get_or_panic(i), ty, module.cleanup_param(cleanup, i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn block_abi(module: ir::Module, var blocked: array::Array<bool>, name: ir::Name) -> void {
+    let id = ir::name_id(module.icf_canonical(name));
+    if id > 0 and id < blocked.len() {
+        blocked[id] = true;
+    }
+    return;
+}
+
+fn same_abi_layout(var r: mem::Region, module: ir::Module, a: ir::Name, b: ir::Name) -> bool {
+    if ir::same_name(a, b) {
+        return true;
+    }
+    let left = shape_of(module, a);
+    let right = shape_of(module, b);
+    if left.class != right.class or left.class == Class::Unsupported or left.size != right.size or
+        left.align != right.align or left.signed != right.signed or is_slice(module, a) != is_slice(module, b) {
+        return false;
+    }
+    if left.class != Class::Aggregate {
+        return true;
+    }
+    let lfp = fp_struct_info(module, a, left);
+    let rfp = fp_struct_info(module, b, right);
+    if lfp.count != rfp.count or lfp.width != rfp.width or
+        aggregate_result_words(module, a, left) != aggregate_result_words(module, b, right) {
+        return false;
+    }
+    var layouts = new_internal_abi(var r);
+    let la = layouts.tuple_part(var r, module, a, left);
+    let lb = layouts.tuple_part(var r, module, b, right);
+    let pa = la orelse return lb == null;
+    let pb = lb orelse return false;
+    if pa.mask != pb.mask or pa.guard_count != pb.guard_count {
+        return false;
+    }
+    for 0..pa.guard_count |i| {
+        let x = layouts.guards.get_or_panic(pa.guards + i);
+        let y = layouts.guards.get_or_panic(pb.guards + i);
+        if x.parent != y.parent or x.offset != y.offset or x.width != y.width or x.tag != y.tag or x.mask != y.mask {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn (self: Selector) alias_abi_matches(var r: mem::Region, module: ir::Module, alias: ir::FunctionNode) -> bool {
+    let target = self.callee(module, module.icf_canonical(alias.name)) orelse return false;
+    let canonical = module.function_nodes.at(target.node);
+    if alias.params.len() != canonical.params.len() or
+        !same_abi_layout(var r, module, alias.return_type, canonical.return_type) {
+        return false;
+    }
+    for 0..alias.params.len() |i| {
+        let a = alias.params.get_or_panic(i);
+        let b = canonical.params.get_or_panic(i);
+        if a.passing != b.passing or !same_abi_layout(var r, module, a.type_name, b.type_name) {
+            return false;
+        }
+        if !ir::same_name(a.type_name, b.type_name) and
+            aggregate_param_words(module, a, shape_of(module, a.type_name)) != aggregate_param_words(module, b, shape_of(module, b.type_name)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn (self: Selector) abi_exclusions(var r: mem::Region, module: ir::Module) -> array::Array<bool> {
+    var blocked = array::with_capacity<bool>(var r, self.callees.len());
+    for 0..self.callees.len() |_i| {
+        blocked.push(var r, false);
+    }
+    for 0..module.test_entries.len() |i| {
+        block_abi(module, var blocked, module.test_entries.get_or_panic(i).symbol);
+    }
+    for 0..module.functions.len() |i| {
+        let function = module.functions.get_or_panic(i);
+        let fn_node = module.function_nodes.at(function.node);
+        let name = fn_node.name;
+        if !ir::is_empty(fn_node.export_abi) or !ir::is_empty(fn_node.export_name) or module.is_extern_symbol(name) or
+            self.is_address_taken(name) or module.names.is(name, "main") or module.names.starts_with(name, "test.") or
+            fn_node.workgroup_x != 0 or fn_node.workgroup_y != 0 or fn_node.workgroup_z != 0 or
+            module.unsafe_functions.contains(ir::name_id(name)) or hostabi::is_builtin(module, name) {
+            block_abi(module, var blocked, name);
+        }
+        if module.is_icf_alias(name) {
+            if !self.alias_abi_matches(var r, module, fn_node) {
+                block_abi(module, var blocked, name);
+            }
+            continue;
+        }
+        if fn_node.blocks.len() == 0 {
+            block_abi(module, var blocked, name);
+        }
+        if module.lazy_info_of(name) |info| {
+            block_abi(module, var blocked, name);
+            for 0..info.call_len |j| {
+                block_abi(module, var blocked, module.lazy_store.names.get_or_panic(info.call_start + j));
+            }
+            for 0..info.addr_len |j| {
+                block_abi(module, var blocked, module.lazy_store.names.get_or_panic(info.addr_start + j));
+            }
+            for 0..info.ext_len |j| {
+                block_abi(module, var blocked, module.lazy_store.names.get_or_panic(info.ext_start + j));
+            }
+            continue;
+        }
+        for 0..fn_node.blocks.len() |bi| {
+            let block = module.blocks.at(fn_node.blocks.get_or_panic(bi).node);
+            for 0..block.instrs.len() |ii| {
+                let inst = module.instrs.at(block.instrs.get_or_panic(ii).node);
+                if inst.op == ir::Op::FuncAddr or inst.op == ir::Op::FloatFma {
+                    block_abi(module, var blocked, inst.operand);
+                } else if inst.op == ir::Op::Call {
+                    if self.callee(module, inst.operand) |target| {
+                        if !abi_matches_call(module, inst, module.function_nodes.at(target.node)) {
+                            block_abi(module, var blocked, inst.operand);
+                        }
+                    }
+                } else if inst.op == ir::Op::VolatileLoad or inst.op == ir::Op::VolatileStore or
+                    inst.op == ir::Op::BufferAsBytes or inst.op == ir::Op::CtSecret {
+                    block_abi(module, var blocked, name);
+                }
+                for 0..inst.cleanups.len() |ci| {
+                    let cleanup = inst.cleanups.get_or_panic(ci);
+                    if self.callee(module, cleanup.operand) |target| {
+                        if !abi_matches_cleanup(module, cleanup, module.function_nodes.at(target.node)) {
+                            block_abi(module, var blocked, cleanup.operand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return move blocked;
+}
+
+fn (var self: Selector) result_abi(var r: mem::Region, module: ir::Module, node: ir::FunctionNode, eligible: bool) -> AbiPart {
+    let ty = node.return_type;
+    let shape = self.shapes.of(module, ty);
+    if shape.class == Class::Void {
+        return abi_part(AbiKind::Void, shape, 0);
+    }
+    if shape.class != Class::Aggregate {
+        return abi_part(AbiKind::Scalar, shape, 1);
+    }
+    if is_slice(module, ty) {
+        return abi_part(AbiKind::SlicePair, shape, 2);
+    }
+    let fp = self.fp_struct_return_info(module, node);
+    if fp.count > 0 {
+        return abi_part(AbiKind::HomogeneousFloat, shape, fp.count);
+    }
+    if eligible {
+        if self.abi.tuple_part(var r, module, ty, shape) |part| {
+            return part;
+        }
+    }
+    let count = aggregate_result_words(module, ty, shape);
+    if count > 0 {
+        var part = abi_part(AbiKind::WordTuple, shape, count);
+        part.mask = (1 << shape.size) - 1;
+        return part;
+    }
+    return abi_part(AbiKind::HiddenResult, shape, 0);
+}
+
+fn (var self: Selector) initial_param(module: ir::Module, param: ir::Param, fp_used: i64, fp_ok: bool, reg_params: bool) -> AbiPart {
+    let shape = self.shapes.of(module, param.type_name);
+    if shape.class == Class::Void {
+        return abi_part(AbiKind::Void, shape, 0);
+    }
+    if param.passing != ir::Passing::Value {
+        return abi_part(AbiKind::Address, shape, 1);
+    }
+    if shape.class != Class::Aggregate {
+        return abi_part(AbiKind::Scalar, shape, 1);
+    }
+    if is_slice(module, param.type_name) {
+        return abi_part(AbiKind::SlicePair, shape, 2);
+    }
+    if fp_ok {
+        let fp = self.fp_struct_param_info(module, param, shape, fp_used, fp_arg_regs(self.arch));
+        if fp.count > 0 {
+            var part = abi_part(AbiKind::HomogeneousFloat, shape, fp.count);
+            part.first = fp_used;
+            return part;
+        }
+    }
+    if reg_params {
+        let count = aggregate_param_words(module, param, shape);
+        if count > 0 {
+            var part = abi_part(AbiKind::WordTuple, shape, count);
+            part.mask = (1 << shape.size) - 1;
+            return part;
+        }
+    }
+    return abi_part(AbiKind::IndirectAggregate, shape, 1);
+}
+
+fn (var self: Selector) plan_function(var r: mem::Region, module: ir::Module, node: ir::FunctionNode, eligible: bool) -> InternalAbiPlan {
+    let result = self.result_abi(var r, module, node, eligible);
+    let fp_ok = self.allows_internal_fp_abi(module, node);
+    let reg_params = self.uses_register_params(module, node);
+    let extended = self.arch == Arch::Amd64 and fp_ok and node.params.len() >= 4 and result.kind != AbiKind::HiddenResult;
+    let limit = if extended { 9 } else { arg_regs(self.arch) };
+    let start = self.abi.parts.len();
+    var gp = 0;
+    var fp = 0;
+    for 0..node.params.len() |i| {
+        let part = self.initial_param(module, node.params.get_or_panic(i), fp, fp_ok, reg_params);
+        gp = gp + part.gp_count();
+        if part.kind == AbiKind::HomogeneousFloat {
+            fp = fp + part.count;
+        }
+        self.abi.parts.push(var r, part);
+    }
+    var first = 0;
+    for 0..node.params.len() |i| {
+        var part = self.abi.parts.get_or_panic(start + i);
+        if part.kind == AbiKind::HomogeneousFloat {
+            continue;
+        }
+        if eligible and part.kind == AbiKind::IndirectAggregate and part.size > 0 and part.size <= 32 and
+            gp + (part.size + 7) / 8 - 1 <= limit {
+            let ty = node.params.get_or_panic(i).type_name;
+            let shape = self.shapes.of(module, ty);
+            if self.abi.tuple_part(var r, module, ty, shape) |tuple| {
+                part = tuple;
+                gp = gp + tuple.count - 1;
+            }
+        }
+        part.first = first;
+        self.abi.parts[start + i] = part;
+        first = first + part.gp_count();
+    }
+    var gp_limit = arg_regs(self.arch);
+    if extended and gp > gp_limit and gp <= limit {
+        gp_limit = if gp == 9 { 9 } else { 8 };
+    }
+    return InternalAbiPlan {
+        eligible: eligible,
+        result: result,
+        params: start,
+        param_count: node.params.len(),
+        gp_limit: gp_limit,
+        gp_used: min(gp, gp_limit),
+        fp_used: fp,
+        stack_words: gp - min(gp, gp_limit)
+    };
+}
+
+fn (var self: Selector) plan_internal_abi(var r: mem::Region, module: ir::Module, enable: bool) -> void {
+    self.abi = new_internal_abi(var r);
+    self.abi.by_name.reserve(var r, self.callees.len());
+    for 0..self.callees.len() |_i| {
+        self.abi.by_name.push(var r, 0);
+    }
+    self.abi.plans.reserve(var r, module.functions.len());
+    region scratch(r) {
+        let blocked = if enable { self.abi_exclusions(var scratch, module) } else { array::new<bool>(var scratch) };
+        for 0..module.functions.len() |i| {
+            let node = module.function_nodes.at(module.functions.get_or_panic(i).node);
+            let id = ir::name_id(node.name);
+            if module.is_icf_alias(node.name) {
+                continue;
+            }
+            let plan = self.plan_function(var r, module, node, enable and !blocked.get_or_panic(id));
+            self.abi.plans.push(var r, plan);
+            self.abi.by_name[id] = self.abi.plans.len();
+        }
+        for 0..module.icf_aliases.len() |i| {
+            let alias = module.icf_aliases.key_at(i) orelse continue;
+            let canonical = module.icf_aliases.get(alias) orelse continue;
+            if alias < self.abi.by_name.len() {
+                self.abi.by_name[alias] = self.abi.by_name.get(ir::name_id(canonical)) orelse 0;
+            }
+        }
+    }
+    return;
+}
+
+fn abi_kind_code(kind: AbiKind) -> i64 {
+    return match kind {
+        Void => 1,
+        Scalar => 2,
+        Address => 3,
+        SlicePair => 4,
+        HomogeneousFloat => 5,
+        WordTuple => 6,
+        IndirectAggregate => 7,
+        HiddenResult => 8,
+    };
+}
+
+fn abi_return_code(kind: AbiKind, count: i64) -> i64 {
+    return abi_kind_code(kind) * 8 + count;
+}

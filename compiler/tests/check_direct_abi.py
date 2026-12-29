@@ -338,6 +338,30 @@ static void verify_imports(void) {
 
 
 KIZU_SOURCE = """\
+extern "c" struct Block32 {
+    x: i64,
+    y: f64,
+    z: i64,
+    w: i64,
+}
+
+extern "c" fn external_block(p: Block32) -> Block32
+
+fn internal_block(p: Block32, n: i64) -> Block32 {
+    if n == 0 {
+        return p;
+    }
+    let q = internal_block(p, n - 1);
+    return Block32 { x: q.w, y: q.y, z: q.x, w: q.z };
+}
+
+export "c" fn block_roundtrip(input: ptr<Block32>, out: ptr<Block32>) -> void {
+    let p = unsafe ptr_read(input);
+    let q = internal_block(p, 1);
+    let result = unsafe external_block(q);
+    unsafe ptr_write(out, result);
+}
+
 extern "c" fn weight(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64
 
 fn direct(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64) -> i64 {
@@ -458,6 +482,14 @@ C_SOURCE = """\
 #include <stdlib.h>
 """ + CIMPORT_C + """
 
+struct Block32 { int64_t x; double y; int64_t z; int64_t w; };
+extern void block_roundtrip(struct Block32 *, struct Block32 *);
+
+struct Block32 external_block(struct Block32 p) {
+    p.w += 10;
+    return p;
+}
+
 extern int64_t divide_after_load(int64_t, int64_t, int64_t);
 
 extern int64_t count_strided(int64_t, int64_t);
@@ -486,6 +518,10 @@ int main(int argc, char **argv) {
         return 0;
     }
     verify_imports();
+    struct Block32 value = {1, -2.5, 3, 4};
+    struct Block32 result;
+    block_roundtrip(&value, &result);
+    assert(result.x == 4 && result.y == -2.5 && result.z == 1 && result.w == 13);
     assert(divide_after_load(0, 2, 0) == 0);
     assert(divide_after_load(2, 0, 7) == 10);
     const int64_t rotated = 1 + 3 + 3*4 + 5*5 + 7*6 + 11*7 + 13*8 + 17*9 + 19*2;
@@ -579,9 +615,73 @@ def cross_imports(compiler, header):
         assert rejected.returncode != 0 and b"extern" in rejected.stderr, (target, rejected)
 
 
+CACHE_PROGRAM = """
+struct Quad {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+FUNCTIONS
+
+fn dispatch(f: fn(Quad, i64) -> Quad, p: Quad, n: i64) -> Quad {
+    return f(p, n);
+}
+
+fn main() -> void {
+    let p = Quad { a: 2, b: 3, c: 5, d: 7 };
+    let x = alpha(p, 1);
+    let y = beta(x, 2);
+    let z = INVOKE;
+    print(x.d + y.c * 10 + z.b * 100 + z.a * 1000);
+}
+"""
+
+CACHE_FUNCTION = """
+fn NAME(p: Quad, depth: i64) -> Quad {
+    if depth == 3 { return Quad { a: p.d + 12, b: p.a, c: p.b, d: p.c }; }
+    if depth == 4 { return Quad { a: p.d + 19, b: p.a, c: p.b, d: p.c }; }
+    if depth == 5 { return Quad { a: p.d + 28, b: p.a, c: p.b, d: p.c }; }
+    if depth == 6 { return Quad { a: p.d + 39, b: p.a, c: p.b, d: p.c }; }
+    if depth == 7 { return Quad { a: p.d + 52, b: p.a, c: p.b, d: p.c }; }
+    if depth == 0 { return p; }
+    let q = NAME(p, depth - 1);
+    return Quad { a: q.d, b: q.a, c: q.b, d: q.c };
+}
+"""
+
+
+def cache_transitions(compiler, work):
+    source = work / "roundtrip.kizu"
+    env = dict(os.environ, KIZU_CACHE_DIR=str(work / "cache"))
+    binary = work / "roundtrip"
+    sequence = [(False, False), (True, False), (True, True), (False, True), (False, False)]
+    for address_taken, reverse in sequence:
+        order = ["beta", "alpha"] if reverse else ["alpha", "beta"]
+        functions = "".join(CACHE_FUNCTION.replace("NAME", name) for name in order)
+        invoke = "dispatch(alpha, y, 1)" if address_taken else "alpha(y, 1)"
+        source.write_text(CACHE_PROGRAM.replace("FUNCTIONS", functions).replace("INVOKE", invoke))
+        command = [compiler, "build", "--target", "native", "--opt", "-o", binary, source]
+        for _ in range(2):
+            subprocess.run(command, env=env, check=True, capture_output=True, timeout=60)
+            result = subprocess.run([binary], capture_output=True, check=True, timeout=10)
+            assert result.stdout.strip() == b"2375", (address_taken, reverse, result.stdout)
+    env["KIZU_CACHE_DIR"] = str(work / "elf-cache")
+    obj = work / "roundtrip.o"
+    command = [compiler, "build", "--target", "native", "--triple", "x86_64-unknown-linux-gnu",
+               "--opt", "--emit", "unit-obj", "-o", obj, source]
+    subprocess.run(command, env=env, check=True, capture_output=True, timeout=60)
+    cold = obj.read_bytes()
+    source.write_text(source.read_text() + "\n")
+    subprocess.run(command, env=env, check=True, capture_output=True, timeout=60)
+    assert obj.read_bytes() == cold, "cold and restored aggregate functions differ"
+
+
 def verify(compiler):
     with tempfile.TemporaryDirectory(prefix="kizu-direct-abi-") as directory:
         work = Path(directory)
+        cache_transitions(compiler, work)
         kizu_source = work / "abi.kizu"
         header = work / "api.h"
         header.write_text(CIMPORT_HEADER, encoding="utf-8")
@@ -591,7 +691,7 @@ def verify(compiler):
         c_source = work / "driver.c"
         c_source.write_text(C_SOURCE, encoding="utf-8")
         division_signal = None
-        for flags in ([], ["--opt"], ["-g"]):
+        for flags in ([], ["--opt"], ["--opt=size"], ["-g"], ["--opt", "-g"], ["--opt=size", "-g"]):
             obj = work / "abi.o"
             binary = work / "driver"
             subprocess.run(
