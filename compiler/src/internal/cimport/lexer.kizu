@@ -7,6 +7,7 @@ struct Fault {
 }
 
 struct Position {
+    origin: i64,
     offset: i64,
     line: i64,
     column: i64,
@@ -15,7 +16,7 @@ struct Position {
 
 fn (self: Position) mark() -> Span {
     return Span {
-        start: self.offset, end: self.offset + 1,
+        origin: self.origin, start: self.offset, end: self.offset + 1,
         line: self.line, column: self.column,
     };
 }
@@ -71,10 +72,32 @@ fn balanced(left: u8, right: u8) -> bool {
         (left == '{' and right == '}');
 }
 
-fn lex_header(var r: mem::Region, var src: Source) -> ?Fault {
+fn move_directives(
+    var r: mem::Region, var source: array::Array<CToken>, start: i64, var destination: array::Array<CToken>
+) -> void {
+    let shift = destination.len() - start;
+    for start..source.len() |i| {
+        var t = source.get_or_panic(i);
+        if t.pair >= 0 { t.pair = t.pair + shift; }
+        destination.push(var r, t);
+    }
+    while source.len() > start { let _ = source.pop(); }
+    return;
+}
+
+fn diagnostic_pragma(src: Source, at: i64) -> bool {
+    return src.is(at, "pragma") and (src.is(at + 1, "clang") or src.is(at + 1, "GCC")) and src.is(at + 2, "diagnostic");
+}
+
+fn lex_header(var r: mem::Region, var src: Source, options: ImportOptions) -> ?Fault {
     let text = src.text;
-    var p = Position { offset: 0, line: 1, column: 1, logical_line: 1 };
+    let preprocessed = options.mode != SourceMode::Direct;
+    var markers = Markers { root: -1, stack: array::new<i64>(var r) };
+    var p = Position { origin: 0, offset: 0, line: 1, column: 1, logical_line: 1 };
     var stack = array::new<i64>(var r);
+    var pending = array::new<CToken>(var r);
+    var directive_depth = 0;
+    var directive_start = 0;
     var directive_line = 0;
     var last_line = 0;
     while p.offset < mem::len(text) {
@@ -112,20 +135,41 @@ fn lex_header(var r: mem::Region, var src: Source) -> ?Fault {
             p.advance('/');
             continue;
         }
-        if src.tokens.len() >= 1000000 or stack.len() >= 128 {
+        if src.tokens.len() + pending.len() >= 1000000 or stack.len() >= 128 {
             return Fault { reason: Reason::Limit, span: span };
         }
         if directive_line > 0 and p.logical_line != directive_line {
-            if stack.len() > 0 {
+            if stack.len() != directive_depth {
                 return Fault { reason: Reason::Delimiter, span: src.span(stack.pop_or_panic()) };
+            }
+            if directive_depth > 0 {
+                let key = directive_start + 1;
+                if !src.is(key, "define") and !src.is(key, "undef") and !diagnostic_pragma(src, key) {
+                    return Fault { reason: Reason::DirectiveInside, span: src.span(directive_start) };
+                }
+                move_directives(var r, var src.tokens, directive_start, var pending);
             }
             directive_line = 0;
         }
+        if preprocessed and ch == '#' and last_line != p.logical_line {
+            let start = marker_space(text, p.offset + 1);
+            if start < mem::len(text) and text[start] >= '0' and text[start] <= '9' {
+                if marker(var r, var src, options, var markers, var p, start) |reason| {
+                    return Fault { reason: reason, span: span };
+                }
+                continue;
+            }
+        }
+        if preprocessed and p.origin == 0 {
+            return Fault { reason: Reason::MarkersRequired, span: span };
+        }
         if ch == '#' and directive_line == 0 {
-            if stack.len() > 0 or last_line == p.logical_line {
+            if (!preprocessed and stack.len() > 0) or last_line == p.logical_line {
                 return Fault { reason: Reason::DirectiveInside, span: span };
             }
             directive_line = p.logical_line;
+            directive_start = src.tokens.len();
+            directive_depth = stack.len();
         }
         last_line = p.logical_line;
         let index = src.tokens.len();
@@ -160,6 +204,9 @@ fn lex_header(var r: mem::Region, var src: Source) -> ?Fault {
             if ch == '(' or ch == '[' or ch == '{' {
                 stack.push(var r, index);
             } else if ch == ')' or ch == ']' or ch == '}' {
+                if directive_line > 0 and stack.len() <= directive_depth {
+                    return Fault { reason: Reason::Delimiter, span: span };
+                }
                 if stack.pop() |opening| {
                     pair = opening;
                     let left = src.span(opening);
@@ -177,9 +224,18 @@ fn lex_header(var r: mem::Region, var src: Source) -> ?Fault {
         }
         span.end = p.offset;
         src.tokens.push(var r, CToken { span: span, logical_line: last_line, pair: pair });
+        if pending.len() > 0 and stack.len() == 0 and directive_line == 0 and
+            (ch == ';' or (ch == '}' and after_signature(src, 0, pair))) {
+            move_directives(var r, var pending, 0, var src.tokens);
+        }
     }
     if stack.pop() |opening| {
         return Fault { reason: Reason::Delimiter, span: src.span(opening) };
+    }
+    if preprocessed and (markers.root < 0 or markers.stack.len() > 0) {
+        var end = p.mark();
+        end.end = end.start;
+        return Fault { reason: Reason::MarkersRequired, span: end };
     }
     return null;
 }

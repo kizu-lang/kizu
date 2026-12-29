@@ -1,5 +1,6 @@
 import compiler::internal::stdfmt;
 import compiler::internal::stdtarget;
+import compiler::internal::version;
 import std::array;
 import std::json;
 import std::mem;
@@ -14,6 +15,8 @@ pub struct Counts {
 
 pub struct RelatedSpan {
     pub file: string::String,
+    pub system_header: bool,
+    pub extern_c: bool,
     pub line: i64,
     pub column: i64,
     pub start_offset: i64,
@@ -26,6 +29,8 @@ pub struct Diagnostic {
     pub kind: string::String,
     pub name: string::String,
     pub file: string::String,
+    pub system_header: bool,
+    pub extern_c: bool,
     pub line: i64,
     pub column: i64,
     pub start_offset: i64,
@@ -37,6 +42,7 @@ pub struct Diagnostic {
 }
 
 pub struct Rename {
+    pub file: string::String,
     pub declaration: string::String,
     pub kind: string::String,
     pub original: string::String,
@@ -45,11 +51,24 @@ pub struct Rename {
     pub column: i64,
 }
 
+pub struct Provenance {
+    pub mode: string::String,
+    pub kizu_version: string::String,
+    pub clang_version: string::String,
+    pub arguments: array::Array<string::String>,
+    pub sysroot: string::String,
+    pub sdk_settings_sha256: string::String,
+    pub input_sha256: string::String,
+    pub preprocessed_sha256: string::String,
+    pub output_sha256: string::String,
+}
+
 pub struct ReportData {
     pub schema: i64,
     pub status: string::String,
     pub target: string::String,
     pub abi: string::String,
+    pub provenance: Provenance,
     pub counts: Counts,
     pub renames: array::Array<Rename>,
     pub diagnostics: array::Array<Diagnostic>,
@@ -69,6 +88,13 @@ fn report_for(var r: mem::Region, target: []u8, model: []u8) -> ImportReport {
         data: ReportData {
             schema: 1, status: string::from_bytes(var r, "complete"), target: string::from_bytes(var r, target),
             abi: string::from_bytes(var r, model),
+            provenance: Provenance {
+                mode: string::new(var r), kizu_version: string::from_bytes(var r, version::version_string()),
+                clang_version: string::new(var r), arguments: array::new<string::String>(var r),
+                sysroot: string::new(var r), sdk_settings_sha256: string::new(var r),
+                input_sha256: string::new(var r), preprocessed_sha256: string::new(var r),
+                output_sha256: string::new(var r),
+            },
             counts: Counts { emitted: 0, opaque: 0, skipped: 0, renamed: 0 },
             renames: array::new<Rename>(var r),
             diagnostics: array::new<Diagnostic>(var r),
@@ -126,6 +152,12 @@ fn explain(reason: Reason) -> Explanation {
         Unterminated => return Explanation { code: "E_UNTERMINATED_DECLARATION", message: "expected a declaration terminator" },
         Limit => return Explanation { code: "E_LIMIT", message: "input or nesting limit exceeded" },
         AbiMismatch => return Explanation { code: "E_ABI_MISMATCH", message: "C typedef contradicts the target ABI" },
+        PredefinedAbi => return Explanation { code: "E_ABI_MISMATCH", message: "missing or contradictory Clang ABI predefines for the target" },
+        Preprocess => return Explanation { code: "E_PREPROCESS", message: "Clang preprocessing failed" },
+        MarkersRequired => return Explanation { code: "E_SOURCE_MARKERS_REQUIRED", message: "preprocessed input requires line markers identifying the primary header and its includes" },
+        InvalidMarker => return Explanation { code: "E_SOURCE_MARKER", message: "invalid preprocessor line marker or include return" },
+        MissingInclude => return Explanation { code: "E_SOURCE_INCLUDE", message: "no line marker for a requested --include header" },
+        Write => return Explanation { code: "E_OUTPUT", message: "cannot write generated bindings" },
         Target => return Explanation { code: "E_TARGET", message: "unsupported C ABI target" },
         Generated => return Explanation { code: "E_GENERATED_SOURCE", message: "generated bindings failed syntax or type checking" },
         Read => return Explanation { code: "E_INPUT", message: "cannot read C header" },
@@ -159,15 +191,17 @@ fn kind_name(kind: DeclKind) -> []u8 {
 }
 
 fn diagnostic(
-    var r: mem::Region, file: []u8, span: Span, kind: []u8, name: []u8, reason: Reason
+    var r: mem::Region, location: Location, kind: []u8, name: []u8, reason: Reason
 ) -> Diagnostic {
+    let span = location.span;
     let detail = explain(reason);
     let info = mem::starts_with(detail.code, "I_");
     let severity = if info { "info" } else { "warning" };
     let action = if info { "ignore" } else { "skip" };
     return Diagnostic {
         code: string::from_bytes(var r, detail.code), severity: string::from_bytes(var r, severity), kind: string::from_bytes(var r, kind), name: string::from_bytes(var r, name),
-        file: string::from_bytes(var r, file), line: span.line, column: span.column,
+        file: string::from_bytes(var r, location.file), line: span.line, column: span.column,
+        system_header: location.system_header, extern_c: location.extern_c,
         start_offset: span.start, end_offset: span.end, action: string::from_bytes(var r, action),
         reason: string::from_bytes(var r, detail.message),
         dependency_chain: array::new<string::String>(var r),
@@ -176,11 +210,11 @@ fn diagnostic(
 }
 
 fn abort_report(
-    var r: mem::Region, var report: ImportReport, file: []u8, span: Span, kind: []u8, reason: Reason, message: []u8
+    var r: mem::Region, var report: ImportReport, location: Location, kind: []u8, reason: Reason, message: []u8
 ) -> void {
     report.data.status.clear();
     report.data.status.append_bytes(var r, "fatal");
-    var diag = diagnostic(var r, file, span, kind, "", reason);
+    var diag = diagnostic(var r, location, kind, "", reason);
     diag.severity.clear();
     diag.severity.append_bytes(var r, "error");
     diag.action.clear();
@@ -193,43 +227,52 @@ fn abort_report(
     return;
 }
 
-fn fatal(var r: mem::Region, file: []u8, abi: TargetAbi, fault: Fault) -> ImportResult {
-    var report = new_report(var r, abi);
-    abort_report(var r, var report, file, fault.span, "header", fault.reason, "");
-    return ImportResult::Fatal(move report);
+fn source_failure(var r: mem::Region, var report: ImportReport, src: Source, fault: Fault) -> void {
+    abort_report(var r, var report, src.location(fault.span), "header", fault.reason, "");
+    return;
+}
+
+pub fn (var self: ImportReport) output_failure(var r: mem::Region, file: []u8) -> void {
+    self.declarations.clear();
+    self.data.counts.emitted = 0;
+    self.data.counts.opaque = 0;
+    self.data.provenance.output_sha256.clear();
+    abort_report(var r, var self, file_location(file), "output", Reason::Write, "");
+    return;
 }
 
 pub fn input_failure(var r: mem::Region, file: []u8, message: []u8, arguments: bool, target: stdtarget::Target) -> ImportReport {
     var report = new_report(var r, abi_for(target));
     let reason = if arguments { Reason::Arguments } else { Reason::Read };
-    let span = Span { start: 0, end: 0, line: 0, column: 0 };
-    abort_report(var r, var report, file, span, "input", reason, message);
+    abort_report(var r, var report, file_location(file), "input", reason, message);
     return move report;
 }
 
 pub fn target_failure(var r: mem::Region, file: []u8, name: []u8) -> ImportReport {
     var report = report_for(var r, name, "");
-    let span = Span { start: 0, end: 0, line: 0, column: 0 };
-    abort_report(var r, var report, file, span, "input", Reason::Target, "");
+    abort_report(var r, var report, file_location(file), "input", Reason::Target, "");
     return move report;
 }
 
-fn (var self: Diagnostic) related(var r: mem::Region, file: []u8, span: Span) -> void {
-    let path = string::from_bytes(var r, file);
+fn (var self: Diagnostic) related(var r: mem::Region, location: Location) -> void {
+    let span = location.span;
+    let path = string::from_bytes(var r, location.file);
     self.related_spans.push(var r, RelatedSpan {
         file: move path, line: span.line, column: span.column,
+        system_header: location.system_header, extern_c: location.extern_c,
         start_offset: span.start, end_offset: span.end,
     });
     return;
 }
 
 fn record_decision(
-    var r: mem::Region, file: []u8, src: Source, unit: Unit, analysis: Analysis,
+    var r: mem::Region, src: Source, unit: Unit, analysis: Analysis,
     d: CDecl, decision: Decision, var report: ImportReport
 ) -> void {
     let at = if decision.issue.present() { decision.issue.at } else { d.name };
     let reason = if decision.issue.present() { decision.issue.reason } else { Reason::Merged };
-    var diag = diagnostic(var r, file, src.span(at), kind_name(d.kind), src.word(d.name), reason);
+    let span = src.span(at);
+    var diag = diagnostic(var r, src.location(span), kind_name(d.kind), src.word(d.name), reason);
     if reason == Reason::UnsupportedType {
         diag.reason.append_bytes(var r, " `");
         if src.is(at - 1, "enum") {
@@ -250,7 +293,8 @@ fn record_decision(
     }
     if decision.related >= 0 {
         if unit.decls.at(decision.related) |other| {
-            diag.related(var r, file, src.span(other.name));
+            let related = src.span(other.name);
+            diag.related(var r, src.location(related));
         }
     }
     var cause = decision.cause;
@@ -262,7 +306,8 @@ fn record_decision(
         if unit.decls.at(cause) |other| {
             let name = string::from_bytes(var r, src.word(other.name));
             diag.dependency_chain.push(var r, move name);
-            diag.related(var r, file, src.span(other.name));
+            let related = src.span(other.name);
+            diag.related(var r, src.location(related));
         }
         if analysis.decisions.at(cause) |next| {
             cause = next.cause;

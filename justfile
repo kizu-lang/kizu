@@ -220,6 +220,9 @@ spec-unsafecap: stage1
             echo "$mutant: failed without soundness violation" >&2; printf '%s\n' "$out" >&2; exit 1; fi; done && \
     {{kizu}} run --opt scripts/unsafecap-mbt/main.kizu
 
+check-cimport-headers: stage1
+    python3 compiler/tests/check_cimport_headers.py {{kizu}}
+
 # Test the C header import model, search it for an unsound acceptance, require
 # each mutant to fail the search, and resample the programs compiler/ replays
 # against its importer and checker (spec/cimport/README.md).
@@ -232,15 +235,17 @@ spec-cimport: stage1
     "$KOTO" sim spec/cimport/cimport.koto --init initReadonly --seed 0x1 --max-samples 3000 --max-steps 1 --invariant soundness --witnesses reachedAccept reachedAcceptCall reachedAcceptPtrRet reachedAcceptInnerConst reachedUse reachedDefinition && \
     "$KOTO" sim spec/cimport/cimport.koto --init initDependencies --seed 0x2 --max-samples 32 --max-steps 1 --invariant soundness --witnesses reachedPartial reachedDefinition && \
     "$KOTO" sim spec/cimport/cimport.koto --init initAbi --seed 0x2 --max-samples 128 --max-steps 1 --invariant soundness --witnesses reachedLP64 reachedLLP64 reachedILP32 reachedPartial reachedMarkedCallback reachedUnmarkedCallback && \
-    for pair in mutantConstCollapse:soundness mutantDropVolatile:soundness mutantRetNonNull:soundness mutantUnmarked:soundness mutantSign:soundness DropBitfield:recordIntegrity KeepBrokenDependency:dependencyClosure StopOnFirstSkip:isolatedSkips HideSkip:reportedSkips LongAlways64:widthIntegrity CollapseOpaque:tagIntegrity DropCallbackNullable:callbackIntegrity FlattenArray:recordIntegrity MacroValueSubstitution:expansionIntegrity KeepOpaqueValue:opaqueUse; do \
+    "$KOTO" sim spec/cimport/cimport.koto --init initOrigins --seed 0x2 --max-samples 64 --max-steps 1 --invariant soundness --witnesses reachedTransitiveTypes reachedExtraRoot reachedPartial && \
+    for pair in mutantConstCollapse:soundness mutantDropVolatile:soundness mutantRetNonNull:soundness mutantUnmarked:soundness mutantSign:soundness DropBitfield:recordIntegrity KeepBrokenDependency:dependencyClosure StopOnFirstSkip:isolatedSkips HideSkip:reportedSkips LongAlways64:widthIntegrity CollapseOpaque:tagIntegrity DropCallbackNullable:callbackIntegrity FlattenArray:recordIntegrity MacroValueSubstitution:expansionIntegrity KeepOpaqueValue:opaqueUse LeakIncludedSymbols:originClosed DropTransitiveTypes:originClosed; do \
         mutant="${pair%:*}"; inv="${pair#*:}"; init=initFree; limit=3000; \
-        case "$mutant" in DropBitfield|KeepBrokenDependency|StopOnFirstSkip|HideSkip) init=initDependencies; limit=32;; mutant*) ;; *) init=initAbi; limit=128;; esac; \
+        case "$mutant" in LeakIncludedSymbols|DropTransitiveTypes) init=initOrigins; limit=64;; DropBitfield|KeepBrokenDependency|StopOnFirstSkip|HideSkip) init=initDependencies; limit=32;; mutant*) ;; *) init=initAbi; limit=128;; esac; \
         if out=$("$KOTO" sim spec/cimport/cimport.koto --mutant "$mutant" --init "$init" --seed 0x2 --max-samples "$limit" --max-steps 1 --invariant "$inv" 2>&1); then \
             echo "$mutant: no counterexample" >&2; exit 1; \
         elif ! printf '%s\n' "$out" | grep -Fq "first_violation  $inv"; then \
             echo "$mutant: failed without $inv violation" >&2; printf '%s\n' "$out" >&2; exit 1; fi; \
         echo "$mutant: $inv counterexample"; done && \
     {{kizu}} run --opt scripts/cimport-mbt/main.kizu
+    {{kizu}} test --filter "C import" compiler
 
 # Regenerate the traces from the CIC specifications with koto eval-cic (spec/README.md).
 spec-trace: stage1

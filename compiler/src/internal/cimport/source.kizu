@@ -1,0 +1,214 @@
+import compiler::internal::fsutil;
+import std::array;
+import std::map;
+import std::mem;
+import std::path;
+import std::string;
+import std::unicode;
+
+struct Origin {
+    file: string::String,
+    key: string::String,
+    selected: bool,
+    system: bool,
+    extern_c: bool,
+}
+
+fn empty_span() -> Span {
+    return Span { origin: 0, start: 0, end: 0, line: 0, column: 0 };
+}
+
+struct Location {
+    file: []u8,
+    span: Span,
+    system_header: bool,
+    extern_c: bool,
+}
+
+fn file_location(file: []u8) -> Location {
+    return Location { file: file, span: empty_span(), system_header: false, extern_c: false };
+}
+
+fn (self: Source) location(span: Span) -> Location {
+    if self.origins.at(span.origin) |origin| {
+        let name = origin.file.as_bytes();
+        return Location {
+            file: name, span: span, system_header: origin.system, extern_c: origin.extern_c,
+        };
+    }
+    return file_location("");
+}
+
+fn (self: Source) selected(at: i64) -> bool {
+    if self.origins.at(self.span(at).origin) |origin| { return origin.selected; }
+    return false;
+}
+
+fn (self: Source) selects(d: CDecl) -> bool {
+    let name = if d.name >= 0 and d.name < d.end { d.name } else { d.start };
+    if self.selected(name) { return true; }
+    if d.kind == DeclKind::Enumeration {
+        var i = 0;
+        while d.constants.get(i) |member| {
+            if self.selected(member.name) { return true; }
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+fn file_key(var r: mem::Region, cwd: []u8, file: []u8) -> string::String {
+    let drive = mem::len(file) >= 3 and file[1] == ':' and (file[2] == '/' or file[2] == '\\');
+    let share = mem::starts_with(file, "\\\\") or mem::starts_with(file, "//");
+    if drive or share {
+        let slashes = fsutil::windows_slashes(var r, file);
+        let name = slashes.as_bytes();
+        var key = string::new(var r);
+        if drive {
+            let letter = if file[0] >= 'a' and file[0] <= 'z' { file[0] - 'a' + 'A' } else { file[0] };
+            key.append_byte(var r, letter);
+            key.append_byte(var r, ':');
+        } else {
+            key.append_byte(var r, '/');
+        }
+        let start = if drive { 2 } else { 1 };
+        let body = path::clean(var r, name[start..mem::len(name)]);
+        key.append_string(var r, body);
+        return move key;
+    }
+    if path::is_abs(file) or mem::len(cwd) == 0 { return path::clean(var r, file); }
+    return path::join(var r, cwd, file);
+}
+
+struct Markers {
+    root: i64,
+    stack: array::Array<i64>,
+}
+
+fn virtual_file(file: []u8) -> bool {
+    return mem::starts_with(file, "<") and mem::ends_with(file, ">") and !mem::equal_bytes(file, "<stdin>");
+}
+
+fn select_includes(var r: mem::Region, var src: Source, options: ImportOptions) -> ?i64 {
+    if options.includes.len() == 0 { return null; }
+    var includes = map::new<[]u8, bool>(var r);
+    var i = 0;
+    while options.includes.at(i) |file| {
+        let key = file_key(var r, options.cwd.as_bytes(), file.as_bytes());
+        let _ = includes.put(var r, key.as_bytes(), false);
+        i = i + 1;
+    }
+    i = 1;
+    while src.origins.at_mut(i) |origin| {
+        i = i + 1;
+        if virtual_file(origin.file.as_bytes()) { continue; }
+        let key = origin.key.as_bytes();
+        if includes.get(key) |_| {
+            origin.selected = true;
+            let _ = includes.put(var r, key, true);
+        }
+    }
+    i = 0;
+    while options.includes.at(i) |file| {
+        let key = file_key(var r, options.cwd.as_bytes(), file.as_bytes());
+        if !(includes.get(key.as_bytes()) orelse false) { return i; }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn marker_space(text: []u8, start: i64) -> i64 {
+    var i = start;
+    while i < mem::len(text) and (text[i] == ' ' or text[i] == '\t' or text[i] == '\r') {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn same_origin(src: Source, id: i64, key: []u8) -> bool {
+    if id >= 0 {
+        if src.origins.at(id) |origin| { return mem::equal_bytes(origin.key.as_bytes(), key); }
+    }
+    return false;
+}
+
+fn marker(
+    var r: mem::Region, var src: Source, options: ImportOptions, var state: Markers,
+    var p: Position, start: i64
+) -> ?Reason {
+    let text = src.text;
+    let end = find_byte(text, start, '\n');
+    var at = start;
+    var line = 0;
+    while at < end and text[at] >= '0' and text[at] <= '9' {
+        line = line * 10 + cast<i64>(text[at] - '0');
+        if line > 2147483647 { return Reason::InvalidMarker; }
+        at = at + 1;
+    }
+    let quote = marker_space(text, at);
+    if quote == at or quote >= end or text[quote] != '"' { return Reason::InvalidMarker; }
+    at = quote + 1;
+    while at < end and text[at] != '"' {
+        if text[at] == '\\' { at = at + 1; }
+        at = at + 1;
+    }
+    var file = string::new(var r);
+    if at >= end or !decode_narrow(var r, text[quote..at + 1], var file) or file.len() == 0 or
+        !unicode::is_valid_utf8(file.as_bytes()) { return Reason::InvalidMarker; }
+    at = at + 1;
+    var enter = false;
+    var leave = false;
+    var system = false;
+    var extern_c = false;
+    while at < end {
+        let flag = marker_space(text, at);
+        if flag == end { break; }
+        if flag == at { return Reason::InvalidMarker; }
+        if text[flag] == '1' and !enter and !leave {
+            enter = true;
+        } else if text[flag] == '2' and !enter and !leave {
+            leave = true;
+        } else if text[flag] == '3' and !system {
+            system = true;
+        } else if text[flag] == '4' and !extern_c {
+            extern_c = true;
+        } else {
+            return Reason::InvalidMarker;
+        }
+        at = flag + 1;
+    }
+    let key = file_key(var r, options.cwd.as_bytes(), file.as_bytes());
+    var selected = false;
+    with key.as_bytes() |normalized| {
+        if enter {
+            if p.origin == 0 { return Reason::MarkersRequired; }
+            if state.stack.len() >= 256 { return Reason::Limit; }
+            state.stack.push(var r, p.origin);
+        } else if leave {
+            let caller = state.stack.pop() orelse return Reason::InvalidMarker;
+            if !same_origin(src, caller, normalized) { return Reason::InvalidMarker; }
+        }
+        if !virtual_file(file.as_bytes()) {
+            if state.root < 0 {
+                if state.stack.len() > 0 or
+                    (options.mode == SourceMode::Preprocess and !same_origin(src, 0, normalized)) {
+                    return Reason::MarkersRequired;
+                }
+                state.root = src.origins.len();
+                selected = true;
+            } else {
+                selected = same_origin(src, state.root, normalized);
+            }
+        }
+    }
+    if src.origins.len() >= 1000000 { return Reason::Limit; }
+    p.origin = src.origins.len();
+    src.origins.push(var r, Origin {
+        file: move file, key: move key, selected: selected, system: system, extern_c: extern_c,
+    });
+    p.offset = if end < mem::len(text) { end + 1 } else { end };
+    p.line = line;
+    p.logical_line = p.logical_line + 1;
+    p.column = 1;
+    return null;
+}

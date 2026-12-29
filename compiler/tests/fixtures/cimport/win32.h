@@ -1,0 +1,11 @@
+typedef unsigned long DWORD;
+typedef long LONG;
+typedef unsigned short WCHAR;
+typedef __UINTPTR_TYPE__ uintptr_t;
+typedef uintptr_t ULONG_PTR;
+typedef void *HANDLE;
+typedef int BOOL;
+typedef BOOL (*Visitor)(HANDLE, ULONG_PTR);
+struct Info { DWORD id; LONG offset; WCHAR name[32]; Visitor visitor; };
+BOOL enumerate(Visitor callback, ULONG_PTR context);
+HANDLE create_handle(const WCHAR *name);

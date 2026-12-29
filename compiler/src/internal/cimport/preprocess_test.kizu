@@ -1,0 +1,295 @@
+import compiler::internal::stdtarget;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn replay_options(var r: mem::Region) -> ImportOptions {
+    var options = options_for(var r, stdtarget::Target::NativeDarwinArm64);
+    options.mode = SourceMode::Preprocessed;
+    return move options;
+}
+
+fn replay(var r: mem::Region, text: []u8, options: ImportOptions) -> ImportResult {
+    return import_with_options_in(io::blocking(), var r, "saved.i", text, options);
+}
+
+fn expect_replay_failure(text: []u8, code: []u8) -> void {
+    region r(mem::page_backing()) {
+        let options = replay_options(var r);
+        let result = replay(var r, text, options);
+        match result {
+            Fatal(report) => {
+                expect_issue(var r, report, code);
+                expect_declarations(report, "");
+            },
+            _ => testing::fail("expected fatal preprocessor diagnostic"),
+        }
+    }
+    return;
+}
+
+test "cimport selects the transitive type closure without exporting included functions or constants" {
+    let text =
+        \\# 1 "api.h"
+        \\# 1 "<built-in>" 1 3
+        \\#define __clang_version__ "17.0"
+        \\#define BUILTIN 2
+        \\# 1 "<command line>" 1
+        \\#define FEATURE 3
+        \\# 1 "<built-in>" 2
+        \\# 1 "api.h" 2
+        \\# 1 "types.h" 1
+        \\# 1 "point.h" 1 3 4
+        \\struct Point { int x; };
+        \\typedef struct Handle Handle;
+        \\struct Unrelated { int y; };
+        \\enum Color { BLUE = 3 };
+        \\# 5 "types.h" 2
+        \\typedef struct Frame { struct Point origin; Handle *handle; } Frame;
+        \\int internal(Frame *frame);
+        \\int unsupported(widget bad);
+        \\#define HIDDEN (FEATURE + BUILTIN)
+        \\# 9 "./api.h" 2
+        \\#define VALUE (HIDDEN + BLUE)
+        \\void stop(void);
+        \\int draw(Frame *frame);
+    ;
+    let expected =
+        \\@link_library("demo")
+        \\@link_framework("CoreFoundation")
+        \\pub extern "c" fn draw(frame: ptr<Frame>) -> i32
+        \\@link_library("demo")
+        \\@link_framework("CoreFoundation")
+        \\pub extern "c" fn stop() -> void
+        \\pub const VALUE: i32 = 8;
+        \\pub extern "c" struct Frame {
+        \\    origin: Point,
+        \\    handle: ?ptr<Handle>,
+        \\}
+        \\
+        \\pub extern "c" struct Point {
+        \\    x: i32,
+        \\}
+        \\
+        \\pub unsafe struct Handle {}
+    ;
+    region r(mem::page_backing()) {
+        var options = replay_options(var r);
+        options.public = true;
+        options.link_library.append_bytes(var r, "demo");
+        options.link_framework.append_bytes(var r, "CoreFoundation");
+        let result = replay(var r, text, options);
+        match result {
+            Complete(report) => {
+                expect_declarations(report, expected);
+                testing::expect_equal<i64>(1, report.data.counts.opaque);
+                testing::expect_equal<i64>(0, report.data.diagnostics.len());
+                testing::expect_equal<[]u8>("17.0", report.data.provenance.clang_version.as_bytes());
+            },
+            _ => testing::fail("expected only root symbols and their required types"),
+        }
+    }
+}
+
+test "cimport resolves escaped marker paths without basename collisions" {
+    let text = "  # 1 \"C:\\\\src dir\\\\api.h\"\r\n# 1 \"C:\\\\first\\\\common.h\" 1 3 4\r\nint first(void);\r\n# 2 \"C:/src dir/api.h\" 2\r\n# 1 \"C:\\\\second\\\\common.h\" 1\r\nint second(void);\r\n# 5 \"C:/src dir/api.h\" 2\r\nint root(void);\r\n";
+    region r(mem::page_backing()) {
+        var options = replay_options(var r);
+        let include = string::from_bytes(var r, "c:/second/./common.h");
+        options.includes.push(var r, move include);
+        let result = replay(var r, text, options);
+        match result {
+            Complete(report) => expect_declarations(report, "extern \"c\" fn root() -> i32\nextern \"c\" fn second() -> i32"),
+            _ => testing::fail("expected exact file identity after path normalization"),
+        }
+        let absent = string::from_bytes(var r, "common.h");
+        options.includes.push(var r, move absent);
+        let missing = replay(var r, text, options);
+        match missing {
+            Fatal(report) => expect_issue(var r, report, "E_SOURCE_INCLUDE"),
+            _ => testing::fail("missing include must be fatal"),
+        }
+    }
+}
+
+test "cimport uses marker locations for failures and cross-header dependency chains" {
+    let text = "# 1 \"api.h\"\n# 72 \"dep\\\"file.h\" 1 3 4\nstruct Bad { unsigned f : 1; };\n# 42 \"api.h\" 2\nint broken(struct Bad value);\nint ok(void);";
+    region r(mem::page_backing()) {
+        let options = replay_options(var r);
+        let result = replay(var r, text, options);
+        match result {
+            Partial(report) => {
+                expect_declarations(report, "extern \"c\" fn ok() -> i32");
+                testing::expect_equal<i64>(1, report.data.counts.skipped);
+                if report.data.diagnostics.at(0) |d| {
+                    testing::expect_equal<[]u8>("api.h", d.file.as_bytes());
+                    testing::expect_equal<i64>(42, d.line);
+                    testing::expect_equal<i64>(1, d.related_spans.len());
+                    testing::expect(!d.system_header and !d.extern_c);
+                    if d.related_spans.at(0) |other| {
+                        testing::expect(other.system_header and other.extern_c);
+                        testing::expect_equal<[]u8>("dep\"file.h", other.file.as_bytes());
+                        testing::expect_equal<i64>(72, other.line);
+                    }
+                }
+            },
+            _ => testing::fail("expected only the selected dependent to be skipped"),
+        }
+    }
+}
+
+test "cimport keeps selected prototypes and shares complete definitions across headers" {
+    let text =
+        \\# 1 "api.h"
+        \\struct P;
+        \\# 1 "other.h" 1
+        \\struct P { int x; };
+        \\int f(struct P *other);
+        \\int unused(void);
+        \\# 6 "api.h" 2
+        \\int f(struct P *p);
+        \\int g(struct P p);
+    ;
+    region r(mem::page_backing()) {
+        let options = replay_options(var r);
+        let result = replay(var r, text, options);
+        match result {
+            Complete(report) => {
+                expect_declarations(report, "extern \"c\" fn f(p: ptr<P>) -> i32\nextern \"c\" fn g(p: P) -> i32\nextern \"c\" struct P {\n    x: i32,\n}");
+                testing::expect_equal<i64>(0, report.data.counts.opaque);
+            },
+            _ => testing::fail("expected a single complete declaration"),
+        }
+    }
+}
+
+test "cimport rejects streams without trustworthy primary markers and malformed transitions" {
+    expect_replay_failure("", "E_SOURCE_MARKERS_REQUIRED");
+    expect_replay_failure("int stray(void);\n# 3 \"api.h\"\nint f(void);", "E_SOURCE_MARKERS_REQUIRED");
+    expect_replay_failure("# 1 \"<built-in>\"\n#define X 1", "E_SOURCE_MARKERS_REQUIRED");
+    expect_replay_failure("# 1 \"api.h\"\n# 1 \"other.h\" 1\nint f(void);", "E_SOURCE_MARKERS_REQUIRED");
+    expect_replay_failure("# 1 \"api.h\" 2", "E_SOURCE_MARKER");
+    expect_replay_failure("# 1 \"api.h\"\n# 1 \"other.h\" 1\n# 1 \"wrong.h\" 2", "E_SOURCE_MARKER");
+    expect_replay_failure("# 1 \"api.h\" 5", "E_SOURCE_MARKER");
+    expect_replay_failure("# 1 \"api.h", "E_SOURCE_MARKER");
+    expect_replay_failure("# 2147483648 \"api.h\"", "E_SOURCE_MARKER");
+}
+
+test "cimport rejects contradictory Clang width signedness and pointer aliases" {
+    expect_replay_failure("# 1 \"api.h\"\n# 1 \"<built-in>\" 3\n#define __SIZEOF_POINTER__ 4", "E_ABI_MISMATCH");
+    expect_replay_failure("# 1 \"api.h\"\n#define __SIZEOF_INT__ 2", "E_ABI_MISMATCH");
+    expect_replay_failure("# 1 \"api.h\"\n#define __SIZEOF_LONG__ 4", "E_ABI_MISMATCH");
+    expect_replay_failure("# 1 \"api.h\"\n#define __SIZEOF_LONG_LONG__ 4", "E_ABI_MISMATCH");
+    expect_replay_failure("# 1 \"api.h\"\n#define __SIZEOF_WCHAR_T__ 2", "E_ABI_MISMATCH");
+    expect_replay_failure("# 1 \"api.h\"\n#define __WCHAR_TYPE__ unsigned int", "E_ABI_MISMATCH");
+    expect_replay_failure("# 1 \"api.h\"\n#define __SIZE_TYPE__ long int", "E_ABI_MISMATCH");
+    expect_replay_failure("# 1 \"api.h\"\n#define __PTRDIFF_TYPE__ long unsigned int", "E_ABI_MISMATCH");
+    expect_replay_failure("# 1 \"api.h\"\n#define __CHAR_UNSIGNED__ 1", "E_ABI_MISMATCH");
+}
+
+test "cimport preserves macro definitions interleaved with preprocessed declarations" {
+    let text =
+        \\# 1 "api.h"
+        \\typedef enum {
+        \\    FIRST = 4,
+        \\#define PUBLIC_ID (FIRST + 1)
+        \\    LAST = 8
+        \\} Id;
+        \\# 1 "helper.h" 1 3 4
+        \\static inline int hidden(void) {
+        \\#pragma clang diagnostic push
+        \\#pragma clang diagnostic ignored "-Wunused"
+        \\    return 0;
+        \\#pragma clang diagnostic pop
+        \\}
+        \\# 9 "api.h" 2
+        \\int lookup(Id id);
+    ;
+    region r(mem::page_backing()) {
+        let options = replay_options(var r);
+        let result = replay(var r, text, options);
+        match result {
+            Complete(report) => expect_declarations(report, "extern \"c\" fn lookup(id: i32) -> i32\npub const FIRST: i32 = 4;\n\npub const LAST: i32 = 8;\n\npub const PUBLIC_ID: i32 = 5;"),
+            _ => testing::fail("expected macro and enum values independent of inline diagnostics"),
+        }
+    }
+    expect_replay_failure("# 1 \"api.h\"\nstruct S {\n#pragma pack(1)\nint n;\n};", "E_PREPROCESSOR");
+}
+
+test "cimport accepts default visibility and only the target's exact symbol spelling" {
+    let text =
+        \\# 1 "api.h"
+        \\__attribute__((visibility("default"))) long count(void);
+        \\int read(int fd) __asm("_" "read");
+        \\int renamed(void) __asm("_other");
+        \\__attribute__((visibility("hidden"))) int local(void);
+    ;
+    region r(mem::page_backing()) {
+        let options = replay_options(var r);
+        let result = replay(var r, text, options);
+        match result {
+            Partial(report) => {
+                expect_declarations(report, "extern \"c\" fn count() -> i64\nextern \"c\" fn read(fd: i32) -> i32");
+                testing::expect_equal<i64>(2, report.data.counts.skipped);
+            },
+            _ => testing::fail("expected to reject hidden and redirected symbols"),
+        }
+    }
+}
+
+test "cimport uses the declared name when line markers split a prototype or an enum" {
+    let text =
+        \\# 1 "api.h"
+        \\enum { ROOT = 1,
+        \\# 1 "other.h" 1
+        \\    HIDDEN = 4, match,
+        \\# 3 "api.h" 2
+        \\    NEXT = match + 1
+        \\};
+        \\int
+        \\# 3 "other.h" 1
+        \\hidden_function(void);
+        \\enum {
+        \\# 7 "api.h" 2
+        \\    SELECTED = HIDDEN
+        \\# 5 "other.h" 1
+        \\};
+        \\int
+        \\# 9 "api.h" 2
+        \\selected(void);
+    ;
+    region r(mem::page_backing()) {
+        let options = replay_options(var r);
+        let result = replay(var r, text, options);
+        match result {
+            Complete(report) => {
+                expect_declarations(report, "extern \"c\" fn selected() -> i32\npub const NEXT: i32 = 6;\n\npub const ROOT: i32 = 1;\n\npub const SELECTED: i32 = 4;");
+                testing::expect_equal<i64>(4, report.data.counts.emitted);
+            },
+            _ => testing::fail("expected each symbol to follow the origin of its own name"),
+        }
+    }
+}
+
+test "cimport keeps escaped network paths distinct from local paths" {
+    let text =
+        \\# 1 "api.h"
+        \\# 1 "\\\\server\\share\\common.h" 1
+        \\int network(void);
+        \\# 2 "api.h" 2
+        \\# 1 "/server/share/common.h" 1
+        \\int local(void);
+        \\# 3 "api.h" 2
+    ;
+    region r(mem::page_backing()) {
+        var options = replay_options(var r);
+        let include = string::from_bytes(var r, "//server/share/common.h");
+        options.includes.push(var r, move include);
+        let result = replay(var r, text, options);
+        match result {
+            Complete(report) => expect_declarations(report, "extern \"c\" fn network() -> i32"),
+            _ => testing::fail("expected only the requested network path"),
+        }
+    }
+}

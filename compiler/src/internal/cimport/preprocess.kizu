@@ -1,0 +1,158 @@
+import compiler::internal::sha256;
+import compiler::internal::stdfmt;
+import std::array;
+import std::fs;
+import std::map;
+import std::mem;
+import std::path;
+import std::process;
+import std::string;
+
+fn add_argument(var r: mem::Region, var args: array::Array<string::String>, prefix: []u8, value: []u8) -> void {
+    var arg = string::from_bytes(var r, prefix);
+    arg.append_bytes(var r, value);
+    args.push(var r, move arg);
+    return;
+}
+
+fn clang_arguments(
+    var r: mem::Region, file: []u8, options: ImportOptions, abi: TargetAbi, var args: array::Array<string::String>
+) -> void {
+    add_argument(var r, var args, "", "-E");
+    add_argument(var r, var args, "", "-dD");
+    add_argument(var r, var args, "", "-x");
+    add_argument(var r, var args, "", "c");
+    add_argument(var r, var args, "", "-std=c11");
+    add_argument(var r, var args, "--target=", abi.triple());
+    if options.sysroot.len() > 0 {
+        add_argument(var r, var args, "--sysroot=", options.sysroot.as_bytes());
+    }
+    add_argument(var r, var args, "", "-Werror=date-time");
+    var i = 0;
+    while options.flags.at(i) |flag| {
+        add_argument(var r, var args, "", flag.as_bytes());
+        i = i + 1;
+    }
+    if mem::starts_with(file, "-") or mem::starts_with(file, "@") {
+        let absolute = path::join(var r, options.cwd.as_bytes(), file);
+        add_argument(var r, var args, "", absolute.as_bytes());
+    } else {
+        add_argument(var r, var args, "", file);
+    }
+    return;
+}
+
+fn run_clang(io: Io, var r: mem::Region, args: array::Array<string::String>) -> process::Error!process::CommandOutput {
+    let allocator = mem::page_allocator();
+    var command = try process::command(allocator, "clang");
+    defer command.deinit(allocator);
+    try command.env_remove(allocator, "CPATH");
+    try command.env_remove(allocator, "C_INCLUDE_PATH");
+    try command.env_remove(allocator, "CPLUS_INCLUDE_PATH");
+    try command.env_remove(allocator, "OBJC_INCLUDE_PATH");
+    try command.env_remove(allocator, "OBJCPLUS_INCLUDE_PATH");
+    try command.env_remove(allocator, "SDKROOT");
+    try command.env_remove(allocator, "INCLUDE");
+    try command.env_remove(allocator, "MACOSX_DEPLOYMENT_TARGET");
+    try command.env_remove(allocator, "CCC_OVERRIDE_OPTIONS");
+    try command.env_remove(allocator, "DEPENDENCIES_OUTPUT");
+    try command.env_remove(allocator, "SUNPRO_DEPENDENCIES");
+    var i = 0;
+    while args.at(i) |arg| {
+        try command.arg(allocator, arg.as_bytes());
+        i = i + 1;
+    }
+    command.set_stdin(process::Stdio::Null);
+    command.set_stdout(process::Stdio::Pipe);
+    command.set_stderr(process::Stdio::Pipe);
+    var child = try command.spawn(io);
+    defer child.deinit();
+    return child.wait_with_output(io, var r);
+}
+
+fn preprocess(
+    io: Io, var r: mem::Region, file: []u8, options: ImportOptions, abi: TargetAbi, var report: ImportReport
+) -> ?string::String {
+    clang_arguments(var r, file, options, abi, var report.data.provenance.arguments);
+    if options.sysroot.len() > 0 {
+        report.data.provenance.sysroot.append_bytes(var r, options.sysroot.as_bytes());
+        region scratch(r) {
+            let settings = path::join(var scratch, options.sysroot.as_bytes(), "SDKSettings.json");
+            if fs::read_file(io, var scratch, settings.as_bytes(), mem::Limit::Bytes(4194304)) |data| {
+                sha256::append_hex_digest_in(var r, data.as_bytes(), var report.data.provenance.sdk_settings_sha256);
+            } else |_| {}
+        }
+    }
+    if run_clang(io, var r, report.data.provenance.arguments) |output| {
+        if output.status == 0 { return move output.stdout; }
+        var message = string::from_bytes(var r, "Clang preprocessing failed with status ");
+        stdfmt::append_i64(var r, var message, output.status);
+        if output.stderr.len() > 0 {
+            message.append_bytes(var r, ": ");
+            message.append_string(var r, output.stderr);
+        }
+        abort_report(var r, var report, file_location(file), "preprocessor", Reason::Preprocess, message.as_bytes());
+    } else |_| {
+        abort_report(var r, var report, file_location(file), "preprocessor", Reason::Preprocess, "cannot run Clang preprocessor");
+    }
+    return null;
+}
+
+fn matches_abi_type(src: Source, d: CDecl, expected: Scalar) -> bool {
+    let start = d.name + 1;
+    for start..d.end |i| {
+        if !c_specifier(src.word(i)) { return false; }
+    }
+    return builtin_scalar(src, start, d.end) == expected;
+}
+
+fn matches_predefine(src: Source, d: CDecl, abi: TargetAbi) -> ?bool {
+    let at = d.name;
+    let single = at + 2 == d.end;
+    if src.is(at, "__SIZEOF_POINTER__") { return single and src.is(at + 1, if abi.pointer_bits == 64 { "8" } else { "4" }); }
+    if src.is(at, "__SIZEOF_INT__") { return single and src.is(at + 1, "4"); }
+    if src.is(at, "__SIZEOF_LONG__") { return single and src.is(at + 1, if abi.long_bits == 64 { "8" } else { "4" }); }
+    if src.is(at, "__SIZEOF_LONG_LONG__") { return single and src.is(at + 1, "8"); }
+    if src.is(at, "__SIZEOF_WCHAR_T__") { return single and src.is(at + 1, if abi.wchar == Scalar::U16 { "2" } else { "4" }); }
+    if src.is(at, "__WCHAR_TYPE__") { return matches_abi_type(src, d, abi.wchar); }
+    if src.is(at, "__SIZE_TYPE__") { return matches_abi_type(src, d, abi.alias_scalar(Scalar::Usize)); }
+    if src.is(at, "__PTRDIFF_TYPE__") { return matches_abi_type(src, d, abi.alias_scalar(Scalar::Isize)); }
+    if src.is(at, "__CHAR_UNSIGNED__") { return single and abi.plain_char == Scalar::U8 and src.is(at + 1, "1"); }
+    return null;
+}
+
+fn check_predefines(
+    var r: mem::Region, src: Source, unit: Unit, abi: TargetAbi, mode: SourceMode, var provenance: Provenance
+) -> ?Fault {
+    var found = map::new<[]u8, bool>(var r);
+    var i = 0;
+    while unit.decls.at(i) |d| {
+        i = i + 1;
+        if d.kind != DeclKind::Macro and d.kind != DeclKind::Directive { continue; }
+        let span = src.span(d.name);
+        let builtin = mem::equal_bytes(src.location(span).file, "<built-in>");
+        if builtin and src.is(d.name, "__clang_version__") and provenance.clang_version.len() == 0 {
+            let _ = decode_narrow(var r, src.word(d.name + 1), var provenance.clang_version);
+        }
+        if matches_predefine(src, d, abi) |valid| {
+            if !valid or d.kind != DeclKind::Macro {
+                return Fault { reason: Reason::PredefinedAbi, span: span };
+            }
+            if builtin { let _ = found.put(var r, src.word(d.name), true); }
+        }
+    }
+    let complete = found.contains("__SIZEOF_POINTER__") and found.contains("__SIZEOF_INT__") and
+        found.contains("__SIZEOF_LONG__") and found.contains("__SIZEOF_LONG_LONG__") and
+        found.contains("__SIZEOF_WCHAR_T__") and found.contains("__WCHAR_TYPE__") and
+        found.contains("__SIZE_TYPE__") and found.contains("__PTRDIFF_TYPE__");
+    if (mode == SourceMode::Preprocess and !complete) or
+        (complete and found.contains("__CHAR_UNSIGNED__") != (abi.plain_char == Scalar::U8)) {
+        return Fault { reason: Reason::PredefinedAbi, span: empty_span() };
+    }
+    return null;
+}
+
+pub fn valid_definition(value: []u8) -> bool {
+    let end = find_byte(value, 0, '=');
+    return is_name(value[0..end]) and !mem::contains(value, "\n") and !mem::contains(value, "\r");
+}

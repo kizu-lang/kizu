@@ -54,6 +54,8 @@ struct Param {
 }
 
 struct Decl {
+    origin: str,
+    selected: bool,
     operand: int,
     kind: str,
     name: str,
@@ -118,6 +120,8 @@ const DROP_CALLBACK_NULLABLE: bool = false
 const FLATTEN_ARRAY: bool = false
 const MACRO_VALUE_SUBSTITUTION: bool = false
 const KEEP_OPAQUE_VALUE: bool = false
+const LEAK_INCLUDED_SYMBOLS: bool = false
+const DROP_TRANSITIVE_TYPES: bool = false
 
 struct Truth {
     known: bool,
@@ -154,7 +158,7 @@ struct Caller {
 const NOQ: Q = Q { c: false, v: false, r: false }
 const INT: CTy = CTy { base: ["int"], bc: false, bv: false, after: false, stars: [] }
 const NO_PARAM: Param = Param { form: "typed", ty: INT, name: "x" }
-const NO_DECL: Decl = Decl { operand: 0, kind: "proto", name: "f", ret: INT, glue: false, plist: "void", params: [] }
+const NO_DECL: Decl = Decl { origin: "", selected: true, operand: 0, kind: "proto", name: "f", ret: INT, glue: false, plist: "void", params: [] }
 const I32_TY: KTy = KTy { bound: 0, innerNullable: false, base: "i32", consts: [], nullable: false }
 const EMPTY_KTY: KTy = KTy { bound: 0, innerNullable: false, base: "", consts: [], nullable: false }
 const NO_USE: Use = Use { field: "", call: false, marked: true, args: [], ret: "faithful" }
@@ -562,7 +566,10 @@ def uniquePrototype(h: list<Decl>, rs: list<DeclOutcome>, r: DeclOutcome) -> Dec
     if d.kind != "proto" or r.action != "emit" or list_len(peers) == 0 { r }
     else if exists x in peers: x.action == "skip" or !sameSignature(list_get(r.mapped_type, 0), list_get(x.mapped_type, 0)) {
         { ...r, action: "skip", reason: "E_CONFLICTING_PROTOTYPE" }
-    } else if exists x in peers: x.source_id < r.source_id {
+    } else if exists x in peers: (
+        let prior = list_get(h, x.source_id) in
+        (prior.selected and !d.selected) or (prior.selected == d.selected and x.source_id < r.source_id)
+    ) {
         { ...r, action: "merge" }
     } else { r }
 }
@@ -583,14 +590,41 @@ def closeDependencies(rs: list<DeclOutcome>) -> list<DeclOutcome> {
     } else { r })
 }
 
+def typeSource(d: Decl) -> bool {
+    d.kind == "struct" or d.kind == "opaque"
+}
+
+def sourceEdges(h: list<Decl>, rs: list<DeclOutcome>, known: set<str>) -> set<str> {
+    fold(rs, known, (names, r) =>
+        let d = list_get(h, r.source_id) in
+        if r.action != "emit" or !(d.selected or (typeSource(d) and set_has(known, d.name))) { names }
+        else { fold(list_concat([d.ret], map(d.params, p => p.ty)), names, (acc, t) =>
+            if list_len(t.base) == 2 and list_get(t.base, 0) == "struct" { set_add(acc, list_get(t.base, 1)) }
+            else { acc }) })
+}
+
+def selectOrigins(h: list<Decl>, rs: list<DeclOutcome>) -> list<DeclOutcome> {
+    if forall d in h: d.selected { rs } else {
+        let direct = sourceEdges(h, rs, set_empty<str>()) in
+        let names = if DROP_TRANSITIVE_TYPES { direct }
+            else { fold(h, direct, (acc, d) => sourceEdges(h, rs, acc)) } in
+        map(rs, r =>
+            let d = list_get(h, r.source_id) in
+            if d.selected or (typeSource(d) and set_has(names, d.name))
+                or (LEAK_INCLUDED_SYMBOLS and d.kind == "proto") { r }
+            else { { ...r, action: "filtered" } })
+    }
+}
+
 def importOf(pol: Policy, h: list<Decl>) -> list<DeclOutcome> {
     let raw = map(list_range(0, list_len(h)), i => importDecl(pol, h, i)) in
     let unique = map(raw, r => uniquePrototype(h, raw, r)) in
     let closed = if KEEP_BROKEN_DEPENDENCY or !(exists r in unique: list_len(r.dependencies) > 0) { unique }
         else { fold(h, unique, (acc, d) => closeDependencies(acc)) } in
-    if STOP_ON_FIRST_SKIP and (exists r in closed: r.action == "skip") {
-        map(closed, r => if r.action == "emit" { { ...r, action: "skip", reason: "E_ABORT" } } else { r })
-    } else { closed }
+    let selected = selectOrigins(h, closed) in
+    if STOP_ON_FIRST_SKIP and (exists r in selected: r.action == "skip") {
+        map(selected, r => if r.action == "emit" { { ...r, action: "skip", reason: "E_ABORT" } } else { r })
+    } else { selected }
 }
 
 def checkErrs(written: list<KDecl>) -> set<str> {
@@ -824,6 +858,7 @@ def honestDiagnostics(h: list<Decl>, o: Outcome) -> bool {
         and o.diagnostics == skippedDiagnostics(h, o.decisions)
         and (forall s in o.diagnostics: s.code != "")
         and (forall r in o.decisions: r.action == "emit" or r.action == "skip" or
+            (r.action == "filtered" and !list_get(h, r.source_id).selected) or
             (r.action == "alias" and list_get(h, r.source_id).kind == "typedef") or
             (r.action == "merge" and (exists earlier in o.decisions:
                 earlier.source_id < r.source_id and earlier.action == "emit" and
@@ -893,6 +928,23 @@ def macroExpansion(h: list<Decl>, o: Outcome) -> bool {
     )
 }
 
+def originsMatch(h: list<Decl>, o: Outcome) -> bool {
+    if forall d in h: d.selected { true } else {
+        let required = fold(h, set_empty<str>(), (names, step) =>
+            fold(o.decisions, names, (acc, r) =>
+                let d = list_get(h, r.source_id) in
+                if r.action != "emit" or !(d.selected or (typeSource(d) and set_has(names, d.name))) { acc }
+                else { fold(r.mapped_type, acc, (more, k) =>
+                    fold(k.params, set_add(more, k.ret.base), (all, p) => set_add(all, p.ty.base))) })) in
+        o.decls == emitted(o.decisions) and (forall r in o.decisions: (
+            let d = list_get(h, r.source_id) in
+            if d.selected { r.action != "filtered" }
+            else if typeSource(d) and set_has(required, d.name) { r.action == "emit" }
+            else { r.action == "filtered" }
+        ))
+    }
+}
+
 def broken(h: list<Decl>, u: Use, o: Outcome) -> set<str> {
     let p0 = protoOf(h) in
     let ps = fixedParams(effectiveParams(p0)) in
@@ -920,7 +972,8 @@ def broken(h: list<Decl>, u: Use, o: Outcome) -> set<str> {
     let e11 = if opaqueIdentity(h, o) { e10 } else { set_add(e10, "opaqueIdentity") } in
     let e12 = if noOpaqueByValue(o) { e11 } else { set_add(e11, "noOpaqueByValue") } in
     let e13 = if callbackNullable(o) { e12 } else { set_add(e12, "noNullLaundering") } in
-    if macroExpansion(h, o) { e13 } else { set_add(e13, "macroExpansion") }
+    let e14 = if macroExpansion(h, o) { e13 } else { set_add(e13, "macroExpansion") } in
+    if originsMatch(h, o) { e14 } else { set_add(e14, "originClosed") }
 }
 
 def dependencyHeader(bit: bool, reverse: bool) -> list<Decl> {
@@ -957,6 +1010,22 @@ def abiHeader(bound: int, first: int, scale: int) -> list<Decl> {
     [db, stmt, f, bad, packet, width, offset,
         { ...NO_DECL, kind: "add", name: "A", operand: first },
         { ...NO_DECL, kind: "scale", name: "B", operand: scale }]
+}
+
+def originHeader(access: int, extra: bool) -> list<Decl> {
+    let api = { ...NO_DECL, origin: "api.h" } in
+    let types = { ...NO_DECL, origin: "left/common.h", selected: false } in
+    let other = { ...NO_DECL, origin: "right/common.h", selected: extra } in
+    let point = { ...types, kind: "struct", name: "Point", params: [NO_PARAM] } in
+    let handle = { ...types, kind: "opaque", name: "Handle" } in
+    let pos = { ...NO_PARAM, name: "position", ty: { ...INT, base: ["struct", "Point"] } } in
+    let ref = { ...NO_PARAM, name: "handle", ty: { ...INT, base: ["struct", "Handle"], stars: [NOQ] } } in
+    let frame = { ...types, origin: "frame.h", kind: "struct", name: "Frame", params: [pos, ref] } in
+    let arg = { ...NO_PARAM, name: "frame", ty: { ...INT, base: ["struct", "Frame"],
+        stars: if access == 1 { [NOQ] } else { list_empty<Q>() } } } in
+    let f = if access == 0 { api } else { { ...api, plist: "some", params: [arg] } } in
+    [{ ...api, name: "g" }, point, handle, { ...types, name: "hidden" }, frame,
+        { ...other, name: "extra" }, { ...other, kind: "define" }, { ...other, kind: "var" }, f]
 }
 
 def deterministicOutput(a: Outcome, b: Outcome) -> bool {
@@ -1025,6 +1094,8 @@ action start(mode: int) {
         if plist == "some" { if np == 0 { 1 } else { np } } else { 0 }
     )
     let first = Decl {
+        origin: "",
+        selected: true,
         operand: 0,
         kind: "proto",
         name: fname,
@@ -1104,6 +1175,12 @@ init initDependencies {
     nondet bit = BOOLS
     nondet reverse = BOOLS
     evaluate(dependencyHeader(bit, reverse), NO_USE)
+}
+
+init initOrigins {
+    nondet access = set_of(0, 1, 2)
+    nondet extra = BOOLS
+    evaluate(originHeader(access, extra), NO_USE)
 }
 
 init initAbi {
@@ -1291,4 +1368,26 @@ invariant opaqueUse {
 mutant KeepOpaqueValue {
     override const KEEP_OPAQUE_VALUE = true
     expect_fail opaqueUse
+}
+
+reach reachedTransitiveTypes {
+    done and (exists d in expected.decls: d.name == "Point") and (exists d in expected.decls: d.name == "Handle")
+}
+
+reach reachedExtraRoot {
+    done and (exists d in expected.decls: d.name == "extra") and (exists d in expected.decls: d.name == "X")
+}
+
+invariant originClosed {
+    !done or originsMatch(hdr, expected)
+}
+
+mutant LeakIncludedSymbols {
+    override const LEAK_INCLUDED_SYMBOLS = true
+    expect_fail originClosed
+}
+
+mutant DropTransitiveTypes {
+    override const DROP_TRANSITIVE_TYPES = true
+    expect_fail originClosed
 }

@@ -1045,8 +1045,44 @@ def exercise_cimport(kizu, invoke, root):
     assert {d["code"] for d in complete["diagnostics"]} >= {"I_INCLUDE", "I_FUNCTION_MACRO", "I_EMPTY_MACRO"}
     rejected = run("int bad(widget);", 3)
     assert not rejected.stdout and json.loads(rejected.stderr)["diagnostics"][0]["code"] == "E_UNSUPPORTED_TYPE"
-    for args in (("--report", "text"), ("--report", "json", "--report", "json"), ("--unknown",)):
-        run("", 2, args=args)
+    for args in (
+        ("--report", "text"), ("--report", "json", "--report", "json"), ("--unknown",),
+        ("--preprocess",), ("--preprocess", "--preprocessed", "--target", "native"),
+        ("-I", "inc"), ("-D", "FLAG"), ("--sysroot", "sdk"), ("--include", "api.h"),
+        ("--preprocessed", "-I", "inc"), ("--preprocessed", "-D", "FLAG"),
+        ("--preprocess", "--target", "native", "-D", "a-b"), ("--target", "native", "--target", "native"),
+        ("--preprocess", "--target", "native", "--sysroot", "a", "--sysroot", "b"),
+        ("--preprocessed", "--preprocessed"), ("--public", "--public"),
+        ("--target", "wasm32-wasi", "--link-library", "m"),
+        ("--target", "wasm32-browser", "--link-framework", "CoreFoundation"),
+        ("--target", "x86_64-linux-gnu", "--link-framework", "CoreFoundation"),
+        ("--link-library", "m", "--link-library", "m"),
+        ("--link-framework", "A", "--link-framework", "B", "--target", "aarch64-apple-darwin"),
+        ("--out", str(header)), ("--out", "one", "--out", "two"),
+    ):
+        run("int f(void);", 2, args=args)
+    for flag in ("--link-framework", "--link-library"):
+        for name in ("", "-lm", "-Wl,flag", "@file", "x/y", "x\\y", "..", "a:b", 'q"b', "q'b", "q\nb", "q\tb", "q\x7fb"):
+            run("int f(void);", 2, args=("--target", "aarch64-apple-darwin", flag, name))
+    for command in ("cimport", "import-c-header"):
+        missing_markers = run("int f(void);", 1, command, ("--preprocessed", "--report", "json"))
+        assert json.loads(missing_markers.stderr)["diagnostics"][0]["code"] == "E_SOURCE_MARKERS_REQUIRED"
+        empty = json.loads(run("", 1, command, ("--preprocessed", "--report", "json")).stderr)
+        issue = empty["diagnostics"][0]
+        assert issue["code"] == "E_SOURCE_MARKERS_REQUIRED" and issue["start_offset"] == issue["end_offset"] == 0
+        replay = run('# 1 "api.h"\nint f(void);\n', 0, command, ("--preprocessed", "--public"))
+        assert replay.stdout == 'pub extern "c" fn f() -> i32\n'
+        unavailable = run("int f(void);", 1, command, ("--preprocess", "--target", "native", "--report", "json"))
+        assert json.loads(unavailable.stderr)["diagnostics"][0]["code"] == "E_PREPROCESS"
+    for flags, option in (
+        (("--preprocess",), "--target"),
+        (("--preprocess", "--preprocessed"), "--preprocessed"),
+        (("--link-library", "a", "--link-library", "b"), "--link-library"),
+        (("--target", "native", "--target", "native"), "--target"),
+    ):
+        result = run("int f(void);", 2, args=("--report", "json", *flags))
+        issue = json.loads(result.stderr)["diagnostics"][0]
+        assert issue["code"] == "E_ARGUMENTS" and option in issue["reason"], issue
     invalid = run("", 2, args=("--unknown", "--report", "json"))
     assert json.loads(invalid.stderr)["diagnostics"][0]["code"] == "E_ARGUMENTS"
     missing = subprocess.run(
