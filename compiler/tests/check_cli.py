@@ -12,6 +12,80 @@ import tempfile
 import time
 
 
+def exercise_gpu_convergence(invoke, root):
+    kernel = root / "convergence.kizu"
+    prelude = (
+        'import std::gpu;\n'
+        'fn sync() -> void { gpu::barrier(); return; }\n'
+        'fn sync_if(flag: bool) -> void { if flag { sync(); } return; }\n'
+        'fn positive(i: i64) -> bool { return i > 0; }\n'
+        'fn stall() -> void { while true {} return; }\n'
+        'fn spin(flag: bool) -> void { while flag {} return; }\n'
+        'fn descend(i: i64) -> void { if i > 0 { descend(i - 1); } return; }\n'
+        'fn early(i: i64) -> bool { if i == 0 { return true; } return false; }\n'
+        'fn scan(v: u32) -> u32 { return gpu::simd_prefix_exclusive_sum_u32(v); }\n'
+        '@workgroup_size(64)\n'
+        'export "gpu" fn run(src: []u32, var out: []u32, n: i64) -> void {\n'
+        '    let i = gpu::local_index(); let _ = i;\n'
+    )
+    barrier = "workgroup barrier requires workgroup-uniform control flow"
+    collective = "SIMD collective requires subgroup-uniform control flow"
+    cases = (
+        ("if i > 0 { gpu::barrier(); }", barrier),
+        ("if i > 0 { return; } sync();", barrier),
+        ("if gpu::simdgroup_index() == 0 { sync(); }", barrier),
+        ("for 0..i |_| { sync(); }", barrier),
+        ("for 0..n |j| { sync(); if j == i { break; } }", barrier),
+        ("for 0..n |j| { if j == i { continue; } sync(); }", barrier),
+        ("sync_if(positive(i));", barrier),
+        ("sync_if(early(i));", barrier),
+        ("if i == 0 { stall(); } sync();", "cannot prove convergence"),
+        ("spin(i == 0); sync();", "cannot prove convergence"),
+        ("descend(i); sync();", "cannot prove convergence"),
+        ("while i > 0 {} sync();", "cannot prove convergence"),
+        ("while true { if i == 0 { break; } } sync();", "cannot prove convergence"),
+        ("if i == 0 { while true {} } out[i] = scan(1);", "cannot prove convergence"),
+        ("let x: i32 = 7; out[i] = gpu::simd_prefix_exclusive_sum_u32(x);", "expects u32, got i32"),
+        ("let x = if i == 0 { 1 } else { 2 }; sync_if(x == 1);", barrier),
+        ("if src[0] > 0 { sync(); }", barrier),
+        ("if gpu::lane_index() == 0 { out[i] = scan(1); }", collective),
+        ("if i > 0 { return; } out[i] = gpu::simd_sum_u32(src[i]);", collective),
+        ("for 0..i |_| { let _ = gpu::simd_shuffle(1.0, 0); }", collective),
+        ("for 0..n |j| { if i == j { continue; } out[i] = scan(1); }", collective),
+        ("for 0..n |j| { if i == j { return; } } sync();", barrier),
+        ("if scan(src[i]) == 0 { sync(); }", barrier),
+    )
+    for body, error in cases:
+        kernel.write_text(prelude + body + "\nreturn;\n}\n", encoding="utf-8")
+        invoke("check", kernel, error=error)
+        invoke("build", "--target", "metal", "--opt", "--gpu-unchecked", kernel, error=error)
+    kernel.write_text(
+        'import std::gpu;\n'
+        '@workgroup_size(64)\n'
+        'export "gpu" fn run(src: []u8, var out: []u8) -> void {\n'
+        '    gpu::store_u32x4_u8(var out, 0, gpu::ldmatrix_m8n8_x4_b16(src, 0));\n'
+        '    return;\n}\n',
+        encoding="utf-8",
+    )
+    invoke("build", "--target", "ptx", "--opt", "--gpu-unchecked", kernel,
+           error="ldmatrix source must be shared memory")
+    kernel.write_text(
+        "import std::mem;\n" + prelude +
+        "if mem::count<u32>(out) > 0 { sync(); }\n"
+        "for 0..n |k| { if i == k { break; } } sync();\n"
+        "var j = 0; while j < i { j = j + 1; } sync();\n"
+        "var step = 0; while true { if step >= i { break; } step = step + 1; } sync();\n"
+        "sync_if(positive(n));\n"
+        "if gpu::simdgroup_index() == 0 { out[i] = scan(src[i]); }\n"
+        "if gpu::simd_sum_u32(src[i]) > 0 { out[i] = scan(1); }\n"
+        "return;\n}\n",
+        encoding="utf-8",
+    )
+    for target in ("metal", "spirv", "ptx"):
+        for flags in ((), ("--opt", "--gpu-unchecked")):
+            invoke("build", "--target", target, *flags, "-o", root / ("output." + target), kernel)
+
+
 def exercise_main_exit_status(invoke, root):
     package = root / "exit_status"
     (package / "src" / "helper").mkdir(parents=True)
@@ -1202,6 +1276,7 @@ def exercise(kizu, root):
             check=True, cwd=root, timeout=30,
         )
 
+    exercise_gpu_convergence(invoke, root)
     exercise_main_exit_status(invoke, root)
     exercise_file_times(invoke, root)
     exercise_hostname_targets(invoke, root)

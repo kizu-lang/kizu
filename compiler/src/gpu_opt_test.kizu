@@ -166,6 +166,35 @@ fn spirv_count_typed_arith(bytes: []u8, type_id: i64) -> i64 {
     return count;
 }
 
+fn gpu_unproven_accesses(module: ir::Module, op: ir::Op) -> i64 {
+    let bounds = ir::check_bounds_proven();
+    let required = if op == ir::Op::GpuLoadPacked or op == ir::Op::GpuLdMatrix or op == ir::Op::GpuStMatrix {
+        bounds | ir::check_align_proven()
+    } else {
+        bounds
+    };
+    var count = 0;
+    var fi = 0;
+    while module.functions.get(fi) |function| {
+        fi = fi + 1;
+        let body = module.function_nodes.at(function.node);
+        var bi = 0;
+        while body.blocks.get(bi) |block| {
+            bi = bi + 1;
+            let basic = module.blocks.at(block.node);
+            var ii = 0;
+            while basic.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                if node.op == op and (node.check_flags & required) != required {
+                    count = count + 1;
+                }
+            }
+        }
+    }
+    return count;
+}
+
 fn compile_gpu_ir(
     io: Io,
     var r: mem::Region,
@@ -459,10 +488,8 @@ test "gpu optimizer eliminates proven vector and matrix checks across inlined he
         if msl::emit_in_region(var r, unproven_msl, var unproven_text) |_| {
             testing::fail("msl emit failed for misaligned shared load");
         }
-        let proven_traps = gpu_opt_count_bytes(proven_text.as_bytes(), "atomic_store_explicit(kz_status");
-        let unproven_traps = gpu_opt_count_bytes(unproven_text.as_bytes(), "atomic_store_explicit(kz_status");
-        testing::expect_equal<i64>(1, proven_traps);
-        testing::expect_equal<i64>(2, unproven_traps);
+        testing::expect_equal<i64>(0, gpu_unproven_accesses(proven_msl, ir::Op::GpuLoadPacked));
+        testing::expect_equal<i64>(1, gpu_unproven_accesses(unproven_msl, ir::Op::GpuLoadPacked));
 
         let proven_spv = try compile_gpu_ir(io::blocking(), var r, proven_source, stdtarget::Target::GpuSpirv);
         var proven_spv_out = string::new(var r);
@@ -474,16 +501,16 @@ test "gpu optimizer eliminates proven vector and matrix checks across inlined he
         if spirv::emit_in_region(var r, unproven_spv, var unproven_spv_out) |_| {
             testing::fail("spirv emit failed for misaligned shared load");
         }
-        let proven_brc = spirv_count_opcode(proven_spv_out.as_bytes(), 250);
-        let unproven_brc = spirv_count_opcode(unproven_spv_out.as_bytes(), 250);
-        testing::expect(proven_brc < unproven_brc);
+        testing::expect_equal<i64>(0, gpu_unproven_accesses(proven_spv, ir::Op::GpuLoadPacked));
+        testing::expect_equal<i64>(1, gpu_unproven_accesses(unproven_spv, ir::Op::GpuLoadPacked));
 
         let mat_msl = try compile_gpu_ir(io::blocking(), var r, matrix_source, stdtarget::Target::GpuMetal);
         var mat_text = string::new(var r);
         if msl::emit_in_region(var r, mat_msl, var mat_text) |_| {
             testing::fail("msl emit failed for proven matrix");
         }
-        testing::expect_equal<i64>(1, gpu_opt_count_bytes(mat_text.as_bytes(), "atomic_store_explicit(kz_status"));
+        testing::expect_equal<i64>(0, gpu_unproven_accesses(mat_msl, ir::Op::GpuSimdMatrixLoadF16));
+        testing::expect_equal<i64>(0, gpu_unproven_accesses(mat_msl, ir::Op::GpuSimdMatrixStoreF32));
     }
 }
 
@@ -578,11 +605,15 @@ test "gpu optimizer eliminates proven cp.async bounds/alignment traps while pres
             \\        gpu::cp_async_cg_shared_global_16(var sh.as_mut_bytes(), off + 512, src, off + 512);
             \\        gpu::cp_async_commit_group();
             \\        gpu::cp_async_wait_group(1);
-            \\        gpu::barrier();
+            \\    }
+            \\    gpu::barrier();
+            \\    if off + 528 <= mem::len(src) and off + 528 <= mem::len(out) {
             \\        let v0 = gpu::load_u32x4_u8(sh.as_bytes(), off);
             \\        gpu::store_u32x4_u8(var out, off, v0);
             \\        gpu::cp_async_wait_all();
-            \\        gpu::barrier();
+            \\    }
+            \\    gpu::barrier();
+            \\    if off + 528 <= mem::len(src) and off + 528 <= mem::len(out) {
             \\        let v1 = gpu::load_u32x4_u8(sh.as_bytes(), off + 512);
             \\        gpu::store_u32x4_u8(var out, off + 512, v1);
             \\    }
@@ -638,7 +669,7 @@ test "gpu optimizer eliminates proven cp.async bounds/alignment traps while pres
         testing::expect(gpu_opt_contains_bytes(proven_bytes, "cp.async.wait_all;"));
         testing::expect_equal<i64>(0, gpu_opt_count_bytes(proven_bytes, "setp.gt.u64 "));
         testing::expect_equal<i64>(2, gpu_opt_count_bytes(proven_bytes, ", 15;\n    setp.ne.u64 "));
-        testing::expect_equal<i64>(2, gpu_opt_count_bytes(proven_bytes, "st.global.wt.u32"));
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(proven_bytes, "atom.global.exch.b32"));
 
         let oob_mod = try compile_gpu_ir(io::blocking(), var r, oob_source, stdtarget::Target::GpuPtx);
         var oob_ptx = string::new(var r);
@@ -648,7 +679,7 @@ test "gpu optimizer eliminates proven cp.async bounds/alignment traps while pres
         let oob_bytes = oob_ptx.as_bytes();
         testing::expect(gpu_opt_contains_bytes(oob_bytes, "cp.async.ca.shared.global ["));
         testing::expect(gpu_opt_contains_bytes(oob_bytes, "cp.async.wait_group 0;"));
-        testing::expect(gpu_opt_count_bytes(oob_bytes, "st.global.wt.u32") > 0);
+        testing::expect(gpu_opt_count_bytes(oob_bytes, "atom.global.exch.b32") > 0);
 
         let misaligned_mod = try compile_gpu_ir(io::blocking(), var r, misaligned_source, stdtarget::Target::GpuPtx);
         var misaligned_ptx = string::new(var r);
@@ -658,7 +689,7 @@ test "gpu optimizer eliminates proven cp.async bounds/alignment traps while pres
         let misaligned_bytes = misaligned_ptx.as_bytes();
         testing::expect(gpu_opt_contains_bytes(misaligned_bytes, "and.b64 "));
         testing::expect(gpu_opt_contains_bytes(misaligned_bytes, ", 15;"));
-        testing::expect(gpu_opt_count_bytes(misaligned_bytes, "st.global.wt.u32") > 0);
+        testing::expect(gpu_opt_count_bytes(misaligned_bytes, "atom.global.exch.b32") > 0);
 
         var msl_out = string::new(var r);
         var msl_rejected = false;
@@ -798,7 +829,8 @@ test "gpu integer simd reductions lower to redux.sync, OpGroupNonUniform, and si
         testing::expect_equal<i64>(1, gpu_opt_count_bytes(b89, "redux.sync.add.u32 "));
         testing::expect_equal<i64>(1, gpu_opt_count_bytes(b89, "redux.sync.min.u32 "));
         testing::expect_equal<i64>(1, gpu_opt_count_bytes(b89, "redux.sync.max.u32 "));
-        testing::expect_equal<i64>(6, gpu_opt_count_bytes(b89, ", 0xffffffff;"));
+        let votes = gpu_opt_count_bytes(b89, "vote.sync.any.pred ");
+        testing::expect_equal<i64>(6 + votes, gpu_opt_count_bytes(b89, ", 0xffffffff;"));
         testing::expect_equal<i64>(0, gpu_opt_count_bytes(b89, "shfl.sync"));
 
         var ptx120 = string::new(var r);
@@ -933,7 +965,7 @@ test "gpu ptx stmatrix and mbarrier gate on arch and shared memory and drop prov
         let tile_bytes = tile120.as_bytes();
         testing::expect_equal<i64>(1, gpu_opt_count_bytes(tile_bytes, "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 ["));
         testing::expect_equal<i64>(1, gpu_opt_count_bytes(tile_bytes, "stmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 ["));
-        testing::expect_equal<i64>(0, gpu_opt_count_bytes(tile_bytes, "vote.sync.any.pred"));
+        testing::expect_equal<i64>(0, gpu_unproven_accesses(tile_mod, ir::Op::GpuStMatrix));
         var tile90 = string::new(var r);
         if ptx::emit_in_region_opt(var r, tile_mod, var tile90, false, "sm_90") |_| {
             testing::fail("ptx emit failed for tile_store_matrix on sm_90");
@@ -954,7 +986,7 @@ test "gpu ptx stmatrix and mbarrier gate on arch and shared memory and drop prov
         let unproven_bytes = unproven.as_bytes();
         testing::expect_equal<i64>(1, gpu_opt_count_bytes(unproven_bytes, "vote.sync.any.pred"));
         testing::expect(gpu_opt_contains_bytes(unproven_bytes, ", 15;"));
-        testing::expect(gpu_opt_count_bytes(unproven_bytes, "st.global.wt.u32") > 0);
+        testing::expect(gpu_opt_count_bytes(unproven_bytes, "atom.global.exch.b32") > 0);
         var unchecked = string::new(var r);
         if ptx::emit_in_region_opt(var r, unproven_mod, var unchecked, true, "sm_120") |_| {
             testing::fail("ptx emit failed for unchecked tile_store_unproven");
@@ -1445,13 +1477,13 @@ test "gpu ptx traps out-of-range and misaligned packed and matrix accesses unles
         testing::expect_equal<i64>(2, gpu_opt_count_bytes(checked_bytes, ", 15;\n    setp.ne.u64 "));
         testing::expect_equal<i64>(3, gpu_opt_count_bytes(checked_bytes, "vote.sync.any.pred "));
         testing::expect_equal<i64>(3, gpu_opt_count_bytes(checked_bytes, ", 614891469123651720;"));
-        testing::expect_equal<i64>(5, gpu_opt_count_bytes(checked_bytes, "st.global.wt.u32 ["));
+        testing::expect_equal<i64>(5, gpu_opt_count_bytes(checked_bytes, "atom.global.exch.b32 "));
 
         var unchecked = string::new(var r);
         if ptx::emit_in_region_opt(var r, unproven_mod, var unchecked, true, "sm_80") |_| {
             testing::fail("ptx emit failed for unchecked packed and matrix accesses");
         }
-        testing::expect_equal<i64>(0, gpu_opt_count_bytes(unchecked.as_bytes(), "st.global.wt.u32"));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(unchecked.as_bytes(), "atom.global.exch.b32"));
         testing::expect_equal<i64>(0, gpu_opt_count_bytes(unchecked.as_bytes(), "vote.sync.any.pred "));
 
         let proven_mod = try compile_gpu_ir(io::blocking(), var r, proven_source, stdtarget::Target::GpuPtx);
@@ -1460,7 +1492,8 @@ test "gpu ptx traps out-of-range and misaligned packed and matrix accesses unles
             testing::fail("ptx emit failed for proven packed and matrix accesses");
         }
         let proven_bytes = proven.as_bytes();
-        testing::expect_equal<i64>(0, gpu_opt_count_bytes(proven_bytes, "vote.sync.any.pred "));
+        testing::expect_equal<i64>(0, gpu_unproven_accesses(proven_mod, ir::Op::GpuSimdMatrixLoadF16));
+        testing::expect_equal<i64>(0, gpu_unproven_accesses(proven_mod, ir::Op::GpuSimdMatrixStoreF32));
         testing::expect_equal<i64>(0, gpu_opt_count_bytes(proven_bytes, ", 15;\n    setp.ne.u64 "));
     }
 }

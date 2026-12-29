@@ -28,13 +28,13 @@ const access_transfer_read: u32 = 0x800;
 const access_transfer_write: u32 = 0x1000;
 const access_host_read: u32 = 0x2000;
 const subgroup_basic: u32 = 1;
+const subgroup_vote: u32 = 2;
 const subgroup_arithmetic: u32 = 4;
 const subgroup_shuffle: u32 = 16;
 const wait_forever: u64 = 0xffffffffffffffff;
 const properties_subgroup: i64 = 840;
 const properties_float: i64 = 872;
 const properties_maintenance: i64 = 960;
-const properties_subgroup_size: i64 = 992;
 const features_v11: i64 = 240;
 const features_v12: i64 = 304;
 const features_v13: i64 = 512;
@@ -55,6 +55,7 @@ const supports_memory_model: u64 = 1024;
 const supports_matrix: u64 = 2048;
 const supports_dot_product: u64 = 4096;
 const supports_full_subgroups: u64 = 8192;
+const supports_subgroup_vote: u64 = 16384;
 const supports_never: u64 = 0x8000000000000000;
 
 pub struct Vulkan {
@@ -84,7 +85,7 @@ pub struct Vulkan {
     max_count_y: i64,
     max_count_z: i64,
     max_buffer_bytes: i64,
-    max_subgroup_size: i64,
+    subgroup_size: i64,
     calls: Calls,
 }
 
@@ -216,7 +217,7 @@ pub fn closed_vulkan() -> Vulkan {
         max_count_y: 0,
         max_count_z: 0,
         max_buffer_bytes: 0,
-        max_subgroup_size: 0,
+        subgroup_size: 0,
         calls: no_calls(),
     };
 }
@@ -346,8 +347,6 @@ fn chain_properties(base: usize) -> void {
     put32(base, properties_float, 1000197000);
     put_address(base, properties_float + 8, base + cast<usize>(properties_maintenance));
     put32(base, properties_maintenance, 1000168000);
-    put_address(base, properties_maintenance + 8, base + cast<usize>(properties_subgroup_size));
-    put32(base, properties_subgroup_size, 1000225000);
     return;
 }
 
@@ -674,7 +673,7 @@ fn (var self: Vulkan) describe_limits() -> void {
     self.max_size_y = cast<i64>(get32(properties, 552));
     self.max_size_z = cast<i64>(get32(properties, 556));
     self.max_buffer_bytes = cast<i64>(get64(properties, properties_maintenance + 24) & 0x7fffffffffffffff);
-    self.max_subgroup_size = cast<i64>(get32(properties, properties_subgroup_size + 20));
+    self.subgroup_size = cast<i64>(get32(properties, properties_subgroup + 16));
     var supported: u64 = 0;
     if flag(properties, properties_float + 28) {
         supported = supported | supports_signed_zero;
@@ -687,6 +686,9 @@ fn (var self: Vulkan) describe_limits() -> void {
     if stages & shader_stage_compute != 0 {
         if operations & subgroup_basic != 0 {
             supported = supported | supports_subgroup;
+        }
+        if operations & subgroup_vote != 0 {
+            supported = supported | supports_subgroup_vote;
         }
         if operations & subgroup_arithmetic != 0 {
             supported = supported | supports_subgroup_arithmetic;
@@ -1158,6 +1160,8 @@ fn (self: Vulkan) supports(capability: u32) -> bool {
         needed = supports_float16;
     } else if capability == 61 {
         needed = supports_subgroup;
+    } else if capability == 62 {
+        needed = supports_subgroup_vote;
     } else if capability == 63 {
         needed = supports_subgroup_arithmetic;
     } else if capability == 65 {
@@ -1212,7 +1216,7 @@ fn matrix_listed(properties: usize, count: i64, component: i64, scope: i64, rows
     return false;
 }
 
-fn (self: Vulkan) check_module(var r: mem::Region, module_bytes: []u8) -> std::gpu::Error!bool {
+fn (self: Vulkan) check_module(var r: mem::Region, module_bytes: []u8) -> std::gpu::Error!void {
     let words = mem::len(module_bytes) / 4;
     let bound = cast<i64>(word_at(module_bytes, 3));
     if bound <= 0 or bound > words * 4 {
@@ -1237,7 +1241,7 @@ fn (self: Vulkan) check_module(var r: mem::Region, module_bytes: []u8) -> std::g
             return std::gpu::Error::InvalidModule;
         }
         if opcode == 54 {
-            return listed >= 0;
+            return;
         }
         if opcode == 17 and count >= 2 and !self.supports(word_at(module_bytes, at + 1)) {
             return std::gpu::Error::MissingFeature;
@@ -1273,11 +1277,11 @@ fn (self: Vulkan) check_module(var r: mem::Region, module_bytes: []u8) -> std::g
         }
         at = at + count;
     }
-    return listed >= 0;
+    return;
 }
 
 pub fn (self: Vulkan) new_library(var r: mem::Region, module_bytes: []u8) -> std::gpu::Error!Module {
-    let full_subgroups = try self.check_module(var r, module_bytes);
+    try self.check_module(var r, module_bytes);
     let words = mem::len(module_bytes) / 4;
     var code = array::new<u32>(var r);
     for 0..words |index| {
@@ -1301,7 +1305,7 @@ pub fn (self: Vulkan) new_library(var r: mem::Region, module_bytes: []u8) -> std
         }
         return std::gpu::Error::InvalidModule;
     }
-    return Module { object: get_address(out, 0), full_subgroups: full_subgroups };
+    return Module { object: get_address(out, 0) };
 }
 
 pub fn (self: Vulkan) new_pipeline(
@@ -1309,6 +1313,7 @@ pub fn (self: Vulkan) new_pipeline(
     library: Module,
     name: []u8,
     specialized: bool,
+    full_subgroups: bool,
     wg_x: i64,
     wg_y: i64,
     wg_z: i64,
@@ -1317,9 +1322,12 @@ pub fn (self: Vulkan) new_pipeline(
     if slots * 8 > self.max_push_bytes {
         return std::gpu::Error::TooManyArguments;
     }
+    if full_subgroups and self.supported & supports_full_subgroups == 0 {
+        return std::gpu::Error::MissingFeature;
+    }
     if wg_x > self.max_size_x or wg_y > self.max_size_y or wg_z > self.max_size_z or
         wg_x * wg_y * wg_z > self.max_invocations or
-        (library.full_subgroups and (self.max_subgroup_size < 1 or wg_x % self.max_subgroup_size != 0)) {
+        (full_subgroups and !full_subgroups_fit(wg_x, self.subgroup_size)) {
         return std::gpu::Error::InvalidWorkgroupSize;
     }
     var range_words = [2]u64{};
@@ -1365,7 +1373,7 @@ pub fn (self: Vulkan) new_pipeline(
     let info = address_of(var info_view);
     put32(info, 0, 29);
     put32(info, 24, 18);
-    if library.full_subgroups {
+    if full_subgroups {
         put32(info, 40, stage_require_full_subgroups);
     }
     put32(info, 44, shader_stage_compute);

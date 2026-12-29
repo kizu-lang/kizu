@@ -1300,6 +1300,156 @@ fn reduce_src_u(t: i64) -> u32 {
     return cast<u32>(t * 31 + 7);
 }
 
+fn check_prefix(src: []u32, out: []u32, topology: []i64, n: i64) -> void {
+    var index_by_lane = [512]i64{};
+    var seen = [512]bool{};
+    for 0..512 |i| {
+        let total = topology[i * 5];
+        let width = topology[i * 5 + 1];
+        let count = topology[i * 5 + 2];
+        let group = topology[i * 5 + 3];
+        let lane = topology[i * 5 + 4];
+        testing::expect(total == 256 and width > 0 and count > 1 and width * count == total);
+        testing::expect(width == topology[1] and count == topology[2]);
+        testing::expect(group >= 0 and group < count and lane >= 0 and lane < width);
+        let at = i / total * total + group * width + lane;
+        testing::expect(!seen[at]);
+        seen[at] = true;
+        index_by_lane[at] = i;
+    }
+    var sum: u64 = 0;
+    for 0..512 |at| {
+        let i = index_by_lane[at];
+        if at % topology[1] == 0 {
+            sum = 0;
+        }
+        testing::expect_equal<u32>(cast<u32>(sum & 4294967295), out[i]);
+        if i < n {
+            sum = sum + cast<u64>(src[i]);
+        }
+    }
+    return;
+}
+
+fn run_prefix(stdio: Io, var device: gpu::Device, var r: mem::Region, kernels: []u8) -> gpu::Error!void {
+    var library = try device.create_library(stdio, var r, kernels);
+    defer library.close(var device);
+    var prefix = try device.create_pipeline(stdio, var r, library, "prefix");
+    defer prefix.close(var device);
+    var src = [512]u32{};
+    for 0..512 |i| {
+        src[i] = if i % 3 == 0 { 4294967295 } else { cast<u32>(i * 23 + 1) };
+    }
+    var d_src = try device.create_buffer<u32>(stdio, 512);
+    defer d_src.close(var device);
+    var d_out = try device.create_buffer<u32>(stdio, 512);
+    defer d_out.close(var device);
+    var d_topology = try device.create_buffer<i64>(stdio, 2560);
+    defer d_topology.close(var device);
+    try device.write_buffer<u32>(stdio, var d_src, 0, src.as_slice());
+    let sizes = [8]i64{ 0, 1, 31, 32, 33, 255, 256, 257 };
+    var out = [512]u32{};
+    var topology = [2560]i64{};
+    for 0..8 |case_index| {
+        let n = sizes[case_index];
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(prefix);
+        try enc.arg_slice<u32>(d_src, 0, n);
+        try enc.arg_view_mut<u32>(var d_out);
+        try enc.arg_view_mut<i64>(var d_topology);
+        try enc.arg_val<i64>(n);
+        try enc.dispatch(gpu::grid_1d(2));
+        try enc.submit_and_wait(var device, stdio);
+        try device.read_buffer<u32>(stdio, d_out, 0, var out.as_mut_slice());
+        try device.read_buffer<i64>(stdio, d_topology, 0, var topology.as_mut_slice());
+        check_prefix(src.as_slice(), out.as_slice(), topology.as_slice(), n);
+    }
+    var plain = try device.create_pipeline_1d(stdio, var r, library, "topology_only", 7);
+    defer plain.close(var device);
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(plain);
+        try enc.arg_view_mut<i64>(var d_topology);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.submit_and_wait(var device, stdio);
+        var sizes_out = [7]i64{};
+        try device.read_buffer<i64>(stdio, d_topology, 0, var sizes_out.as_mut_slice());
+        for 0..7 |i| {
+            testing::expect_equal<i64>(7, sizes_out[i]);
+        }
+    }
+    if device.create_pipeline_1d(stdio, var r, library, "dynamic_scan", 1) |invalid| {
+        invalid.close(var device);
+        testing::fail("a partial subgroup was accepted");
+    } else |failed| {
+        testing::expect(failed == gpu::Error::InvalidWorkgroupSize);
+    }
+    var checked = try device.create_pipeline(stdio, var r, library, "checked_barriers");
+    defer checked.close(var device);
+    var mixed = try device.create_pipeline(stdio, var r, library, "checked_scan");
+    defer mixed.close(var device);
+    var search = try device.create_pipeline(stdio, var r, library, "checked_search");
+    defer search.close(var device);
+    var marker = [64]u32{};
+    for 0..64 |i| {
+        marker[i] = 0x5a5a5a5a;
+    }
+    for 0..12 |trial| {
+        let case_id = trial % 6;
+        try device.write_buffer<u32>(stdio, var d_out, 0, marker.as_slice());
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        if case_id >= 3 {
+            try enc.bind_pipeline(search);
+            try enc.arg_slice<u32>(d_src, 0, 1);
+            try enc.arg_view_mut<u32>(var d_out);
+            try enc.arg_val<i64>(case_id - 3);
+        } else if case_id == 1 {
+            try enc.bind_pipeline(mixed);
+            try enc.arg_slice<u32>(d_src, 0, 63);
+            try enc.arg_view_mut<u32>(var d_out);
+        } else {
+            try enc.bind_pipeline(checked);
+            try enc.arg_slice<u32>(d_src, 0, if case_id == 0 { 65 } else { 66 });
+            try enc.arg_view_mut<u32>(var d_out);
+            try enc.arg_val<i64>(3);
+        }
+        try enc.dispatch(gpu::grid_1d(1));
+        if case_id != 2 {
+            expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+            var after = [64]u32{};
+            try device.read_buffer<u32>(stdio, d_out, 0, var after.as_mut_slice());
+            for 0..64 |i| {
+                testing::expect_equal<u32>(marker[i], after[i]);
+            }
+        } else {
+            try enc.submit_and_wait(var device, stdio);
+            try device.read_buffer<u32>(stdio, d_out, 0, var out.as_mut_slice());
+            testing::expect_equal<u32>(src[65], out[63]);
+        }
+    }
+    return;
+}
+
+test "gpu exclusive scan matches lane order and checked barriers converge" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        let target = target_of(device.backend());
+        let plain = compile_fixture(var r, "subgroup_scan", target);
+        must(run_prefix(stdio, var device, var r, plain.as_bytes()));
+        let optimized = compile_fixture_opt(var r, "subgroup_scan", target);
+        must(run_prefix(stdio, var device, var r, optimized.as_bytes()));
+    }
+}
+
 fn run_subgroup_reduce(stdio: Io, var device: gpu::Device, var r: mem::Region, kernels: []u8) -> gpu::Error!void {
     var library = try device.create_library(stdio, var r, kernels);
     defer library.close(var device);
