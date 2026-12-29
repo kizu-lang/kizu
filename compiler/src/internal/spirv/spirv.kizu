@@ -60,6 +60,8 @@ struct Context {
 
 struct Emitter {
     usage: ir::GpuUsage,
+    function_name: ir::Name,
+    scratch_size: i64,
     next: i64,
     annotations: array::Array<u32>,
     globals: array::Array<u32>,
@@ -133,7 +135,7 @@ struct Emitter {
     open: bool,
     push: i64,
     status_member: i64,
-    status_scope: i64,
+    device_scope: i64,
     mark: i64,
     global_mark: i64,
     produced: i64,
@@ -179,9 +181,11 @@ pub fn emit_in_region_opt(
     if usage.analyze(var r, module) |problem| {
         return move problem;
     }
-    let records = msl::signature_records(var r, module, usage);
+    let records = msl::signature_records(var r, module, usage, !unchecked);
     var emitter = Emitter {
         usage: move usage,
+        function_name: ir::empty_name(),
+        scratch_size: 0,
         next: 1,
         annotations: array::new<u32>(var r),
         globals: array::new<u32>(var r),
@@ -255,7 +259,7 @@ pub fn emit_in_region_opt(
         open: false,
         push: 0,
         status_member: 0,
-        status_scope: 0,
+        device_scope: 0,
         mark: 0,
         global_mark: 0,
         produced: 0,
@@ -327,9 +331,9 @@ pub fn emit_in_region_opt(
             return move failed;
         }
     }
-    if emitter.status_scope != 0 {
+    if emitter.device_scope != 0 {
         let word_type = emitter.int_type(var r, 32);
-        let scope = emitter.status_scope;
+        let scope = emitter.device_scope;
         let value: i64 = if emitter.coop_matrix { 5 } else { 1 };
         emitter.global_start(var r);
         emitter.global_put(var r, word_type);
@@ -712,7 +716,26 @@ fn (var self: Emitter) pointer_type(var r: mem::Region, class: i64, pointee: i64
     return self.simple_type(var r, class * 4294967296 + pointee, 32, class, pointee, 2);
 }
 
+fn (var self: Emitter) scratch_length(var r: mem::Region) -> i64 {
+    if self.scratch_size == 0 {
+        let word = self.int_type(var r, 32);
+        let size = self.fresh();
+        self.global_start(var r);
+        self.global_put(var r, word);
+        self.global_put(var r, size);
+        self.global_put(var r, 1);
+        self.global_end(50);
+        self.decorate_value(var r, size, 1, 1);
+        self.scratch_size = size;
+    }
+    return self.scratch_size;
+}
+
 fn (var self: Emitter) array_type(var r: mem::Region, element: i64, count: i64) -> i64 {
+    if count < 0 {
+        let size = self.scratch_length(var r);
+        return self.simple_type(var r, 4503599627370496 + element, 28, element, size, 2);
+    }
     let length = self.int_constant(var r, 32, count);
     return self.simple_type(var r, 4503599627370496 + count * 16777216 + element, 28, element, length, 2);
 }
@@ -1329,6 +1352,7 @@ fn (var self: Emitter) emit_function(
 ) -> ?diagnostic::Diagnostic {
     self.reset();
     self.function = id;
+    self.function_name = node.name;
     self.role = role;
     self.defer_checks = !self.unchecked and self.usage.defers_failure(node.name);
     self.returns_value = !module.names.is(node.return_type, "void");
@@ -1625,6 +1649,10 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
                 self.add_matrix_role(var r, node.args.get_or_panic(2).name, 2);
             }
         },
+        GpuGroupScratch => {
+            let shape = msl::shape_named(module, node.result.type_name) orelse return;
+            self.new_root(var r, result, shape.element, -1, 4);
+        },
         GpuGroupArray => {
             let shape = msl::shape_named(module, node.result.type_name) orelse return;
             self.new_root(var r, result, shape.element, shape.count, 4);
@@ -1882,6 +1910,13 @@ fn (var self: Emitter) study_block(
             arg_index = arg_index + 1;
             self.record_ssa_use(var r, parents, arg.name, cur_scope);
         }
+        if ir::is_atomic_op(instr_node.op) {
+            let pointer = instr_node.args.get_or_panic(0);
+            if self.usage.address(function.name, pointer.name) |addr| {
+                self.record_ssa_use(var r, parents, addr.base.name, cur_scope);
+                self.record_ssa_use(var r, parents, addr.index.name, cur_scope);
+            }
+        }
         self.record_ssa_def(var r, instr_node.result.name, cur_scope);
     }
     let terminator = block_node.terminator;
@@ -1951,7 +1986,7 @@ fn (var self: Emitter) declare_values(var r: mem::Region, module: ir::Module, no
             if ir::is_empty(instr_node.result.name) or module.names.is(instr_node.result.type_name, "void") {
                 continue;
             }
-            if self.wide_constants.contains(self.key(instr_node.result.name)) {
+            if self.usage.folds_address(module, node.name, instr_node) or self.wide_constants.contains(self.key(instr_node.result.name)) {
                 continue;
             }
             if self.declare_value(var r, module, instr_node) |failed| {
@@ -2044,13 +2079,25 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
                 let _ = self.homes.put(var r, key, Home { first: variable, first_type: type_id, second: 0, second_type: 0 });
             }
         },
-        View => self.declare_view(var r, node, wide, false),
+        View => {
+            if node.op == ir::Op::Phi {
+                if self.root_of(result.name) |root| {
+                    var index = 0;
+                    while node.incoming.get(index) |edge| {
+                        index = index + 1;
+                        let other = self.root_of(edge.value.name) orelse return unsupported(var r, module, node.span,
+                            "a kernel joins an unknown storage root for `", result.type_name);
+                        if root.variable != other.variable {
+                            return fail(var r, module, node.span, "cannot select between distinct local arrays of type `",
+                                result.type_name, "`");
+                        }
+                    }
+                }
+            }
+            self.declare_view(var r, node, wide, false);
+        },
         ViewSlot => self.declare_view(var r, node, wide, true),
         Array => {
-            if node.op == ir::Op::GpuGroupArray and self.role == Role::Helper {
-                return fail(var r, module, node.span, "`std::gpu::group_array` of type `", result.type_name,
-                    "` is allowed only in the body of a gpu export");
-            }
             if node.op == ir::Op::Phi {
                 return unsupported(var r, module, node.span, "a kernel joins values of type `", result.type_name);
             }
@@ -2451,6 +2498,13 @@ fn (var self: Emitter) store_helper_params(var r: mem::Region, module: ir::Modul
     return;
 }
 
+fn (var self: Emitter) device_atomic_scope() -> i64 {
+    if self.device_scope == 0 {
+        self.device_scope = self.fresh();
+    }
+    return self.device_scope;
+}
+
 fn (var self: Emitter) fail_action(var r: mem::Region) -> void {
     if self.role == Role::Kernel {
         let wide = self.i64_type(var r);
@@ -2461,10 +2515,7 @@ fn (var self: Emitter) fail_action(var r: mem::Region) -> void {
         let pointer = self.op1(var r, 120, pointer_type, address);
         let one = self.int_constant(var r, 32, 1);
         let relaxed = self.int_constant(var r, 32, 0);
-        if self.status_scope == 0 {
-            self.status_scope = self.fresh();
-        }
-        let scope = self.status_scope;
+        let scope = self.device_atomic_scope();
         self.start(var r);
         self.put(var r, pointer);
         self.put(var r, scope);
@@ -3405,7 +3456,53 @@ fn (var self: Emitter) emit_block(
     return null;
 }
 
+fn (var self: Emitter) emit_atomic(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let pointer = node.args.get_or_panic(0);
+    let cell = self.usage.address(self.function_name, pointer.name) orelse
+        return unsupported(var r, module, node.span, "unknown atomic address `", pointer.name);
+    let view = cell.base.name;
+    let guard = self.begin_access(var r, false);
+    let access = self.element_access(var r, module, view, msl::Scalar::U32, cell.index);
+    let relaxed = self.int_constant(var r, 32, 0);
+    var scope: i64 = 0;
+    if self.root_of(view) |_| {
+        scope = self.int_constant(var r, 32, 2);
+    } else {
+        scope = self.device_atomic_scope();
+    }
+    var result: i64 = 0;
+    if node.op == ir::Op::AtomicLoad {
+        result = self.op3(var r, 227, access.element_type, access.pointer, scope, relaxed);
+    } else {
+        let value = self.read(var r, node.args.get_or_panic(1).name);
+        self.start(var r);
+        if node.op == ir::Op::AtomicRmw {
+            result = self.fresh();
+            self.put(var r, access.element_type);
+            self.put(var r, result);
+        }
+        self.put(var r, access.pointer);
+        self.put(var r, scope);
+        self.put(var r, relaxed);
+        self.put(var r, value);
+        self.end(if node.op == ir::Op::AtomicRmw { 234 } else { 228 });
+    }
+    if node.op == ir::Op::AtomicStore {
+        self.end_access(var r, guard);
+    } else {
+        let old = self.end_load(var r, guard, access.element_type, result);
+        self.write(var r, node.result.name, old);
+    }
+    return null;
+}
+
 fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if self.usage.folds_address(module, self.function_name, node) {
+        return null;
+    }
+    if ir::is_atomic_op(node.op) {
+        return self.emit_atomic(var r, module, node);
+    }
     let result = node.result.name;
     if !ir::is_empty(result) and self.direct.contains(self.key(result)) {
         return null;
@@ -3424,6 +3521,15 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             return null;
         },
         GpuGroupArray => return null,
+        GpuGroupScratch => {
+            let size = self.scratch_length(var r);
+            let wide = self.i64_type(var r);
+            let zero = self.int_constant(var r, 64, 0);
+            let length = self.op1(var r, 113, wide, size);
+            self.write_view(var r, result, zero, length);
+            let _ = self.zero_offset.put(var r, self.key(result), true);
+            return null;
+        },
         Const => return null,
         GpuBarrier => {
             if self.defer_checks {

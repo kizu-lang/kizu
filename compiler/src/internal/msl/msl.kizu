@@ -1,6 +1,7 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::ir;
+import compiler::internal::stdprim;
 import compiler::internal::typ;
 import std::array;
 import std::float;
@@ -188,13 +189,20 @@ fn digits_end(text: []u8, start: i64) -> i64 {
     return index;
 }
 
+fn storage_scalar(text: []u8) -> ?Scalar {
+    if stdprim::gpu_atomic_scalar(text) |scalar| {
+        return scalar_kind(scalar);
+    }
+    return scalar_kind(text);
+}
+
 fn array_shape(text: []u8, start: i64, form: Form) -> ?Shape {
     let length = mem::len(text);
     if start >= length or text[start] != '[' {
         return null;
     }
     if start + 1 < length and text[start + 1] == ']' {
-        let element = scalar_kind(text[start + 2..length]) orelse return null;
+        let element = storage_scalar(text[start + 2..length]) orelse return null;
         if element == Scalar::Bool or element == Scalar::F32x4 or element == Scalar::I32x4 or element == Scalar::U32x4 {
             return null;
         }
@@ -202,7 +210,7 @@ fn array_shape(text: []u8, start: i64, form: Form) -> ?Shape {
     }
     let count = parse_count(text, start + 1) orelse return null;
     let close = digits_end(text, start + 1);
-    let element = scalar_kind(text[close + 1..length]) orelse return null;
+    let element = storage_scalar(text[close + 1..length]) orelse return null;
     return Shape { form: form, element: element, count: count };
 }
 
@@ -392,6 +400,7 @@ struct Context {
 
 struct Emitter {
     usage: ir::GpuUsage,
+    function_name: ir::Name,
     out: string::String,
     prototypes: string::String,
     helpers: string::String,
@@ -497,6 +506,7 @@ pub fn emit_in_region_opt(
     }
     var emitter = Emitter {
         usage: move usage,
+        function_name: ir::empty_name(),
         out: string::new(var r),
         prototypes: string::new(var r),
         helpers: string::new(var r),
@@ -937,6 +947,7 @@ fn (var self: Emitter) emit_function(
     param_spaces: []u8
 ) -> ?diagnostic::Diagnostic {
     self.reset();
+    self.function_name = node.name;
     self.role = role;
     self.defer_checks = !self.unchecked and self.usage.defers_failure(node.name);
     self.group_checks = !self.unchecked and self.usage.has_barrier(node.name);
@@ -987,9 +998,10 @@ fn (var self: Emitter) assign_param_spaces(
             space = space_of_letter(param_spaces[view_position]);
         } else {
             self.kernel_views.push(var r, ir::name_id(param.name));
-            let index = position - 1;
-            if index < 64 and (node.var_params >> cast<u64>(index)) & 1 == 0 {
-                space = Space::ReadDevice;
+            if self.usage.address(node.name, param.name) |addr| {
+                if addr.space == ir::GpuSpace::DeviceRead {
+                    space = Space::ReadDevice;
+                }
             }
         }
         self.set_space(var r, param.name, space);
@@ -1206,6 +1218,7 @@ fn (var self: Emitter) study_space(var r: mem::Region, module: ir::Module, node:
     match node.op {
         BufferNew => self.set_space(var r, result, Space::Thread),
         GpuGroupArray => self.set_space(var r, result, Space::Group),
+        GpuGroupScratch => self.set_space(var r, result, Space::Group),
         RefLoad => {
             let shape = msl_shape_named(module, node.result.type_name) orelse return;
             if shape.form == Form::View {
@@ -1252,6 +1265,13 @@ fn (var self: Emitter) inherit_space(var r: mem::Region, node: ir::InstrNode) ->
         self.set_space(var r, node.result.name, space);
     }
     return;
+}
+
+fn storage_spelling(kind: MslScalar, atomic: bool) -> []u8 {
+    if atomic {
+        return if kind == MslScalar::I32 { "atomic_int" } else { "atomic_uint" };
+    }
+    return msl_spelling(kind);
 }
 
 fn (var self: Emitter) emit_signature(
@@ -1306,7 +1326,7 @@ fn (var self: Emitter) emit_signature(
             let space = self.space_of(param.name) orelse Space::Device;
             self.text(var r, pointee_spelling(space));
             self.text(var r, " ");
-            self.text(var r, msl_spelling(shape.element));
+            self.text(var r, storage_spelling(shape.element, ir::gpu_atomic_view(module, param.type_name)));
             self.text(var r, " *");
             self.view_pointer(var r, param.name);
             if self.role == Role::Helper {
@@ -1333,6 +1353,14 @@ fn (var self: Emitter) emit_signature(
         position = position + 1;
     }
     if self.role == Role::Kernel {
+        let scratch = self.usage.group_storage(node.name).scratch;
+        if !ir::is_empty(scratch) {
+            let shape = msl_shape_named(module, scratch) orelse return unsupported(var r, module, ast::zero_span(),
+                "invalid workgroup scratch type `", scratch);
+            self.text(var r, "threadgroup ");
+            self.text(var r, storage_spelling(shape.element, ir::gpu_atomic_view(module, scratch)));
+            self.text(var r, " *kz_scratch [[threadgroup(0)]], ");
+        }
         self.text(var r, "constant long *kz_lengths [[buffer(");
         self.number(var r, position);
         self.text(var r, ")]], device atomic_uint *kz_status [[buffer(");
@@ -1507,7 +1535,7 @@ fn (var self: Emitter) declare_values(var r: mem::Region, module: ir::Module, no
             if ir::is_empty(instr_node.result.name) or module.names.is(instr_node.result.type_name, "void") {
                 continue;
             }
-            if self.wide_constants.contains(self.key(instr_node.result.name)) {
+            if self.usage.folds_address(module, node.name, instr_node) or self.wide_constants.contains(self.key(instr_node.result.name)) {
                 continue;
             }
             if self.declare_value(var r, module, instr_node) |failed| {
@@ -1529,7 +1557,11 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
         }
     }
     let space = self.space_of(result.name) orelse Space::Thread;
-    let element = msl_spelling(shape.element);
+    var atomic = false;
+    if self.usage.address(self.function_name, result.name) |addr| {
+        atomic = addr.space.atomic();
+    }
+    let element = storage_spelling(shape.element, atomic);
     var form = shape.form;
     if form == Form::ViewSlot {
         form = Form::View;
@@ -1575,10 +1607,6 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
             }
         },
         Array => {
-            if node.op == ir::Op::GpuGroupArray and self.role == Role::Helper {
-                return fail(var r, module, node.span, "`std::gpu::group_array` of type `", result.type_name,
-                    "` is allowed only in the body of a gpu export");
-            }
             if node.op == ir::Op::RefLoad and self.aliased_loads.contains(self.key(result.name)) {
                 self.text(var r, "    ");
                 self.text(var r, pointee_spelling(space));
@@ -1754,7 +1782,8 @@ fn (var self: Emitter) begin_guard(var r: mem::Region, node: ir::InstrNode) -> v
     if self.vote_pending {
         self.line(var r, "            ", "kz_failed = uint(simd_any(kz_failed != 0u));");
     }
-    if node.op == ir::Op::RefLoad or node.op == ir::Op::SliceIndex or node.op == ir::Op::GpuLoadPacked or
+    if node.op == ir::Op::AtomicLoad or node.op == ir::Op::AtomicRmw or
+        node.op == ir::Op::RefLoad or node.op == ir::Op::SliceIndex or node.op == ir::Op::GpuLoadPacked or
         node.op == ir::Op::GpuSimdMatrixLoadF16 {
         self.text(var r, "            if (kz_failed) { ");
         self.value(var r, node.result.name);
@@ -1766,13 +1795,16 @@ fn (var self: Emitter) begin_guard(var r: mem::Region, node: ir::InstrNode) -> v
 }
 
 fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if self.usage.folds_address(module, self.function_name, node) {
+        return null;
+    }
     if !self.defer_checks {
         return self.emit_instr_body(var r, module, node);
     }
     let op = node.op;
     let internal = op == ir::Op::GpuLoadPacked or op == ir::Op::GpuStorePacked or
         op == ir::Op::GpuSimdMatrixLoadF16 or op == ir::Op::GpuSimdMatrixStoreF32;
-    var guard = op == ir::Op::SliceIndex or op == ir::Op::SliceStore;
+    var guard = op == ir::Op::SliceIndex or op == ir::Op::SliceStore or ir::is_atomic_op(op);
     if op == ir::Op::RefLoad or op == ir::Op::RefStore {
         let value = if op == ir::Op::RefLoad { node.result } else { node.args.get_or_panic(1) };
         if msl_shape_named(module, value.type_name) |shape| {
@@ -1793,8 +1825,43 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
     return null;
 }
 
+fn (var self: Emitter) emit_atomic(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let pointer = node.args.get_or_panic(0);
+    let addr = self.usage.address(self.function_name, pointer.name) orelse
+        return unsupported(var r, module, node.span, "unknown atomic address `", pointer.name);
+    self.text(var r, "            ");
+    if node.op != ir::Op::AtomicStore {
+        self.value(var r, node.result.name);
+        self.text(var r, " = ");
+    }
+    if node.op == ir::Op::AtomicLoad {
+        self.text(var r, "atomic_load_explicit(&");
+    } else if node.op == ir::Op::AtomicStore {
+        self.text(var r, "atomic_store_explicit(&");
+    } else {
+        self.text(var r, "atomic_fetch_add_explicit(&");
+    }
+    if module.names.is_slice_type(addr.base.type_name) {
+        self.view_pointer(var r, addr.base.name);
+    } else {
+        self.value(var r, addr.base.name);
+    }
+    self.text(var r, "[");
+    self.value(var r, addr.index.name);
+    self.text(var r, "]");
+    if node.op != ir::Op::AtomicLoad {
+        self.text(var r, ", ");
+        self.value(var r, node.args.get_or_panic(1).name);
+    }
+    self.line(var r, "", ", memory_order_relaxed);");
+    return null;
+}
+
 fn (var self: Emitter) emit_instr_body(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let result = node.result.name;
+    if ir::is_atomic_op(node.op) {
+        return self.emit_atomic(var r, module, node);
+    }
     match node.op {
         CondFail => {
             if self.unchecked {
@@ -1809,6 +1876,16 @@ fn (var self: Emitter) emit_instr_body(var r: mem::Region, module: ir::Module, n
             return null;
         },
         GpuGroupArray => return null,
+        GpuGroupScratch => {
+            self.text(var r, "            ");
+            self.view_pointer(var r, result);
+            self.text(var r, " = kz_scratch; ");
+            self.view_length(var r, result);
+            self.text(var r, " = kz_lengths[");
+            self.number(var r, self.kernel_views.len());
+            self.line(var r, "", "];");
+            return null;
+        },
         Const => {
             if self.wide_constants.contains(self.key(result)) {
                 return null;

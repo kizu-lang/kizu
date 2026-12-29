@@ -46,7 +46,7 @@ pub struct CudaDispatch {
     block_y: u32,
     block_z: u32,
     shared_bytes: u32,
-    params: [65]u64,
+    params: [66]u64,
 }
 
 struct CudaCalls {
@@ -482,12 +482,14 @@ pub fn (self: Cuda) new_pipeline(
     var r: mem::Region,
     library: Module,
     name: []u8,
-    shared_bytes: i64,
-    full_subgroups: bool,
+    entry: Entry,
     wg_x: i64,
     wg_y: i64,
-    wg_z: i64
+    wg_z: i64,
+    scratch_count: i64
 ) -> std::gpu::Error!Program {
+    let reserved = try scratch_bytes(entry, scratch_count, 1, self.max_shared);
+    let shared_bytes = entry.shared_bytes + reserved;
     try self.make_current();
     if wg_x > self.max_block_x or wg_y > self.max_block_y or wg_z > self.max_block_z {
         return std::gpu::Error::InvalidWorkgroupSize;
@@ -502,19 +504,20 @@ pub fn (self: Cuda) new_pipeline(
     try checked(unsafe get_function(out, library.object, entry_address));
     let kernel = get_address(out, 0);
     if wg_x * wg_y * wg_z > self.function_attribute(function_max_threads, kernel) or
-        (full_subgroups and !full_subgroups_fit(wg_x * wg_y * wg_z, self.attribute(attribute_warp_size, self.device))) {
+        (entry.full_subgroups and !full_subgroups_fit(wg_x * wg_y * wg_z, self.attribute(attribute_warp_size, self.device))) {
         return std::gpu::Error::InvalidWorkgroupSize;
     }
-    if shared_bytes > 0 {
-        if shared_bytes + self.function_attribute(function_static_shared, kernel) > self.max_shared {
-            return std::gpu::Error::MissingFeature;
-        }
+    let available = self.max_shared - self.function_attribute(function_static_shared, kernel);
+    if shared_bytes > available {
+        return std::gpu::Error::MissingFeature;
+    }
+    if shared_bytes > self.function_attribute(function_max_dynamic_shared, kernel) {
         let set = unsafe cast<extern "c" fn(usize, i32, i32) -> i32>(function(self.calls.function_set_attribute));
         if unsafe set(kernel, function_max_dynamic_shared, cast<i32>(shared_bytes)) != cuda_success {
             return std::gpu::Error::MissingFeature;
         }
     }
-    return Program { object: kernel, layout: 0, shared_bytes: shared_bytes };
+    return Program { object: kernel, layout: 0, shared_bytes: shared_bytes, scratch_count: scratch_count };
 }
 
 pub fn (self: Cuda) new_buffer(bytes: i64) -> std::gpu::Error!Memory {
@@ -579,14 +582,19 @@ pub fn (self: Cuda) dispatch(
     wg_y: i64,
     wg_z: i64
 ) -> CudaDispatch {
-    var params = [65]u64{};
+    var params = [66]u64{};
     for 0..arguments.count |slot| {
         params[slot] = arguments.words[slot];
     }
     for 0..arguments.views |view| {
         params[arguments.count + view] = cast<u64>(arguments.lengths[view]);
     }
-    params[arguments.count + arguments.views] = self.status;
+    var status_slot = arguments.count + arguments.views;
+    if program.scratch_count > 0 {
+        params[status_slot] = cast<u64>(program.scratch_count);
+        status_slot = status_slot + 1;
+    }
+    params[status_slot] = self.status;
     return CudaDispatch {
         function: program.object,
         grid_x: cast<u32>(groups_x),
