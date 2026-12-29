@@ -1,4 +1,5 @@
 import compiler::internal::stdfmt;
+import compiler::internal::stdtarget;
 import std::array;
 import std::json;
 import std::mem;
@@ -48,6 +49,7 @@ pub struct ReportData {
     pub schema: i64,
     pub status: string::String,
     pub target: string::String,
+    pub abi: string::String,
     pub counts: Counts,
     pub renames: array::Array<Rename>,
     pub diagnostics: array::Array<Diagnostic>,
@@ -58,10 +60,15 @@ pub struct ImportReport {
     pub declarations: string::String,
 }
 
-fn new_report(var r: mem::Region) -> ImportReport {
+fn new_report(var r: mem::Region, abi: TargetAbi) -> ImportReport {
+    return report_for(var r, abi.triple(), abi.model());
+}
+
+fn report_for(var r: mem::Region, target: []u8, model: []u8) -> ImportReport {
     return ImportReport {
         data: ReportData {
-            schema: 1, status: string::from_bytes(var r, "complete"), target: string::from_bytes(var r, "native"),
+            schema: 1, status: string::from_bytes(var r, "complete"), target: string::from_bytes(var r, target),
+            abi: string::from_bytes(var r, model),
             counts: Counts { emitted: 0, opaque: 0, skipped: 0, renamed: 0 },
             renames: array::new<Rename>(var r),
             diagnostics: array::new<Diagnostic>(var r),
@@ -81,9 +88,13 @@ fn explain(reason: Reason) -> Explanation {
         UnsupportedType => return Explanation { code: "E_UNSUPPORTED_TYPE", message: "unsupported C type" },
         Bitfield => return Explanation { code: "E_BITFIELD", message: "bit-fields are unsupported" },
         Union => return Explanation { code: "E_UNION", message: "unsupported declaration: union layout is unsupported" },
-        Variadic => return Explanation { code: "E_VARIADIC", message: "variadic functions are unsupported" },
-        Array => return Explanation { code: "E_ARRAY", message: "arrays are unsupported" },
-        Callback => return Explanation { code: "E_FUNCTION_POINTER", message: "function pointers are unsupported" },
+        Variadic => return Explanation { code: "E_VARIADIC", message: "expected a trailing ellipsis after fixed scalar parameters and a scalar or void result" },
+        Array => return Explanation { code: "E_ARRAY", message: "expected a positive fixed array bound and a complete element type" },
+        Callback => return Explanation { code: "E_FUNCTION_POINTER", message: "unsupported callback type or missing prototype" },
+        CallbackExport => return Explanation { code: "I_CALLBACK_EXPORT", message: "a C callback with a record by value can be called but cannot be implemented with export C" },
+        Packed => return Explanation { code: "E_PACKED", message: "record layout is affected by pragma pack" },
+        PackState => return Explanation { code: "E_PACK_STATE", message: "cannot determine pragma pack state" },
+        Qualifier => return Explanation { code: "E_QUALIFIER", message: "invalid or conflicting pointer qualifiers" },
         Volatile => return Explanation { code: "E_VOLATILE", message: "volatile pointees are unsupported" },
         FieldQualifier => return Explanation { code: "E_FIELD_QUALIFIER", message: "field qualifiers cannot be preserved" },
         Field => return Explanation { code: "E_FIELD", message: "invalid or unnamed record field" },
@@ -97,9 +108,9 @@ fn explain(reason: Reason) -> Explanation {
         Symbol => return Explanation { code: "E_SYMBOL_NAME", message: "symbol cannot be represented by a Kizu identifier" },
         Duplicate => return Explanation { code: "E_DUPLICATE_SYMBOL", message: "symbol is already defined" },
         Conflict => return Explanation { code: "E_CONFLICTING_PROTOTYPE", message: "conflicting prototypes for the same external function" },
-        Incomplete => return Explanation { code: "E_INCOMPLETE_TYPE", message: "record is never defined; opaque structs are unsupported" },
+        Incomplete => return Explanation { code: "E_INCOMPLETE_TYPE", message: "record has no visible file-scope identity" },
         EnumValue => return Explanation { code: "E_ENUM_VALUE", message: "enumerator value is not a C int constant" },
-        Macro => return Explanation { code: "E_MACRO_VALUE", message: "unsupported integer macro expression" },
+        Macro => return Explanation { code: "E_MACRO_VALUE", message: "unsupported macro constant" },
         DependencyLayout => return Explanation { code: "E_DEPENDENCY_LAYOUT", message: "required record layout is unavailable" },
         DependencyType => return Explanation { code: "E_DEPENDENCY_TYPE", message: "required type is unavailable" },
         DependencyConstant => return Explanation { code: "E_DEPENDENCY_CONSTANT", message: "required constant is unavailable" },
@@ -114,6 +125,8 @@ fn explain(reason: Reason) -> Explanation {
         Delimiter => return Explanation { code: "E_DELIMITER", message: "unbalanced or mismatched delimiter" },
         Unterminated => return Explanation { code: "E_UNTERMINATED_DECLARATION", message: "expected a declaration terminator" },
         Limit => return Explanation { code: "E_LIMIT", message: "input or nesting limit exceeded" },
+        AbiMismatch => return Explanation { code: "E_ABI_MISMATCH", message: "C typedef contradicts the target ABI" },
+        Target => return Explanation { code: "E_TARGET", message: "unsupported C ABI target" },
         Generated => return Explanation { code: "E_GENERATED_SOURCE", message: "generated bindings failed syntax or type checking" },
         Read => return Explanation { code: "E_INPUT", message: "cannot read C header" },
         Arguments => return Explanation { code: "E_ARGUMENTS", message: "invalid cimport arguments" },
@@ -121,7 +134,10 @@ fn explain(reason: Reason) -> Explanation {
         Include => return Explanation { code: "I_INCLUDE", message: "include not expanded in direct mode" },
         FunctionMacro => return Explanation { code: "I_FUNCTION_MACRO", message: "function-like macro is outside the import set" },
         EmptyMacro => return Explanation { code: "I_EMPTY_MACRO", message: "empty macro has no value" },
-        LiteralMacro => return Explanation { code: "I_LITERAL_MACRO", message: "non-integer literal is outside the import set" },
+        LiteralMacro => return Explanation { code: "I_LITERAL_MACRO", message: "character literal is outside the import set" },
+        MacroCycle => return Explanation { code: "E_MACRO_CYCLE", message: "recursive macro expansion" },
+        Replaced => return Explanation { code: "I_REPLACED", message: "macro definition is no longer active" },
+        Undef => return Explanation { code: "I_UNDEF", message: "macro undefined" },
         Restrict => return Explanation { code: "I_RESTRICT", message: "restrict is not expressed in Kizu types" },
         Rename => return Explanation { code: "I_RENAME", message: "identifier renamed to avoid a collision or reserved word" },
         Merged => return Explanation { code: "I_MERGED", message: "equivalent declaration merged" },
@@ -159,33 +175,42 @@ fn diagnostic(
     };
 }
 
-fn fatal(var r: mem::Region, file: []u8, fault: Fault) -> ImportResult {
-    var report = new_report(var r);
+fn abort_report(
+    var r: mem::Region, var report: ImportReport, file: []u8, span: Span, kind: []u8, reason: Reason, message: []u8
+) -> void {
     report.data.status.clear();
     report.data.status.append_bytes(var r, "fatal");
-    var diag = diagnostic(var r, file, fault.span, "header", "", fault.reason);
+    var diag = diagnostic(var r, file, span, kind, "", reason);
     diag.severity.clear();
     diag.severity.append_bytes(var r, "error");
     diag.action.clear();
     diag.action.append_bytes(var r, "abort");
+    if mem::len(message) > 0 {
+        diag.reason.clear();
+        diag.reason.append_bytes(var r, message);
+    }
     report.data.diagnostics.push(var r, move diag);
+    return;
+}
+
+fn fatal(var r: mem::Region, file: []u8, abi: TargetAbi, fault: Fault) -> ImportResult {
+    var report = new_report(var r, abi);
+    abort_report(var r, var report, file, fault.span, "header", fault.reason, "");
     return ImportResult::Fatal(move report);
 }
 
-pub fn input_failure(var r: mem::Region, file: []u8, message: []u8, arguments: bool) -> ImportReport {
-    var report = new_report(var r);
-    report.data.status.clear();
-    report.data.status.append_bytes(var r, "fatal");
+pub fn input_failure(var r: mem::Region, file: []u8, message: []u8, arguments: bool, target: stdtarget::Target) -> ImportReport {
+    var report = new_report(var r, abi_for(target));
     let reason = if arguments { Reason::Arguments } else { Reason::Read };
     let span = Span { start: 0, end: 0, line: 0, column: 0 };
-    var diag = diagnostic(var r, file, span, "input", "", reason);
-    diag.severity.clear();
-    diag.severity.append_bytes(var r, "error");
-    diag.action.clear();
-    diag.action.append_bytes(var r, "abort");
-    diag.reason.clear();
-    diag.reason.append_bytes(var r, message);
-    report.data.diagnostics.push(var r, move diag);
+    abort_report(var r, var report, file, span, "input", reason, message);
+    return move report;
+}
+
+pub fn target_failure(var r: mem::Region, file: []u8, name: []u8) -> ImportReport {
+    var report = report_for(var r, name, "");
+    let span = Span { start: 0, end: 0, line: 0, column: 0 };
+    abort_report(var r, var report, file, span, "input", Reason::Target, "");
     return move report;
 }
 
@@ -212,6 +237,12 @@ fn record_decision(
         }
         diag.reason.append_bytes(var r, src.word(at));
         diag.reason.append_byte(var r, '`');
+    }
+    if decision.opaque {
+        diag.action.clear();
+        diag.action.append_bytes(var r, "opaque");
+        report.data.status.clear();
+        report.data.status.append_bytes(var r, "partial");
     }
     if reason == Reason::Merged {
         diag.action.clear();

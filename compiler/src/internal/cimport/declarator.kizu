@@ -1,35 +1,5 @@
 import std::array;
 import std::mem;
-import std::string;
-
-fn scalar_kind(element: []u8) -> Scalar {
-    if mem::equal_bytes(element, "void") { return Scalar::Void; }
-    if mem::equal_bytes(element, "char") { return Scalar::Char; }
-    if mem::equal_bytes(element, "signed char") { return Scalar::I8; }
-    if mem::equal_bytes(element, "unsigned char") { return Scalar::U8; }
-    if mem::equal_bytes(element, "short") { return Scalar::I16; }
-    if mem::equal_bytes(element, "signed short") { return Scalar::I16; }
-    if mem::equal_bytes(element, "unsigned short") { return Scalar::U16; }
-    if mem::equal_bytes(element, "int") { return Scalar::I32; }
-    if mem::equal_bytes(element, "signed int") { return Scalar::I32; }
-    if mem::equal_bytes(element, "unsigned int") { return Scalar::U32; }
-    if mem::equal_bytes(element, "long long") { return Scalar::I64; }
-    if mem::equal_bytes(element, "signed long long") { return Scalar::I64; }
-    if mem::equal_bytes(element, "unsigned long long") { return Scalar::U64; }
-    if mem::equal_bytes(element, "int8_t") { return Scalar::I8; }
-    if mem::equal_bytes(element, "uint8_t") { return Scalar::U8; }
-    if mem::equal_bytes(element, "int16_t") { return Scalar::I16; }
-    if mem::equal_bytes(element, "uint16_t") { return Scalar::U16; }
-    if mem::equal_bytes(element, "int32_t") { return Scalar::I32; }
-    if mem::equal_bytes(element, "uint32_t") { return Scalar::U32; }
-    if mem::equal_bytes(element, "int64_t") { return Scalar::I64; }
-    if mem::equal_bytes(element, "uint64_t") { return Scalar::U64; }
-    if mem::equal_bytes(element, "size_t") { return Scalar::Usize; }
-    if mem::equal_bytes(element, "intptr_t") { return Scalar::Isize; }
-    if mem::equal_bytes(element, "float") { return Scalar::F32; }
-    if mem::equal_bytes(element, "double") { return Scalar::F64; }
-    return Scalar::Unknown;
-}
 
 struct Specifiers {
     start: i64,
@@ -37,8 +7,22 @@ struct Specifiers {
     next: i64,
 }
 
+fn (var self: Qualifiers) annotate(value: Nullability) -> void {
+    if value == Nullability::Unspecified { return; }
+    if self.nullability != Nullability::Unspecified and self.nullability != value {
+        self.nullability = Nullability::Conflict;
+    } else {
+        self.nullability = value;
+    }
+    return;
+}
+
 fn (var self: Qualifiers) consume(word: []u8) -> bool {
-    if mem::equal_bytes(word, "const") {
+    if mem::equal_bytes(word, "_Nullable") {
+        self.annotate(Nullability::Nullable);
+    } else if mem::equal_bytes(word, "_Nonnull") {
+        self.annotate(Nullability::NonNull);
+    } else if mem::equal_bytes(word, "const") {
         self.read_only = true;
     } else if mem::equal_bytes(word, "volatile") {
         self.volatile = true;
@@ -103,19 +87,11 @@ fn specifiers(
                 at = at + 1;
             }
         } else if c_specifier(src.word(at)) {
-            var spelling = string::new(var r);
-            while at < end {
-                let word = src.word(at);
-                if c_specifier(word) {
-                    if spelling.len() > 0 { spelling.append_byte(var r, ' '); }
-                    spelling.append_bytes(var r, word);
-                } else if !q.consume(word) {
-                    break;
-                }
+            let first = at;
+            while at < end and (c_specifier(src.word(at)) or q.consume(src.word(at))) {
                 at = at + 1;
             }
-            let bytes = spelling.as_bytes();
-            node.scalar = scalar_kind(bytes);
+            node.scalar = builtin_scalar(src, first, at);
             if node.scalar != Scalar::Unknown {
                 node.kind = CTypeKind::Scalar;
             }
@@ -147,10 +123,15 @@ fn parse_signature(
             if at == stop {
                 issue.reject(at, Reason::EmptyParameter);
             } else if src.is(at, "...") {
+                if sig.parameters.len() == 0 or stop != end or stop != at + 1 or sig.variadic {
+                    issue.reject(at, Reason::Variadic);
+                }
                 sig.variadic = true;
-                issue.reject(at, Reason::Variadic);
             } else {
                 let spec = specifiers(var r, src, var types, at, stop, var issue);
+                if types.nodes.at_mut(spec.type_id) |node| {
+                    node.prototype_scope = true;
+                }
                 let param = declarator(var r, src, var types, spec, stop, var issue);
                 sig.parameters.push(var r, param);
             }
@@ -414,8 +395,7 @@ fn parse_macro(var r: mem::Region, src: Source, var d: CDecl) -> void {
         return;
     }
     let initial = src.word(first);
-    if initial[0] == '"' or initial[0] == '\x27' or src.is(first, ".") or
-        (first + 1 < d.end and src.is(first + 1, ".")) {
+    if initial[0] == '\x27' {
         d.issue.reject(name, Reason::LiteralMacro);
         return;
     }
@@ -447,6 +427,9 @@ fn parse_directive(
             if end == arg + 1 { return null; }
         }
         parse_macro(var r, src, var d);
+    } else if src.is(key, "undef") and arg + 1 == end and is_name(src.word(arg)) {
+        d.name = arg;
+        d.issue.reject(start, Reason::Undef);
     } else if src.is(key, "include") {
         d.name = key;
         d.issue.reject(start, Reason::Include);
@@ -471,7 +454,43 @@ fn after_signature(src: Source, start: i64, open: i64) -> bool {
     return false;
 }
 
+struct Packing {
+    current: i64,
+    saved: array::Array<i64>,
+}
+
+fn (var self: Packing) change(var r: mem::Region, src: Source, start: i64, end: i64) -> bool {
+    if !src.is(start, "(") or src.after(start) != end { return false; }
+    var at = start + 1;
+    if at == end - 1 {
+        self.current = 0;
+        return true;
+    }
+    if src.is(at, "pop") {
+        if at + 2 != end { return false; }
+        self.current = self.saved.pop() orelse return false;
+        return true;
+    }
+    if src.is(at, "push") {
+        if self.saved.len() >= 128 { return false; }
+        self.saved.push(var r, self.current);
+        if at + 2 == end { return true; }
+        if !src.is(at + 1, ",") { return false; }
+        at = at + 2;
+    }
+    if at + 2 != end { return false; }
+    if src.is(at, "0") {
+        self.current = 0;
+    } else if src.is(at, "1") or src.is(at, "2") or src.is(at, "4") or src.is(at, "8") or src.is(at, "16") {
+        self.current = at;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 fn parse_header(var r: mem::Region, src: Source, var unit: Unit) -> ?Fault {
+    var packing = Packing { current: 0, saved: array::new<i64>(var r) };
     var guard = Guard { token: -1, defined: false, closed: false };
     var at = 0;
     let length = src.tokens.len();
@@ -484,6 +503,12 @@ fn parse_header(var r: mem::Region, src: Source, var unit: Unit) -> ?Fault {
             let line = src.tokens.get_or_panic(at).logical_line;
             while at < length and src.tokens.get_or_panic(at).logical_line == line {
                 at = at + 1;
+            }
+            if src.is(start + 1, "pragma") and src.is(start + 2, "pack") {
+                if !packing.change(var r, src, start + 3, at) {
+                    return Fault { reason: Reason::PackState, span: src.span(start) };
+                }
+                continue;
             }
             if parse_directive(var r, src, var unit, var guard, start, at) |failure| {
                 return failure;
@@ -506,7 +531,15 @@ fn parse_header(var r: mem::Region, src: Source, var unit: Unit) -> ?Fault {
             return Fault { reason: Reason::Unterminated, span: src.span(start) };
         }
         if at > start {
+            let first = unit.decls.len();
             parse_statement(var r, src, var unit, start, at, body);
+            if packing.current != 0 {
+                if unit.decls.at_mut(first) |d| {
+                    if d.kind == DeclKind::Record {
+                        d.issue.reject(d.name, Reason::Packed);
+                    }
+                }
+            }
         }
         at = src.after(at);
     }

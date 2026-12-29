@@ -231,9 +231,10 @@ spec-cimport: stage1
     "$KOTO" sim spec/cimport/cimport.koto --init initFree --seed 0x1 --max-samples 3000 --max-steps 1 --invariant soundness --witnesses reachedAccept reachedAcceptPtrRet reachedAcceptInnerConst reachedVolatile reachedSymbolSkip reachedPartial reachedUse reachedDefinition && \
     "$KOTO" sim spec/cimport/cimport.koto --init initReadonly --seed 0x1 --max-samples 3000 --max-steps 1 --invariant soundness --witnesses reachedAccept reachedAcceptCall reachedAcceptPtrRet reachedAcceptInnerConst reachedUse reachedDefinition && \
     "$KOTO" sim spec/cimport/cimport.koto --init initDependencies --seed 0x2 --max-samples 32 --max-steps 1 --invariant soundness --witnesses reachedPartial reachedDefinition && \
-    for pair in mutantConstCollapse:soundness mutantDropVolatile:soundness mutantRetNonNull:soundness mutantUnmarked:soundness mutantSign:soundness DropBitfield:recordIntegrity KeepBrokenDependency:dependencyClosure StopOnFirstSkip:isolatedSkips HideSkip:reportedSkips; do \
+    "$KOTO" sim spec/cimport/cimport.koto --init initAbi --seed 0x2 --max-samples 128 --max-steps 1 --invariant soundness --witnesses reachedLP64 reachedLLP64 reachedILP32 reachedPartial reachedMarkedCallback reachedUnmarkedCallback && \
+    for pair in mutantConstCollapse:soundness mutantDropVolatile:soundness mutantRetNonNull:soundness mutantUnmarked:soundness mutantSign:soundness DropBitfield:recordIntegrity KeepBrokenDependency:dependencyClosure StopOnFirstSkip:isolatedSkips HideSkip:reportedSkips LongAlways64:widthIntegrity CollapseOpaque:tagIntegrity DropCallbackNullable:callbackIntegrity FlattenArray:recordIntegrity MacroValueSubstitution:expansionIntegrity KeepOpaqueValue:opaqueUse; do \
         mutant="${pair%:*}"; inv="${pair#*:}"; init=initFree; limit=3000; \
-        if [ "$inv" != soundness ]; then init=initDependencies; limit=32; fi; \
+        case "$mutant" in DropBitfield|KeepBrokenDependency|StopOnFirstSkip|HideSkip) init=initDependencies; limit=32;; mutant*) ;; *) init=initAbi; limit=128;; esac; \
         if out=$("$KOTO" sim spec/cimport/cimport.koto --mutant "$mutant" --init "$init" --seed 0x2 --max-samples "$limit" --max-steps 1 --invariant "$inv" 2>&1); then \
             echo "$mutant: no counterexample" >&2; exit 1; \
         elif ! printf '%s\n' "$out" | grep -Fq "first_violation  $inv"; then \

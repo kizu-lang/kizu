@@ -6,11 +6,14 @@ import std::mem;
 
 struct Binding {
     node: CTypeNode,
+    c_scalar: Scalar,
     alias: i64,
     tag: i64,
 }
 
 struct Analysis {
+    abi: TargetAbi,
+    mismatch: i64,
     nodes: array::Array<Binding>,
     decisions: array::Array<Decision>,
 }
@@ -32,6 +35,8 @@ fn reject_collision(
     var decisions: array::Array<Decision>, id: i64, at: i64, other: i64, reason: Reason
 ) -> void {
     if decisions.at_mut(id) |d| {
+        if d.opaque { d.issue = no_issue(); }
+        d.opaque = false;
         d.issue.reject(at, reason);
         d.related = other;
         d.merged = false;
@@ -56,8 +61,46 @@ fn record_name(
     return false;
 }
 
+fn collect_file_tags(var r: mem::Region, src: Source, var unit: Unit) -> map::Map<[]u8, i64> {
+    var first = map::new<[]u8, i64>(var r);
+    var known = map::new<[]u8, bool>(var r);
+    var i = 0;
+    while unit.decls.at(i) |d| {
+        i = i + 1;
+        let tag = if d.kind == DeclKind::Forward { d.name } else { d.tag };
+        if tag >= 0 {
+            let _ = known.put(var r, src.word(tag), true);
+        }
+    }
+    i = 0;
+    while unit.types.nodes.get(i) |node| {
+        let id = i;
+        i = i + 1;
+        if node.prototype_scope or (node.kind != CTypeKind::Record and node.kind != CTypeKind::Union and
+            node.kind != CTypeKind::Enumeration) { continue; }
+        if node.inner >= 0 {
+            if unit.decls.at(node.inner) |d| {
+                if d.tag < 0 { continue; }
+            }
+        }
+        let key = src.word(node.token);
+        if first.get(key) |prior| {
+            if prior <= node.token { continue; }
+        }
+        let _ = first.put(var r, key, node.token);
+        if node.kind != CTypeKind::Enumeration and !known.contains(key) {
+            let _ = known.put(var r, key, true);
+            var d = new_decl(var r, DeclKind::Forward, node.token, node.token + 1);
+            d.name = node.token;
+            d.type_id = id;
+            unit.add_decl(var r, src, move d);
+        }
+    }
+    return move first;
+}
+
 fn bind_types(
-    var r: mem::Region, src: Source, unit: Unit, var analysis: Analysis
+    var r: mem::Region, src: Source, unit: Unit, file_tags: map::Map<[]u8, i64>, var analysis: Analysis
 ) -> void {
     var tags = map::new<[]u8, i64>(var r);
     var i = 0;
@@ -76,52 +119,78 @@ fn bind_types(
     }
     i = 0;
     while unit.types.nodes.get(i) |raw| {
-        var b = Binding { node: raw, alias: -1, tag: -1 };
+        var b = Binding { node: raw, c_scalar: raw.scalar, alias: -1, tag: -1 };
         if raw.kind == CTypeKind::Alias {
+            b.c_scalar = analysis.abi.alias_scalar(raw.scalar);
             let key = src.word(raw.token);
             if unit.types.aliases.get(key) |id| {
                 if unit.decls.at(id) |alias| {
                     if alias.type_id >= 0 and alias.type_id < i and alias.alias < raw.token {
                         let resolved = analysis.nodes.get_or_panic(alias.type_id);
                         b.node = resolved.node;
+                        b.c_scalar = resolved.c_scalar;
                         b.tag = resolved.tag;
                         b.alias = id;
+                        b.node.qualifiers.annotate(raw.qualifiers.nullability);
                         b.node.qualifiers.read_only = b.node.qualifiers.read_only or raw.qualifiers.read_only;
                         b.node.qualifiers.volatile = b.node.qualifiers.volatile or raw.qualifiers.volatile;
                         b.node.qualifiers.restricted = b.node.qualifiers.restricted or raw.qualifiers.restricted;
                     }
                 }
             }
-            if b.alias < 0 {
+            if b.alias >= 0 and raw.scalar != Scalar::Unknown and b.node.kind == CTypeKind::Scalar {
+                b.node.scalar = raw.scalar;
+            }
+            if b.alias < 0 and src.is(raw.token, "ssize_t") {
+                b.node.kind = CTypeKind::Unsupported;
+            } else if b.alias < 0 {
                 b.node.kind = if raw.scalar == Scalar::Unknown { CTypeKind::Unsupported } else { CTypeKind::Scalar };
             }
         } else if raw.kind == CTypeKind::Record or raw.kind == CTypeKind::Enumeration or raw.kind == CTypeKind::Union {
             if raw.inner >= 0 {
                 b.tag = raw.inner;
             } else if tags.get(src.word(raw.token)) |id| {
-                if unit.decls.at(id) |target| {
-                    if (target.kind == DeclKind::Forward and raw.kind == unit.types.nodes.get_or_panic(target.type_id).kind) or
-                        (raw.kind == CTypeKind::Record and target.kind == DeclKind::Record) or
-                        (raw.kind == CTypeKind::Enumeration and target.kind == DeclKind::Enumeration) or
-                        (raw.kind == CTypeKind::Union and target.kind == DeclKind::Union) {
-                        b.tag = id;
+                let visible = file_tags.get(src.word(raw.token)) orelse raw.token + 1;
+                if !raw.prototype_scope or visible <= raw.token {
+                    if unit.decls.at(id) |target| {
+                        if (target.kind == DeclKind::Forward and raw.kind == unit.types.nodes.get_or_panic(target.type_id).kind) or
+                            (raw.kind == CTypeKind::Record and target.kind == DeclKind::Record) or
+                            (raw.kind == CTypeKind::Enumeration and target.kind == DeclKind::Enumeration) or
+                            (raw.kind == CTypeKind::Union and target.kind == DeclKind::Union) {
+                            b.tag = id;
+                        }
                     }
                 }
             }
         }
+        if b.node.kind == CTypeKind::Scalar {
+            b.node.scalar = analysis.abi.scalar(b.node.scalar);
+        }
         analysis.nodes.push(var r, b);
         i = i + 1;
     }
-    i = 0;
+    return;
+}
+
+fn check_aliases(var r: mem::Region, src: Source, unit: Unit, var analysis: Analysis) -> void {
+    var i = 0;
     while unit.decls.at(i) |d| {
         let id = i;
         i = i + 1;
         if d.alias < 0 { continue; }
+        let required = scalar_kind(src.word(d.alias));
+        if required != Scalar::Unknown and d.type_id >= 0 and !d.issue.present() {
+            let actual = analysis.nodes.get_or_panic(d.type_id).node;
+            if actual.kind != CTypeKind::Scalar or analysis.abi.storage(actual.scalar) != analysis.abi.storage(required) {
+                analysis.mismatch = d.alias;
+                return;
+            }
+        }
         if unit.types.aliases.get(src.word(d.alias)) |other| {
             if other == id { continue; }
             if unit.decls.at(other) |first| {
                 if !d.issue.present() and !first.issue.present() and
-                    same_type(analysis.nodes, first.type_id, d.type_id, false) {
+                    same_type(unit, analysis.nodes, first.type_id, d.type_id) {
                     if d.kind == DeclKind::Alias {
                         if analysis.decisions.at_mut(id) |decision| {
                             decision.merged = true;
@@ -143,72 +212,181 @@ enum Use {
     Result,
     Parameter,
     Field,
+    Pointee,
+    Element,
+}
+
+fn is_record(node: CTypeNode) -> bool {
+    return node.kind == CTypeKind::Record or node.kind == CTypeKind::Union;
+}
+
+fn check_signature(
+    var r: mem::Region, unit: Unit, nodes: array::Array<Binding>, var d: Decision, node: CTypeNode,
+    callback: bool, depth: i64
+) -> void {
+    if unit.types.signatures.at(node.signature) |sig| {
+        if callback and (sig.variadic or !sig.prototype) {
+            d.issue.reject(node.token, Reason::Callback);
+            return;
+        }
+        if sig.variadic and is_record(nodes.get_or_panic(node.inner).node) {
+            d.issue.reject(node.token, Reason::Variadic);
+            return;
+        }
+        check_type(var r, unit, nodes, var d, node.inner, Use::Result, callback, depth);
+        var i = 0;
+        while sig.parameters.get(i) |p| {
+            if sig.variadic and is_record(nodes.get_or_panic(p.type_id).node) {
+                d.issue.reject(p.start, Reason::Variadic);
+            }
+            check_type(var r, unit, nodes, var d, p.type_id, Use::Parameter, callback, depth);
+            i = i + 1;
+        }
+    }
+    return;
 }
 
 fn check_type(
-    var r: mem::Region, nodes: array::Array<Binding>, var d: Decision, type_id: i64, use: Use
+    var r: mem::Region, unit: Unit, nodes: array::Array<Binding>, var d: Decision,
+    type_id: i64, use: Use, callback: bool, depth: i64
 ) -> void {
-    var id = type_id;
-    var depth = 0;
-    var through_alias = false;
-    var volatile_at = -1;
-    while id >= 0 {
-        let b = nodes.get_or_panic(id);
-        let n = b.node;
-        if b.alias >= 0 {
-            if b.alias != b.tag { d.require(var r, b.alias, Requirement::Identity); }
-            through_alias = true;
-        }
-        if depth > 64 {
-            d.issue.reject(n.token, Reason::Limit);
-            return;
-        }
-        if n.kind == CTypeKind::Unsupported {
-            if !through_alias {
-                d.issue.reject(n.token, Reason::UnsupportedType);
-            }
-            return;
-        }
-        if depth > 0 and n.qualifiers.volatile {
-            volatile_at = n.token;
-        }
-        if depth == 0 and use == Use::Field and (n.qualifiers.read_only or n.qualifiers.volatile) {
-            d.issue.reject(n.token, Reason::FieldQualifier);
-            return;
-        }
-        if n.kind == CTypeKind::Pointer {
-            id = n.inner;
-            depth = depth + 1;
-            continue;
-        }
-        if volatile_at >= 0 {
-            d.issue.reject(volatile_at, Reason::Volatile);
-        } else if n.kind == CTypeKind::Array {
-            if !through_alias { d.issue.reject(n.token, Reason::Array); }
-        } else if n.kind == CTypeKind::Function {
-            if !through_alias { d.issue.reject(n.token, Reason::Callback); }
-        } else if n.kind == CTypeKind::Scalar {
-            if depth == 0 and n.scalar == Scalar::Void {
-                if use == Use::Parameter { d.issue.reject(n.token, Reason::VoidParameter); }
-                if use == Use::Field { d.issue.reject(n.token, Reason::Field); }
-            }
-        } else if b.tag < 0 {
-            if !through_alias {
-                if n.kind == CTypeKind::Union {
-                    d.issue.reject(n.token, Reason::Union);
-                } else if n.kind == CTypeKind::Enumeration {
-                    d.issue.reject(n.token, Reason::UnsupportedType);
-                } else {
-                    d.issue.reject(n.token, Reason::Incomplete);
-                }
-            }
-        } else {
-            let layout = depth == 0 and use != Use::Alias and n.kind != CTypeKind::Enumeration;
-            let need = if layout { Requirement::CompleteLayout } else { Requirement::Identity };
-            d.require(var r, b.tag, need);
-        }
+    if d.issue.present() { return; }
+    let b = nodes.get_or_panic(type_id);
+    let n = b.node;
+    d.expansions = d.expansions + 1;
+    if depth > 64 or d.expansions > 16384 {
+        d.issue.reject(n.token, Reason::Limit);
         return;
     }
+    if b.alias >= 0 and b.alias != b.tag {
+        d.require(var r, b.alias, Requirement::Identity);
+    }
+    if n.kind == CTypeKind::Unsupported {
+        if b.alias < 0 { d.issue.reject(n.token, Reason::UnsupportedType); }
+        return;
+    }
+    if n.qualifiers.nullability == Nullability::Conflict or
+        (n.qualifiers.nullability != Nullability::Unspecified and n.kind != CTypeKind::Pointer) {
+        d.issue.reject(n.token, Reason::Qualifier);
+        return;
+    }
+    if use == Use::Field and (n.qualifiers.read_only or n.qualifiers.volatile) {
+        d.issue.reject(n.token, Reason::FieldQualifier);
+        return;
+    }
+    if n.kind == CTypeKind::Pointer {
+        check_type(var r, unit, nodes, var d, n.inner, Use::Pointee, callback, depth + 1);
+    } else if n.kind == CTypeKind::Array {
+        if use == Use::Result or n.length < 0 or (n.length == 0 and use != Use::Parameter) {
+            if b.alias < 0 or use == Use::Result { d.issue.reject(n.token, Reason::Array); }
+            return;
+        }
+        let inner = nodes.get_or_panic(n.inner).node;
+        if inner.kind == CTypeKind::Function or (inner.kind == CTypeKind::Scalar and inner.scalar == Scalar::Void) {
+            d.issue.reject(n.token, Reason::Array);
+            return;
+        }
+        let child = if use == Use::Field { Use::Field } else { Use::Element };
+        check_type(var r, unit, nodes, var d, n.inner, child, callback, depth + 1);
+    } else if n.kind == CTypeKind::Function {
+        if use != Use::Pointee and use != Use::Alias and use != Use::Parameter {
+            d.issue.reject(n.token, Reason::Callback);
+            return;
+        }
+        check_signature(var r, unit, nodes, var d, n, true, depth + 1);
+    } else if n.kind == CTypeKind::Scalar {
+        if n.scalar == Scalar::Void {
+            if use == Use::Parameter { d.issue.reject(n.token, Reason::VoidParameter); }
+            if use == Use::Field { d.issue.reject(n.token, Reason::Field); }
+        }
+    } else if b.tag < 0 {
+        if b.alias < 0 {
+            d.issue.reject(n.token, if n.kind == CTypeKind::Enumeration { Reason::UnsupportedType } else { Reason::Incomplete });
+        }
+    } else {
+        var need = Requirement::Identity;
+        if use != Use::Alias and use != Use::Pointee and is_record(n) {
+            need = if callback { Requirement::SignatureLayout } else { Requirement::CompleteLayout };
+            if callback and (use == Use::Result or use == Use::Parameter) {
+                d.callback_export = n.token;
+            }
+        }
+        d.require(var r, b.tag, need);
+    }
+    if n.qualifiers.volatile and (use == Use::Pointee or use == Use::Element) {
+        d.issue.reject(n.token, Reason::Volatile);
+    }
+    return;
+}
+
+const max_array_elements: i64 = 16777216;
+
+fn qualified_element(
+    var r: mem::Region, var nodes: array::Array<Binding>, id: i64, qualifiers: Qualifiers, depth: i64
+) -> ?i64 {
+    if depth > 64 { return null; }
+    var b = nodes.get_or_panic(id);
+    if b.node.kind == CTypeKind::Array {
+        let inner = qualified_element(var r, var nodes, b.node.inner, qualifiers, depth + 1) orelse return null;
+        b.node.inner = inner;
+    } else {
+        b.node.qualifiers.read_only = b.node.qualifiers.read_only or qualifiers.read_only;
+        b.node.qualifiers.volatile = b.node.qualifiers.volatile or qualifiers.volatile;
+    }
+    let copy = nodes.len();
+    nodes.push(var r, b);
+    return copy;
+}
+
+fn resolve_bound(
+    var r: mem::Region, src: Source, unit: Unit, var nodes: array::Array<Binding>, id: i64,
+    constants: Constants, var decision: Decision
+) -> void {
+    let b = nodes.get_or_panic(id);
+    if b.node.kind != CTypeKind::Array { return; }
+    let at = b.node.token;
+    var length = -1;
+    if b.alias >= 0 {
+        if unit.decls.at(b.alias) |alias| {
+            length = nodes.get_or_panic(alias.type_id).node.length;
+        }
+        let q = b.node.qualifiers;
+        if q.read_only or q.volatile {
+            if qualified_element(var r, var nodes, b.node.inner, q, 0) |copy| {
+                if nodes.at_mut(id) |entry| {
+                    entry.node.inner = copy;
+                    entry.node.qualifiers.read_only = false;
+                    entry.node.qualifiers.volatile = false;
+                }
+            } else { decision.issue.reject(at, Reason::Limit); }
+        }
+    } else if !decision.issue.present() {
+        let end = src.after(at) - 1;
+        let expr = CValue { name: at, start: at + 1, end: end };
+        if at + 1 == end {
+            length = 0;
+        } else if evaluate_value(var r, src, constants, expr, false, var decision) |value| {
+            if value.bits > 0 and value.bits <= cast<u64>(max_array_elements) {
+                length = cast<i64>(value.bits);
+            } else if value.bits > cast<u64>(max_array_elements) and (value.kind.unsigned or cast<i64>(value.bits) > 0) {
+                decision.issue.reject(at, Reason::Limit);
+            }
+        }
+        let inner = nodes.get_or_panic(b.node.inner).node;
+        if length > 0 and inner.kind == CTypeKind::Array and inner.length > 0 {
+            var total = length;
+            var elem = inner;
+            while elem.kind == CTypeKind::Array and elem.length > 0 {
+                if total > max_array_elements / elem.length {
+                    decision.issue.reject(at, Reason::Limit);
+                    break;
+                }
+                total = total * elem.length;
+                elem = nodes.get_or_panic(elem.inner).node;
+            }
+        }
+    }
+    if nodes.at_mut(id) |entry| { entry.node.length = length; }
     return;
 }
 
@@ -216,14 +394,12 @@ fn check_decl(
     var r: mem::Region, src: Source, unit: Unit, nodes: array::Array<Binding>,
     id: i64, d: CDecl, var constants: Constants, var decision: Decision
 ) -> void {
-    if d.kind == DeclKind::Enumeration or d.kind == DeclKind::Macro {
+    if d.kind == DeclKind::Enumeration {
         resolve_constants(var r, src, id, d, var constants, var decision);
         return;
     }
-    if decision.issue.present() {
-        return;
-    }
-    if d.kind == DeclKind::Record or d.kind == DeclKind::Function {
+    if decision.issue.present() { return; }
+    if d.kind == DeclKind::Record or d.kind == DeclKind::Function or d.kind == DeclKind::Forward {
         if !valid_symbol(src.word(d.name)) {
             decision.issue.reject(d.name, Reason::Symbol);
             return;
@@ -231,14 +407,7 @@ fn check_decl(
     }
     if d.kind == DeclKind::Function {
         let node = nodes.get_or_panic(d.type_id).node;
-        check_type(var r, nodes, var decision, node.inner, Use::Result);
-        if unit.types.signatures.at(node.signature) |sig| {
-            var i = 0;
-            while sig.parameters.get(i) |p| {
-                check_type(var r, nodes, var decision, p.type_id, Use::Parameter);
-                i = i + 1;
-            }
-        }
+        check_signature(var r, unit, nodes, var decision, node, false, 0);
     } else if d.kind == DeclKind::Record {
         var seen = map::new<[]u8, bool>(var r);
         var i = 0;
@@ -246,60 +415,63 @@ fn check_decl(
             if seen.put(var r, src.word(f.name), true) |_| {
                 decision.issue.reject(f.name, Reason::DuplicateField);
             }
-            check_type(var r, nodes, var decision, f.type_id, Use::Field);
+            check_type(var r, unit, nodes, var decision, f.type_id, Use::Field, false, 0);
             i = i + 1;
         }
     } else if d.kind == DeclKind::Alias or d.kind == DeclKind::Forward {
         let b = nodes.get_or_panic(d.type_id);
         if d.kind == DeclKind::Forward and b.tag == id {
-            decision.issue.reject(d.name, if b.node.kind == CTypeKind::Union { Reason::Union } else { Reason::Incomplete });
+            decision.opaque = true;
         } else {
-            check_type(var r, nodes, var decision, d.type_id, Use::Alias);
+            check_type(var r, unit, nodes, var decision, d.type_id, Use::Alias, false, 0);
         }
     }
     return;
 }
 
-fn same_type(nodes: array::Array<Binding>, first: i64, second: i64, ignore_outer: bool) -> bool {
-    var left = first;
-    var right = second;
-    var outer = ignore_outer;
-    while left != right {
-        let a = nodes.get_or_panic(left);
-        let b = nodes.get_or_panic(right);
-        if a.node.kind != b.node.kind or a.node.scalar != b.node.scalar or a.tag != b.tag {
-            return false;
-        }
-        if !outer and (a.node.qualifiers.read_only != b.node.qualifiers.read_only or
-            a.node.qualifiers.volatile != b.node.qualifiers.volatile or
-            a.node.qualifiers.restricted != b.node.qualifiers.restricted) {
-            return false;
-        }
-        if a.node.kind != CTypeKind::Pointer {
-            return a.node.kind == CTypeKind::Scalar or a.tag >= 0;
-        }
-        outer = false;
-        left = a.node.inner;
-        right = b.node.inner;
+fn adjusted(node: CTypeNode, id: i64, parameter: bool) -> CTypeNode {
+    var value = node;
+    if parameter and (node.kind == CTypeKind::Function or node.kind == CTypeKind::Array) {
+        value.kind = CTypeKind::Pointer;
+        if node.kind == CTypeKind::Function { value.inner = id; }
     }
-    return true;
+    return value;
 }
 
-fn same_signature(unit: Unit, nodes: array::Array<Binding>, a: CDecl, b: CDecl) -> bool {
-    let first = nodes.get_or_panic(a.type_id).node;
-    let second = nodes.get_or_panic(b.type_id).node;
-    if !same_type(nodes, first.inner, second.inner, true) {
+fn same_type(unit: Unit, nodes: array::Array<Binding>, first: i64, second: i64) -> bool {
+    var budget = 16384;
+    return compare_type(unit, nodes, first, second, Use::Alias, 0, var budget);
+}
+
+fn compare_type(
+    unit: Unit, nodes: array::Array<Binding>, first: i64, second: i64, use: Use, depth: i64, var budget: i64
+) -> bool {
+    if first == second { return true; }
+    if depth > 64 or budget <= 0 { return false; }
+    budget = budget - 1;
+    let left = nodes.get_or_panic(first);
+    let right = nodes.get_or_panic(second);
+    let a = adjusted(left.node, first, use == Use::Parameter);
+    let b = adjusted(right.node, second, use == Use::Parameter);
+    if a.kind != b.kind or left.c_scalar != right.c_scalar or left.tag != right.tag or
+        a.qualifiers.nullability != b.qualifiers.nullability { return false; }
+    if use != Use::Parameter and use != Use::Result and (a.qualifiers.read_only != b.qualifiers.read_only or
+        a.qualifiers.volatile != b.qualifiers.volatile or a.qualifiers.restricted != b.qualifiers.restricted) {
         return false;
     }
-    if unit.types.signatures.at(first.signature) |left| {
-        if unit.types.signatures.at(second.signature) |right| {
-            if left.variadic != right.variadic or left.parameters.len() != right.parameters.len() {
-                return false;
-            }
+    if a.kind == CTypeKind::Pointer or a.kind == CTypeKind::Array {
+        if a.kind == CTypeKind::Array and a.length != b.length { return false; }
+        return compare_type(unit, nodes, a.inner, b.inner, Use::Pointee, depth + 1, var budget);
+    }
+    if a.kind != CTypeKind::Function { return a.kind == CTypeKind::Scalar or left.tag >= 0; }
+    if !compare_type(unit, nodes, a.inner, b.inner, Use::Result, depth + 1, var budget) { return false; }
+    if unit.types.signatures.at(a.signature) |x| {
+        if unit.types.signatures.at(b.signature) |y| {
+            if x.variadic != y.variadic or x.parameters.len() != y.parameters.len() { return false; }
             var i = 0;
-            while left.parameters.get(i) |p| {
-                let q = right.parameters.get_or_panic(i);
-                if !same_type(nodes, p.type_id, q.type_id, true) { return false; }
+            while x.parameters.get(i) |p| {
+                let q = y.parameters.get_or_panic(i);
+                if !compare_type(unit, nodes, p.type_id, q.type_id, Use::Parameter, depth + 1, var budget) { return false; }
                 i = i + 1;
             }
             return true;
@@ -323,7 +495,7 @@ fn check_prototypes(
         let key = src.word(d.name);
         if functions.get(key) |other| {
             if unit.decls.at(other) |first| {
-                if !d.issue.present() and !first.issue.present() and same_signature(unit, nodes, first, d) {
+                if !d.issue.present() and !first.issue.present() and same_type(unit, nodes, first.type_id, d.type_id) {
                     if decisions.at_mut(id) |decision| {
                         decision.merged = true;
                         decision.require(var r, other, Requirement::Identity);
@@ -347,10 +519,12 @@ fn check_symbols(var r: mem::Region, src: Source, unit: Unit, var decisions: arr
     while unit.decls.at(i) |d| {
         let id = i;
         i = i + 1;
+        var opaque = false;
         if decisions.at(id) |decision| {
-            if decision.issue.present() or decision.merged { continue; }
+            opaque = decision.opaque;
+            if (decision.issue.present() and !opaque) or decision.merged { continue; }
         }
-        if d.kind == DeclKind::Record or d.kind == DeclKind::Function {
+        if opaque or d.kind == DeclKind::Record or d.kind == DeclKind::Function {
             if record_name(var r, src, unit, var symbols, var decisions, d.name, id) {
                 collided = true;
             }
@@ -381,12 +555,36 @@ fn edge_at(decisions: array::Array<Decision>, id: i64, index: i64, reverse: bool
     return null;
 }
 
-fn check_layouts(var r: mem::Region, unit: Unit, var decisions: array::Array<Decision>) -> void {
+fn layout_elements(nodes: array::Array<Binding>, counts: array::Array<i64>, d: CDecl) -> ?i64 {
+    var total = 0;
+    var i = 0;
+    while d.fields.get(i) |field| {
+        i = i + 1;
+        var b = nodes.get_or_panic(field.type_id);
+        var count = 1;
+        while b.node.kind == CTypeKind::Array {
+            if b.node.length <= 0 { return 0; }
+            if count > max_array_elements / b.node.length { return null; }
+            count = count * b.node.length;
+            b = nodes.get_or_panic(b.node.inner);
+        }
+        let elements = if is_record(b.node) and b.tag >= 0 { counts.get_or_panic(b.tag) } else { 1 };
+        if elements > (max_array_elements - total) / count { return null; }
+        total = total + elements * count;
+    }
+    return total;
+}
+
+fn check_layouts(
+    var r: mem::Region, unit: Unit, nodes: array::Array<Binding>, var decisions: array::Array<Decision>
+) -> void {
+    var counts = array::new<i64>(var r);
     var state = array::new<i64>(var r);
     var stack = array::new<Visit>(var r);
     var root = 0;
     while root < decisions.len() {
         state.push(var r, 0);
+        counts.push(var r, 0);
         root = root + 1;
     }
     root = 0;
@@ -414,6 +612,17 @@ fn check_layouts(var r: mem::Region, unit: Unit, var decisions: array::Array<Dec
                 }
             } else {
                 let _ = state.replace(frame.id, 2);
+                if unit.decls.at(frame.id) |decl| {
+                    if decl.kind != DeclKind::Record { continue; }
+                    if decisions.at_mut(frame.id) |d| {
+                        if d.issue.present() { continue; }
+                        if layout_elements(nodes, counts, decl) |count| {
+                            let _ = counts.replace(frame.id, count);
+                        } else {
+                            d.issue.reject(decl.name, Reason::Limit);
+                        }
+                    }
+                }
             }
         }
     }
@@ -421,7 +630,7 @@ fn check_layouts(var r: mem::Region, unit: Unit, var decisions: array::Array<Dec
 }
 
 fn dependency_reason(need: Requirement) -> Reason {
-    if need == Requirement::CompleteLayout { return Reason::DependencyLayout; }
+    if need == Requirement::CompleteLayout or need == Requirement::SignatureLayout { return Reason::DependencyLayout; }
     if need == Requirement::ConstantValue { return Reason::DependencyConstant; }
     return Reason::DependencyType;
 }
@@ -441,23 +650,57 @@ fn index_dependents(var r: mem::Region, var decisions: array::Array<Decision>) -
     return;
 }
 
-fn propagate(var r: mem::Region, unit: Unit, var decisions: array::Array<Decision>) -> void {
+fn has_identity(src: Source, unit: Unit, id: i64, decision: Decision) -> bool {
+    if decision.opaque { return true; }
+    if decision.issue.reason == Reason::Duplicate or decision.issue.reason == Reason::Declaration { return false; }
+    if unit.decls.at(id) |d| {
+        return (d.kind == DeclKind::Record or d.kind == DeclKind::Union) and d.tag >= 0 and valid_symbol(src.word(d.tag));
+    }
+    return false;
+}
+
+fn retain_identities(src: Source, unit: Unit, var decisions: array::Array<Decision>) -> void {
+    var i = 0;
+    while i < decisions.len() {
+        let id = i;
+        i = i + 1;
+        if decisions.at(id) |d| {
+            if d.issue.present() or d.merged { continue; }
+        }
+        var j = 0;
+        while edge_at(decisions, id, j, false) |edge| {
+            j = j + 1;
+            if edge.requirement != Requirement::Identity { continue; }
+            if decisions.at_mut(edge.target) |target| {
+                if target.issue.present() and has_identity(src, unit, edge.target, target) {
+                    target.opaque = true;
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn propagate(var r: mem::Region, src: Source, unit: Unit, var decisions: array::Array<Decision>) -> void {
     var queue = array::new<i64>(var r);
     var id = 0;
     while decisions.at(id) |d| {
-        if d.issue.present() { queue.push(var r, id); }
+        if d.opaque or (d.issue.present() and d.issue.reason != Reason::Replaced) { queue.push(var r, id); }
         id = id + 1;
     }
     var head = 0;
     while queue.get(head) |failed| {
         head = head + 1;
         var conflict = Reason::None;
+        var identity = false;
         if decisions.at(failed) |source| {
             conflict = source.issue.reason;
+            identity = has_identity(src, unit, failed, source);
         }
         var i = 0;
         while edge_at(decisions, failed, i, true) |edge| {
             i = i + 1;
+            if identity and edge.requirement == Requirement::Identity { continue; }
             if decisions.at_mut(edge.target) |d| {
                 if !d.issue.present() {
                     if unit.decls.at(edge.target) |decl| {
@@ -477,26 +720,50 @@ fn propagate(var r: mem::Region, unit: Unit, var decisions: array::Array<Decisio
     return;
 }
 
-fn resolve(var r: mem::Region, src: Source, unit: Unit) -> Analysis {
+fn resolve(var r: mem::Region, src: Source, var unit: Unit, abi: TargetAbi) -> Analysis {
     var analysis = Analysis {
+        abi: abi, mismatch: -1,
         nodes: array::new<Binding>(var r),
         decisions: array::new<Decision>(var r),
     };
-    bind_types(var r, src, unit, var analysis);
-    var constants = new_constants(var r);
+    let file_tags = collect_file_tags(var r, src, var unit);
+    bind_types(var r, src, unit, file_tags, var analysis);
+    var cursor = 0;
+    var constants = new_constants(var r, abi);
     var i = 0;
     while unit.decls.at(i) |d| {
-        if analysis.decisions.at_mut(i) |decision| {
+        if d.kind == DeclKind::Macro or d.issue.reason == Reason::Undef or d.issue.reason == Reason::FunctionMacro or
+            d.issue.reason == Reason::EmptyMacro or d.issue.reason == Reason::LiteralMacro {
+            register_macro(var r, src, i, d, var constants, var analysis.decisions);
+        } else if analysis.decisions.at_mut(i) |decision| {
+            while cursor < d.type_end {
+                resolve_bound(var r, src, unit, var analysis.nodes, cursor, constants, var decision);
+                cursor = cursor + 1;
+            }
             check_decl(var r, src, unit, analysis.nodes, i, d, var constants, var decision);
         }
         i = i + 1;
     }
+    i = 0;
+    while unit.decls.at(i) |d| {
+        if d.kind == DeclKind::Macro {
+            if analysis.decisions.at_mut(i) |decision| {
+                if !decision.issue.present() {
+                    resolve_constants(var r, src, i, d, var constants, var decision);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    check_aliases(var r, src, unit, var analysis);
+    if analysis.mismatch >= 0 { return move analysis; }
     check_prototypes(var r, src, unit, analysis.nodes, var analysis.decisions);
-    check_layouts(var r, unit, var analysis.decisions);
+    check_layouts(var r, unit, analysis.nodes, var analysis.decisions);
     index_dependents(var r, var analysis.decisions);
-    propagate(var r, unit, var analysis.decisions);
+    propagate(var r, src, unit, var analysis.decisions);
+    retain_identities(src, unit, var analysis.decisions);
     if check_symbols(var r, src, unit, var analysis.decisions) {
-        propagate(var r, unit, var analysis.decisions);
+        propagate(var r, src, unit, var analysis.decisions);
     }
     return move analysis;
 }
