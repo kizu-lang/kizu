@@ -78,19 +78,27 @@ struct Mapped {
 }
 
 struct PResult {
-    errs: set<str>,
+    reason: str,
     param: KParam,
 }
 
-struct DResult {
-    errs: set<str>,
-    decls: list<KDecl>,
+struct DeclOutcome {
+    source_id: int,
+    action: str,
+    reason: str,
+    dependencies: list<str>,
+    mapped_type: list<KDecl>,
 }
 
-struct IResult {
-    errs: set<str>,
-    decls: list<KDecl>,
+struct Skip {
+    name: str,
+    code: str,
 }
+
+const DROP_BITFIELD: bool = false
+const KEEP_BROKEN_DEPENDENCY: bool = false
+const STOP_ON_FIRST_SKIP: bool = false
+const HIDE_SKIP: bool = false
 
 struct Truth {
     known: bool,
@@ -106,6 +114,13 @@ struct Use {
 }
 
 struct Outcome {
+    fatal: bool,
+    decisions: list<DeclOutcome>,
+    skipped: list<int>,
+    opaque: list<int>,
+    diagnostics: list<Skip>,
+    checker_errors: set<str>,
+    use_errors: set<str>,
     errs: set<str>,
     decls: list<KDecl>,
 }
@@ -290,7 +305,8 @@ def spellOf(w: list<str>) -> str {
 
 def lookupType(pol: Policy, w: list<str>) -> str {
     let s = spellOf(w) in
-    if pol.signLoose and s == "unsigned int" {
+    if list_len(w) == 2 and list_get(w, 0) == "struct" { list_get(w, 1) }
+    else if pol.signLoose and s == "unsigned int" {
         "i32"
     } else if map_has(TABLE, s) {
         map_get(TABLE, s)
@@ -313,10 +329,6 @@ def tyWords(t: CTy) -> list<str> {
     let q = qwords(t.bc, t.bv, false) in
     let base = if t.after { list_concat(t.base, q) } else { list_concat(q, t.base) } in
     list_concat(base, flatStrs(map(t.stars, s => list_concat(["*"], qwords(s.c, s.v, s.r)))))
-}
-
-def paramWords(p: Param) -> list<str> {
-    list_concat(tyWords(p.ty), if p.name == "" { list_empty<str>() } else { [p.name] })
 }
 
 def segments(w: list<str>) -> list<list<str>> {
@@ -349,92 +361,111 @@ def mapWords(pol: Policy, w: list<str>, isRet: bool) -> Mapped {
     } in
     let volatilePointee = exists s in pointees: fold(s, false, (seen, x) => seen or x == "volatile") in
     if base == "" {
-        Mapped { err: "Import:type", ty: EMPTY_KTY }
+        Mapped { err: "E_UNSUPPORTED_TYPE", ty: EMPTY_KTY }
     } else if !pol.dropVolatile and volatilePointee {
-        Mapped { err: "Import:volatile", ty: EMPTY_KTY }
+        Mapped { err: "E_VOLATILE", ty: EMPTY_KTY }
     } else {
         Mapped { err: "", ty: KTy { base: base, consts: consts, nullable: isRet and n > 0 and !pol.retNonNull } }
     }
 }
 
-def importParam(pol: Policy, p: Param, i: int) -> PResult {
-    let none = KParam { name: "", ty: EMPTY_KTY } in
-    if p.form == "empty" {
-        PResult { errs: set_of("Import:empty_param"), param: none }
-    } else if p.form == "array" {
-        PResult { errs: set_of("Import:array"), param: none }
-    } else if p.form != "typed" {
-        PResult { errs: set_empty<str>(), param: none }
-    } else {
-        let w = paramWords(p) in
-        let last = list_get(w, list_len(w) - 1) in
-        let named = last != "*" in
-        let name = if named { last } else { list_get(AUTO, i) } in
-        let tw = if named { list_slice(w, 0, list_len(w) - 1) } else { w } in
-        let m = mapWords(pol, tw, false) in
-        PResult {
-            errs: if m.err == "" { set_empty<str>() } else { set_of(m.err) },
-            param: KParam { name: name, ty: m.ty },
-        }
-    }
+const NUMBERED: map<str, list<str>> = map_of(
+    "x" => ["x2", "x3"], "s" => ["s2", "s3"], "n" => ["n2", "n3"],
+    "p1" => ["p12", "p13"], "p2" => ["p22", "p23"], "p3" => ["p32", "p33"],
+    "match_" => ["match_2", "match_3"], "fn_" => ["fn_2", "fn_3"]
+)
+
+def paramName(ps: list<Param>, used: list<str>, i: int) -> str {
+    let name = list_get(ps, i).name in
+    let base = if name == "" { list_get(AUTO, i) }
+        else if name == "fn" { "fn_" } else if name == "match" { "match_" } else { name } in
+    let taken = if name == "" or set_has(KEYWORDS, name) {
+        list_concat(used, map(ps, p => p.name))
+    } else { used } in
+    if countStr(taken, base) == 0 { base }
+    else { list_get(filter(map_get(NUMBERED, base), n => countStr(taken, n) == 0), 0) }
+}
+
+def importParam(pol: Policy, p: Param, name: str) -> PResult {
+    let m = mapWords(pol, tyWords(p.ty), false) in
+    let reason = if p.form == "array" { "E_ARRAY" }
+        else if p.form == "fnptr" { "E_FUNCTION_POINTER" }
+        else if m.err != "" { m.err }
+        else if m.ty.base == "void" and depth(m.ty) == 0 { "E_VOID_PARAMETER" }
+        else { "" } in
+    PResult { reason: reason, param: KParam { name: name, ty: m.ty } }
+}
+
+def loneVoid(p: Param) -> bool {
+    p.form == "typed" and p.name == "" and p.ty.base == ["void"]
+    and !p.ty.bc and !p.ty.bv and list_len(p.ty.stars) == 0
 }
 
 def effectiveParams(d: Decl) -> list<Param> {
-    if d.plist != "some" {
-        list_empty<Param>()
-    } else if d.params == [Param { form: "typed", ty: { ...INT, base: ["void"] }, name: "" }] {
-        list_empty<Param>()
-    } else if list_len(d.params) == 1 and list_get(d.params, 0).form == "empty" {
+    if d.plist != "some" or (list_len(d.params) == 1 and
+        (loneVoid(list_get(d.params, 0)) or list_get(d.params, 0).form == "empty")) {
         list_empty<Param>()
     } else {
         d.params
     }
 }
 
-def importDecl(pol: Policy, d: Decl) -> DResult {
+def declName(d: Decl) -> str {
+    if d.kind == "define" { "X" } else if d.kind == "enum" { "color" }
+    else if d.kind == "typedef" { "my_int" } else if d.kind == "var" { "counter" }
+    else if d.kind == "union" { "Data" }
+    else if d.kind == "struct" and list_len(d.params) == 0 { "point" }
+    else { d.name }
+}
+
+def dep(t: CTy) -> list<str> {
+    if list_len(t.base) == 2 and list_get(t.base, 0) == "struct" { [list_get(t.base, 1)] }
+    else { list_empty<str>() }
+}
+
+def decision(id: int, reason: str, deps: list<str>, ds: list<KDecl>) -> DeclOutcome {
+    DeclOutcome {
+        source_id: id,
+        action: if reason != "" { "skip" } else if list_len(ds) == 0 { "alias" } else { "emit" },
+        reason: reason, dependencies: deps, mapped_type: ds,
+    }
+}
+
+def importDecl(pol: Policy, d: Decl, id: int) -> DeclOutcome {
+    let none = list_empty<str>() in
     if d.kind == "define" {
-        DResult { errs: set_empty<str>(), decls: DEFINE_DECLS }
+        decision(id, "", none, DEFINE_DECLS)
     } else if d.kind == "ifdef" {
-        DResult { errs: set_of("Import:preprocessor"), decls: list_empty<KDecl>() }
+        decision(id, "E_PREPROCESSOR", none, list_empty<KDecl>())
     } else if d.kind == "typedef" {
-        DResult { errs: set_empty<str>(), decls: list_empty<KDecl>() }
-    } else if d.kind == "struct" {
-        DResult { errs: set_empty<str>(), decls: STRUCT_DECLS }
+        decision(id, "", none, list_empty<KDecl>())
+    } else if d.kind == "struct" and list_len(d.params) == 0 {
+        decision(id, "", none, STRUCT_DECLS)
     } else if d.kind == "enum" {
-        DResult { errs: set_empty<str>(), decls: ENUM_DECLS }
+        decision(id, "", none, ENUM_DECLS)
     } else if d.kind == "var" {
-        DResult { errs: set_of("Import:declaration"), decls: list_empty<KDecl>() }
+        decision(id, "E_DECLARATION", none, list_empty<KDecl>())
+    } else if d.kind == "union" {
+        decision(id, "E_UNION", none, list_empty<KDecl>())
     } else {
-        let ps = effectiveParams(d) in
-        let e_var = if exists p in ps: p.form == "ellipsis" { set_of("Import:variadic") } else { set_empty<str>() } in
-        let e_fn = if exists p in ps: p.form == "fnptr" { set_of("Import:fnptr") } else { set_empty<str>() } in
-        let stmtErrs = set_union(e_var, e_fn) in
-        let stars = d.ret.stars in
-        let glued = d.glue and list_len(stars) > 0 and list_get(stars, list_len(stars) - 1) == NOQ in
+        let record = d.kind == "struct" in
+        let ps = if record { filter(d.params, p => p.form != "bitfield") } else { effectiveParams(d) } in
+        let syntax = fold(ps, "", (e, p) => if e != "" { e } else if p.form == "ellipsis" { "E_VARIADIC" }
+            else if p.form == "empty" { "E_EMPTY_PARAMETER" } else { "" }) in
         let ret = mapWords(pol, tyWords(d.ret), true) in
-        let results = fold(
-            list_range(0, list_len(ps)),
-            list_empty<PResult>(),
-            (acc, i) => list_append(acc, importParam(pol, list_get(ps, i), i))
-        ) in
-        let paramErrs = fold(results, set_empty<str>(), (acc, r) => set_union(acc, r.errs)) in
-        let errs = if stmtErrs != set_empty<str>() {
-            stmtErrs
-        } else if glued {
-            set_of("Import:declaration")
-        } else {
-            set_union(if ret.err == "" { set_empty<str>() } else { set_of(ret.err) }, paramErrs)
-        } in
-        DResult {
-            errs: errs,
-            decls: [KDecl {
-                kind: "fn",
-                name: d.name,
-                params: fold(results, list_empty<KParam>(), (acc, r) => list_append(acc, r.param)),
-                ret: ret.ty,
-                value: 0,
-            }],
-        }
+        let names = fold(list_range(0, list_len(ps)), list_empty<str>(),
+            (acc, i) => list_append(acc, paramName(ps, acc, i))) in
+        let results = map(list_range(0, list_len(ps)), i => importParam(pol, list_get(ps, i), list_get(names, i))) in
+        let reason = if syntax != "" { syntax }
+            else if set_has(KEYWORDS, d.name) { "E_SYMBOL_NAME" }
+            else if record and !DROP_BITFIELD and list_len(ps) != list_len(d.params) { "E_BITFIELD" }
+            else { fold(results, ret.err, (e, r) => if e != "" { e } else { r.reason }) } in
+        let deps = list_concat(dep(d.ret), flatStrs(map(ps, p => dep(p.ty)))) in
+        decision(id, reason, deps, [KDecl {
+            kind: if record { "struct" } else { "fn" },
+            name: d.name, params: map(results, r => r.param),
+            ret: if record { EMPTY_KTY } else { ret.ty }, value: 0,
+        }])
     }
 }
 
@@ -447,17 +478,45 @@ def fnsOf(ds: list<KDecl>) -> list<KDecl> {
     filter(ds, d => d.kind == "fn")
 }
 
-def importOf(pol: Policy, h: list<Decl>) -> IResult {
-    let rs = fold(h, list_empty<DResult>(), (acc, d) => list_append(acc, importDecl(pol, d))) in
-    let failed = filter(rs, r => r.errs != set_empty<str>()) in
-    if list_len(failed) > 0 {
-        IResult { errs: list_get(failed, 0).errs, decls: list_empty<KDecl>() }
-    } else {
-        IResult {
-            errs: set_empty<str>(),
-            decls: fold(rs, list_empty<KDecl>(), (acc, r) => list_concat(acc, r.decls)),
-        }
-    }
+def sameSignature(a: KDecl, b: KDecl) -> bool {
+    a.ret == b.ret and map(a.params, p => p.ty) == map(b.params, p => p.ty)
+}
+
+def uniquePrototype(h: list<Decl>, rs: list<DeclOutcome>, r: DeclOutcome) -> DeclOutcome {
+    let d = list_get(h, r.source_id) in
+    let peers = filter(rs, x => list_get(h, x.source_id).kind == "proto"
+        and list_get(h, x.source_id).name == d.name and x.source_id != r.source_id) in
+    if d.kind != "proto" or r.action != "emit" or list_len(peers) == 0 { r }
+    else if exists x in peers: x.action == "skip" or !sameSignature(list_get(r.mapped_type, 0), list_get(x.mapped_type, 0)) {
+        { ...r, action: "skip", reason: "E_CONFLICTING_PROTOTYPE" }
+    } else if exists x in peers: x.source_id < r.source_id {
+        { ...r, action: "merge" }
+    } else { r }
+}
+
+def complete(r: DeclOutcome, ds: list<KDecl>) -> bool {
+    forall name in r.dependencies: exists d in ds: d.kind == "struct" and d.name == name
+}
+
+def emitted(rs: list<DeclOutcome>) -> list<KDecl> {
+    fold(rs, list_empty<KDecl>(), (ds, r) => if r.action == "emit" { list_concat(ds, r.mapped_type) } else { ds })
+}
+
+def closeDependencies(rs: list<DeclOutcome>) -> list<DeclOutcome> {
+    let ds = emitted(rs) in
+    map(rs, r => if (r.action == "emit" or r.action == "merge") and !complete(r, ds) {
+        { ...r, action: "skip", reason: "E_DEPENDENCY_LAYOUT" }
+    } else { r })
+}
+
+def importOf(pol: Policy, h: list<Decl>) -> list<DeclOutcome> {
+    let raw = map(list_range(0, list_len(h)), i => importDecl(pol, list_get(h, i), i)) in
+    let unique = map(raw, r => uniquePrototype(h, raw, r)) in
+    let closed = if KEEP_BROKEN_DEPENDENCY or !(exists r in unique: list_len(r.dependencies) > 0) { unique }
+        else { fold(h, unique, (acc, d) => closeDependencies(acc)) } in
+    if STOP_ON_FIRST_SKIP and (exists r in closed: r.action == "skip") {
+        map(closed, r => if r.action == "emit" { { ...r, action: "skip", reason: "E_ABORT" } } else { r })
+    } else { closed }
 }
 
 def checkErrs(written: list<KDecl>) -> set<str> {
@@ -483,7 +542,8 @@ def truthOf(t: CTy, isRet: bool) -> Truth {
     let n = list_len(t.stars) in
     let pointeeQs = list_slice(list_concat([Q { c: t.bc, v: t.bv, r: false }], t.stars), 0, n) in
     let s = spellOf(t.base) in
-    let base = if map_has(TRUTH, s) { map_get(TRUTH, s) } else { "" } in
+    let base = if list_len(t.base) == 2 and list_get(t.base, 0) == "struct" { list_get(t.base, 1) }
+        else if map_has(TRUTH, s) { map_get(TRUTH, s) } else { "" } in
     Truth {
         known: base != "",
         ty: KTy { base: base, consts: map(pointeeQs, q => q.c), nullable: isRet and n > 0 },
@@ -532,27 +592,42 @@ def useErrs(pol: Policy, d: Decl, k: KDecl, u: Use) -> set<str> {
     }
 }
 
+def skippedDiagnostics(h: list<Decl>, rs: list<DeclOutcome>) -> list<Skip> {
+    map(filter(rs, r => r.action == "skip"), r => Skip { name: declName(list_get(h, r.source_id)), code: r.reason })
+}
+
 def outcomeOf(pol: Policy, h: list<Decl>, u: Use) -> Outcome {
-    let i = importOf(pol, h) in
-    if i.errs != set_empty<str>() {
-        Outcome { errs: i.errs, decls: list_empty<KDecl>() }
-    } else {
-        let c = checkErrs(i.decls) in
-        let fns = fnsOf(i.decls) in
-        let e = if list_len(fns) == 0 { c } else { set_union(c, useErrs(pol, protoOf(h), list_get(fns, 0), u)) } in
-        Outcome { errs: e, decls: i.decls }
+    let fatal = exists d in h: d.kind == "ifdef" in
+    let rs = if fatal { list_empty<DeclOutcome>() } else { importOf(pol, h) } in
+    let skips = filter(rs, r => r.action == "skip") in
+    let ds = emitted(rs) in
+    let c = checkErrs(ds) in
+    let first = protoOf(h) in
+    let called = filter(ds, d => d.kind == "fn" and d.name == first.name) in
+    let e = if list_len(called) == 0 { set_empty<str>() } else { useErrs(pol, first, list_get(called, 0), u) } in
+    let diagnostics = if fatal { [Skip { name: "", code: "E_PREPROCESSOR" }] }
+        else if HIDE_SKIP { list_empty<Skip>() } else { skippedDiagnostics(h, rs) } in
+    Outcome {
+        fatal: fatal, decisions: rs, skipped: map(skips, r => r.source_id), opaque: list_empty<int>(),
+        diagnostics: diagnostics, decls: ds,
+        checker_errors: c, use_errors: e, errs: set_union(c, e),
     }
+}
+
+def accepted(o: Outcome) -> bool {
+    !o.fatal and list_len(o.skipped) == 0 and o.errs == set_empty<str>()
 }
 
 def paramTrue(p: Param, k: KParam) -> bool {
     let t = truthOf(p.ty, false) in
-    t.known and !t.volatilePointee and k.ty.base == t.ty.base and k.ty.consts == t.ty.consts
+    p.form == "typed" and t.known and !t.volatilePointee
+    and k.ty.base == t.ty.base and k.ty.consts == t.ty.consts
 }
 
 def declTrue(d: Decl, k: KDecl) -> bool {
     let ps = effectiveParams(d) in
     let t = truthOf(d.ret, true) in
-    t.known
+    d.kind == "proto" and d.name == k.name and t.known
     and !t.volatilePointee
     and k.ret == t.ty
     and list_len(ps) == list_len(k.params)
@@ -596,32 +671,105 @@ def mkTy(base: list<str>, bq: int, after: bool, n: int, q1: Q, q2: Q, q3: Q) -> 
     }
 }
 
-def broken(h: list<Decl>, u: Use, o: Outcome) -> set<str> {
-    if o.errs != set_empty<str>() {
-        set_empty<str>()
-    } else {
-        let p0 = protoOf(h) in
-        let ps = effectiveParams(p0) in
-        let protos = filter(h, d => d.kind == "proto") in
-        let fns = fnsOf(o.decls) in
-        let declsOk = list_len(protos) == list_len(fns)
-            and fold(list_range(0, list_len(fns)), true, (ok, i) => ok and declTrue(list_get(protos, i), list_get(fns, i))) in
-        let constOk = !u.call or fold(
-            list_range(0, list_len(ps)),
-            true,
-            (ok, i) => ok and (
-                let st_len = list_len(list_get(ps, i).ty.stars) in
-                (list_get(u.args, i) == "readonly" and st_len > 0)
-                    => list_get(truthOf(list_get(ps, i).ty, false).ty.consts, st_len - 1)
-            )
-        ) in
-        let nullOk = !u.call or list_len(p0.ret.stars) == 0 or u.ret == "nullable" in
-        let markOk = !u.call or u.marked in
-        let e1 = if declsOk { set_empty<str>() } else { set_of("declsTrue") } in
-        let e2 = if constOk { e1 } else { set_add(e1, "noWriteThroughConst") } in
-        let e3 = if nullOk { e2 } else { set_add(e2, "noNullLaundering") } in
-        if markOk { e3 } else { set_add(e3, "noUnmarkedCall") }
+def declsTrue(h: list<Decl>, o: Outcome) -> bool {
+    o.decls == emitted(o.decisions) and (forall r in o.decisions:
+        r.action != "emit" or (
+            let d = list_get(h, r.source_id) in
+            if d.kind == "define" { r.mapped_type == DEFINE_DECLS }
+            else if d.kind == "enum" { r.mapped_type == ENUM_DECLS }
+            else { list_len(r.mapped_type) == 1 and (forall k in r.mapped_type:
+                if d.kind == "struct" { k.kind == "struct" and k.name == declName(d) }
+                else { k.kind == "fn" and declTrue(d, k) }) }
+        ))
+}
+
+def completeDependencies(o: Outcome) -> bool {
+    forall r in o.decisions: r.action != "emit" or complete(r, o.decls)
+}
+
+def noPartialRecord(h: list<Decl>, o: Outcome) -> bool {
+    forall r in o.decisions: r.action != "emit" or (forall k in r.mapped_type:
+        k.kind != "struct" or (
+            let d = list_get(h, r.source_id) in
+            if list_len(d.params) == 0 { [k] == STRUCT_DECLS }
+            else { list_len(k.params) == list_len(d.params) and
+                (forall i in list_range(0, list_len(d.params)):
+                    list_get(d.params, i).form == "typed" and
+                    list_get(d.params, i).name == list_get(k.params, i).name and
+                    paramTrue(list_get(d.params, i), list_get(k.params, i))) }
+        ))
+}
+
+def skipIsolation(h: list<Decl>, o: Outcome) -> bool {
+    if o.fatal or list_len(o.skipped) == 0 { true }
+    else {
+        forall r in o.decisions: r.action != "skip" or list_len(r.dependencies) != 0
+            or countStr(map(h, d => declName(d)), declName(list_get(h, r.source_id))) != 1
+            or importDecl(POL, list_get(h, r.source_id), r.source_id).action != "emit"
     }
+}
+
+def honestDiagnostics(h: list<Decl>, o: Outcome) -> bool {
+    if o.fatal {
+        (exists d in h: d.kind == "ifdef") and list_len(o.decls) == 0
+        and o.diagnostics == [Skip { name: "", code: "E_PREPROCESSOR" }]
+    } else {
+        map(o.decisions, r => r.source_id) == list_range(0, list_len(h))
+        and o.skipped == map(filter(o.decisions, r => r.action == "skip"), r => r.source_id)
+        and o.diagnostics == skippedDiagnostics(h, o.decisions)
+        and (forall s in o.diagnostics: s.code != "")
+        and (forall r in o.decisions: r.action == "emit" or r.action == "skip" or
+            (r.action == "alias" and list_get(h, r.source_id).kind == "typedef") or
+            (r.action == "merge" and (exists earlier in o.decisions:
+                earlier.source_id < r.source_id and earlier.action == "emit" and
+                declName(list_get(h, earlier.source_id)) == declName(list_get(h, r.source_id)))))
+    }
+}
+
+def uniqueSymbols(o: Outcome) -> bool {
+    let names = map(o.decls, d => d.name) in
+    o.checker_errors == set_empty<str>() and (forall d in o.decls:
+        countStr(names, d.name) == 1 and !set_has(KEYWORDS, d.name)
+        and (forall p in d.params: countStr(map(d.params, q => q.name), p.name) == 1))
+}
+
+def broken(h: list<Decl>, u: Use, o: Outcome) -> set<str> {
+    let p0 = protoOf(h) in
+    let ps = effectiveParams(p0) in
+    let called = u.call and o.errs == set_empty<str>()
+        and (exists d in o.decls: d.kind == "fn" and d.name == p0.name) in
+    let constOk = !called or fold(
+        list_range(0, list_len(ps)), true,
+        (ok, i) => ok and (
+            let st_len = list_len(list_get(ps, i).ty.stars) in
+            (list_get(u.args, i) == "readonly" and st_len > 0)
+                => list_get(truthOf(list_get(ps, i).ty, false).ty.consts, st_len - 1)
+        )
+    ) in
+    let nullOk = !called or list_len(p0.ret.stars) == 0 or u.ret == "nullable" in
+    let e1 = if declsTrue(h, o) { set_empty<str>() } else { set_of("declsTrue") } in
+    let e2 = if constOk { e1 } else { set_add(e1, "noWriteThroughConst") } in
+    let e3 = if nullOk { e2 } else { set_add(e2, "noNullLaundering") } in
+    let e4 = if !called or u.marked { e3 } else { set_add(e3, "noUnmarkedCall") } in
+    let e5 = if completeDependencies(o) { e4 } else { set_add(e4, "completeDependencies") } in
+    let e6 = if noPartialRecord(h, o) { e5 } else { set_add(e5, "noPartialRecord") } in
+    let e7 = if skipIsolation(h, o) { e6 } else { set_add(e6, "skipIsolation") } in
+    let e8 = if honestDiagnostics(h, o) { e7 } else { set_add(e7, "honestDiagnostics") } in
+    if uniqueSymbols(o) { e8 } else { set_add(e8, "uniqueSymbols") }
+}
+
+def dependencyHeader(bit: bool, reverse: bool) -> list<Decl> {
+    let flag = { ...NO_PARAM, name: "flags", form: if bit { "bitfield" } else { "typed" } } in
+    let record = { ...NO_DECL, kind: "struct", name: "Bad", params: [NO_PARAM, flag] } in
+    let inner = { ...NO_PARAM, name: "bad", ty: { ...INT, base: ["struct", "Bad"] } } in
+    let holder = { ...NO_DECL, kind: "struct", name: "Holder", params: [inner] } in
+    let outer = { ...NO_PARAM, name: "value", ty: { ...INT, base: ["struct", "Holder"] } } in
+    let read = { ...NO_DECL, name: "read_value", plist: "some", params: [outer] } in
+    if reverse { [read, holder, record, NO_DECL] } else { [NO_DECL, record, holder, read] }
+}
+
+def deterministicOutput(a: Outcome, b: Outcome) -> bool {
+    POL != IMPL or a == b
 }
 
 var hdr: list<Decl>
@@ -667,7 +815,7 @@ action start(mode: int) {
     nondet f2 = pickStr(mode, slot, 9, set_of("typed"), set_of("array", "ellipsis", "fnptr", "empty"))
     nondet f3 = pickStr(mode, slot, 10, set_of("typed"), set_of("array", "ellipsis", "fnptr", "empty"))
     nondet plist = pickStr(mode, slot, 11, set_of("some", "void"), set_of("empty"))
-    nondet second = pickStr(mode, slot, 12, set_of("none", "other", "define", "typedef", "struct", "enum"), set_of("dup", "ifdef", "var"))
+    nondet second = pickStr(mode, slot, 12, set_of("none", "other", "define", "typedef", "struct", "enum"), set_of("dup", "ifdef", "var", "union"))
     nondet secondFirst = BOOLS
     nondet s1 = if mode == 3 { set_of("faithful", "readonly") } else { pickStr(mode, slot, 13, set_of("faithful"), set_of("readonly", "nullable", "wide", "slice")) }
     nondet s2 = if mode == 3 { set_of("faithful", "readonly") } else { pickStr(mode, slot, 14, set_of("faithful"), set_of("readonly", "nullable", "wide", "slice")) }
@@ -714,6 +862,12 @@ action start(mode: int) {
         args: list_slice([s1, s2, s3], 0, list_len(ps)),
         ret: if list_len(first.ret.stars) > 0 { rs } else { "faithful" },
     }
+    evaluate(h, u)
+}
+
+action evaluate(h: list<Decl>, u: Use) {
+    let first = protoOf(h)
+    let ps = effectiveParams(first)
     hdr' = h
     use' = u
     done' = true
@@ -723,7 +877,7 @@ action start(mode: int) {
         args: fold(list_range(0, list_len(u.args)), list_empty<KTy>(), (acc, i) => list_append(acc, argTy(list_get(ps, i).ty, list_get(u.args, i)))),
         ret: retTy(first.ret, u.ret),
     }
-    why' = whyOf(h, u)
+    why' = if POL == IMPL { set_empty<str>() } else { whyOf(h, u) }
 }
 
 init {
@@ -747,37 +901,43 @@ init initReadonly {
     start(3)
 }
 
+init initDependencies {
+    nondet bit = BOOLS
+    nondet reverse = BOOLS
+    evaluate(dependencyHeader(bit, reverse), NO_USE)
+}
+
 action step {
     require done
 }
 
 invariant soundness {
-    !done or broken(hdr, use, expected) == set_empty<str>()
+    !done or (broken(hdr, use, expected) == set_empty<str>() and deterministicOutput(expected, implemented))
 }
 
 reach reachedAccept {
-    done and expected.errs == set_empty<str>()
+    done and accepted(expected)
 }
 
 reach reachedAcceptCall {
-    done and expected.errs == set_empty<str>() and use.call and list_len(protoOf(hdr).params) >= 2
+    done and accepted(expected) and use.call and list_len(protoOf(hdr).params) >= 2
 }
 
 reach reachedAcceptPtrRet {
-    done and expected.errs == set_empty<str>() and use.call and list_len(protoOf(hdr).ret.stars) > 0
+    done and accepted(expected) and use.call and list_len(protoOf(hdr).ret.stars) > 0
 }
 
 reach reachedAcceptInnerConst {
-    done and expected.errs == set_empty<str>()
+    done and accepted(expected)
     and (exists p in protoOf(hdr).params: list_len(p.ty.stars) >= 2 and list_get(p.ty.stars, 0).c)
 }
 
 reach reachedVolatile {
-    done and expected.errs == set_of("Import:volatile")
+    done and (exists s in expected.diagnostics: s.code == "E_VOLATILE")
 }
 
-reach reachedCheck {
-    done and (exists e in expected.errs: e == "Check:parse")
+reach reachedSymbolSkip {
+    done and (exists s in expected.diagnostics: s.code == "E_SYMBOL_NAME")
 }
 
 reach reachedUse {
@@ -785,7 +945,7 @@ reach reachedUse {
 }
 
 reach reachedDefinition {
-    done and expected.errs == set_empty<str>()
+    done and accepted(expected)
     and (exists d in hdr: d.kind == "define" or d.kind == "struct" or d.kind == "enum")
 }
 
@@ -812,4 +972,44 @@ mutant mutantUnmarked {
 mutant mutantSign {
     override const POL = Policy { constCollapse: false, dropVolatile: false, retNonNull: false, unmarkedCall: false, signLoose: true }
     expect_fail soundness
+}
+
+reach reachedPartial {
+    done and !expected.fatal and list_len(expected.skipped) > 0 and list_len(expected.decls) > 0
+}
+
+invariant recordIntegrity {
+    !done or noPartialRecord(hdr, expected)
+}
+
+invariant dependencyClosure {
+    !done or completeDependencies(expected)
+}
+
+invariant isolatedSkips {
+    !done or skipIsolation(hdr, expected)
+}
+
+invariant reportedSkips {
+    !done or honestDiagnostics(hdr, expected)
+}
+
+mutant DropBitfield {
+    override const DROP_BITFIELD = true
+    expect_fail recordIntegrity
+}
+
+mutant KeepBrokenDependency {
+    override const KEEP_BROKEN_DEPENDENCY = true
+    expect_fail dependencyClosure
+}
+
+mutant StopOnFirstSkip {
+    override const STOP_ON_FIRST_SKIP = true
+    expect_fail isolatedSkips
+}
+
+mutant HideSkip {
+    override const HIDE_SKIP = true
+    expect_fail reportedSkips
 }

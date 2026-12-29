@@ -819,6 +819,90 @@ def exercise_mir_dump(invoke, root):
     invoke("ir", "--mir", "--mir", program, error="invalid command arguments")
 
 
+def exercise_cimport(kizu, invoke, root):
+    header = root / ("api test.h" if os.name == "nt" else 'api "test".h')
+    generated = root / "bindings.kizu"
+
+    def run(source, status, command="cimport", args=("--report", "json")):
+        header.write_bytes(source.encode())
+        result = subprocess.run(
+            [str(kizu), command, *args, str(header)], cwd=root, text=True,
+            capture_output=True, timeout=30, env={**os.environ, "PATH": ""},
+        )
+        assert result.returncode == status, (source, result)
+        if status in (1, 2):
+            assert not result.stdout, result
+        return result
+
+    mixed = (
+        "int *before(int, int p1, int match, int match_);\r\n"
+        "/* ; } */ struct Bad { unsigned int flag : 1; };\r\n"
+        "struct Holder { struct Bad bad; };\r\n"
+        "int read_value(struct Holder);\r\n"
+        "int other(int x, ...);\r\n"
+        "union Data { int x; }; int after(void);\r\n"
+    )
+    partial = run(mixed, 3)
+    for command in ("cimport", "import-c-header"):
+        rerun = run(mixed, 3, command)
+        assert (rerun.stdout, rerun.stderr) == (partial.stdout, partial.stderr)
+        text = run(mixed, 3, command, ())
+        assert text.stdout == partial.stdout and "E_BITFIELD" in text.stderr
+        assert "read_value -> Holder -> Bad" in text.stderr
+    report = json.loads(partial.stderr)
+    assert report["schema"] == 1 and report["status"] == "partial", report
+    counts = report["counts"]
+    assert counts == {"emitted": 2, "skipped": 5, "opaque": 0, "renamed": 2}, counts
+    assert [(r["declaration"], r["original"], r["generated"]) for r in report["renames"]] == [
+        ("before", "", "p12"), ("before", "match", "match_2"),
+    ]
+    skips = {d["name"]: d for d in report["diagnostics"] if d["action"] == "skip"}
+    assert {k: d["code"] for k, d in skips.items()} == {
+        "Bad": "E_BITFIELD", "Holder": "E_DEPENDENCY_LAYOUT",
+        "read_value": "E_DEPENDENCY_LAYOUT", "other": "E_VARIADIC", "Data": "E_UNION",
+    }, skips
+    bad = skips["Bad"]
+    assert bad["file"] == str(header) and bad["kind"] == "struct" and bad["severity"] == "warning"
+    assert (bad["line"], bad["column"]) == (2, mixed.splitlines()[1].index(":") + 1)
+    assert skips["read_value"]["dependency_chain"] == ["read_value", "Holder", "Bad"]
+    assert [s["line"] for s in skips["read_value"]["related_spans"]] == [3, 2]
+    assert partial.stdout == (
+        'extern "c" fn after() -> i32\n'
+        'extern "c" fn before(p12: i32, p1: i32, match_2: i32, match_: i32) -> ?ptr<i32>\n'
+    ), partial.stdout
+    generated.write_bytes(partial.stdout.encode())
+    invoke("check", generated)
+    invoke("lint", generated)
+    invoke("lint", "--comments-only", generated)
+    invoke("fmt", "--check", generated)
+    for source in (
+        "int ok(void); /*", 'int ok(void); char *bad = "unterminated;',
+        "int ok(void); int bad([)];", "int ok(void); #if UNKNOWN\n#endif",
+        "#ifndef A\n#define B\nint ok(void);\n#endif\n",
+    ):
+        fatal = json.loads(run(source, 1).stderr)
+        assert fatal["status"] == "fatal" and fatal["counts"]["emitted"] == 0, fatal
+    complete = json.loads(run("#include <api.h>\n#define X(a) a\n#define EMPTY\nint f(void);", 0).stderr)
+    assert complete["status"] == "complete" and complete["counts"]["skipped"] == 0
+    assert {d["code"] for d in complete["diagnostics"]} >= {"I_INCLUDE", "I_FUNCTION_MACRO", "I_EMPTY_MACRO"}
+    rejected = run("int bad(widget);", 3)
+    assert not rejected.stdout and json.loads(rejected.stderr)["diagnostics"][0]["code"] == "E_UNSUPPORTED_TYPE"
+    for args in (("--report", "text"), ("--report", "json", "--report", "json"), ("--unknown",)):
+        run("", 2, args=args)
+    invalid = run("", 2, args=("--unknown", "--report", "json"))
+    assert json.loads(invalid.stderr)["diagnostics"][0]["code"] == "E_ARGUMENTS"
+    missing = subprocess.run(
+        [str(kizu), "cimport", "missing.h", "--report", "json"], cwd=root,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert missing.returncode == 1 and not missing.stdout, missing
+    assert json.loads(missing.stderr)["diagnostics"][0]["code"] == "E_INPUT"
+    alias = json.loads(run("typedef int Number;\nint convert(Number);", 0).stderr)
+    assert (alias["renames"][0]["line"], alias["renames"][0]["column"]) == (2, 13)
+    attributed = json.loads(run("struct __attribute__((packed)) P { int n; }; int use(struct P);", 3).stderr)
+    assert attributed["diagnostics"][1]["dependency_chain"] == ["use", "P"]
+
+
 def exercise(kizu, root):
     def invoke(*args, expected=None, error=None):
         result = subprocess.run(
@@ -836,7 +920,7 @@ def exercise(kizu, root):
 
     commands = (
         "parse", "check", "run", "test", "init", "fetch", "lsp", "fmt",
-        "lint", "ir", "build", "cache", "import-c-header", "version",
+        "lint", "ir", "build", "cache", "cimport", "import-c-header", "version",
     )
     for flag in ("--help", "-h"):
         assert "usage: kizu" in invoke(flag).stderr
@@ -916,6 +1000,8 @@ def exercise(kizu, root):
     invoke("fmt", "--check", generated)
     header.write_text("#ifdef API_H\nint f(void);\n#endif\n", encoding="utf-8")
     invoke("import-c-header", header, error="preprocessor directives are unsupported")
+
+    exercise_cimport(kizu, invoke, root)
 
     privacy = root / "std_privacy.kizu"
     private_uses = (

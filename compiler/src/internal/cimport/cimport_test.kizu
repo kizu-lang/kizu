@@ -12,17 +12,15 @@ fn expect_extern_c(header: []u8, signature: []u8) -> void {
         expected.append_bytes(var r, " fn ");
         expected.append_bytes(var r, signature);
         let expected_bytes = expected.as_bytes();
-        let result = import_header_in(var r, header);
-        match result {
-            Declarations(decls) => {
-                let bytes = decls.as_bytes();
-                testing::expect_equal<[]u8>(expected_bytes, bytes);
-            },
-            Error(_) => {
-                testing::fail("expected declarations, got import error");
-            },
-        }
+        expect_import(header, expected_bytes);
     }
+    return;
+}
+
+fn expect_issue(var r: mem::Region, report: ImportReport, needle: []u8) -> void {
+    let message = report.text_in(var r);
+    let bytes = message.as_bytes();
+    testing::expect(mem::contains(bytes, needle));
     return;
 }
 
@@ -30,13 +28,9 @@ fn expect_import_error_contains(header: []u8, needle: []u8) -> void {
     region r(mem::page_backing()) {
         let result = import_header_in(var r, header);
         match result {
-            Declarations(_) => {
-                testing::fail("expected import error, got declarations");
-            },
-            Error(message) => {
-                let bytes = message.as_bytes();
-                testing::expect(contains(bytes, needle));
-            },
+            Complete(_) => testing::fail("expected an import diagnostic"),
+            Partial(report) => expect_issue(var r, report, needle),
+            Fatal(report) => expect_issue(var r, report, needle),
         }
     }
     return;
@@ -101,6 +95,7 @@ test "cimport rejects volatile pointees and accepts top-level volatile values" {
         "void bad(volatile widget *x);",
         "unsupported C type"
     );
+    expect_import_error_contains("widget *volatile *f(void);", "E_UNSUPPORTED_TYPE");
     expect_extern_c(
         "int top(int *volatile x);",
         "top(x: ptr<i32>) -> i32"
@@ -111,18 +106,27 @@ test "cimport rejects volatile pointees and accepts top-level volatile values" {
     );
 }
 
+fn expect_declarations(report: ImportReport, expected: []u8) -> void {
+    let bytes = report.declarations.as_bytes();
+    if mem::len(expected) == 0 {
+        testing::expect_equal<i64>(0, mem::len(bytes));
+    } else {
+        testing::expect(mem::len(bytes) > 0);
+        if mem::len(bytes) > 0 {
+            testing::expect_equal<[]u8>(expected, bytes[0..mem::len(bytes) - 1]);
+            testing::expect(bytes[mem::len(bytes) - 1] == '\n');
+        }
+    }
+    return;
+}
+
 fn expect_import(header: []u8, expected: []u8) -> void {
     region r(mem::page_backing()) {
         let result = import_header_in(var r, header);
         match result {
-            Declarations(decls) => {
-                let bytes = decls.as_bytes();
-                testing::expect_equal<[]u8>(expected, bytes);
-            },
-            Error(message) => {
-                let bytes = message.as_bytes();
-                testing::expect_equal<[]u8>(expected, bytes);
-            },
+            Complete(report) => expect_declarations(report, expected),
+            Partial(_) => testing::fail("unexpected partial import"),
+            Fatal(_) => testing::fail("unexpected fatal import"),
         }
     }
     return;
@@ -173,7 +177,7 @@ test "cimport writes flat structs as extern c structs with nullable pointer fiel
     expect_import_error_contains("struct opaque;\nvoid use(struct opaque *o);", "opaque structs are unsupported");
     expect_import_error_contains("struct s { int bytes[4]; };", "arrays are unsupported");
     expect_import_error_contains("struct s { int flag : 1; };", "bit-fields are unsupported");
-    expect_import_error_contains("struct s { int a, b; };", "several declarators");
+    expect_import("struct s { int a, b; };", "extern \"c\" struct s {\n    a: i32,\n    b: i32,\n}");
     expect_import_error_contains("struct s { struct { int a; } inner; };", "nested definitions");
     expect_import_error_contains("struct s { int (*cb)(int); };", "function pointers are unsupported");
     expect_import_error_contains("union u { int a; float b; };", "unsupported declaration");
@@ -185,9 +189,9 @@ test "cimport writes enumerators as int constants numbered the way C numbers the
         "enum color { RED, GREEN = 5, BLUE, LAST = BLUE + 10 };",
         "pub const BLUE: i32 = 6;\n\npub const GREEN: i32 = 5;\n\npub const LAST: i32 = 16;\n\npub const RED: i32 = 0;"
     );
-    expect_import(
+    expect_import_error_contains(
         "typedef enum { LOW = -2, MID, HIGH = 1 << 3, } level_t;\nvoid set(level_t level, enum shade s);",
-        "c import error: unsupported C type `enum shade`"
+        "unsupported C type `enum shade`"
     );
     expect_import(
         "enum shade { DARK };\ntypedef enum { LOW = -2, MID, } level_t;\nvoid set(level_t level, enum shade s);",
@@ -207,13 +211,15 @@ test "cimport writes integer object-like macros with the C type of their value" 
         "#define U 0xFFFFFFFFu\n#define H 0x80000000\n#define L 5000000000\n#define N -2147483648\n#define ALL (~0u)\n#define O 012\n#define W 1ULL",
         "pub const ALL: u32 = 4294967295;\n\npub const H: u32 = 2147483648;\n\npub const L: i64 = 5000000000;\n\npub const N: i64 = -2147483648;\n\npub const O: i32 = 10;\n\npub const U: u32 = 4294967295;\n\npub const W: u64 = 1;"
     );
-    expect_import(
+    expect_partial(
         "#define MAX(a, b) ((a) > (b) ? (a) : (b))\n#define NAME \"x\"\n#define PI 3.14\n#define EMPTY\n#define OVER (1 << 31)\n#define ZERO (1 / 0)\n#define SIGN (-1 >> 1)\n#define CAST ((int)1)\n#define TOO 18446744073709551615\n#define LATER (NEXT + 1)\n#define NEXT 1",
-        "pub const NEXT: i32 = 1;"
+        "pub const NEXT: i32 = 1;",
+        "E_MACRO_VALUE,E_MACRO_VALUE,E_MACRO_VALUE,E_MACRO_VALUE,E_MACRO_VALUE,E_MACRO_VALUE"
     );
-    expect_import(
+    expect_partial(
         "#define SUM (5u + 0u)\n#define DIFF (1u - 2u)\n#define PROD (0x10000u * 0x10000u)\n#define QUOT (7u / 2u)\n#define REM (7u % 0u)\n#define WIDE (1L << 40)\n#define MIX (-1 + 0u)\n#define LMIX (-1L + 0u)",
-        "pub const DIFF: u32 = 4294967295;\n\npub const LMIX: i64 = -1;\n\npub const MIX: u32 = 4294967295;\n\npub const PROD: u32 = 0;\n\npub const QUOT: u32 = 3;\n\npub const SUM: u32 = 5;\n\npub const WIDE: i64 = 1099511627776;"
+        "pub const DIFF: u32 = 4294967295;\n\npub const LMIX: i64 = -1;\n\npub const MIX: u32 = 4294967295;\n\npub const PROD: u32 = 0;\n\npub const QUOT: u32 = 3;\n\npub const SUM: u32 = 5;\n\npub const WIDE: i64 = 1099511627776;",
+        "E_MACRO_VALUE"
     );
     expect_import(
         "#define A 1\nint f(void);\n#define B \\\n    2",
@@ -233,4 +239,234 @@ test "cimport accepts an include guard and refuses every other conditional" {
     expect_import_error_contains("#ifndef G\nint f(void);", "has no #endif");
     expect_import_error_contains("#ifndef G\n#endif\nint f(void);", "after the include guard");
     expect_import_error_contains("int f(\n#define A 1\n);", "inside a declaration");
+}
+
+fn expect_partial(header: []u8, expected: []u8, codes: []u8) -> void {
+    region r(mem::page_backing()) {
+        let result = import_header_in(var r, header);
+        match result {
+            Partial(report) => {
+                expect_declarations(report, expected);
+                var actual = string::new(var r);
+                var skipped = 0;
+                var i = 0;
+                while report.data.diagnostics.at(i) |diag| {
+                    i = i + 1;
+                    let action = diag.action.as_bytes();
+                    if mem::equal_bytes(action, "skip") {
+                        if skipped > 0 { actual.append_byte(var r, ','); }
+                        actual.append_string(var r, diag.code);
+                        skipped = skipped + 1;
+                    }
+                }
+                let bytes = actual.as_bytes();
+                testing::expect_equal<[]u8>(codes, bytes);
+                testing::expect_equal<i64>(skipped, report.data.counts.skipped);
+            },
+            _ => testing::fail("expected partial import"),
+        }
+    }
+    return;
+}
+
+test "cimport isolates unsupported declarations and skips whole inline bodies" {
+    expect_partial(
+        "int a(void);\nstatic inline int body(int x) { if (x) { char c = '}'; /* }; */ } return \"\\\";{\"[0]; }\nint b(void);",
+        "extern \"c\" fn a() -> i32\nextern \"c\" fn b() -> i32",
+        "E_INLINE"
+    );
+    expect_partial(
+        "int a(void); int f(int (*cb)(int, int)); int g(int n, ...); int h(widget); int b(void);",
+        "extern \"c\" fn a() -> i32\nextern \"c\" fn b() -> i32",
+        "E_FUNCTION_POINTER,E_VARIADIC,E_UNSUPPORTED_TYPE"
+    );
+    expect_partial(
+        "int f(void), g(int), h(int arr[2]);",
+        "extern \"c\" fn f() -> i32\nextern \"c\" fn g(p1: i32) -> i32",
+        "E_ARRAY"
+    );
+}
+
+test "cimport binds declarators independently of spacing and reserves explicit names first" {
+    expect_extern_c("int *f(void); int* f(void); int * f(void);", "f() -> ?ptr<i32>");
+    expect_extern_c("int (f)(int); int f(int x);", "f(p1: i32) -> i32");
+    expect_extern_c(
+        "int f(int, const char *, int *const, int fn, int match, int var, int type, int in);",
+        "f(p1: i32, p2: ptr<const i8>, p3: ptr<i32>, fn_: i32, match_: i32, var_: i32, type_: i32, in_: i32) -> i32"
+    );
+    expect_extern_c(
+        "int f(int, int p1, int p12, int fn, int fn_, int x, int x);",
+        "f(p13: i32, p1: i32, p12: i32, fn_2: i32, fn_: i32, x: i32, x2: i32) -> i32"
+    );
+    expect_partial(
+        "int fn(void); int v(void x); int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_SYMBOL_NAME,E_VOID_PARAMETER"
+    );
+}
+
+test "cimport rejects conflicting symbols even after identical prototypes" {
+    expect_partial(
+        "int f(int x); int f(int y); int f(double z); int keep(void);",
+        "extern \"c\" fn keep() -> i32",
+        "E_CONFLICTING_PROTOTYPE,E_CONFLICTING_PROTOTYPE,E_CONFLICTING_PROTOTYPE"
+    );
+    expect_partial(
+        "int f(int *x); int f(const int *y);",
+        "",
+        "E_CONFLICTING_PROTOTYPE,E_CONFLICTING_PROTOTYPE"
+    );
+    expect_extern_c("typedef int I; int f(const I x); I f(int y);", "f(x: i32) -> i32");
+}
+
+test "cimport rolls back enum constants and aliases and follows rejected dependencies" {
+    expect_partial(
+        "typedef enum State { A = 4, B, BAD = sizeof(int) } State;\n#define C (A + 1)\nint read(State s); int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_ENUM_VALUE,E_DEPENDENCY_CONSTANT,E_DEPENDENCY_TYPE"
+    );
+    expect_partial(
+        "enum E { A = 4, BAD = 1/0 };\nenum F { A = 5, B = A + 1 };",
+        "pub const A: i32 = 5;\n\npub const B: i32 = 6;",
+        "E_ENUM_VALUE"
+    );
+    expect_partial(
+        "#define BAD (1 / 0)\n#define CHILD (BAD + 1)\n#define NEXT (CHILD + 1)\n#define GOOD 4\n",
+        "pub const GOOD: i32 = 4;",
+        "E_MACRO_VALUE,E_DEPENDENCY_CONSTANT,E_DEPENDENCY_CONSTANT"
+    );
+}
+
+test "cimport retains pointer recursion but never drops fields or emits a value cycle" {
+    expect_partial(
+        "struct B { struct A a; }; struct A { struct B b; }; int use(struct B b); int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_DEPENDENCY_LAYOUT,E_LAYOUT_CYCLE,E_DEPENDENCY_LAYOUT"
+    );
+    expect_partial(
+        "struct S { int ok; int flag : 1; }; struct P { struct S s; }; int use(struct P p); int inspect(struct S *s); int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_BITFIELD,E_DEPENDENCY_LAYOUT,E_DEPENDENCY_LAYOUT,E_DEPENDENCY_TYPE"
+    );
+    expect_import(
+        "struct A { struct B *b; }; struct B { struct A *a; };",
+        "extern \"c\" struct A {\n    b: ?ptr<B>,\n}\n\nextern \"c\" struct B {\n    a: ?ptr<A>,\n}"
+    );
+    expect_import(
+        "typedef int T; struct T { T match; }; int f(struct T value, T number);",
+        "extern \"c\" fn f(value: T, number: i32) -> i32\nextern \"c\" struct T {\n    match_: i32,\n}"
+    );
+}
+
+test "cimport fails closed when statement boundaries or preprocessor state are uncertain" {
+    region r(mem::page_backing()) {
+        let cases = "int ok(void); int bad([)];";
+        let result = import_header_in(var r, cases);
+        match result {
+            Fatal(report) => {
+                testing::expect_equal<i64>(0, report.declarations.len());
+                testing::expect_equal<i64>(0, report.data.counts.emitted);
+            },
+            _ => testing::fail("mismatched delimiter must abort the header"),
+        }
+    }
+    expect_import_error_contains("int f(); /*", "unterminated block comment");
+    expect_import_error_contains("int f(); char *s = \"abc", "unterminated string");
+    expect_import_error_contains("int f(); int g(void)", "terminator");
+    expect_import_error_contains("#ifndef X\n#define Y\n#endif", "matching #define");
+}
+
+test "cimport merges equivalent typedefs and propagates rejected alias definitions" {
+    expect_extern_c("typedef int I; typedef int I; int a(I);", "a(p1: i32) -> i32");
+    expect_import(
+        "typedef struct S S; typedef struct S { int x; } S; int a(S);",
+        "extern \"c\" fn a(p1: S) -> i32\nextern \"c\" struct S {\n    x: i32,\n}"
+    );
+    expect_partial(
+        "typedef int I; typedef const int I; int use(I); int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_DUPLICATE_SYMBOL,E_DUPLICATE_SYMBOL,E_DEPENDENCY_TYPE"
+    );
+    expect_partial(
+        "typedef int (*Callback)(int); int use(Callback); typedef int Row[2]; int sum(Row);",
+        "",
+        "E_FUNCTION_POINTER,E_DEPENDENCY_TYPE,E_ARRAY,E_DEPENDENCY_TYPE"
+    );
+    expect_partial(
+        "typedef struct Bad { int flag : 1; } Bad; struct Holder { Bad value; }; int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_BITFIELD,E_DEPENDENCY_LAYOUT"
+    );
+}
+
+test "cimport retains names and rejection edges around unsupported attributes" {
+    expect_partial(
+        "struct __attribute__((packed)) P { int x; }; int use(struct P p); int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_ATTRIBUTE,E_DEPENDENCY_LAYOUT"
+    );
+    expect_partial(
+        "typedef struct S __attribute__((packed)) { int x; } Item; int use(Item *); int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_ATTRIBUTE,E_DEPENDENCY_TYPE"
+    );
+    expect_partial(
+        "typedef struct { int x; } __attribute__((packed)) Item; int use(Item); int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_ATTRIBUTE,E_DEPENDENCY_LAYOUT"
+    );
+    expect_partial(
+        "int __stdcall a(int); __declspec(dllexport) int b(void); int c(void) __attribute__((pure)); int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_ATTRIBUTE,E_ATTRIBUTE,E_ATTRIBUTE"
+    );
+    expect_import("#ifndef A_H\n#define A_H 1\nint a(void);\n#endif", "extern \"c\" fn a() -> i32\npub const A_H: i32 = 1;");
+}
+
+test "cimport distinguishes abstract function parameters from parenthesized names" {
+    expect_partial(
+        "typedef int I; int a(int (int)); int b(int (void)); int c(int ()); int d(int (I)); int ok(int (x));",
+        "extern \"c\" fn ok(x: i32) -> i32",
+        "E_FUNCTION_POINTER,E_FUNCTION_POINTER,E_FUNCTION_POINTER,E_FUNCTION_POINTER"
+    );
+    expect_partial(
+        "int bad(int (struct S)); int other(int (*)(int)); int good(int (*value));",
+        "extern \"c\" fn good(value: ptr<i32>) -> i32",
+        "E_FUNCTION_POINTER,E_FUNCTION_POINTER"
+    );
+}
+
+test "cimport resolves forward declarations before tracing incomplete identities" {
+    expect_partial(
+        "struct Missing; int read(struct Missing); int inspect(struct Missing *); int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_INCOMPLETE_TYPE,E_DEPENDENCY_LAYOUT,E_DEPENDENCY_TYPE"
+    );
+    expect_import(
+        "struct S; int read(struct S *p); struct S { int value; };",
+        "extern \"c\" fn read(p: ptr<S>) -> i32\nextern \"c\" struct S {\n    value: i32,\n}"
+    );
+    expect_partial(
+        "int Field(void); int Function(void); int in(void); int ok(void);",
+        "extern \"c\" fn in() -> i32\nextern \"c\" fn ok() -> i32",
+        "E_SYMBOL_NAME,E_SYMBOL_NAME"
+    );
+}
+
+test "cimport reserves output names only for declarations with intact dependencies" {
+    expect_partial(
+        "struct Bad { int bit:1; }; struct Item { struct Bad bad; }; int Item(void); int Bad(void);",
+        "extern \"c\" fn Bad() -> i32\nextern \"c\" fn Item() -> i32",
+        "E_BITFIELD,E_DEPENDENCY_LAYOUT"
+    );
+    expect_partial(
+        "int Item(widget); struct Item { int x; }; int read(struct Item);",
+        "extern \"c\" fn read(p1: Item) -> i32\nextern \"c\" struct Item {\n    x: i32,\n}",
+        "E_UNSUPPORTED_TYPE"
+    );
+    expect_partial(
+        "struct Item { int x; }; int Item(void); int use(struct Item); int ok(void);",
+        "extern \"c\" fn ok() -> i32",
+        "E_DUPLICATE_SYMBOL,E_DUPLICATE_SYMBOL,E_DEPENDENCY_LAYOUT"
+    );
 }

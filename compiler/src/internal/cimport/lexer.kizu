@@ -1,0 +1,249 @@
+import std::array;
+import std::mem;
+
+struct Fault {
+    reason: Reason,
+    span: Span,
+}
+
+struct Position {
+    offset: i64,
+    line: i64,
+    column: i64,
+    logical_line: i64,
+}
+
+fn (self: Position) mark() -> Span {
+    return Span {
+        start: self.offset, end: self.offset + 1,
+        line: self.line, column: self.column,
+    };
+}
+
+fn (var self: Position) advance(byte: u8) -> void {
+    self.offset = self.offset + 1;
+    if byte == '\n' {
+        self.line = self.line + 1;
+        self.logical_line = self.logical_line + 1;
+        self.column = 1;
+    } else {
+        self.column = self.column + 1;
+    }
+    return;
+}
+
+fn (var self: Position) splice(text: []u8) -> bool {
+    if starts_at(text, self.offset, "\\\n") {
+        self.offset = self.offset + 2;
+    } else if starts_at(text, self.offset, "\\\r\n") {
+        self.offset = self.offset + 3;
+    } else {
+        return false;
+    }
+    self.line = self.line + 1;
+    self.column = 1;
+    return true;
+}
+
+fn (var self: Position) literal(text: []u8, quote: u8) -> bool {
+    self.advance(quote);
+    while self.offset < mem::len(text) {
+        let ch = text[self.offset];
+        if ch == '\n' {
+            return false;
+        }
+        if ch == '\\' and self.splice(text) {
+            continue;
+        }
+        self.advance(ch);
+        if ch == quote {
+            return true;
+        }
+        if ch == '\\' and self.offset < mem::len(text) {
+            self.advance(text[self.offset]);
+        }
+    }
+    return false;
+}
+
+fn balanced(left: u8, right: u8) -> bool {
+    return (left == '(' and right == ')') or (left == '[' and right == ']') or
+        (left == '{' and right == '}');
+}
+
+fn lex_header(var r: mem::Region, var src: Source) -> ?Fault {
+    let text = src.text;
+    var p = Position { offset: 0, line: 1, column: 1, logical_line: 1 };
+    var stack = array::new<i64>(var r);
+    var directive_line = 0;
+    var last_line = 0;
+    while p.offset < mem::len(text) {
+        let ch = text[p.offset];
+        if ch == '\\' and p.splice(text) {
+            continue;
+        }
+        let spaces = space_width(text, p.offset);
+        if spaces > 0 {
+            let end = p.offset + spaces;
+            while p.offset < end {
+                p.advance(text[p.offset]);
+            }
+            continue;
+        }
+        var span = p.mark();
+        if ch == '/' and starts_at(text, p.offset, "//") {
+            while p.offset < mem::len(text) and text[p.offset] != '\n' {
+                if text[p.offset] != '\\' or !p.splice(text) {
+                    p.advance(text[p.offset]);
+                }
+            }
+            continue;
+        }
+        if ch == '/' and starts_at(text, p.offset, "/*") {
+            p.advance('/');
+            p.advance('*');
+            while p.offset < mem::len(text) and !starts_at(text, p.offset, "*/") {
+                p.advance(text[p.offset]);
+            }
+            if p.offset == mem::len(text) {
+                return Fault { reason: Reason::Comment, span: span };
+            }
+            p.advance('*');
+            p.advance('/');
+            continue;
+        }
+        if src.tokens.len() >= 1000000 or stack.len() >= 128 {
+            return Fault { reason: Reason::Limit, span: span };
+        }
+        if directive_line > 0 and p.logical_line != directive_line {
+            if stack.len() > 0 {
+                return Fault { reason: Reason::Delimiter, span: src.span(stack.pop_or_panic()) };
+            }
+            directive_line = 0;
+        }
+        if ch == '#' and directive_line == 0 {
+            if stack.len() > 0 or last_line == p.logical_line {
+                return Fault { reason: Reason::DirectiveInside, span: span };
+            }
+            directive_line = p.logical_line;
+        }
+        last_line = p.logical_line;
+        let index = src.tokens.len();
+        var pair = -1;
+        if ch == '"' or ch == '\x27' {
+            if !p.literal(text, ch) {
+                return Fault { reason: Reason::Literal, span: span };
+            }
+        } else if is_name_byte(ch) {
+            while p.offset < mem::len(text) and is_name_byte(text[p.offset]) {
+                p.advance(text[p.offset]);
+            }
+        } else if ch == '.' and starts_at(text, p.offset, "...") {
+            p.advance('.');
+            p.advance('.');
+            p.advance('.');
+        } else {
+            if ch == '(' or ch == '[' or ch == '{' {
+                stack.push(var r, index);
+            } else if ch == ')' or ch == ']' or ch == '}' {
+                if stack.pop() |opening| {
+                    pair = opening;
+                    let left = src.span(opening);
+                    if !balanced(text[left.start], ch) {
+                        return Fault { reason: Reason::Delimiter, span: span };
+                    }
+                    if src.tokens.at_mut(opening) |entry| {
+                        entry.pair = index;
+                    }
+                } else {
+                    return Fault { reason: Reason::Delimiter, span: span };
+                }
+            }
+            p.advance(ch);
+        }
+        span.end = p.offset;
+        src.tokens.push(var r, CToken { span: span, logical_line: last_line, pair: pair });
+    }
+    if stack.pop() |opening| {
+        return Fault { reason: Reason::Delimiter, span: src.span(opening) };
+    }
+    return null;
+}
+
+fn starts_at(bytes: []u8, index: i64, needle: []u8) -> bool {
+    return mem::starts_with(bytes[index..mem::len(bytes)], needle);
+}
+
+fn is_name_start(byte: u8) -> bool {
+    if byte >= 'A' and byte <= 'Z' {
+        return true;
+    }
+    if byte >= 'a' and byte <= 'z' {
+        return true;
+    }
+    return byte == '_';
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    if byte >= '0' and byte <= '9' {
+        return true;
+    }
+    return is_name_start(byte);
+}
+
+fn name_end(bytes: []u8, from: i64) -> i64 {
+    let length = mem::len(bytes);
+    if from >= length or !is_name_start(bytes[from]) {
+        return from;
+    }
+    var end = from + 1;
+    while end < length and is_name_byte(bytes[end]) {
+        end = end + 1;
+    }
+    return end;
+}
+
+fn is_name(bytes: []u8) -> bool {
+    let length = mem::len(bytes);
+    return length > 0 and name_end(bytes, 0) == length;
+}
+
+fn space_width(bytes: []u8, index: i64) -> i64 {
+    let length = mem::len(bytes);
+    let first = bytes[index];
+    if first >= '\t' and first <= '\r' {
+        return 1;
+    }
+    if first == ' ' {
+        return 1;
+    }
+    if first == 194 and index + 1 < length {
+        let second = bytes[index + 1];
+        if second == 133 or second == 160 {
+            return 2;
+        }
+    }
+    if index + 2 >= length {
+        return 0;
+    }
+    let second = bytes[index + 1];
+    let third = bytes[index + 2];
+    if first == 225 and second == 154 and third == 128 {
+        return 3;
+    }
+    if first == 226 and second == 128 {
+        if third >= 128 and third <= 138 {
+            return 3;
+        }
+        if third == 168 or third == 169 or third == 175 {
+            return 3;
+        }
+    }
+    if first == 226 and second == 129 and third == 159 {
+        return 3;
+    }
+    if first == 227 and second == 128 and third == 128 {
+        return 3;
+    }
+    return 0;
+}

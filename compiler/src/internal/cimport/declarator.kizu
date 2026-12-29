@@ -1,0 +1,520 @@
+import std::array;
+import std::mem;
+import std::string;
+
+fn scalar_kind(element: []u8) -> Scalar {
+    if mem::equal_bytes(element, "void") { return Scalar::Void; }
+    if mem::equal_bytes(element, "char") { return Scalar::Char; }
+    if mem::equal_bytes(element, "signed char") { return Scalar::I8; }
+    if mem::equal_bytes(element, "unsigned char") { return Scalar::U8; }
+    if mem::equal_bytes(element, "short") { return Scalar::I16; }
+    if mem::equal_bytes(element, "signed short") { return Scalar::I16; }
+    if mem::equal_bytes(element, "unsigned short") { return Scalar::U16; }
+    if mem::equal_bytes(element, "int") { return Scalar::I32; }
+    if mem::equal_bytes(element, "signed int") { return Scalar::I32; }
+    if mem::equal_bytes(element, "unsigned int") { return Scalar::U32; }
+    if mem::equal_bytes(element, "long long") { return Scalar::I64; }
+    if mem::equal_bytes(element, "signed long long") { return Scalar::I64; }
+    if mem::equal_bytes(element, "unsigned long long") { return Scalar::U64; }
+    if mem::equal_bytes(element, "int8_t") { return Scalar::I8; }
+    if mem::equal_bytes(element, "uint8_t") { return Scalar::U8; }
+    if mem::equal_bytes(element, "int16_t") { return Scalar::I16; }
+    if mem::equal_bytes(element, "uint16_t") { return Scalar::U16; }
+    if mem::equal_bytes(element, "int32_t") { return Scalar::I32; }
+    if mem::equal_bytes(element, "uint32_t") { return Scalar::U32; }
+    if mem::equal_bytes(element, "int64_t") { return Scalar::I64; }
+    if mem::equal_bytes(element, "uint64_t") { return Scalar::U64; }
+    if mem::equal_bytes(element, "size_t") { return Scalar::Usize; }
+    if mem::equal_bytes(element, "intptr_t") { return Scalar::Isize; }
+    if mem::equal_bytes(element, "float") { return Scalar::F32; }
+    if mem::equal_bytes(element, "double") { return Scalar::F64; }
+    return Scalar::Unknown;
+}
+
+struct Specifiers {
+    start: i64,
+    type_id: i64,
+    next: i64,
+}
+
+fn (var self: Qualifiers) consume(word: []u8) -> bool {
+    if mem::equal_bytes(word, "const") {
+        self.read_only = true;
+    } else if mem::equal_bytes(word, "volatile") {
+        self.volatile = true;
+    } else if mem::equal_bytes(word, "restrict") {
+        self.restricted = true;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+fn c_specifier(word: []u8) -> bool {
+    return mem::equal_bytes(word, "signed") or mem::equal_bytes(word, "unsigned") or
+        mem::equal_bytes(word, "short") or mem::equal_bytes(word, "long") or
+        mem::equal_bytes(word, "int") or mem::equal_bytes(word, "char") or
+        mem::equal_bytes(word, "double") or mem::equal_bytes(word, "float") or
+        mem::equal_bytes(word, "void") or mem::equal_bytes(word, "_Bool");
+}
+
+fn tag_kind(src: Source, at: i64) -> CTypeKind {
+    if src.is(at, "struct") { return CTypeKind::Record; }
+    if src.is(at, "enum") { return CTypeKind::Enumeration; }
+    if src.is(at, "union") { return CTypeKind::Union; }
+    return CTypeKind::Unsupported;
+}
+
+fn c_attribute(src: Source, at: i64) -> bool {
+    return src.is(at, "__attribute__") or src.is(at, "__attribute") or
+        src.is(at, "__declspec") or src.is(at, "_Alignas") or src.is(at, "alignas") or
+        src.is(at, "__stdcall") or src.is(at, "__fastcall") or src.is(at, "__vectorcall") or
+        src.is(at, "__asm__") or src.is(at, "asm");
+}
+
+fn skip_attributes(src: Source, start: i64, end: i64, var issue: Issue) -> i64 {
+    var at = start;
+    while at < end and c_attribute(src, at) {
+        issue.reject(at, Reason::Attribute);
+        at = at + 1;
+        if at < end and src.is(at, "(") {
+            at = src.after(at);
+        }
+    }
+    return at;
+}
+
+fn specifiers(
+    var r: mem::Region, src: Source, var types: Types, start: i64, end: i64, var issue: Issue
+) -> Specifiers {
+    var at = skip_attributes(src, start, end, var issue);
+    var q = unqualified();
+    while at < end and q.consume(src.word(at)) {
+        at = at + 1;
+    }
+    var node = type_node(CTypeKind::Unsupported, at);
+    if at < end {
+        let tag = tag_kind(src, at);
+        if tag != CTypeKind::Unsupported {
+            at = skip_attributes(src, at + 1, end, var issue);
+            if at < end and is_name(src.word(at)) {
+                node.kind = tag;
+                node.token = at;
+                at = at + 1;
+            }
+        } else if c_specifier(src.word(at)) {
+            var spelling = string::new(var r);
+            while at < end {
+                let word = src.word(at);
+                if c_specifier(word) {
+                    if spelling.len() > 0 { spelling.append_byte(var r, ' '); }
+                    spelling.append_bytes(var r, word);
+                } else if !q.consume(word) {
+                    break;
+                }
+                at = at + 1;
+            }
+            let bytes = spelling.as_bytes();
+            node.scalar = scalar_kind(bytes);
+            if node.scalar != Scalar::Unknown {
+                node.kind = CTypeKind::Scalar;
+            }
+        } else if is_name(src.word(at)) {
+            node.kind = CTypeKind::Alias;
+            node.scalar = scalar_kind(src.word(at));
+            at = at + 1;
+        }
+    }
+    while at < end and q.consume(src.word(at)) {
+        at = at + 1;
+    }
+    node.qualifiers = q;
+    let id = types.add(var r, node);
+    return Specifiers { start: start, type_id: id, next: at };
+}
+
+fn parse_signature(
+    var r: mem::Region, src: Source, var types: Types, start: i64, end: i64, var issue: Issue
+) -> i64 {
+    var sig = CSignature {
+        parameters: array::new<CMember>(var r),
+        variadic: false, prototype: start < end,
+    };
+    if start < end and !(start + 1 == end and src.is(start, "void")) {
+        var at = start;
+        while at <= end {
+            let stop = src.separator(at, end, ",");
+            if at == stop {
+                issue.reject(at, Reason::EmptyParameter);
+            } else if src.is(at, "...") {
+                sig.variadic = true;
+                issue.reject(at, Reason::Variadic);
+            } else {
+                let spec = specifiers(var r, src, var types, at, stop, var issue);
+                let param = declarator(var r, src, var types, spec, stop, var issue);
+                sig.parameters.push(var r, param);
+            }
+            at = stop + 1;
+        }
+    }
+    let id = types.signatures.len();
+    types.signatures.push(var r, move sig);
+    return id;
+}
+
+fn abstract_signature(src: Source, types: Types, open: i64) -> bool {
+    let first = open + 1;
+    let word = src.word(first);
+    return src.is(first, ")") or c_specifier(word) or scalar_kind(word) != Scalar::Unknown or
+        tag_kind(src, first) != CTypeKind::Unsupported or src.is(first, "const") or
+        src.is(first, "volatile") or src.is(first, "restrict") or types.aliases.contains(word);
+}
+
+fn parse_shape(
+    var r: mem::Region, src: Source, var types: Types,
+    start: i64, end: i64, var layers: array::Array<CTypeNode>, var issue: Issue
+) -> i64 {
+    var at = skip_attributes(src, start, end, var issue);
+    var pointers = array::new<CTypeNode>(var r);
+    while at < end and src.is(at, "*") {
+        var pointer = type_node(CTypeKind::Pointer, at);
+        at = at + 1;
+        while at < end and pointer.qualifiers.consume(src.word(at)) {
+            at = at + 1;
+        }
+        at = skip_attributes(src, at, end, var issue);
+        pointers.push(var r, pointer);
+        if pointers.len() > 64 {
+            issue.reject(at - 1, Reason::Limit);
+            return -1;
+        }
+    }
+    var name = -1;
+    if at < end and src.is(at, "(") and !abstract_signature(src, types, at) {
+        let after = src.after(at);
+        name = parse_shape(var r, src, var types, at + 1, after - 1, var layers, var issue);
+        at = after;
+    } else if at < end and is_name(src.word(at)) {
+        name = at;
+        at = at + 1;
+    }
+    while at < end {
+        let after = src.after(at);
+        if src.is(at, "(") {
+            var node = type_node(CTypeKind::Function, at);
+            node.signature = parse_signature(var r, src, var types, at + 1, after - 1, var issue);
+            layers.push(var r, node);
+        } else if src.is(at, "[") {
+            layers.push(var r, type_node(CTypeKind::Array, at));
+        } else if src.is(at, ":") {
+            issue.reject(at, Reason::Bitfield);
+            break;
+        } else if src.is(at, "{") {
+            issue.reject(at, Reason::Nested);
+            break;
+        } else if c_attribute(src, at) {
+            issue.reject(at, Reason::Attribute);
+            break;
+        } else {
+            issue.reject(at, Reason::Declaration);
+            break;
+        }
+        at = after;
+    }
+    while pointers.pop() |pointer| {
+        layers.push(var r, pointer);
+    }
+    return name;
+}
+
+fn declarator(
+    var r: mem::Region, src: Source, var types: Types, spec: Specifiers, end: i64, var issue: Issue
+) -> CMember {
+    var layers = array::new<CTypeNode>(var r);
+    let name = parse_shape(var r, src, var types, spec.next, end, var layers, var issue);
+    var id = spec.type_id;
+    if layers.len() > 64 {
+        issue.reject(spec.next, Reason::Limit);
+    }
+    while layers.pop() |layer| {
+        var node = layer;
+        node.inner = id;
+        id = types.add(var r, node);
+    }
+    return CMember { start: spec.start, name: name, type_id: id };
+}
+
+fn record_fields(
+    var r: mem::Region, src: Source, var types: Types, var decl: CDecl, start: i64, end: i64
+) -> void {
+    var at = start;
+    while at < end {
+        let stop = src.separator(at, end, ";");
+        if stop == end or stop == at {
+            decl.issue.reject(at, Reason::Field);
+            return;
+        }
+        let spec = specifiers(var r, src, var types, at, stop, var decl.issue);
+        var field = spec;
+        while field.next <= stop {
+            let cut = src.separator(field.next, stop, ",");
+            let member = declarator(var r, src, var types, field, cut, var decl.issue);
+            if member.name < 0 {
+                decl.issue.reject(field.next, Reason::Field);
+            }
+            decl.fields.push(var r, member);
+            field.next = cut + 1;
+        }
+        at = stop + 1;
+    }
+    if decl.fields.len() == 0 {
+        decl.issue.reject(start, Reason::Field);
+    }
+    return;
+}
+
+fn enumerators(var r: mem::Region, src: Source, var decl: CDecl, start: i64, end: i64) -> void {
+    var at = start;
+    while at < end {
+        let cut = src.separator(at, end, ",");
+        if at == cut or !is_name(src.word(at)) or (at + 1 < cut and (!src.is(at + 1, "=") or at + 2 == cut)) {
+            decl.issue.reject(at, Reason::EnumValue);
+        } else {
+            let expr = if at + 1 == cut { cut } else { at + 2 };
+            decl.constants.push(var r, CValue { name: at, start: expr, end: cut });
+        }
+        at = cut + 1;
+    }
+    if decl.constants.len() == 0 {
+        decl.issue.reject(start, Reason::EnumValue);
+    }
+    return;
+}
+
+fn definition(
+    var r: mem::Region, src: Source, var unit: Unit, start: i64, end: i64,
+    at: i64, open: i64, alias: bool, issue: Issue
+) -> void {
+    let tag = tag_kind(src, at);
+    var d = new_decl(var r, DeclKind::Record, start, end);
+    d.issue = issue;
+    let after = src.after(open);
+    var name = skip_attributes(src, at + 1, open, var d.issue);
+    if name < open and is_name(src.word(name)) {
+        d.tag = name;
+        name = skip_attributes(src, name + 1, open, var d.issue);
+    }
+    if name != open { d.issue.reject(at, Reason::Declaration); }
+    var tail = skip_attributes(src, after, end, var d.issue);
+    if alias and tail < end and is_name(src.word(tail)) {
+        d.alias = tail;
+        tail = skip_attributes(src, tail + 1, end, var d.issue);
+    }
+    if tail != end or (alias and d.alias < 0) {
+        d.issue.reject(tail, Reason::Declaration);
+    }
+    d.name = if d.tag >= 0 { d.tag } else { d.alias };
+    if tag == CTypeKind::Union {
+        d.kind = DeclKind::Union;
+        d.issue.reject(at, Reason::Union);
+    } else if tag == CTypeKind::Enumeration {
+        d.kind = DeclKind::Enumeration;
+        enumerators(var r, src, var d, open + 1, after - 1);
+    } else if tag == CTypeKind::Record and d.name >= 0 {
+        record_fields(var r, src, var unit.types, var d, open + 1, after - 1);
+    } else {
+        d.issue.reject(at, Reason::Declaration);
+    }
+    var node = type_node(tag, d.name);
+    node.inner = unit.decls.len();
+    d.type_id = unit.types.add(var r, node);
+    unit.add_decl(var r, src, move d);
+    return;
+}
+
+fn parse_statement(
+    var r: mem::Region, src: Source, var unit: Unit, start: i64, end: i64, body: bool
+) -> void {
+    var issue = no_issue();
+    var alias = false;
+    var at = skip_attributes(src, start, end, var issue);
+    var internal = body;
+    while at < end and (src.is(at, "extern") or src.is(at, "typedef") or src.is(at, "static") or src.is(at, "inline")) {
+        alias = alias or src.is(at, "typedef");
+        internal = internal or src.is(at, "static") or src.is(at, "inline");
+        at = skip_attributes(src, at + 1, end, var issue);
+    }
+    let open = src.separator(at, end, "{");
+    if open < end and tag_kind(src, at) != CTypeKind::Unsupported and src.separator(at, open, "=") == open {
+        definition(var r, src, var unit, start, end, at, open, alias, issue);
+        return;
+    }
+    var spec = specifiers(var r, src, var unit.types, at, end, var issue);
+    let base = unit.types.nodes.get_or_panic(spec.type_id);
+    if !alias and spec.next == end and (base.kind == CTypeKind::Record or base.kind == CTypeKind::Union) {
+        var d = new_decl(var r, DeclKind::Forward, start, end);
+        d.issue = issue;
+        d.name = base.token;
+        d.type_id = spec.type_id;
+        unit.add_decl(var r, src, move d);
+        return;
+    }
+    var beginning = start;
+    while spec.next <= end {
+        let cut = src.separator(spec.next, end, ",");
+        var d = new_decl(var r, DeclKind::Variable, beginning, cut);
+        d.issue = issue;
+        let part = declarator(var r, src, var unit.types, spec, cut, var d.issue);
+        d.name = part.name;
+        d.type_id = part.type_id;
+        let node = unit.types.nodes.get_or_panic(part.type_id);
+        if alias {
+            d.kind = DeclKind::Alias;
+            d.alias = d.name;
+        } else if node.kind == CTypeKind::Function {
+            d.kind = DeclKind::Function;
+        } else if node.kind == CTypeKind::Pointer and unit.types.nodes.get_or_panic(node.inner).kind == CTypeKind::Function {
+            d.issue.reject(at, Reason::Callback);
+        } else {
+            d.issue.reject(at, Reason::Declaration);
+        }
+        if internal {
+            d.issue = Issue { reason: Reason::Inline, at: start };
+        }
+        if d.name < 0 {
+            d.issue.reject(at, Reason::Declaration);
+        }
+        unit.add_decl(var r, src, move d);
+        spec.next = cut + 1;
+        beginning = spec.next;
+    }
+    return;
+}
+
+struct Guard {
+    token: i64,
+    defined: bool,
+    closed: bool,
+}
+
+fn parse_macro(var r: mem::Region, src: Source, var d: CDecl) -> void {
+    let name = d.start + 2;
+    let first = name + 1;
+    d.name = name;
+    if name >= d.end or !is_name(src.word(name)) {
+        d.issue.reject(d.start, Reason::Macro);
+        return;
+    }
+    if first == d.end {
+        d.issue.reject(name, Reason::EmptyMacro);
+        return;
+    }
+    if src.is(first, "(") and src.span(name).end == src.span(first).start {
+        d.issue.reject(name, Reason::FunctionMacro);
+        return;
+    }
+    let initial = src.word(first);
+    if initial[0] == '"' or initial[0] == '\x27' or src.is(first, ".") or
+        (first + 1 < d.end and src.is(first + 1, ".")) {
+        d.issue.reject(name, Reason::LiteralMacro);
+        return;
+    }
+    d.kind = DeclKind::Macro;
+    d.constants.push(var r, CValue { name: name, start: first, end: d.end });
+    return;
+}
+
+fn parse_directive(
+    var r: mem::Region, src: Source, var unit: Unit, var guard: Guard, start: i64, end: i64
+) -> ?Fault {
+    let key = start + 1;
+    let arg = start + 2;
+    var d = new_decl(var r, DeclKind::Directive, start, end);
+    if key == end {
+        return null;
+    }
+    if src.is(key, "ifndef") and start == 0 and end == arg + 1 and is_name(src.word(arg)) {
+        guard.token = arg;
+        d.name = arg;
+        d.issue.reject(start, Reason::Guard);
+    } else if src.is(key, "endif") and guard.token >= 0 and arg == end {
+        guard.closed = true;
+        return null;
+    } else if src.is(key, "define") {
+        if guard.token >= 0 and !guard.defined and unit.decls.len() == 1 and arg < end and
+            src.is(arg, src.word(guard.token)) {
+            guard.defined = true;
+            if end == arg + 1 { return null; }
+        }
+        parse_macro(var r, src, var d);
+    } else if src.is(key, "include") {
+        d.name = key;
+        d.issue.reject(start, Reason::Include);
+    } else if src.is(key, "pragma") and end == arg + 1 and src.is(arg, "once") {
+        return null;
+    } else {
+        return Fault { reason: Reason::Directive, span: src.span(start) };
+    }
+    unit.add_decl(var r, src, move d);
+    return null;
+}
+
+fn after_signature(src: Source, start: i64, open: i64) -> bool {
+    var at = open;
+    while at > start and src.is(at - 1, ")") {
+        let left = src.tokens.get_or_panic(at - 1).pair;
+        if left <= start or !c_attribute(src, left - 1) {
+            return true;
+        }
+        at = left - 1;
+    }
+    return false;
+}
+
+fn parse_header(var r: mem::Region, src: Source, var unit: Unit) -> ?Fault {
+    var guard = Guard { token: -1, defined: false, closed: false };
+    var at = 0;
+    let length = src.tokens.len();
+    while at < length {
+        let start = at;
+        if guard.closed {
+            return Fault { reason: Reason::AfterGuard, span: src.span(at) };
+        }
+        if src.is(at, "#") {
+            let line = src.tokens.get_or_panic(at).logical_line;
+            while at < length and src.tokens.get_or_panic(at).logical_line == line {
+                at = at + 1;
+            }
+            if parse_directive(var r, src, var unit, var guard, start, at) |failure| {
+                return failure;
+            }
+            continue;
+        }
+        var body = false;
+        while at < length and !src.is(at, ";") {
+            if src.is(at, "#") {
+                return Fault { reason: Reason::DirectiveInside, span: src.span(at) };
+            }
+            if src.is(at, "{") and after_signature(src, start, at) and
+                src.separator(start, at, "=") == at {
+                body = true;
+                break;
+            }
+            at = src.after(at);
+        }
+        if at == length {
+            return Fault { reason: Reason::Unterminated, span: src.span(start) };
+        }
+        if at > start {
+            parse_statement(var r, src, var unit, start, at, body);
+        }
+        at = src.after(at);
+    }
+    if guard.token >= 0 and !guard.closed {
+        return Fault { reason: Reason::MissingGuard, span: src.span(guard.token) };
+    }
+    if guard.token >= 0 and !guard.defined {
+        return Fault { reason: Reason::GuardMismatch, span: src.span(guard.token) };
+    }
+    return null;
+}
