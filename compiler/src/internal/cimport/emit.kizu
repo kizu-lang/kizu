@@ -9,7 +9,7 @@ import std::string;
 fn scalar_name(scalar: Scalar) -> []u8 {
     match scalar {
         Void => return "void",
-        Char => return "i8",
+        Bool => return "bool",
         I8 => return "i8",
         U8 => return "u8",
         I16 => return "i16",
@@ -22,41 +22,60 @@ fn scalar_name(scalar: Scalar) -> []u8 {
         Usize => return "usize",
         F32 => return "f32",
         F64 => return "f64",
-        Unknown => return "",
+        _ => return "",
     }
 }
 
+fn read_only_target(nodes: array::Array<Binding>, type_id: i64) -> bool {
+    var node = nodes.get_or_panic(type_id).node;
+    while node.kind == CTypeKind::Array and !node.qualifiers.read_only {
+        node = nodes.get_or_panic(node.inner).node;
+    }
+    return node.qualifiers.read_only;
+}
+
 fn write_type(
-    var r: mem::Region, src: Source, nodes: array::Array<Binding>,
-    type_id: i64, nullable: bool, var out: string::String
+    var r: mem::Region, src: Source, unit: Unit, nodes: array::Array<Binding>,
+    type_id: i64, use: Use, callback: bool, var out: string::String
 ) -> void {
-    var id = type_id;
-    var depth = 0;
-    while true {
-        let node = nodes.get_or_panic(id).node;
-        if node.kind != CTypeKind::Pointer {
-            if node.kind == CTypeKind::Record {
-                out.append_bytes(var r, src.word(node.token));
-            } else if node.kind == CTypeKind::Enumeration {
-                out.append_bytes(var r, "i32");
-            } else {
-                out.append_bytes(var r, scalar_name(node.scalar));
-            }
-            break;
-        }
-        if depth == 0 and nullable {
+    let node = adjusted(nodes.get_or_panic(type_id).node, type_id, use == Use::Parameter);
+    if node.kind == CTypeKind::Pointer {
+        let inner = nodes.get_or_panic(node.inner).node;
+        let function = inner.kind == CTypeKind::Function;
+        let nullable = use != Use::Parameter or callback or function;
+        if node.qualifiers.nullability == Nullability::Nullable or
+            (node.qualifiers.nullability == Nullability::Unspecified and nullable) {
             out.append_byte(var r, '?');
         }
-        out.append_bytes(var r, "ptr<");
-        id = node.inner;
-        if nodes.get_or_panic(id).node.qualifiers.read_only {
-            out.append_bytes(var r, "const ");
+        if function {
+            out.append_bytes(var r, "extern \"c\" fn(");
+            if unit.types.signatures.at(inner.signature) |sig| {
+                var i = 0;
+                while sig.parameters.get(i) |p| {
+                    if i > 0 { out.append_bytes(var r, ", "); }
+                    write_type(var r, src, unit, nodes, p.type_id, Use::Parameter, true, var out);
+                    i = i + 1;
+                }
+            }
+            out.append_bytes(var r, ") -> ");
+            write_type(var r, src, unit, nodes, inner.inner, Use::Result, true, var out);
+        } else {
+            out.append_bytes(var r, "ptr<");
+            if read_only_target(nodes, node.inner) { out.append_bytes(var r, "const "); }
+            write_type(var r, src, unit, nodes, node.inner, Use::Pointee, callback, var out);
+            out.append_byte(var r, '>');
         }
-        depth = depth + 1;
-    }
-    while depth > 0 {
-        out.append_byte(var r, '>');
-        depth = depth - 1;
+    } else if node.kind == CTypeKind::Array {
+        out.append_byte(var r, '[');
+        stdfmt::append_i64(var r, var out, node.length);
+        out.append_byte(var r, ']');
+        write_type(var r, src, unit, nodes, node.inner, Use::Element, callback, var out);
+    } else if is_record(node) {
+        out.append_bytes(var r, src.word(node.token));
+    } else if node.kind == CTypeKind::Enumeration {
+        out.append_bytes(var r, "i32");
+    } else {
+        out.append_bytes(var r, scalar_name(node.scalar));
     }
     return;
 }
@@ -95,7 +114,7 @@ fn choose_name(
 }
 
 fn write_members(
-    var r: mem::Region, file: []u8, src: Source, nodes: array::Array<Binding>,
+    var r: mem::Region, file: []u8, src: Source, unit: Unit, nodes: array::Array<Binding>,
     owner: []u8, members: array::Array<CMember>, fields: bool, var out: string::String, var report: ImportReport
 ) -> void {
     var names = map::new<[]u8, i64>(var r);
@@ -138,7 +157,7 @@ fn write_members(
         }
         out.append_bytes(var r, bytes);
         out.append_bytes(var r, ": ");
-        write_type(var r, src, nodes, p.type_id, fields, var out);
+        write_type(var r, src, unit, nodes, p.type_id, if fields { Use::Field } else { Use::Parameter }, false, var out);
         if fields { out.append_bytes(var r, ",\n"); }
         i = i + 1;
     }
@@ -151,7 +170,7 @@ fn write_constant(var r: mem::Region, name: []u8, value: IntValue) -> string::St
     line.append_bytes(var r, ": ");
     line.append_bytes(var r, kind_spelling(value.kind));
     line.append_bytes(var r, " = ");
-    if is_unsigned(value.kind) {
+    if value.kind.unsigned {
         stdfmt::append_u64_in(var r, var line, value.bits);
     } else {
         stdfmt::append_i64(var r, var line, cast<i64>(value.bits));
@@ -166,7 +185,19 @@ fn emit_decl(
 ) -> void {
     if decision.issue.present() or decision.merged {
         record_decision(var r, file, src, unit, analysis, d, decision, var report);
+        if !decision.opaque { return; }
+    }
+    if decision.opaque {
+        var line = string::from_bytes(var r, "pub unsafe struct ");
+        line.append_bytes(var r, src.word(d.name));
+        line.append_bytes(var r, " {}");
+        lines.push(var r, move line);
+        report.data.counts.opaque = report.data.counts.opaque + 1;
         return;
+    }
+    if decision.callback_export >= 0 {
+        let note = diagnostic(var r, file, src.span(decision.callback_export), kind_name(d.kind), src.word(d.name), Reason::CallbackExport);
+        report.data.diagnostics.push(var r, move note);
     }
     var i = d.start;
     while i < d.end {
@@ -183,17 +214,31 @@ fn emit_decl(
         line.append_byte(var r, '(');
         let node = analysis.nodes.get_or_panic(d.type_id).node;
         if unit.types.signatures.at(node.signature) |sig| {
-            write_members(var r, file, src, analysis.nodes, name, sig.parameters, false, var line, var report);
+            write_members(var r, file, src, unit, analysis.nodes, name, sig.parameters, false, var line, var report);
+            if sig.variadic { line.append_bytes(var r, ", ..."); }
         }
         line.append_bytes(var r, ") -> ");
-        write_type(var r, src, analysis.nodes, node.inner, true, var line);
+        write_type(var r, src, unit, analysis.nodes, node.inner, Use::Result, false, var line);
         lines.push(var r, move line);
     } else if d.kind == DeclKind::Record {
         var line = string::from_bytes(var r, "extern \"c\" struct ");
         line.append_bytes(var r, name);
         line.append_bytes(var r, " {\n");
-        write_members(var r, file, src, analysis.nodes, name, d.fields, true, var line, var report);
+        write_members(var r, file, src, unit, analysis.nodes, name, d.fields, true, var line, var report);
         line.append_byte(var r, '}');
+        lines.push(var r, move line);
+    } else if decision.literal_kind != LiteralKind::None {
+        var line = string::from_bytes(var r, "pub const ");
+        line.append_bytes(var r, name);
+        if decision.literal_kind == LiteralKind::Bytes {
+            line.append_bytes(var r, ": []u8 = ");
+            let bytes = decision.literal.as_bytes();
+            stdfmt::append_bytes_literal(var r, var line, bytes);
+        } else {
+            line.append_bytes(var r, if decision.literal_kind == LiteralKind::Float { ": f32 = " } else { ": f64 = " });
+            line.append_string(var r, decision.literal);
+        }
+        line.append_byte(var r, ';');
         lines.push(var r, move line);
     } else {
         i = 0;
@@ -208,7 +253,7 @@ fn emit_decl(
 }
 
 fn emit(var r: mem::Region, file: []u8, src: Source, unit: Unit, analysis: Analysis) -> ImportReport {
-    var report = new_report(var r);
+    var report = new_report(var r, analysis.abi);
     var lines = array::new<string::String>(var r);
     var i = 0;
     while unit.decls.at(i) |d| {

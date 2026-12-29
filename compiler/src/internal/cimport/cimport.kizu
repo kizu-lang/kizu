@@ -2,6 +2,7 @@ import compiler::internal::ast;
 import compiler::internal::lexer;
 import compiler::internal::ownership;
 import compiler::internal::parser;
+import compiler::internal::stdtarget;
 import compiler::internal::types;
 import std::array;
 import std::mem;
@@ -12,43 +13,54 @@ pub union ImportResult {
     Fatal(ImportReport),
 }
 
-fn valid_bindings(var r: mem::Region, text: []u8) -> bool {
+fn valid_bindings(var r: mem::Region, text: []u8, target: stdtarget::Target) -> bool {
     var tree = ast::new(var r);
     let scanner = lexer::new(var r, text);
     var p = parser::new(var r, move scanner);
     let program = p.parse_program(var r, var tree);
     if p.diagnostics_len() != 0 { return false; }
-    if types::check_in_region(var r, var tree, program) |_| { return false; }
-    let moves = ownership::check_all_in_region(var r, var tree, program);
-    return moves.len() == 0;
+    let cpu = stdtarget::Cpu::Baseline;
+    if types::check_for_target_in_region(var r, var tree, program, target, cpu) |_| { return false; }
+    var checker = ownership::new_checker_for_target(var r, tree, program, target, cpu);
+    if checker.check_program(var r, var tree, program) |_| { return false; }
+    return true;
 }
 
 pub fn import_header_in(var r: mem::Region, header: []u8) -> ImportResult {
-    return import_named_header_in(var r, "", header);
+    return import_for_target_in(var r, "", header, stdtarget::host());
 }
 
-pub fn import_named_header_in(var r: mem::Region, file: []u8, header: []u8) -> ImportResult {
+pub fn import_for_target_in(
+    var r: mem::Region, file: []u8, header: []u8, target: stdtarget::Target
+) -> ImportResult {
+    let abi = abi_for(target);
     var src = Source { text: header, tokens: array::new<CToken>(var r) };
+    if mem::len(abi.triple()) == 0 {
+        return fatal(var r, file, abi, Fault { reason: Reason::Target, span: src.span(-1) });
+    }
     if lex_header(var r, var src) |failure| {
-        return fatal(var r, file, failure);
+        return fatal(var r, file, abi, failure);
     }
     var unit = new_unit(var r);
     if parse_header(var r, src, var unit) |failure| {
-        return fatal(var r, file, failure);
+        return fatal(var r, file, abi, failure);
     }
-    let analysis = resolve(var r, src, unit);
+    let analysis = resolve(var r, src, var unit, abi);
+    if analysis.mismatch >= 0 {
+        return fatal(var r, file, abi, Fault { reason: Reason::AbiMismatch, span: src.span(analysis.mismatch) });
+    }
     var report = emit(var r, file, src, unit, analysis);
     var valid = true;
     if report.declarations.len() > 0 {
         let bytes = report.declarations.as_bytes();
         region scratch(r) {
-            valid = valid_bindings(var scratch, bytes);
+            valid = valid_bindings(var scratch, bytes, target);
         }
     }
     if !valid {
-        return fatal(var r, file, Fault { reason: Reason::Generated, span: src.span(-1) });
+        return fatal(var r, file, abi, Fault { reason: Reason::Generated, span: src.span(-1) });
     }
-    if report.data.counts.skipped > 0 {
+    if report.data.counts.skipped > 0 or mem::equal_bytes(report.data.status.as_bytes(), "partial") {
         report.data.status.clear();
         report.data.status.append_bytes(var r, "partial");
         return ImportResult::Partial(move report);

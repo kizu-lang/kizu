@@ -1,15 +1,19 @@
+import std::array;
 import std::map;
 import std::mem;
 import std::string;
 
 struct Constants {
+    abi: TargetAbi,
+    macros: map::Map<[]u8, MacroBody>,
     prior: map::Map<[]u8, IntValue>,
     local: map::Map<[]u8, IntValue>,
     owners: map::Map<[]u8, i64>,
 }
 
-fn new_constants(var r: mem::Region) -> Constants {
+fn new_constants(var r: mem::Region, abi: TargetAbi) -> Constants {
     return Constants {
+        abi: abi, macros: map::new<[]u8, MacroBody>(var r),
         prior: map::new<[]u8, IntValue>(var r),
         local: map::new<[]u8, IntValue>(var r),
         owners: map::new<[]u8, i64>(var r),
@@ -152,7 +156,7 @@ fn parse_primary(env: Constants, text: []u8, var c: ExprCursor) -> IntValue {
         return inner;
     }
     if byte >= '0' and byte <= '9' {
-        return parse_literal(text, var c);
+        return parse_literal(env.abi, text, var c);
     }
     let end = name_end(text, c.pos);
     if end == c.pos {
@@ -169,7 +173,7 @@ fn parse_primary(env: Constants, text: []u8, var c: ExprCursor) -> IntValue {
     return expr_failure(var c);
 }
 
-fn parse_literal(text: []u8, var c: ExprCursor) -> IntValue {
+fn parse_literal(abi: TargetAbi, text: []u8, var c: ExprCursor) -> IntValue {
     let length = mem::len(text);
     var pos = c.pos;
     var base: u64 = 10;
@@ -195,42 +199,40 @@ fn parse_literal(text: []u8, var c: ExprCursor) -> IntValue {
         pos = pos + 1;
     }
     var unsigned_suffix = false;
-    var long_suffix = 0;
-    while pos < length {
-        let byte = text[pos];
-        if (byte == 'u' or byte == 'U') and !unsigned_suffix {
-            unsigned_suffix = true;
-        } else if (byte == 'l' or byte == 'L') and long_suffix < 2 {
-            long_suffix = long_suffix + 1;
-        } else {
-            break;
+    if pos < length and (text[pos] == 'u' or text[pos] == 'U') {
+        unsigned_suffix = true;
+        pos = pos + 1;
+    }
+    var rank = 0;
+    if pos < length and (text[pos] == 'l' or text[pos] == 'L') {
+        rank = 1;
+        pos = pos + 1;
+        if pos < length and text[pos] == text[pos - 1] {
+            rank = 2;
+            pos = pos + 1;
         }
+    }
+    if !unsigned_suffix and pos < length and (text[pos] == 'u' or text[pos] == 'U') {
+        unsigned_suffix = true;
         pos = pos + 1;
     }
     if digits == 0 or (pos < length and (is_name_byte(text[pos]) or text[pos] == '.')) {
         return expr_failure(var c);
     }
     c.pos = pos;
-    let decimal = base == 10;
-    let int_max: u64 = 2147483647;
-    let uint_max: u64 = 4294967295;
-    let long_max: u64 = 9223372036854775807;
-    var kind = -1;
-    if unsigned_suffix {
-        kind = if long_suffix == 0 and value <= uint_max { 1 } else { 3 };
-    } else if long_suffix == 0 and value <= int_max {
-        kind = 0;
-    } else if long_suffix == 0 and !decimal and value <= uint_max {
-        kind = 1;
-    } else if value <= long_max {
-        kind = 2;
-    } else if !decimal {
-        kind = 3;
+    while rank <= 2 {
+        let width = if rank == 0 { 32 } else if rank == 1 { abi.long_bits } else { 64 };
+        var kind = IntKind { rank: rank, width: width, unsigned: false };
+        if !unsigned_suffix and value <= cast<u64>(kind_max(kind)) {
+            return IntValue { bits: value, kind: kind };
+        }
+        if (unsigned_suffix or base != 10) and (width == 64 or value <= 4294967295) {
+            kind.unsigned = true;
+            return IntValue { bits: value, kind: kind };
+        }
+        rank = rank + 1;
     }
-    if kind < 0 {
-        return expr_failure(var c);
-    }
-    return IntValue { bits: value, kind: kind };
+    return expr_failure(var c);
 }
 
 fn digit_value(byte: u8) -> u64 {
@@ -262,7 +264,7 @@ fn apply_binary(var c: ExprCursor, op: u8, a: IntValue, b: IntValue) -> IntValue
     if op == '^' {
         return IntValue { bits: x ^ y, kind: kind };
     }
-    if is_unsigned(kind) {
+    if kind.unsigned {
         let zero: u64 = 0;
         if (op == '/' or op == '%') and y == zero {
             return expr_failure(var c);
@@ -297,7 +299,7 @@ fn apply_binary(var c: ExprCursor, op: u8, a: IntValue, b: IntValue) -> IntValue
         }
         result = sx - sy;
     } else if op == '*' {
-        let wide_min = kind_min(2);
+        let wide_min = -9223372036854775807 - 1;
         if sx != 0 and sy != 0 {
             if (sx == -1 and sy == wide_min) or (sy == -1 and sx == wide_min) {
                 return expr_failure(var c);
@@ -321,14 +323,14 @@ fn apply_shift(var c: ExprCursor, left: bool, a: IntValue, b: IntValue) -> IntVa
         return expr_failure(var c);
     }
     let kind = a.kind;
-    let width: u64 = if kind < 2 { 32 } else { 64 };
-    if !is_unsigned(b.kind) and cast<i64>(b.bits) < 0 {
+    let width = cast<u64>(kind.width);
+    if !b.kind.unsigned and cast<i64>(b.bits) < 0 {
         return expr_failure(var c);
     }
     if b.bits >= width {
         return expr_failure(var c);
     }
-    if is_unsigned(kind) {
+    if kind.unsigned {
         let bits = if left { a.bits << b.bits } else { a.bits >> b.bits };
         return IntValue { bits: normalize(bits, kind), kind: kind };
     }
@@ -343,7 +345,7 @@ fn apply_shift(var c: ExprCursor, left: bool, a: IntValue, b: IntValue) -> IntVa
 
 fn expr_failure(var c: ExprCursor) -> IntValue {
     c.failed = true;
-    return IntValue { bits: 0, kind: 0 };
+    return IntValue { bits: 0, kind: int_kind() };
 }
 
 fn at_operator(text: []u8, var c: ExprCursor, op: []u8, not_after: []u8) -> bool {
@@ -373,61 +375,43 @@ fn skip_blank(text: []u8, var c: ExprCursor) -> void {
     return;
 }
 
-fn common_kind(a: i64, b: i64) -> i64 {
-    if a == b {
-        return a;
+fn int_kind() -> IntKind {
+    return IntKind { rank: 0, width: 32, unsigned: false };
+}
+
+fn common_kind(a: IntKind, b: IntKind) -> IntKind {
+    if a.unsigned == b.unsigned {
+        return if a.rank > b.rank { a } else { b };
     }
-    if is_unsigned(a) == is_unsigned(b) {
-        return if a > b { a } else { b };
-    }
-    let unsigned_kind = if is_unsigned(a) { a } else { b };
-    let signed_kind = if is_unsigned(a) { b } else { a };
-    if unsigned_kind / 2 >= signed_kind / 2 {
-        return unsigned_kind;
-    }
+    let unsigned_kind = if a.unsigned { a } else { b };
+    var signed_kind = if a.unsigned { b } else { a };
+    if unsigned_kind.rank >= signed_kind.rank { return unsigned_kind; }
+    if signed_kind.width <= unsigned_kind.width { signed_kind.unsigned = true; }
     return signed_kind;
 }
 
-fn normalize(bits: u64, kind: i64) -> u64 {
-    let low_mask: u64 = 4294967295;
-    let low = bits & low_mask;
-    if kind == 1 {
-        return low;
+fn normalize(bits: u64, kind: IntKind) -> u64 {
+    if kind.width == 64 { return bits; }
+    let low = bits & cast<u64>(4294967295);
+    if !kind.unsigned and low >= 2147483648 {
+        return low | cast<u64>(18446744069414584320);
     }
-    if kind == 0 {
-        let sign: u64 = 2147483648;
-        let high: u64 = 18446744069414584320;
-        if low >= sign {
-            return low | high;
-        }
-        return low;
-    }
-    return bits;
+    return low;
 }
 
-fn is_unsigned(kind: i64) -> bool {
-    return kind == 1 or kind == 3;
-}
-
-fn kind_min(kind: i64) -> i64 {
-    if kind == 0 {
-        return -2147483648;
-    }
+fn kind_min(kind: IntKind) -> i64 {
+    if kind.width == 32 { return -2147483648; }
     return -9223372036854775807 - 1;
 }
 
-fn kind_max(kind: i64) -> i64 {
-    if kind == 0 {
-        return 2147483647;
-    }
+fn kind_max(kind: IntKind) -> i64 {
+    if kind.width == 32 { return 2147483647; }
     return 9223372036854775807;
 }
 
-fn kind_spelling(kind: i64) -> []u8 {
-    if kind == 0 { return "i32"; }
-    if kind == 1 { return "u32"; }
-    if kind == 2 { return "i64"; }
-    return "u64";
+fn kind_spelling(kind: IntKind) -> []u8 {
+    if kind.width == 32 { return if kind.unsigned { "u32" } else { "i32" }; }
+    return if kind.unsigned { "u64" } else { "i64" };
 }
 
 fn find_byte(bytes: []u8, start: i64, byte: u8) -> i64 {
@@ -442,31 +426,104 @@ fn find_byte(bytes: []u8, start: i64, byte: u8) -> i64 {
     return length;
 }
 
-fn evaluate_value(
-    var r: mem::Region, src: Source, env: Constants, expr: CValue, var decision: Decision
-) -> ?IntValue {
-    var text = string::new(var r);
-    var i = expr.start;
-    while i < expr.end {
+struct Expansion {
+    tokens: array::Array<i64>,
+    stack: array::Array<i64>,
+    steps: i64,
+    bytes: i64,
+    rejected_macro: i64,
+}
+
+fn expand(
+    var r: mem::Region, src: Source, env: Constants, expr: CValue, var expansion: Expansion, var decision: Decision
+) -> bool {
+    for expr.start..expr.end |i| {
         let word = src.word(i);
-        if is_name(word) and !env.local.contains(word) {
-            if env.owners.get(word) |owner| {
-                decision.require(var r, owner, Requirement::ConstantValue);
-                if !env.prior.contains(word) {
-                    decision.issue.reject(expr.name, Reason::DependencyConstant);
-                    decision.cause = owner;
-                    return null;
+        expansion.steps = expansion.steps + 1;
+        expansion.bytes = expansion.bytes + mem::len(word);
+        if expansion.steps > 8192 or expansion.bytes > 1048576 or expansion.stack.len() >= 64 {
+            decision.issue.reject(expr.name, Reason::Limit);
+            return false;
+        }
+        if is_name(word) {
+            if env.macros.get(word) |body| {
+                var j = 0;
+                while expansion.stack.get(j) |active| {
+                    if active == body.owner {
+                        decision.issue.reject(expr.name, Reason::MacroCycle);
+                        return false;
+                    }
+                    j = j + 1;
+                }
+                if expansion.stack.len() == 0 and expansion.rejected_macro < 0 {
+                    if env.owners.get(word) |owner| {
+                        if owner == body.owner and !env.prior.contains(word) {
+                            expansion.rejected_macro = owner;
+                        }
+                    }
+                }
+
+                expansion.stack.push(var r, body.owner);
+                if !expand(var r, src, env, body.expr, var expansion, var decision) { return false; }
+                let _ = expansion.stack.pop();
+                continue;
+            }
+            if !env.local.contains(word) {
+                if env.owners.get(word) |owner| {
+                    decision.require(var r, owner, Requirement::ConstantValue);
+                    if !env.prior.contains(word) {
+                        decision.issue.reject(expr.name, Reason::DependencyConstant);
+                        decision.cause = owner;
+                        return false;
+                    }
                 }
             }
         }
-        if i > expr.start and src.span(i - 1).end != src.span(i).start {
-            text.append_byte(var r, ' ');
-        }
+        expansion.tokens.push(var r, i);
+    }
+    return true;
+}
+
+fn evaluate_value(
+    var r: mem::Region, src: Source, env: Constants, expr: CValue, macro: bool, var decision: Decision
+) -> ?IntValue {
+    var expansion = Expansion {
+        tokens: array::new<i64>(var r), stack: array::new<i64>(var r), steps: 0, bytes: 0, rejected_macro: -1,
+    };
+    if !expand(var r, src, env, expr, var expansion, var decision) { return null; }
+    if macro and macro_literal(var r, src, expansion.tokens, var decision) { return null; }
+    var text = string::new(var r);
+    var i = 0;
+    while expansion.tokens.get(i) |at| {
+        if i > 0 { text.append_byte(var r, ' '); }
+        let word = src.word(at);
+        if mem::len(word) > 1 and (mem::contains(word, "+") or mem::contains(word, "-")) { return null; }
         text.append_bytes(var r, word);
         i = i + 1;
     }
     let bytes = text.as_bytes();
-    return eval_constant(env, bytes);
+    if eval_constant(env, bytes) |value| { return value; }
+    if expansion.rejected_macro >= 0 {
+        decision.issue.reject(expr.name, Reason::DependencyConstant);
+        decision.cause = expansion.rejected_macro;
+    }
+    return null;
+}
+
+fn register_macro(
+    var r: mem::Region, src: Source, id: i64, d: CDecl, var env: Constants, var decisions: array::Array<Decision>
+) -> void {
+    let name = src.word(d.name);
+    if env.macros.remove(var r, name) |previous| {
+        if decisions.at_mut(previous.owner) |old| {
+            old.issue.reject(previous.expr.name, Reason::Replaced);
+        }
+    }
+    if d.kind == DeclKind::Macro {
+        let body = MacroBody { owner: id, expr: d.constants.get_or_panic(0) };
+        let _ = env.macros.put(var r, name, body);
+    }
+    return;
 }
 
 fn resolve_constants(
@@ -487,11 +544,12 @@ fn resolve_constants(
             decision.issue.reject(expr.name, Reason::Duplicate);
             break;
         }
-        var value = IntValue { bits: cast<u64>(next), kind: 0 };
+        var value = IntValue { bits: cast<u64>(next), kind: int_kind() };
         if expr.start < expr.end {
-            if evaluate_value(var r, src, env, expr, var decision) |parsed| {
+            if evaluate_value(var r, src, env, expr, d.kind == DeclKind::Macro, var decision) |parsed| {
                 value = parsed;
             } else {
+                if decision.literal_kind != LiteralKind::None { return; }
                 let reason = if d.kind == DeclKind::Macro { Reason::Macro } else { Reason::EnumValue };
                 decision.issue.reject(expr.name, reason);
                 break;
@@ -500,11 +558,11 @@ fn resolve_constants(
         if d.kind == DeclKind::Enumeration {
             let number = cast<i64>(value.bits);
             if number < -2147483648 or number > 2147483647 or
-                (is_unsigned(value.kind) and value.bits > 2147483647) {
+                (value.kind.unsigned and value.bits > 2147483647) {
                 decision.issue.reject(expr.name, Reason::EnumValue);
                 break;
             }
-            value.kind = 0;
+            value.kind = int_kind();
             next = number + 1;
         }
         decision.values.push(var r, value);

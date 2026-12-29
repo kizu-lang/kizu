@@ -1,0 +1,147 @@
+import compiler::internal::native;
+import compiler::internal::stdtarget;
+import std::mem;
+
+struct TargetAbi {
+    target: stdtarget::Target,
+    pointer_bits: i64,
+    long_bits: i64,
+    plain_char: Scalar,
+    wchar: Scalar,
+}
+
+pub fn parse_target(var r: mem::Region, name: []u8) -> ?stdtarget::Target {
+    if mem::equal_bytes(name, "native") { return stdtarget::host(); }
+    if mem::equal_bytes(name, "wasm32-wasi") { return stdtarget::Target::WasmWasi; }
+    if mem::equal_bytes(name, "wasm32-browser") { return stdtarget::Target::WasmBrowser; }
+    let arch_end = find_byte(name, 0, '-');
+    let arch = name[0..arch_end];
+    if !mem::equal_bytes(arch, "x86_64") and !mem::equal_bytes(arch, "aarch64") and
+        !mem::equal_bytes(arch, "arm64") { return null; }
+    let suffix = name[arch_end..mem::len(name)];
+    if !mem::equal_bytes(suffix, "-apple-darwin") and !mem::equal_bytes(suffix, "-linux-gnu") and
+        !mem::equal_bytes(suffix, "-unknown-linux-gnu") and !mem::equal_bytes(suffix, "-pc-linux-gnu") and
+        !mem::equal_bytes(suffix, "-w64-windows-gnu") and !mem::equal_bytes(suffix, "-pc-windows-gnu") and
+        !mem::equal_bytes(suffix, "-windows-gnu") and !mem::equal_bytes(suffix, "-w64-mingw32") { return null; }
+    var target = stdtarget::Target::NativeDarwin;
+    if native::target_for(var r, name, var target) |_| { return null; }
+    return target;
+}
+
+fn abi_for(target: stdtarget::Target) -> TargetAbi {
+    let windows = stdtarget::is_windows(target);
+    let linux_arm = target == stdtarget::Target::NativeLinuxArm64;
+    let width = stdtarget::pointer_width(target);
+    return TargetAbi {
+        target: target, pointer_bits: width, long_bits: if windows { 32 } else { width },
+        plain_char: if linux_arm { Scalar::U8 } else { Scalar::I8 },
+        wchar: if windows { Scalar::U16 } else if linux_arm { Scalar::U32 } else { Scalar::I32 },
+    };
+}
+
+fn (self: TargetAbi) triple() -> []u8 {
+    return match self.target {
+        NativeDarwin => "x86_64-apple-darwin",
+        NativeDarwinArm64 => "aarch64-apple-darwin",
+        NativeLinux => "x86_64-unknown-linux-gnu",
+        NativeLinuxArm64 => "aarch64-unknown-linux-gnu",
+        NativeWindows => "x86_64-w64-windows-gnu",
+        NativeWindowsArm64 => "aarch64-w64-windows-gnu",
+        WasmWasi => "wasm32-wasi",
+        WasmBrowser => "wasm32-browser",
+        _ => "",
+    };
+}
+
+fn (self: TargetAbi) model() -> []u8 {
+    if mem::len(self.triple()) == 0 { return ""; }
+    if self.pointer_bits == 32 { return "ILP32"; }
+    if self.long_bits == 32 { return "LLP64"; }
+    return "LP64";
+}
+
+fn (self: TargetAbi) scalar(value: Scalar) -> Scalar {
+    return match value {
+        Char => self.plain_char,
+        Wchar => self.wchar,
+        Long => if self.long_bits == 64 { Scalar::I64 } else { Scalar::I32 },
+        Ulong => if self.long_bits == 64 { Scalar::U64 } else { Scalar::U32 },
+        _ => value,
+    };
+}
+
+fn (self: TargetAbi) alias_scalar(value: Scalar) -> Scalar {
+    let windows = stdtarget::is_windows(self.target);
+    let linux = self.target == stdtarget::Target::NativeLinux or self.target == stdtarget::Target::NativeLinuxArm64;
+    return match value {
+        Usize => if windows { Scalar::U64 } else { Scalar::Ulong },
+        Isize => if windows { Scalar::I64 } else { Scalar::Long },
+        U64 => if linux { Scalar::Ulong } else { Scalar::U64 },
+        I64 => if linux { Scalar::Long } else { Scalar::I64 },
+        Wchar => self.wchar,
+        _ => value,
+    };
+}
+
+fn (self: TargetAbi) storage(value: Scalar) -> Scalar {
+    if value == Scalar::Usize {
+        return if self.pointer_bits == 64 { Scalar::U64 } else { Scalar::U32 };
+    }
+    if value == Scalar::Isize {
+        return if self.pointer_bits == 64 { Scalar::I64 } else { Scalar::I32 };
+    }
+    return self.scalar(value);
+}
+
+fn scalar_kind(element: []u8) -> Scalar {
+    if mem::equal_bytes(element, "int8_t") { return Scalar::I8; }
+    if mem::equal_bytes(element, "uint8_t") { return Scalar::U8; }
+    if mem::equal_bytes(element, "int16_t") { return Scalar::I16; }
+    if mem::equal_bytes(element, "uint16_t") { return Scalar::U16; }
+    if mem::equal_bytes(element, "int32_t") { return Scalar::I32; }
+    if mem::equal_bytes(element, "uint32_t") { return Scalar::U32; }
+    if mem::equal_bytes(element, "int64_t") { return Scalar::I64; }
+    if mem::equal_bytes(element, "uint64_t") { return Scalar::U64; }
+    if mem::equal_bytes(element, "size_t") or mem::equal_bytes(element, "uintptr_t") { return Scalar::Usize; }
+    if mem::equal_bytes(element, "intptr_t") or mem::equal_bytes(element, "ptrdiff_t") or
+        mem::equal_bytes(element, "ssize_t") { return Scalar::Isize; }
+    if mem::equal_bytes(element, "wchar_t") { return Scalar::Wchar; }
+    return Scalar::Unknown;
+}
+
+fn builtin_scalar(src: Source, start: i64, end: i64) -> Scalar {
+    var sign = 0;
+    var longs = 0;
+    var short = false;
+    var base = Scalar::Unknown;
+    for start..end |i| {
+        if src.is(i, "signed") or src.is(i, "unsigned") {
+            if sign != 0 { return Scalar::Unknown; }
+            sign = if src.is(i, "unsigned") { 1 } else { -1 };
+        } else if src.is(i, "long") {
+            longs = longs + 1;
+        } else if src.is(i, "short") {
+            if short { return Scalar::Unknown; }
+            short = true;
+        } else if c_specifier(src.word(i)) {
+            if base != Scalar::Unknown { return Scalar::Unknown; }
+            if src.is(i, "int") { base = Scalar::I32; }
+            if src.is(i, "char") { base = Scalar::Char; }
+            if src.is(i, "void") { base = Scalar::Void; }
+            if src.is(i, "float") { base = Scalar::F32; }
+            if src.is(i, "double") { base = Scalar::F64; }
+            if src.is(i, "_Bool") { base = Scalar::Bool; }
+        }
+    }
+    if longs > 2 or (longs > 0 and short) { return Scalar::Unknown; }
+    if base != Scalar::Unknown and base != Scalar::I32 {
+        if short or longs > 0 { return Scalar::Unknown; }
+        if sign == 0 { return base; }
+        if base != Scalar::Char { return Scalar::Unknown; }
+        return if sign > 0 { Scalar::U8 } else { Scalar::I8 };
+    }
+    if short { return if sign > 0 { Scalar::U16 } else { Scalar::I16 }; }
+    if longs == 2 { return if sign > 0 { Scalar::U64 } else { Scalar::I64 }; }
+    if longs == 1 { return if sign > 0 { Scalar::Ulong } else { Scalar::Long }; }
+    return if sign > 0 { Scalar::U32 } else { Scalar::I32 };
+}

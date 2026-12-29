@@ -41,6 +41,7 @@ error Usage {
 
 /// The Kizu function that calls the header's first function.
 struct Caller {
+    field: string::String,
     marked: bool,
     args: array::Array<string::String>,
     ret: string::String,
@@ -61,6 +62,7 @@ struct Prediction {
 /// One program of the fixture. caller, implemented and findings are written
 /// only when has_caller and has_implemented say so.
 struct Case {
+    target: string::String,
     bucket: string::String,
     header: string::String,
     has_caller: bool,
@@ -138,6 +140,9 @@ fn main() -> Failure!void {
         }
     }
     let fixed_count = sampler.cases.len();
+    if holds(options.model, "spec/cimport/cimport.koto") {
+        try sampler.sample(handle, allocator, options, dir_path, "initAbi", 1);
+    }
     var modes = array::new_alloc<string::String>(allocator);
     defer modes.deinit(allocator);
     try split_into(allocator, var modes, "initGuided,initOneMistake,initFree,initReadonly", cast<u8>(44));
@@ -298,7 +303,7 @@ fn (var self: Sampler) sample(
     var samples = string::new_alloc(allocator);
     defer samples.deinit(allocator);
     let fixed = mem::equal_bytes(init, "initFixed");
-    let count = if fixed { 1 } else if mem::equal_bytes(init, "initDependencies") { 32 } else { options.samples };
+    let count = if fixed { 1 } else if mem::equal_bytes(init, "initDependencies") { 32 } else if mem::equal_bytes(init, "initAbi") { 128 } else { options.samples };
     try fmt::append_i64_alloc(allocator, var samples, count);
     var out_itf = string::new_alloc(allocator);
     defer out_itf.deinit(allocator);
@@ -573,10 +578,12 @@ fn new_prediction(allocator: Allocator) -> Prediction {
 /// Reads the program and the model's predictions from the last state.
 fn read_case(handle: Io, allocator: Allocator, path: []u8, state: json::Value) -> Failure!Case {
     var c = Case {
+        target: string::new_alloc(allocator),
         bucket: string::new_alloc(allocator),
         header: string::new_alloc(allocator),
         has_caller: false,
         caller: Caller {
+            field: string::new_alloc(allocator),
             marked: false,
             args: array::new_alloc<string::String>(allocator),
             ret: string::new_alloc(allocator),
@@ -604,12 +611,17 @@ fn read_case(handle: Io, allocator: Allocator, path: []u8, state: json::Value) -
         try render_header(allocator, var c.header, hdr);
     }
     if state_var(state, "expected") |expected| {
+        let target = member_text(expected, "target");
+        if !mem::equal_bytes(target, "x86_64-unknown-linux-gnu") or member_length(expected, "opaque") > 0 {
+            try c.target.append_bytes_alloc(allocator, target);
+        }
         try predict(allocator, var c.spec, expected);
     }
     if state_var(state, "use") |u| {
         if member_bool(u, "call") {
             c.has_caller = true;
             c.caller.marked = member_bool(u, "marked");
+            try c.caller.field.append_bytes_alloc(allocator, member_text(u, "field"));
             if state_var(state, "caller") |types| {
                 if member(types, "ret") |ret| {
                     try render_kty(allocator, var c.caller.ret, ret);
@@ -736,11 +748,19 @@ fn same_prediction(a: Prediction, b: Prediction) -> bool {
 /// Appends the text that identifies a program: the header and, when there is
 /// one, `|marked|args|ret` of the caller.
 fn case_key(allocator: Allocator, var out: string::String, c: Case) -> mem::Error!void {
+    if c.target.len() > 0 {
+        try out.append_string_alloc(allocator, c.target);
+        try out.append_byte_alloc(allocator, '|');
+    }
     try out.append_string_alloc(allocator, c.header);
     if !c.has_caller {
         return;
     }
     try out.append_byte_alloc(allocator, cast<u8>(124));
+    if c.caller.field.len() > 0 {
+        try out.append_string_alloc(allocator, c.caller.field);
+        try out.append_byte_alloc(allocator, '|');
+    }
     if c.caller.marked {
         try out.append_bytes_alloc(allocator, "true");
     } else {
@@ -777,6 +797,9 @@ fn append_bucket(
         try append_joined(allocator, var out, c.findings, "+");
     }
     try out.append_byte_alloc(allocator, cast<u8>(47));
+    if c.target.len() > 0 {
+        return out.append_string_alloc(allocator, c.target);
+    }
     return out.append_bytes_alloc(allocator, feature(c, hdr, u));
 }
 
@@ -887,7 +910,18 @@ fn render_header(allocator: Allocator, var out: string::String, hdr: json::Value
     while element(hdr, index) |d| {
         index = index + 1;
         let kind = member_text(d, "kind");
-        if mem::equal_bytes(kind, "define") {
+        if mem::equal_bytes(kind, "opaque") {
+            try out.append_bytes_alloc(allocator, "struct ");
+            try out.append_bytes_alloc(allocator, member_text(d, "name"));
+            try out.append_byte_alloc(allocator, ';');
+        } else if mem::equal_bytes(kind, "add") or mem::equal_bytes(kind, "scale") {
+            let add = mem::equal_bytes(kind, "add");
+            try out.append_bytes_alloc(allocator, if add { "#define A " } else { "#define B A * " });
+            if member(d, "operand") |value| {
+                try out.append_bytes_alloc(allocator, member_text(value, "#bigint"));
+            }
+            if add { try out.append_bytes_alloc(allocator, "L + 2"); }
+        } else if mem::equal_bytes(kind, "define") {
             try out.append_bytes_alloc(allocator, "#define X 1");
         } else if mem::equal_bytes(kind, "ifdef") {
             try out.append_bytes_alloc(allocator, "#ifdef X");
@@ -903,7 +937,9 @@ fn render_header(allocator: Allocator, var out: string::String, hdr: json::Value
                 var i = 0;
                 while member_element(d, "params", i) |field| {
                     i = i + 1;
-                    try render_param(allocator, var out, field);
+                    if member(d, "operand") |bound| {
+                        try render_param(allocator, var out, field, member_text(bound, "#bigint"));
+                    }
                     if mem::equal_bytes(member_text(field, "form"), "bitfield") {
                         try out.append_bytes_alloc(allocator, " : 1");
                     }
@@ -955,14 +991,14 @@ fn render_proto(allocator: Allocator, var out: string::String, d: json::Value) -
                 try out.append_bytes_alloc(allocator, ", ");
             }
             index = index + 1;
-            try render_param(allocator, var out, p);
+            try render_param(allocator, var out, p, "8");
         }
     }
     return out.append_byte_alloc(allocator, cast<u8>(41));
 }
 
 /// Writes one parameter.
-fn render_param(allocator: Allocator, var out: string::String, p: json::Value) -> mem::Error!void {
+fn render_param(allocator: Allocator, var out: string::String, p: json::Value, bound: []u8) -> mem::Error!void {
     let form = member_text(p, "form");
     let name = member_text(p, "name");
     if mem::equal_bytes(form, "ellipsis") {
@@ -987,7 +1023,9 @@ fn render_param(allocator: Allocator, var out: string::String, p: json::Value) -
         } else {
             try out.append_bytes_alloc(allocator, name);
         }
-        return out.append_bytes_alloc(allocator, "[8]");
+        try out.append_byte_alloc(allocator, '[');
+        try out.append_bytes_alloc(allocator, bound);
+        return out.append_byte_alloc(allocator, ']');
     }
     if mem::len(name) == 0 {
         return;
@@ -1056,6 +1094,14 @@ fn render_kty(allocator: Allocator, var out: string::String, t: json::Value) -> 
     if mem::equal_bytes(base, "slice") {
         return out.append_bytes_alloc(allocator, "[]u8");
     }
+    if member(t, "bound") |bound| {
+        let size = member_text(bound, "#bigint");
+        if !mem::equal_bytes(size, "0") {
+            try out.append_byte_alloc(allocator, '[');
+            try out.append_bytes_alloc(allocator, size);
+            try out.append_byte_alloc(allocator, ']');
+        }
+    }
     let levels = member_length(t, "consts");
     if member_bool(t, "nullable") {
         try out.append_byte_alloc(allocator, cast<u8>(63));
@@ -1064,6 +1110,9 @@ fn render_kty(allocator: Allocator, var out: string::String, t: json::Value) -> 
     var index = levels;
     while index > 0 {
         index = index - 1;
+        if index + 1 < levels and member_bool(t, "innerNullable") {
+            try out.append_byte_alloc(allocator, '?');
+        }
         try out.append_bytes_alloc(allocator, "ptr<");
         if member_element(t, "consts", index) |c| {
             if bool_of(c) {
@@ -1071,7 +1120,11 @@ fn render_kty(allocator: Allocator, var out: string::String, t: json::Value) -> 
             }
         }
     }
-    try out.append_bytes_alloc(allocator, base);
+    if mem::equal_bytes(base, "callback") {
+        try out.append_bytes_alloc(allocator, "extern \"c\" fn(i32) -> i32");
+    } else {
+        try out.append_bytes_alloc(allocator, base);
+    }
     index = 0;
     while index < levels {
         index = index + 1;
@@ -1085,6 +1138,11 @@ fn render_kty(allocator: Allocator, var out: string::String, t: json::Value) -> 
 fn render_kdecl(allocator: Allocator, var out: string::String, d: json::Value) -> mem::Error!void {
     let kind = member_text(d, "kind");
     let name = member_text(d, "name");
+    if mem::equal_bytes(kind, "opaque") {
+        try out.append_bytes_alloc(allocator, "pub unsafe struct ");
+        try out.append_bytes_alloc(allocator, name);
+        return out.append_bytes_alloc(allocator, " {}");
+    }
     if mem::equal_bytes(kind, "const") {
         try out.append_bytes_alloc(allocator, "pub const ");
         try out.append_bytes_alloc(allocator, name);
@@ -1140,6 +1198,9 @@ fn render_kdecl(allocator: Allocator, var out: string::String, d: json::Value) -
         if member(p, "ty") |ty| {
             try render_kty(allocator, var out, ty);
         }
+    }
+    if member_bool(d, "variadic") {
+        try out.append_bytes_alloc(allocator, ", ...");
     }
     try out.append_bytes_alloc(allocator, ") -> ");
     if member(d, "ret") |ret| {
@@ -1316,11 +1377,19 @@ fn write_case(var encoder: json::Encoder, c: Case) -> mem::Error!void {
     try encoder.begin_object();
     let bucket = c.bucket.as_bytes();
     try encoder.write_bytes_field("bucket", bucket);
+    if c.target.len() > 0 {
+        let target = c.target.as_bytes();
+        try encoder.write_bytes_field("target", target);
+    }
     let header = c.header.as_bytes();
     try encoder.write_bytes_field("header", header);
     if c.has_caller {
         try encoder.begin_object_field("caller");
         try encoder.write_bool_field("marked", c.caller.marked);
+        if c.caller.field.len() > 0 {
+            let field = c.caller.field.as_bytes();
+            try encoder.write_bytes_field("field", field);
+        }
         try write_strings_field(var encoder, "args", c.caller.args);
         let ret = c.caller.ret.as_bytes();
         try encoder.write_bytes_field("ret", ret);

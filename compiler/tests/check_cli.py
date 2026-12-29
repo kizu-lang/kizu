@@ -839,7 +839,7 @@ def exercise_cimport(kizu, invoke, root):
         "/* ; } */ struct Bad { unsigned int flag : 1; };\r\n"
         "struct Holder { struct Bad bad; };\r\n"
         "int read_value(struct Holder);\r\n"
-        "int other(int x, ...);\r\n"
+        "int other(int x, ..., int y);\r\n"
         "union Data { int x; }; int after(void);\r\n"
     )
     partial = run(mixed, 3)
@@ -901,6 +901,67 @@ def exercise_cimport(kizu, invoke, root):
     assert (alias["renames"][0]["line"], alias["renames"][0]["column"]) == (2, 13)
     attributed = json.loads(run("struct __attribute__((packed)) P { int n; }; int use(struct P);", 3).stderr)
     assert attributed["diagnostics"][1]["dependency_chain"] == ["use", "P"]
+    for target in ("unknown", "i386-linux-gnu", "x86_64-pc-windows-msvc", "metal", "aarch64-freestanding"):
+        invalid = run("int f(void);", 2, args=("--target", target, "--report", "json"))
+        report = json.loads(invalid.stderr)
+        assert report["status"] == "fatal" and report["abi"] == "" and report["target"] == target
+        assert report["diagnostics"][0]["code"] == "E_TARGET"
+    run("", 2, args=("--target", "native", "--target", "wasm32-wasi"))
+    win = ("--target", "x86_64-w64-windows-gnu", "--report", "json")
+    mismatch = run("typedef long ssize_t; int f(ssize_t);", 1, args=win)
+    assert json.loads(mismatch.stderr)["diagnostics"][0]["code"] == "E_ABI_MISMATCH"
+    windows = (
+        "typedef void *HANDLE; typedef unsigned short WCHAR; typedef unsigned long DWORD;\n"
+        "typedef int BOOL; typedef uintptr_t ULONG_PTR; typedef BOOL (*EnumFn)(HANDLE, ULONG_PTR);\n"
+        "struct Info { DWORD id; WCHAR name[32]; EnumFn fn; }; BOOL enumerate(EnumFn, ULONG_PTR);"
+    )
+    result = run(windows, 0, args=win)
+    aliases = run(windows, 0, "import-c-header", win)
+    assert (result.stdout, result.stderr) == (aliases.stdout, aliases.stderr)
+    generated.write_text(result.stdout + """
+fn check_info(info: Info, callback: ?extern "c" fn(?ptr<void>, usize) -> i32) -> u32 {
+    let name: [32]u16 = info.name;
+    let count = unsafe enumerate(callback, 1);
+    return info.id + cast<u32>(name[0]) + cast<u32>(count);
+}
+""", encoding="utf-8")
+    invoke("check", generated)
+    opaque = run(
+        "typedef struct Database Database; typedef struct Statement Statement;\n"
+        "int close_database(Database *); int open_database(const char *, Database **);", 0,
+        args=("--target", "x86_64-unknown-linux-gnu", "--report", "json"),
+    )
+    generated.write_text(opaque.stdout + """
+fn wrong_instance(stmt: ptr<Statement>) -> i32 {
+    return unsafe close_database(stmt);
+}
+""", encoding="utf-8")
+    invoke("check", generated, error="expects ptr<Database>, got ptr<Statement>")
+    generated.write_text(opaque.stdout + """
+fn wrong_output(name: ptr<const i8>, out: ptr<ptr<Database>>) -> i32 {
+    return unsafe open_database(name, out);
+}
+""", encoding="utf-8")
+    invoke("check", generated, error="ptr<?ptr<Database>>")
+    callback = run("typedef int (*Visitor)(int); Visitor find_visitor(void);", 0)
+    generated.write_text(callback.stdout + """
+fn missing_marker() -> i32 {
+    let callback = unsafe find_visitor() orelse return 0;
+    return callback(7);
+}
+""", encoding="utf-8")
+    invoke("check", generated, error="C call through `callback` requires `unsafe`")
+    record_callback = run("struct P { int x; }; int run(int (*)(struct P));", 0)
+    report = json.loads(record_callback.stderr)
+    assert any(d["code"] == "I_CALLBACK_EXPORT" and d["name"] == "run" for d in report["diagnostics"])
+    for invalid_field in ("[0]u8", "[2][]u8", "[2][3]Local"):
+        generated.write_text(
+            'struct Local { n: i32, }\nextern "c" struct Bad { field: ' + invalid_field + ', }\n',
+            encoding="utf-8",
+        )
+        invoke("check", generated, error="positive integer" if invalid_field == "[0]u8" else "extern struct field")
+    generated.write_text('extern "c" fn bad(data: [4]u8) -> void\n', encoding="utf-8")
+    invoke("check", generated, error="which C cannot receive")
 
 
 def exercise(kizu, root):
@@ -994,7 +1055,7 @@ def exercise(kizu, root):
         "pub const API_FLAG: i32 = 16;", "pub const API_MASK: u32 = 255;", "pub const LEVEL_TOP: i32 = 5;",
     ):
         assert line in declarations.splitlines(), (line, declarations)
-    assert "API_MAX" not in declarations and "API_NAME" not in declarations, declarations
+    assert "API_MAX" not in declarations and 'pub const API_NAME: []u8 = "api";' in declarations, declarations
     invoke("check", generated)
     invoke("lint", generated)
     invoke("fmt", "--check", generated)
