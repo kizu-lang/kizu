@@ -255,6 +255,12 @@ fn (self: Metal) send2(object: usize, name: ptr<const u8>, first: usize, second:
     return unsafe send(object, self.selector(name), first, second);
 }
 
+fn (self: Metal) send2_void(object: usize, name: ptr<const u8>, first: usize, second: usize) -> void {
+    let send = unsafe cast<extern "c" fn(usize, usize, usize, usize) -> void>(function(self.msg_send));
+    unsafe send(object, self.selector(name), first, second);
+    return;
+}
+
 fn (self: Metal) send3(object: usize, name: ptr<const u8>, first: usize, second: usize, third: usize) -> usize {
     let send = unsafe cast<extern "c" fn(usize, usize, usize, usize, usize) -> usize>(function(self.msg_send));
     return unsafe send(object, self.selector(name), first, second, third);
@@ -304,11 +310,14 @@ pub fn (self: Metal) new_pipeline(
     var _r: mem::Region,
     library: Module,
     name: []u8,
-    full_subgroups: bool,
+    entry: Entry,
     wg_x: i64,
     wg_y: i64,
-    wg_z: i64
+    wg_z: i64,
+    scratch_count: i64
 ) -> std::gpu::Error!Program {
+    let capacity = cast<i64>(self.send0(self.device, c"maxThreadgroupMemoryLength"));
+    let reserved = try scratch_bytes(entry, scratch_count, 16, capacity);
     let pool = self.pool();
     defer self.drain(pool);
     let text = self.new_string(name);
@@ -325,13 +334,17 @@ pub fn (self: Metal) new_pipeline(
     if pipeline == 0 {
         return std::gpu::Error::DriverError;
     }
+    if cast<i64>(self.send0(pipeline, c"staticThreadgroupMemoryLength")) + reserved > capacity {
+        self.release(pipeline);
+        return std::gpu::Error::MissingFeature;
+    }
     let limit = cast<i64>(self.send0(pipeline, c"maxTotalThreadsPerThreadgroup"));
     if wg_x > limit or wg_y > limit / wg_x or wg_z > limit / (wg_x * wg_y) or
-        (full_subgroups and !full_subgroups_fit(wg_x * wg_y * wg_z, cast<i64>(self.send0(pipeline, c"threadExecutionWidth")))) {
+        (entry.full_subgroups and !full_subgroups_fit(wg_x * wg_y * wg_z, cast<i64>(self.send0(pipeline, c"threadExecutionWidth")))) {
         self.release(pipeline);
         return std::gpu::Error::InvalidWorkgroupSize;
     }
-    return Program { object: pipeline, layout: 0, shared_bytes: 0 };
+    return Program { object: pipeline, layout: 0, shared_bytes: reserved, scratch_count: scratch_count };
 }
 
 pub fn (self: Metal) grid_fits(_x: i64, _y: i64, _z: i64) -> bool {
@@ -382,7 +395,7 @@ fn (self: Metal) set_bytes(commands: Commands, bytes: []u8, index: i64) -> void 
 
 pub fn (self: Metal) record(
     commands: Commands,
-    pipeline: usize,
+    program: Program,
     arguments: Arguments,
     groups_x: i64,
     groups_y: i64,
@@ -395,7 +408,10 @@ pub fn (self: Metal) record(
     if !first {
         self.send1_void(commands.encoder, c"memoryBarrierWithScope:", barrier_scope_buffers);
     }
-    self.send1_void(commands.encoder, c"setComputePipelineState:", pipeline);
+    self.send1_void(commands.encoder, c"setComputePipelineState:", program.object);
+    if program.shared_bytes > 0 {
+        self.send2_void(commands.encoder, c"setThreadgroupMemoryLength:atIndex:", cast<usize>(program.shared_bytes), 0);
+    }
     for 0..arguments.count |slot| {
         let kind = arguments.kinds[slot];
         if is_view(kind) {
@@ -416,6 +432,12 @@ pub fn (self: Metal) record(
         }
     }
     var length_bytes = arguments.views * 8;
+    if program.scratch_count > 0 {
+        for 0..8 |byte| {
+            lengths[length_bytes + byte] = cast<u8>((program.scratch_count >> (byte * 8)) & 255);
+        }
+        length_bytes = length_bytes + 8;
+    }
     if length_bytes == 0 {
         length_bytes = 8;
     }

@@ -86,6 +86,85 @@ def exercise_gpu_convergence(invoke, root):
             invoke("build", "--target", target, *flags, "-o", root / ("output." + target), kernel)
 
 
+def exercise_gpu_storage(invoke, root):
+    source = root / "storage.kizu"
+    entry = 'export "gpu" fn run(cells: []sync::AtomicU32) -> void {\n'
+    relaxed = "GPU atomics require Ordering::Relaxed"
+    mixed = "GPU phi cannot mix address spaces"
+    cases = (
+        ("let _ = cells[0].load(sync::Ordering::Acquire);", relaxed),
+        ("cells[0].store(1, sync::Ordering::Release);", relaxed),
+        ("let _ = cells[0].fetch_add(1, sync::Ordering::AcqRel);", relaxed),
+        ("let _ = cells[0].fetch_add(1, sync::Ordering::SeqCst);", relaxed),
+        ("let _ = cells[0].fetch_sub(1, sync::Ordering::Relaxed);", "only load, store and fetch_add"),
+        ("let order = sync::Ordering::Acquire; if gpu::local_index() == 0 { let _ = cells[0].load(order); }", relaxed),
+        ("let x = cells[0]; let _ = x;", "cannot copy an indexed atomic cell"),
+        ("let a = gpu::group_scratch<sync::AtomicU32>(); a[0] = sync::atomic_u32(1);",
+         "ordinary access to GPU atomic storage"),
+        ("var a = gpu::group_array<[4]sync::AtomicU32>(); a[0] = sync::atomic_u32(1);",
+         "ordinary access to GPU atomic storage"),
+        ("var a = gpu::group_array<[4]sync::AtomicI32>(); let x = a[0]; let _ = x;",
+         "cannot copy an indexed atomic cell"),
+        ("var a = gpu::group_array<[4]sync::AtomicI32>(); a[4].store(1, sync::Ordering::Relaxed);",
+         "index 4 is outside"),
+        ("let x = sync::atomic_u32(0); let _ = x.fetch_add(1, sync::Ordering::Relaxed);",
+         "require a device or workgroup atomic cell"),
+        ("let _ = gpu::group_scratch<sync::AtomicU64>();", "group_scratch element must be"),
+        ("let a = gpu::group_scratch<u32>(); let b = gpu::group_scratch<i32>(); a[0] = cast<u32>(b[0]);",
+         "only one group_scratch allocation"),
+        ("let a = gpu::group_scratch<sync::AtomicU32>();"
+         "let c = if gpu::local_index() == 0 { a } else { cells };"
+         "let _ = c[0].fetch_add(1, sync::Ordering::Relaxed);", mixed),
+        ("if cells[0].load(sync::Ordering::Relaxed) == 0 { gpu::barrier(); }",
+         "workgroup barrier requires workgroup-uniform control flow"),
+    )
+
+    def reject(code, error):
+        imports = "import std::sync;\n" if "sync::" in code else ""
+        if "gpu::" in code:
+            imports += "import std::gpu;\n"
+        source.write_text(imports + code, encoding="utf-8")
+        invoke("check", source, error=error)
+        invoke("build", "--target", "metal", "--opt", "--gpu-unchecked", source, error=error)
+
+    for body, error in cases:
+        reject(entry + body + "\nreturn;\n}\n", error)
+    reject('export "gpu" fn run(cells: []sync::AtomicI64) { let _ = cells; }\n', "a gpu export takes")
+    reject("fn escape() -> []u32 { return gpu::group_scratch<u32>(); }\n",
+           "group_scratch requires a GPU entry point")
+    reject("fn alias(a: []sync::AtomicU32) -> []sync::AtomicU32 { return a; }\n"
+           + entry + "let a = gpu::group_scratch<sync::AtomicU32>(); let _ = alias(a); return; }\n",
+           "GPU storage may not escape")
+    reject("fn add(a: []sync::AtomicU32) { let _ = a[0].fetch_add(1, sync::Ordering::SeqCst); }\n"
+           + entry + "add(cells); return; }\n", relaxed)
+    reject("fn add(a: []sync::AtomicU32) { let _ = a[0].fetch_add(1, sync::Ordering::Relaxed); }\n"
+           + entry + "var private = [1]sync::AtomicU32{sync::atomic_u32(0)}; add(private.as_slice()); return; }\n",
+           "require device or workgroup atomic storage")
+    reject("fn select(a: []sync::AtomicU32, b: []sync::AtomicU32, lane: i64) {\n"
+           "    let view = if lane == 0 { a } else { b };\n"
+           "    let _ = view[0].fetch_add(1, sync::Ordering::Relaxed);\n}\n"
+           + entry + "select(cells, gpu::group_scratch<sync::AtomicU32>(), gpu::local_index()); return; }\n", mixed)
+    roots = (
+        "import std::gpu;\nimport std::sync;\n"
+        'export "gpu" fn choose(var out: []u32) -> void {\n'
+        "    var fixed = gpu::group_array<[64]sync::AtomicU32>();\n"
+        "    let a = fixed.as_slice();\n"
+        "    let b = gpu::group_scratch<sync::AtomicU32>();\n"
+        "    let view = if gpu::local_index() == 0 { a } else { b };\n"
+        "    out[0] = view[0].load(sync::Ordering::Relaxed);\n"
+        "    return;\n}\n"
+    )
+    source.write_text(roots, encoding="utf-8")
+    invoke("build", "--target", "spirv", "-o", root / "views.spirv", source,
+           error="cannot select between distinct local arrays")
+    source.write_text(roots.replace("gpu::group_scratch<sync::AtomicU32>()", "a[1..64]"), encoding="utf-8")
+    invoke("build", "--target", "spirv", "-o", root / "views.spirv", source)
+    fixture = Path(__file__).resolve().parents[2] / "tests/behavior/fixtures/gpu/atomic_storage.kizu"
+    for target in ("metal", "spirv", "ptx"):
+        for flags in ((), ("--opt", "--gpu-unchecked")):
+            invoke("build", "--target", target, *flags, "-o", root / ("storage." + target), fixture)
+
+
 def exercise_main_exit_status(invoke, root):
     package = root / "exit_status"
     (package / "src" / "helper").mkdir(parents=True)
@@ -1313,6 +1392,7 @@ def exercise(kizu, root):
         )
 
     exercise_gpu_convergence(invoke, root)
+    exercise_gpu_storage(invoke, root)
     exercise_main_exit_status(invoke, root)
     exercise_file_times(invoke, root)
     exercise_hostname_targets(invoke, root)

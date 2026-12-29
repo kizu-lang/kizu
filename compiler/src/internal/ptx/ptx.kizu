@@ -52,6 +52,8 @@ struct HelperReq {
 
 struct Emitter {
     usage: ir::GpuUsage,
+    function_name: ir::Name,
+    scratch_slot: i64,
     sm: i64,
     isa: i64,
     vote_pending: bool,
@@ -847,7 +849,7 @@ fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, 
     self.use_counts = map::new<i64, i64>(var r);
     self.block_ids = map::new<i64, i64>(var r);
     self.aliased_slots = map::new<i64, bool>(var r);
-    self.shared_total = 0;
+    self.shared_total = self.usage.group_storage(node.name).fixed_bytes;
     self.dyn_offset = 0;
 
     var p_idx: i64 = 0;
@@ -885,11 +887,6 @@ fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, 
         while bn.instrs.get(i_idx) |instr| {
             i_idx = i_idx + 1;
             let in_node = module.instrs.at(instr.node);
-            if in_node.op == ir::Op::GpuGroupArray {
-                if val_type_named(module, in_node.result.type_name) |gvt| {
-                    self.shared_total = self.shared_total + shared_slot_bytes(gvt.count * scalar_bytes(gvt.elem));
-                }
-            }
             if in_node.op == ir::Op::Const {
                 if module.names.is(in_node.result.type_name, "f64") {
                     let _ = self.wide_consts.put(var r, ir::name_id(in_node.result.name), in_node.immediate);
@@ -951,6 +948,7 @@ fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, 
                 match in_node.op {
                     BufferNew => { next_sp = 1; },
                     GpuGroupArray => { next_sp = 2; },
+                    GpuGroupScratch => { next_sp = 2; },
                     LocalSlot => {
                         let src = in_node.args.get_or_panic(0);
                         if val_type_named(module, src.type_name) |svt| {
@@ -1275,6 +1273,7 @@ fn (var self: Emitter) emit_function(
     ret_mat_role: i64
 ) -> ?diagnostic::Diagnostic {
     self.role = role;
+    self.function_name = node.name;
     self.is_1d_wg = role == Role::Kernel and node.workgroup_x > 0 and node.workgroup_y <= 1 and node.workgroup_z <= 1;
     self.cur_ret_mat_role = ret_mat_role;
     self.body = string::new(var r);
@@ -1299,7 +1298,8 @@ fn (var self: Emitter) emit_function(
     var header = string::new(var r);
     if role == Role::Kernel {
         self.entry_shared.push(var r, if self.dyn_shared { self.shared_total } else { 0 });
-        if self.dyn_shared {
+        let scratch = !ir::is_empty(self.usage.group_storage(node.name).scratch);
+        if self.dyn_shared or scratch {
             self.uses_dyn_shared = true;
         }
         var view_count: i64 = 0;
@@ -1313,7 +1313,8 @@ fn (var self: Emitter) emit_function(
                 view_count = view_count + 1;
             }
         }
-        let total_slots = node.params.len() + view_count + 1;
+        self.scratch_slot = node.params.len() + view_count;
+        let total_slots = self.scratch_slot + if scratch { 2 } else { 1 };
         header.append_bytes(var r, ".visible .entry ");
         header.append_bytes(var r, ptx_name);
         header.append_bytes(var r, " (\n    .param .align 8 .b8 kz_params[");
@@ -1728,6 +1729,8 @@ pub fn emit_in_region_opt(
     }
     var emitter = Emitter {
         usage: move usage,
+        function_name: ir::empty_name(),
+        scratch_slot: 0,
         sm: target.sm,
         isa: target.isa,
         vote_pending: false,

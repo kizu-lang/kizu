@@ -1,0 +1,264 @@
+import std::gpu;
+import std::io;
+import std::mem;
+import std::testing;
+
+fn check_reservations(stdio: Io, var device: gpu::Device, var r: mem::Region, library: gpu::Library) -> gpu::Error!void {
+    var clear = try device.create_pipeline(stdio, var r, library, "clear_count");
+    defer clear.close(var device);
+    var reserve = try device.create_pipeline(stdio, var r, library, "reserve");
+    defer reserve.close(var device);
+    var read = try device.create_pipeline(stdio, var r, library, "read_count");
+    defer read.close(var device);
+    var counts = try device.create_buffer<u32>(stdio, 3);
+    defer counts.close(var device);
+    var result = try device.create_buffer<u32>(stdio, 1025);
+    defer result.close(var device);
+    let initial = [3]u32{ 33, 77, 1 };
+    try device.write_buffer<u32>(stdio, var counts, 0, initial.as_slice());
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(clear);
+        try enc.arg_slice_mut<u32>(var counts, 1, 1);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.bind_pipeline(reserve);
+        expect_failure(enc.arg_slice<u32>(counts, 1, 1), gpu::Error::SignatureMismatch);
+        expect_failure(enc.arg_atomic_slice<u32>(var counts, 1, 3), gpu::Error::LengthMismatch);
+        try enc.arg_atomic_slice<u32>(var counts, 1, 1);
+        expect_failure(enc.arg_slice<u32>(counts, 1, 1), gpu::Error::AliasedMutableBuffer);
+        try enc.arg_slice<u32>(counts, 2, 1);
+        expect_failure(enc.arg_slice_mut<u32>(var counts, 0, 2), gpu::Error::AliasedMutableBuffer);
+        try enc.arg_slice_mut<u32>(var result, 0, 1024);
+        try enc.dispatch(gpu::grid_1d(16));
+        try enc.bind_pipeline(read);
+        try enc.arg_slice<u32>(counts, 1, 1);
+        try enc.arg_slice_mut<u32>(var result, 1024, 1);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.submit_and_wait(var device, stdio);
+    }
+    var tickets = [1025]u32{};
+    var after = [3]u32{};
+    try device.read_buffer<u32>(stdio, result, 0, var tickets.as_mut_slice());
+    try device.read_buffer<u32>(stdio, counts, 0, var after.as_mut_slice());
+    testing::expect_equal<u32>(33, after[0]);
+    testing::expect_equal<u32>(1024, after[1]);
+    testing::expect_equal<u32>(1, after[2]);
+    testing::expect_equal<u32>(1024, tickets[1024]);
+    var seen = [1024]u8{};
+    for 0..1024 |i| {
+        let ticket = cast<i64>(tickets[i]);
+        testing::expect(ticket < 1024);
+        testing::expect_equal<u8>(0, seen[ticket]);
+        seen[ticket] = 1;
+    }
+    return;
+}
+
+fn check_signed_add(stdio: Io, var device: gpu::Device, var r: mem::Region, library: gpu::Library) -> gpu::Error!void {
+    var add = try device.create_pipeline(stdio, var r, library, "signed_add");
+    defer add.close(var device);
+    var values = try device.create_buffer<i32>(stdio, 4);
+    defer values.close(var device);
+    var enc = try device.begin_commands(stdio);
+    errdefer enc.cancel(var device);
+    try enc.bind_pipeline(add);
+    try enc.arg_atomic_slice<i32>(var values, 0, 1);
+    try enc.arg_slice_mut<i32>(var values, 1, 3);
+    try enc.dispatch(gpu::grid_1d(1));
+    try enc.submit_and_wait(var device, stdio);
+    var output = [4]i32{};
+    try device.read_buffer<i32>(stdio, values, 0, var output.as_mut_slice());
+    testing::expect_equal<i32>(2147483641, output[0]);
+    testing::expect_equal<i32>(2147483647, output[1]);
+    testing::expect_equal<i32>(-2147483648, output[2]);
+    testing::expect_equal<i32>(2147483641, output[3]);
+    return;
+}
+
+fn check_histograms(stdio: Io, var device: gpu::Device, var r: mem::Region, library: gpu::Library) -> gpu::Error!void {
+    var direct = try device.create_pipeline(stdio, var r, library, "direct");
+    defer direct.close(var device);
+    var grouped = try device.create_pipeline(stdio, var r, library, "histogram");
+    defer grouped.close(var device);
+    var scratch = try device.create_pipeline_1d_with_scratch(stdio, var r, library, "scratch_histogram", 256, 256);
+    defer scratch.close(var device);
+    var keys = [4096]u32{};
+    var expected = [256]u32{};
+    for 0..4096 |i| {
+        let key = if i % 3 == 0 { 7 } else { (i * 29 + i / 37) % 256 };
+        keys[i] = cast<u32>(key);
+        expected[key] = expected[key] + 1;
+    }
+    var input = try device.create_buffer<u32>(stdio, 4096);
+    defer input.close(var device);
+    var output = try device.create_buffer<u32>(stdio, 256);
+    defer output.close(var device);
+    try device.write_buffer<u32>(stdio, var input, 0, keys.as_slice());
+    let empty = [256]u32{};
+    for 0..3 |variant| {
+        try device.write_buffer<u32>(stdio, var output, 0, empty.as_slice());
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        if variant == 0 {
+            try enc.bind_pipeline(direct);
+        } else if variant == 1 {
+            try enc.bind_pipeline(grouped);
+        } else {
+            try enc.bind_pipeline(scratch);
+        }
+        try enc.arg_view<u32>(input);
+        expect_failure(enc.arg_atomic_slice<u32>(var input, 4095, 1), gpu::Error::AliasedMutableBuffer);
+        try enc.arg_atomic_slice<u32>(var output, 0, 256);
+        try enc.dispatch(gpu::grid_1d(16));
+        try enc.submit_and_wait(var device, stdio);
+        var bins = [256]u32{};
+        try device.read_buffer<u32>(stdio, output, 0, var bins.as_mut_slice());
+        for 0..256 |i| {
+            testing::expect_equal<u32>(expected[i], bins[i]);
+        }
+    }
+    return;
+}
+
+fn check_reverse(stdio: Io, var device: gpu::Device, var r: mem::Region, library: gpu::Library) -> gpu::Error!void {
+    var fixed = try device.create_pipeline(stdio, var r, library, "fixed_reverse");
+    defer fixed.close(var device);
+    var scratch = try device.create_pipeline_with_scratch(stdio, var r, library, "scratch_reverse", 2056);
+    defer scratch.close(var device);
+    var odd = try device.create_pipeline_with_scratch(stdio, var r, library, "scratch_reverse", 2053);
+    defer odd.close(var device);
+    var output = try device.create_buffer<i32>(stdio, 2056);
+    defer output.close(var device);
+    for 0..3 |variant| {
+        let count = if variant == 2 { 2053 } else { 2056 };
+        let empty = [2056]i32{};
+        try device.write_buffer<i32>(stdio, var output, 0, empty.as_slice());
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        if variant == 0 {
+            try enc.bind_pipeline(fixed);
+        } else if variant == 1 {
+            try enc.bind_pipeline(scratch);
+        } else {
+            try enc.bind_pipeline(odd);
+        }
+        try enc.arg_slice_mut<i32>(var output, 0, count);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.submit_and_wait(var device, stdio);
+        var data = [2056]i32{};
+        try device.read_buffer<i32>(stdio, output, 0, var data.as_mut_slice());
+        for 0..count |i| {
+            testing::expect_equal<i32>(cast<i32>((count - 1 - i) * 3 + 1), data[i]);
+        }
+        for count..2056 |i| {
+            testing::expect_equal<i32>(0, data[i]);
+        }
+    }
+    return;
+}
+
+fn check_atomic_bounds(stdio: Io, var device: gpu::Device, var r: mem::Region, library: gpu::Library) -> gpu::Error!void {
+    if device.create_pipeline(stdio, var r, library, "checked_scratch") |invalid| {
+        invalid.close(var device);
+        testing::fail("missing scratch size");
+    } else |failed| {
+        testing::expect(failed == gpu::Error::SignatureMismatch);
+    }
+    if device.create_pipeline_with_scratch(stdio, var r, library, "checked_atomic", 64) |invalid| {
+        invalid.close(var device);
+        testing::fail("unexpected scratch size");
+    } else |failed| {
+        testing::expect(failed == gpu::Error::SignatureMismatch);
+    }
+    if device.create_pipeline_with_scratch(stdio, var r, library, "checked_scratch", 0) |invalid| {
+        invalid.close(var device);
+        testing::fail("empty scratch allocation");
+    } else |failed| {
+        testing::expect(failed == gpu::Error::LengthMismatch);
+    }
+    if device.create_pipeline_with_scratch(stdio, var r, library, "checked_scratch", 1048576) |invalid| {
+        invalid.close(var device);
+        testing::fail("oversized scratch allocation");
+    } else |failed| {
+        testing::expect(failed == gpu::Error::MissingFeature);
+    }
+    var checked = try device.create_pipeline(stdio, var r, library, "checked_atomic");
+    defer checked.close(var device);
+    var short = try device.create_pipeline_with_scratch(stdio, var r, library, "checked_scratch", 63);
+    defer short.close(var device);
+    var full = try device.create_pipeline_with_scratch(stdio, var r, library, "checked_scratch", 64);
+    defer full.close(var device);
+    var output = try device.create_buffer<u32>(stdio, 64);
+    defer output.close(var device);
+    var cells = try device.create_buffer<u32>(stdio, 64);
+    defer cells.close(var device);
+    var marker = [64]u32{};
+    for 0..64 |i| {
+        marker[i] = 0xffffffff;
+    }
+    for 0..4 |variant| {
+        try device.write_buffer<u32>(stdio, var output, 0, marker.as_slice());
+        try device.write_buffer<u32>(stdio, var cells, 0, marker.as_slice());
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        if variant == 0 or variant == 3 {
+            try enc.bind_pipeline(checked);
+            try enc.arg_atomic_slice<u32>(var cells, 0, if variant == 0 { 63 } else { 64 });
+        } else if variant == 1 {
+            try enc.bind_pipeline(short);
+        } else {
+            try enc.bind_pipeline(full);
+        }
+        try enc.arg_view_mut<u32>(var output);
+        try enc.dispatch(gpu::grid_1d(1));
+        if variant < 2 {
+            expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+        } else {
+            try enc.submit_and_wait(var device, stdio);
+        }
+        var data = [64]u32{};
+        try device.read_buffer<u32>(stdio, output, 0, var data.as_mut_slice());
+        for 0..64 |i| {
+            testing::expect_equal<u32>(if variant == 2 { cast<u32>(i) } else { marker[i] }, data[i]);
+        }
+        if variant == 0 {
+            try device.read_buffer<u32>(stdio, cells, 0, var data.as_mut_slice());
+            testing::expect_equal<u32>(marker[63], data[63]);
+        } else if variant == 3 {
+            try device.read_buffer<u32>(stdio, cells, 0, var data.as_mut_slice());
+            for 0..64 |i| {
+                testing::expect_equal<u32>(0, data[i]);
+            }
+        }
+    }
+    return;
+}
+
+fn run_atomic_storage(stdio: Io, var device: gpu::Device, var r: mem::Region, kernels: []u8) -> gpu::Error!void {
+    var library = try device.create_library(stdio, var r, kernels);
+    defer library.close(var device);
+    try check_reservations(stdio, var device, var r, library);
+    try check_signed_add(stdio, var device, var r, library);
+    try check_histograms(stdio, var device, var r, library);
+    try check_reverse(stdio, var device, var r, library);
+    try check_atomic_bounds(stdio, var device, var r, library);
+    return;
+}
+
+test "typed GPU atomics preserve tickets and workgroup storage across checked dispatches" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        let target = target_of(device.backend());
+        let plain = compile_fixture(var r, "atomic_storage", target);
+        must(run_atomic_storage(stdio, var device, var r, plain.as_bytes()));
+        let optimized = compile_fixture_opt(var r, "atomic_storage", target);
+        must(run_atomic_storage(stdio, var device, var r, optimized.as_bytes()));
+    }
+}

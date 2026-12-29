@@ -1379,7 +1379,63 @@ fn (var self: Emitter) skip_access_when(var r: mem::Region, module: ir::Module, 
     return;
 }
 
+fn (var self: Emitter) emit_atomic(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let pointer = node.args.get_or_panic(0);
+    let cell = self.usage.address(self.function_name, pointer.name) orelse
+        return unsupported_ptx(var r, module, node.span, "unknown atomic address `", pointer.name);
+    let base = self.reg_of(cell.base.name);
+    let address = self.emit_elem_addr_val(var r, module, base, cell.index, 4);
+    let shared = self.space_of(cell.base.name) == 2;
+    self.guard_access(var r, module, node);
+    if node.op == ir::Op::AtomicStore {
+        self.b_str(var r, if shared { "    st.relaxed.cta.shared.u32 [" } else { "    st.relaxed.gpu.global.u32 [" });
+        self.b_rd(var r, address);
+        self.b_str(var r, "], ");
+    } else {
+        let vt = val_type_named(module, node.result.type_name) orelse
+            return unsupported_ptx(var r, module, node.span, "atomic result `", node.result.type_name);
+        let dst = self.ensure_val_reg(var r, node.result.name, vt);
+        if node.op == ir::Op::AtomicLoad {
+            self.b_str(var r, if shared { "    ld.relaxed.cta.shared.u32 " } else { "    ld.relaxed.gpu.global.u32 " });
+        } else {
+            self.b_str(var r, if shared { "    atom.relaxed.cta.shared.add.u32 " } else { "    atom.relaxed.gpu.global.add.u32 " });
+        }
+        self.b_r(var r, dst);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, address);
+        self.b_str(var r, if node.op == ir::Op::AtomicLoad { "]" } else { "], " });
+    }
+    if node.op != ir::Op::AtomicLoad {
+        let value = self.reg_of(node.args.get_or_panic(1).name);
+        self.b_r(var r, value);
+    }
+    self.b_str(var r, ";\n");
+    return null;
+}
+
+fn (var self: Emitter) emit_shared_base(var r: mem::Region, dst: i64, offset: i64) -> void {
+    self.b_str(var r, "    mov.u64 ");
+    self.b_rd(var r, dst);
+    self.b_str(var r, ", __kz_dyn_sh;\n");
+    if offset != 0 {
+        self.b_str(var r, "    add.u64 ");
+        self.b_rd(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_int(var r, offset);
+        self.b_str(var r, ";\n");
+    }
+    return;
+}
+
 fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if self.usage.folds_address(module, self.function_name, node) {
+        return null;
+    }
+    if ir::is_atomic_op(node.op) {
+        return self.emit_atomic(var r, module, node);
+    }
     if self.arch_gate(var r, module, node) |failed| {
         return move failed;
     }
@@ -1447,29 +1503,30 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             self.b_str(var r, ";\n");
             return null;
         },
+        GpuGroupScratch => {
+            let vt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "group_scratch of type `", node.result.type_name
+            );
+            let dst = self.ensure_val_reg(var r, result, vt);
+            let offset = if self.dyn_shared { self.shared_total } else { 0 };
+            self.emit_shared_base(var r, dst, offset);
+            let slot = self.scratch_slot;
+            self.b_str(var r, "    ld.param.u64 ");
+            self.b_rd(var r, dst + 1);
+            self.b_str(var r, ", [kz_params + ");
+            self.b_int(var r, slot * 8);
+            self.b_str(var r, "];\n");
+            return null;
+        },
         GpuGroupArray => {
-            if self.role == Role::Helper {
-                return fail_ptx(var r, module, node.span, "`std::gpu::group_array` not allowed in helper `", result, "`");
-            }
             let vt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
                 var r, module, node.span, "group_array of type `", node.result.type_name
             );
             let bytes = vt.count * scalar_bytes(vt.elem);
             if self.dyn_shared {
                 let dyn_dst = self.ensure_val_reg(var r, result, vt);
-                self.b_str(var r, "    mov.u64 ");
-                self.b_rd(var r, dyn_dst);
-                self.b_str(var r, ", __kz_dyn_sh;\n");
                 let offset = self.dyn_offset;
-                if offset != 0 {
-                    self.b_str(var r, "    add.u64 ");
-                    self.b_rd(var r, dyn_dst);
-                    self.b_str(var r, ", ");
-                    self.b_rd(var r, dyn_dst);
-                    self.b_str(var r, ", ");
-                    self.b_int(var r, offset);
-                    self.b_str(var r, ";\n");
-                }
+                self.emit_shared_base(var r, dyn_dst, offset);
                 self.dyn_offset = offset + shared_slot_bytes(bytes);
                 return null;
             }

@@ -3,13 +3,13 @@ import std::array;
 import std::mem;
 import std::string;
 
-pub fn signature_records(var r: mem::Region, module: ir::Module, usage: ir::GpuUsage) -> string::String {
+pub fn signature_records(var r: mem::Region, module: ir::Module, usage: ir::GpuUsage, checked: bool) -> string::String {
     let no_shared = array::new<i64>(var r);
-    return signature_records_shared(var r, module, usage, no_shared);
+    return signature_records_shared(var r, module, usage, no_shared, checked);
 }
 
 pub fn append_signature_comments(var r: mem::Region, var out: string::String, module: ir::Module, usage: ir::GpuUsage, shared: array::Array<i64>) -> void {
-    let records = signature_records_shared(var r, module, usage, shared);
+    let records = signature_records_shared(var r, module, usage, shared, false);
     let record_bytes = records.as_bytes();
     var line_start = 0;
     while line_start < mem::len(record_bytes) {
@@ -24,7 +24,7 @@ pub fn append_signature_comments(var r: mem::Region, var out: string::String, mo
     return;
 }
 
-fn signature_records_shared(var r: mem::Region, module: ir::Module, usage: ir::GpuUsage, shared: array::Array<i64>) -> string::String {
+fn signature_records_shared(var r: mem::Region, module: ir::Module, usage: ir::GpuUsage, shared: array::Array<i64>, checked: bool) -> string::String {
     var out = string::new(var r);
     var count = 0;
     var index = 0;
@@ -46,14 +46,18 @@ fn signature_records_shared(var r: mem::Region, module: ir::Module, usage: ir::G
         if !module.names.is(node.export_abi, "gpu") {
             continue;
         }
-        let shared_bytes = shared.get(entry) orelse 0;
+        let shared_bytes = shared.get(entry);
         entry = entry + 1;
-        append_entry_record(var r, var out, module, node, shared_bytes, usage.needs_full_subgroups(node.name));
+        var storage = usage.group_storage(node.name);
+        if checked and usage.has_barrier(node.name) {
+            storage.fixed_bytes = storage.fixed_bytes + 4;
+        }
+        append_entry_record(var r, var out, module, node, shared_bytes, usage, storage);
     }
     return move out;
 }
 
-fn append_entry_record(var r: mem::Region, var out: string::String, module: ir::Module, node: ir::FunctionNode, shared_bytes: i64, full_subgroups: bool) -> void {
+fn append_entry_record(var r: mem::Region, var out: string::String, module: ir::Module, node: ir::FunctionNode, shared_bytes: ?i64, usage: ir::GpuUsage, storage: ir::GpuStorage) -> void {
     out.append_bytes(var r, "kizu-gpu-v1 entry=");
     let retained = ir::name_text(module.names, node.name);
     let bytes = retained.as_bytes();
@@ -72,11 +76,23 @@ fn append_entry_record(var r: mem::Region, var out: string::String, module: ir::
     } else {
         out.append_bytes(var r, " workgroup=spec:64");
     }
-    if shared_bytes > 0 {
-        out.append_bytes(var r, " shared=");
-        append_i64(var r, var out, shared_bytes);
+    if shared_bytes |dynamic| {
+        if dynamic > 0 {
+            out.append_bytes(var r, " shared=");
+            append_i64(var r, var out, dynamic);
+        }
+    } else if storage.fixed_bytes > 0 {
+        out.append_bytes(var r, " static=");
+        append_i64(var r, var out, storage.fixed_bytes);
     }
-    if full_subgroups {
+    if shape_named(module, storage.scratch) |scratch| {
+        out.append_bytes(var r, " scratch=");
+        if ir::gpu_atomic_view(module, storage.scratch) {
+            out.append_bytes(var r, "atomic_");
+        }
+        out.append_bytes(var r, kizu_spelling(scratch.element));
+    }
+    if usage.needs_full_subgroups(node.name) {
         out.append_bytes(var r, " subgroups=full");
     }
     out.append_bytes(var r, " params=");
@@ -93,9 +109,13 @@ fn append_entry_record(var r: mem::Region, var out: string::String, module: ir::
             if known.form == Form::Value {
                 form = "scalar";
             } else if known.form == Form::View {
-                form = "slice";
-                if position < 64 and (node.var_params >> cast<u64>(position)) & 1 == 1 {
-                    form = "mut_slice";
+                if usage.address(node.name, param.name) |addr| {
+                    form = match addr.space {
+                        DeviceRead => "slice",
+                        DeviceWrite => "mut_slice",
+                        DeviceAtomic => "atomic_slice",
+                        _ => "unknown",
+                    };
                 }
             }
         }

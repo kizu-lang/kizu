@@ -1,0 +1,448 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import compiler::internal::stdprim;
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+pub enum GpuSpace {
+    DeviceRead,
+    DeviceWrite,
+    DeviceAtomic,
+    Workgroup,
+    WorkgroupAtomic,
+    Private,
+}
+
+pub fn (self: GpuSpace) atomic() -> bool {
+    return self == GpuSpace::DeviceAtomic or self == GpuSpace::WorkgroupAtomic;
+}
+
+enum GpuProjection {
+    Storage,
+    Pointer,
+    Cell,
+    Scalar,
+}
+
+pub struct GpuAddress {
+    pub space: GpuSpace,
+    pub base: Value,
+    pub index: Value,
+    signed: bool,
+    projection: GpuProjection,
+}
+
+pub struct GpuStorage {
+    pub fixed_bytes: i64,
+    pub scratch: Name,
+}
+
+fn empty_gpu_storage() -> GpuStorage {
+    return GpuStorage { fixed_bytes: 0, scratch: empty_name() };
+}
+
+struct GpuMemory {
+    addresses: map::Map<i64, GpuAddress>,
+    storage: GpuStorage,
+}
+
+struct GpuInvocation {
+    function: Function,
+    spaces: array::Array<GpuSpace>,
+}
+
+pub fn (self: GpuUsage) group_storage(function: Name) -> GpuStorage {
+    if self.memory.at(name_id(function)) |info| {
+        return info.storage;
+    }
+    return empty_gpu_storage();
+}
+
+fn (self: GpuMemory) address(name: Name) -> ?GpuAddress {
+    return self.addresses.get(name_id(name));
+}
+
+pub fn (self: GpuUsage) address(function: Name, name: Name) -> ?GpuAddress {
+    if self.memory.at(name_id(function)) |info| {
+        return info.address(name);
+    }
+    return null;
+}
+
+pub fn (self: GpuUsage) folds_address(module: Module, function: Name, node: InstrNode) -> bool {
+    if node.op == Op::Const and module.names.is(node.result.type_name, "std::sync::Ordering") {
+        return true;
+    }
+    let addr = self.address(function, node.result.name) orelse return false;
+    return addr.space.atomic() and addr.projection != GpuProjection::Storage;
+}
+
+struct GpuStorageType {
+    count: i64,
+    width: i64,
+    atomic: bool,
+    signed: bool,
+}
+
+fn gpu_storage_type(module: Module, type_name: Name) -> ?GpuStorageType {
+    let retained = name_text(module.names, type_name);
+    let text = retained.as_bytes();
+    let length = mem::len(text);
+    if length < 4 or text[0] != '[' {
+        return null;
+    }
+    var end = 1;
+    while end < length and text[end] >= '0' and text[end] <= '9' {
+        end = end + 1;
+    }
+    if end >= length or text[end] != ']' {
+        return null;
+    }
+    var count: i64 = 0;
+    if end > 1 {
+        count = parse_i64(text[1..end]) orelse return null;
+        if count < 1 or count > 4294967295 {
+            return null;
+        }
+    }
+    let element = text[end + 1..length];
+    let width = stdprim::gpu_storage_bytes(element);
+    if width == 0 {
+        return null;
+    }
+    var atomic = false;
+    var signed = false;
+    if stdprim::gpu_atomic_scalar(element) |scalar| {
+        atomic = true;
+        signed = mem::equal_bytes(scalar, "i32");
+    }
+    return GpuStorageType { count: count, width: width, atomic: atomic, signed: signed };
+}
+
+fn gpu_group_type(module: Module, node: InstrNode) -> ?GpuStorageType {
+    let shape = gpu_storage_type(module, node.result.type_name) orelse return null;
+    if (shape.count == 0) != (node.op == Op::GpuGroupScratch) {
+        return null;
+    }
+    return shape;
+}
+
+pub fn gpu_atomic_view(module: Module, type_name: Name) -> bool {
+    let storage = gpu_storage_type(module, type_name) orelse return false;
+    return storage.count == 0 and storage.atomic;
+}
+
+fn gpu_root(space: GpuSpace, base: Value, signed: bool) -> GpuAddress {
+    return GpuAddress {
+        space: space, base: base, index: empty_value(), signed: signed, projection: GpuProjection::Storage
+    };
+}
+
+fn gpu_memory_error(var r: mem::Region, span: ast::Span, message: []u8) -> diagnostic::Diagnostic {
+    return diagnostic::new_in(var r, diagnostic::Severity::Error, "gpu", span, message);
+}
+
+fn gpu_address_type(module: Module, name: Name) -> bool {
+    return module.names.is_slice_type(name) or module.names.is_buffer_type(name) or
+        module.names.is_reference_type(name) or module.names.is_pointer_value(name);
+}
+
+fn (self: GpuMemory) infer_address(module: Module, node: InstrNode) -> ?GpuAddress {
+    let result = node.result;
+    if !gpu_address_type(module, result.type_name) {
+        return null;
+    }
+    if node.op == Op::BufferNew {
+        return gpu_root(GpuSpace::Private, result, false);
+    }
+    if node.op == Op::Phi {
+        var i = 0;
+        while node.incoming.get(i) |edge| {
+            i = i + 1;
+            if self.address(edge.value.name) |source| {
+                return gpu_root(source.space, result, source.signed);
+            }
+        }
+        return null;
+    }
+    let first = node.args.get(0) orelse return null;
+    if node.op == Op::LocalSlot and !module.names.is_slice_type(first.type_name) and
+        !module.names.is_buffer_type(first.type_name) {
+        return gpu_root(GpuSpace::Private, result, false);
+    }
+    var addr = self.address(first.name) orelse return null;
+    if node.op == Op::LocalSlot or node.op == Op::BufferAsBytes or node.op == Op::SliceSlice or
+        (node.op == Op::RefLoad and module.names.is_slice_type(result.type_name)) {
+        return gpu_root(addr.space, result, addr.signed);
+    }
+    if node.op == Op::Id {
+        if addr.projection == GpuProjection::Storage {
+            addr.base = result;
+        }
+        return addr;
+    }
+    if node.op == Op::SlicePtr {
+        addr.projection = GpuProjection::Pointer;
+    } else if node.op == Op::BufferAddr or node.op == Op::PtrOffset {
+        if !is_empty(addr.index.name) {
+            return null;
+        }
+        addr.index = node.args.get(1) orelse return null;
+        if node.op == Op::BufferAddr {
+            addr.projection = GpuProjection::Cell;
+        }
+    } else if node.op == Op::Cast {
+        if addr.projection == GpuProjection::Pointer and module.names.is_reference_type(result.type_name) {
+            addr.projection = GpuProjection::Cell;
+        }
+    } else if node.op == Op::FieldAddr {
+        if addr.projection == GpuProjection::Cell and module.names.is(node.operand, "value") {
+            addr.projection = GpuProjection::Scalar;
+        }
+    } else {
+        return null;
+    }
+    return addr;
+}
+
+fn (self: GpuMemory) validate_atomic(var r: mem::Region, module: Module, node: InstrNode) -> ?diagnostic::Diagnostic {
+    if node.op != Op::AtomicLoad and node.op != Op::AtomicStore and
+        (node.op != Op::AtomicRmw or !module.names.is(node.operand, "add")) {
+        return gpu_memory_error(var r, node.span, "GPU kernels support only atomic load, store and fetch_add");
+    }
+    if !module.names.is(node.immediate, "relaxed") {
+        return gpu_memory_error(var r, node.span, "GPU atomics require Ordering::Relaxed");
+    }
+    let pointer = node.args.get_or_panic(0);
+    let addr = self.address(pointer.name) orelse
+        return gpu_memory_error(var r, node.span, "unknown GPU atomic address");
+    if !addr.space.atomic() or addr.projection != GpuProjection::Scalar or is_empty(addr.index.name) {
+        return gpu_memory_error(var r, node.span, "GPU atomics require a device or workgroup atomic cell");
+    }
+    let scalar = if addr.signed { "i32" } else { "u32" };
+    if !module.names.is(pointer.type_name, if addr.signed { "&i32" } else { "&u32" }) or
+        (node.op != Op::AtomicStore and !module.names.is(node.result.type_name, scalar)) or
+        (node.op != Op::AtomicLoad and !module.names.is(node.args.get_or_panic(1).type_name, scalar)) {
+        return gpu_memory_error(var r, node.span, "GPU atomic operand does not match the storage element");
+    }
+    return null;
+}
+
+fn (self: GpuMemory) validate_access(var r: mem::Region, module: Module, node: InstrNode) -> ?diagnostic::Diagnostic {
+    if is_atomic_op(node.op) {
+        return self.validate_atomic(var r, module, node);
+    }
+    if node.op == Op::Phi and gpu_address_type(module, node.result.type_name) {
+        let target = self.address(node.result.name) orelse
+            return gpu_memory_error(var r, node.span, "unknown address space in GPU phi");
+        var i = 0;
+        while node.incoming.get(i) |edge| {
+            i = i + 1;
+            let addr = self.address(edge.value.name) orelse
+                return gpu_memory_error(var r, node.span, "unknown address space in GPU phi");
+            if addr.space != target.space or addr.signed != target.signed or addr.projection != GpuProjection::Storage {
+                return gpu_memory_error(var r, node.span, "GPU phi cannot mix address spaces or atomic cells");
+            }
+        }
+    }
+    var i = 0;
+    while node.args.get(i) |arg| {
+        i = i + 1;
+        let addr = self.address(arg.name) orelse continue;
+        if !addr.space.atomic() {
+            continue;
+        }
+        if i == 1 and (node.op == Op::BufferAddr or node.op == Op::SlicePtr or node.op == Op::PtrOffset or
+            node.op == Op::FieldAddr or node.op == Op::Cast or node.op == Op::Id) {
+            if self.address(node.result.name) |_| {
+                continue;
+            }
+        }
+        if addr.projection == GpuProjection::Storage {
+            if node.op == Op::SliceLen or node.op == Op::LocalSlot or node.op == Op::Call or
+                ((node.op == Op::SliceSlice or node.op == Op::BufferAsBytes or node.op == Op::RefLoad) and
+                gpu_atomic_view(module, node.result.type_name)) {
+                continue;
+            }
+        }
+        return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
+    }
+    return null;
+}
+
+fn (var self: GpuMemory in r) analyze(
+    var r: mem::Region, module: Module, function: FunctionNode, spaces: array::Array<GpuSpace>
+) -> ?diagnostic::Diagnostic {
+    var i = 0;
+    while function.params.get(i) |param| {
+        let position = i;
+        i = i + 1;
+        if !module.names.is_slice_type(param.type_name) {
+            continue;
+        }
+        let shape = gpu_storage_type(module, param.type_name) orelse continue;
+        let writable = position < 64 and (function.var_params >> cast<u64>(position)) & 1 != 0;
+        var space = if writable { GpuSpace::DeviceWrite } else { GpuSpace::DeviceRead };
+        if shape.atomic {
+            space = GpuSpace::DeviceAtomic;
+        }
+        let value = Value { name: param.name, type_name: param.type_name };
+        let actual = spaces.get(position) orelse space;
+        let _ = self.addresses.put(var r, name_id(param.name), gpu_root(actual, value, shape.signed));
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        var bi = 0;
+        while function.blocks.get(bi) |block| {
+            bi = bi + 1;
+            let body = module.blocks.at(block.node);
+            var ii = 0;
+            while body.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                let key = name_id(node.result.name);
+                if is_empty(node.result.name) or self.addresses.contains(key) {
+                    continue;
+                }
+                if node.op == Op::GpuGroupArray or node.op == Op::GpuGroupScratch {
+                    if !module.names.is(function.export_abi, "gpu") {
+                        return gpu_memory_error(var r, node.span, "workgroup storage requires a GPU entry point");
+                    }
+                    let shape = gpu_group_type(module, node) orelse
+                        return gpu_memory_error(var r, node.span, "invalid workgroup storage type");
+                    if node.op == Op::GpuGroupScratch {
+                        if !is_empty(self.storage.scratch) {
+                            return gpu_memory_error(var r, node.span, "only one group_scratch allocation is allowed per kernel");
+                        }
+                        self.storage.scratch = node.result.type_name;
+                    } else {
+                        self.storage.fixed_bytes = self.storage.fixed_bytes + (shape.count * shape.width + 15) / 16 * 16;
+                        if self.storage.fixed_bytes > 999999999 {
+                            return gpu_memory_error(var r, node.span, "workgroup storage exceeds the GPU signature size limit");
+                        }
+                    }
+                    let space = if shape.atomic { GpuSpace::WorkgroupAtomic } else { GpuSpace::Workgroup };
+                    let _ = self.addresses.put(var r, key, gpu_root(space, node.result, shape.signed));
+                    changed = true;
+                } else if self.infer_address(module, node) |addr| {
+                    let _ = self.addresses.put(var r, key, addr);
+                    changed = true;
+                }
+            }
+        }
+    }
+    var bi = 0;
+    while function.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let body = module.blocks.at(block.node);
+        var ii = 0;
+        while body.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if self.validate_access(var r, module, node) |problem| {
+                return move problem;
+            }
+        }
+        if self.address(body.terminator.value.name) |returned| {
+            if returned.space.atomic() or returned.space == GpuSpace::Workgroup {
+                return gpu_memory_error(var r, body.terminator.span, "GPU storage may not escape its function");
+            }
+        }
+    }
+    return null;
+}
+
+fn (self: GpuInvocation) key(var r: mem::Region, function: Name) -> string::String {
+    var key = string::new(var r);
+    append_i64(var r, var key, name_id(function));
+    var i = 0;
+    while self.spaces.get(i) |space| {
+        i = i + 1;
+        key.append_byte(var r, match space {
+            DeviceRead => 'r',
+            DeviceWrite => 'w',
+            DeviceAtomic => 'a',
+            Workgroup => 'g',
+            WorkgroupAtomic => 's',
+            Private => 'p',
+        });
+    }
+    return move key;
+}
+
+fn (self: GpuMemory) collect_calls(
+    var r: mem::Region, var scratch: mem::Region, module: Module, function: FunctionNode,
+    functions: map::Map<i64, Function>, var pending: array::Array<GpuInvocation> in scratch
+) -> ?diagnostic::Diagnostic in r {
+    var bi = 0;
+    while function.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let body = module.blocks.at(block.node);
+        var ii = 0;
+        while body.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let call = module.instrs.at(instr.node);
+            if call.op != Op::Call {
+                continue;
+            }
+            let target = functions.get(name_id(call.operand)) orelse continue;
+            let callee = module.function_nodes.at(target.node);
+            var spaces = array::new<GpuSpace>(var scratch);
+            var index = 0;
+            while callee.params.get(index) |param| {
+                let arg = call.args.get(index) orelse break;
+                index = index + 1;
+                var space = GpuSpace::Private;
+                if module.names.is_slice_type(param.type_name) {
+                    if self.address(arg.name) |actual| {
+                        space = actual.space;
+                    }
+                    if gpu_atomic_view(module, param.type_name) != space.atomic() {
+                        return gpu_memory_error(var r, call.span, "GPU atomic views require device or workgroup atomic storage");
+                    }
+                }
+                spaces.push(var scratch, space);
+            }
+            pending.push(var scratch, GpuInvocation { function: target, spaces: move spaces });
+        }
+    }
+    return null;
+}
+
+fn (var self: GpuUsage in r) analyze_memory(
+    var r: mem::Region, var scratch: mem::Region, module: Module, functions: map::Map<i64, Function>
+) -> ?diagnostic::Diagnostic in r {
+    var seen = map::new<[]u8, bool>(var scratch);
+    var pending = array::new<GpuInvocation>(var scratch);
+    var index = 0;
+    while module.functions.get(index) |function| {
+        index = index + 1;
+        if module.names.is(module.function_nodes.at(function.node).export_abi, "gpu") {
+            let spaces = array::new<GpuSpace>(var scratch);
+            pending.push(var scratch, GpuInvocation { function: function, spaces: move spaces });
+        }
+    }
+    while pending.pop() |invocation| {
+        let function = module.function_nodes.at(invocation.function.node);
+        let key = invocation.key(var scratch, function.name);
+        let bytes = key.as_bytes();
+        if seen.contains(bytes) {
+            continue;
+        }
+        let _ = seen.put(var scratch, bytes, true);
+        var memory = GpuMemory { addresses: map::new<i64, GpuAddress>(var r), storage: empty_gpu_storage() };
+        if memory.analyze(var r, module, function, invocation.spaces) |problem| {
+            return move problem;
+        }
+        if memory.collect_calls(var r, var scratch, module, function, functions, var pending) |problem| {
+            return move problem;
+        }
+        if !self.memory.contains(name_id(function.name)) {
+            let _ = self.memory.put(var r, name_id(function.name), move memory);
+        }
+    }
+    return null;
+}
