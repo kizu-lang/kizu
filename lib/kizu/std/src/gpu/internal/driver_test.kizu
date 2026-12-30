@@ -41,3 +41,80 @@ test "a lone backend keeps its own order and an empty host has no device" {
     expect_pick(none, vulkan, 0, std::gpu::Backend::Vulkan, 0);
     testing::expect(pick(none, none, 0) == null);
 }
+
+test "Vulkan dispatch barrier masks synchronize compute writes and indirect reads in both directions" {
+    let dd = dispatch_barrier_masks(false, false);
+    testing::expect_equal<u32>(stage_compute, dd.src_stage);
+    testing::expect_equal<u32>(access_shader_write, dd.src_access);
+    testing::expect_equal<u32>(stage_compute, dd.dst_stage);
+    testing::expect_equal<u32>(access_shader_read | access_shader_write, dd.dst_access);
+
+    let di = dispatch_barrier_masks(false, true);
+    testing::expect_equal<u32>(stage_compute, di.src_stage);
+    testing::expect_equal<u32>(access_shader_write, di.src_access);
+    testing::expect_equal<u32>(stage_compute | stage_draw_indirect, di.dst_stage);
+    testing::expect_equal<u32>(access_shader_read | access_shader_write | access_indirect_read, di.dst_access);
+
+    let id = dispatch_barrier_masks(true, false);
+    testing::expect_equal<u32>(stage_compute | stage_draw_indirect, id.src_stage);
+    testing::expect_equal<u32>(access_shader_write | access_indirect_read, id.src_access);
+    testing::expect_equal<u32>(stage_compute, id.dst_stage);
+    testing::expect_equal<u32>(access_shader_read | access_shader_write, id.dst_access);
+
+    let ii = dispatch_barrier_masks(true, true);
+    testing::expect_equal<u32>(stage_compute | stage_draw_indirect, ii.src_stage);
+    testing::expect_equal<u32>(access_shader_write | access_indirect_read, ii.src_access);
+    testing::expect_equal<u32>(stage_compute | stage_draw_indirect, ii.dst_stage);
+    testing::expect_equal<u32>(access_shader_read | access_shader_write | access_indirect_read, ii.dst_access);
+}
+
+test "Driver record on CUDA rejects indirect dispatch and remains reusable for direct dispatch" {
+    let allocator = std::mem::page_allocator();
+    let driver = closed_driver(std::gpu::Backend::Cuda);
+    var commands = try driver.begin(allocator);
+    defer driver.abandon(move commands);
+    let program = Program { object: 0x4444, layout: 0, shared_bytes: 0, scratch_count: 0 };
+    let arguments = no_arguments();
+    let indirect = indirect_dispatch(Memory { object: 0x2222, memory: 0, address: 0x2222, contents: 0, cached: false }, 0);
+    if driver.record(var commands, program, arguments, indirect, 64, 1, 1, true) {
+        testing::fail("expected MissingFeature for CUDA indirect record");
+    } else |err| {
+        testing::expect(err == std::gpu::Error::MissingFeature);
+    }
+    testing::expect_equal<i64>(0, commands.queue.len());
+    testing::expect(!commands.previous_indirect);
+    try driver.record(var commands, program, arguments, direct_dispatch(2, 1, 1), 64, 1, 1, true);
+    testing::expect_equal<i64>(1, commands.queue.len());
+    testing::expect(!commands.previous_indirect);
+}
+
+test "pipeline parameter and Vulkan push constant limits report TooManyArguments" {
+    region r(std::mem::page_backing()) {
+        let driver = closed_driver(std::gpu::Backend::Metal);
+        var too_many = empty_entry();
+        too_many.param_count = 33;
+        if driver.new_pipeline(var r, Module { object: 0 }, "k", too_many, 1, 1, 1, 0) |_| {
+            testing::fail("expected TooManyArguments for 33 parameters");
+        } else |err| {
+            testing::expect(err == std::gpu::Error::TooManyArguments);
+        }
+        comptime if std::target::is_darwin() {
+            var metal_limit = empty_entry();
+            metal_limit.param_count = 30;
+            if driver.new_pipeline(var r, Module { object: 0 }, "k", metal_limit, 1, 1, 1, 0) |_| {
+                testing::fail("expected TooManyArguments for 30 Metal parameters");
+            } else |err| {
+                testing::expect(err == std::gpu::Error::TooManyArguments);
+            }
+        }
+        var vk = closed_vulkan();
+        vk.max_push_bytes = 256;
+        vk.max_shared = 32768;
+        let entry = empty_entry();
+        if vk.new_pipeline(var r, Module { object: 0 }, "k", entry, 1, 1, 1, 33, 0) |_| {
+            testing::fail("expected TooManyArguments for Vulkan push constant overflow");
+        } else |err| {
+            testing::expect(err == std::gpu::Error::TooManyArguments);
+        }
+    }
+}

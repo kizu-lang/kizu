@@ -1,0 +1,362 @@
+import std::float;
+import std::gpu;
+import std::mem;
+import std::sync;
+
+pub struct WorkConfig {
+    pub scale: f32,
+    pub bias: f32,
+    pub count: u32,
+    pub tag: u32,
+}
+
+pub struct FrameData {
+    pub mat: gpu::Mat3,
+    pub origin: f32x4,
+}
+
+pub struct PackedItem {
+    pub pos: [3]f32,
+    pub halfs: [4]u16,
+    pub key: u32,
+    pub flags: u32,
+}
+
+@workgroup_size(64)
+export "gpu" fn init_pipeline(
+    var group_totals: []u32,
+    var group_offsets: []u32,
+    var indirect_args: []u32,
+    var active_total: []u32,
+    var out_cursor: []u32,
+    var verify_out: []u32,
+    word_offset: i64
+) -> void {
+    let i = gpu::thread_index();
+    if i < mem::count<u32>(group_totals) {
+        group_totals[i] = 0;
+    }
+    if i < mem::count<u32>(group_offsets) {
+        group_offsets[i] = 0;
+    }
+    if i == 0 {
+        indirect_args[word_offset] = 0;
+        indirect_args[word_offset + 1] = 1;
+        indirect_args[word_offset + 2] = 1;
+        if word_offset + 3 < mem::count<u32>(indirect_args) {
+            indirect_args[word_offset + 3] = 0;
+        }
+        active_total[0] = 0;
+        out_cursor[0] = 0;
+        verify_out[0] = 0;
+        verify_out[1] = 0;
+        verify_out[2] = 0;
+        verify_out[3] = 0;
+    }
+    return;
+}
+@workgroup_size(64)
+export "gpu" fn count_active(
+    items: []u32,
+    var flags: []u32,
+    var local_scan: []u32,
+    var group_totals: []u32,
+    n: i64,
+    threshold: u32
+) -> void {
+    let sg = gpu::simdgroup_index();
+    let lane = gpu::lane_index();
+    let sg_size = gpu::simdgroup_size();
+    let sg_count = gpu::simdgroup_count();
+    let logical = sg * sg_size + lane;
+    let gid = gpu::group_index() * gpu::workgroup_size() + logical;
+    var keep: u32 = 0;
+    if gid < n {
+        let v = items[gid];
+        if (v & 1) != 0 and v >= threshold {
+            keep = 1;
+        }
+        flags[gid] = keep;
+    }
+    let lane_excl = gpu::simd_prefix_exclusive_sum_u32(keep);
+    var sg_sums = gpu::group_array<[64]u32>();
+    var sg_offsets = gpu::group_array<[64]u32>();
+    if lane == sg_size - 1 {
+        sg_sums[sg] = lane_excl + keep;
+    }
+    gpu::barrier();
+    if logical == 0 {
+        var acc: u32 = 0;
+        for 0..sg_count |s| {
+            sg_offsets[s] = acc;
+            acc = acc + sg_sums[s];
+        }
+        group_totals[gpu::group_index()] = acc;
+    }
+    gpu::barrier();
+    if gid < n {
+        local_scan[gid] = sg_offsets[sg] + lane_excl;
+    }
+    return;
+}
+@workgroup_size(64)
+export "gpu" fn exclusive_scan_groups(
+    group_totals: []u32,
+    var group_offsets: []u32,
+    var indirect_args: []u32,
+    var active_total: []u32,
+    num_groups: i64,
+    word_offset: i64
+) -> void {
+    let sg = gpu::simdgroup_index();
+    let lane = gpu::lane_index();
+    let sg_size = gpu::simdgroup_size();
+    let sg_count = gpu::simdgroup_count();
+    let logical = sg * sg_size + lane;
+    var v: u32 = 0;
+    if logical < num_groups {
+        v = group_totals[logical];
+    }
+    let lane_excl = gpu::simd_prefix_exclusive_sum_u32(v);
+    var sg_sums = gpu::group_array<[64]u32>();
+    var sg_offsets = gpu::group_array<[64]u32>();
+    if lane == sg_size - 1 {
+        sg_sums[sg] = lane_excl + v;
+    }
+    gpu::barrier();
+    if logical == 0 {
+        var acc: u32 = 0;
+        for 0..sg_count |s| {
+            sg_offsets[s] = acc;
+            acc = acc + sg_sums[s];
+        }
+        let groups: u32 = if acc == 0 { 0 } else { (acc - 1) / 64 + 1 };
+        indirect_args[word_offset] = groups;
+        indirect_args[word_offset + 1] = 1;
+        indirect_args[word_offset + 2] = 1;
+        if word_offset + 3 < mem::count<u32>(indirect_args) {
+            indirect_args[word_offset + 3] = acc;
+        }
+        active_total[0] = acc;
+    }
+    gpu::barrier();
+    if logical < num_groups {
+        group_offsets[logical] = sg_offsets[sg] + lane_excl;
+    }
+    return;
+}
+@workgroup_size(64)
+export "gpu" fn compact_active(
+    items: []u32,
+    flags: []u32,
+    local_scan: []u32,
+    group_offsets: []u32,
+    var compacted: []u32,
+    n: i64
+) -> void {
+    let logical = gpu::simdgroup_index() * gpu::simdgroup_size() + gpu::lane_index();
+    let gid = gpu::group_index() * gpu::workgroup_size() + logical;
+    if gid < n and flags[gid] != 0 {
+        let dst = cast<i64>(group_offsets[gpu::group_index()] + local_scan[gid]);
+        compacted[dst] = items[gid];
+    }
+    return;
+}
+@workgroup_size(64)
+export "gpu" fn consume_indirect(
+    compacted: []u32,
+    active_total: []u32,
+    out_cursor: []sync::AtomicU32,
+    var unordered_out: []u32
+) -> void {
+    let tid = gpu::thread_index();
+    let total = cast<i64>(active_total[0]);
+    if tid < total {
+        let val = compacted[tid];
+        let transformed = val * 3 + 7;
+        let slot = cast<i64>(out_cursor[0].fetch_add(1, sync::Ordering::Relaxed));
+        unordered_out[slot] = transformed;
+    }
+    return;
+}
+@workgroup_size(64)
+export "gpu" fn verify_output(
+    unordered_out: []u32,
+    active_total: []u32,
+    out_cursor: []u32,
+    var verify_out: []u32
+) -> void {
+    let l = gpu::local_index();
+    let total = cast<i64>(out_cursor[0]);
+    var sum: u32 = 0;
+    var xsum: u32 = 0;
+    var idx = l;
+    while idx < total {
+        let v = unordered_out[idx];
+        sum = sum + v;
+        xsum = xsum ^ v;
+        idx = idx + 64;
+    }
+    var sums = gpu::group_array<[64]u32>();
+    var xors = gpu::group_array<[64]u32>();
+    sums[l] = sum;
+    xors[l] = xsum;
+    gpu::barrier();
+    if l == 0 {
+        var total_sum: u32 = 0;
+        var total_xor: u32 = 0;
+        for 0..64 |k| {
+            total_sum = total_sum + sums[k];
+            total_xor = total_xor ^ xors[k];
+        }
+        verify_out[0] = active_total[0];
+        verify_out[1] = out_cursor[0];
+        verify_out[2] = total_sum;
+        verify_out[3] = total_xor;
+    }
+    return;
+}
+@workgroup_size(1)
+export "gpu" fn write_indirect_record(
+    var indirect_args: []u32,
+    word_offset: i64,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    payload: u32
+) -> void {
+    indirect_args[word_offset] = gx;
+    indirect_args[word_offset + 1] = gy;
+    indirect_args[word_offset + 2] = gz;
+    if word_offset + 3 < mem::count<u32>(indirect_args) {
+        indirect_args[word_offset + 3] = payload;
+    }
+    return;
+}
+@workgroup_size(4, 2, 1)
+export "gpu" fn accumulate_3d_indirect(
+    indirect_ro: []u32,
+    word_offset: i64,
+    accum: []sync::AtomicU32
+) -> void {
+    let gx = cast<u32>(gpu::group_index_x());
+    let gy = cast<u32>(gpu::group_index_y());
+    let gz = cast<u32>(gpu::group_index_z());
+    let _ = accum[0].fetch_add(1, sync::Ordering::Relaxed);
+    if gpu::local_index() == 0 {
+        let code = (gx + 1) * 100 + (gy + 1) * 10 + (gz + 1);
+        let _ = accum[1].fetch_add(code, sync::Ordering::Relaxed);
+        let tag = indirect_ro[word_offset] + indirect_ro[word_offset + 1] * 10 + indirect_ro[word_offset + 2] * 100;
+        let _ = accum[2].fetch_add(tag, sync::Ordering::Relaxed);
+    }
+    return;
+}
+@workgroup_size(1)
+export "gpu" fn write_disjoint_word(
+    indirect_ro: []u32,
+    var payload_slot: []u32,
+    word_offset: i64
+) -> void {
+    if gpu::thread_index() == 0 {
+        payload_slot[0] = indirect_ro[word_offset] * 100 + indirect_ro[word_offset + 1] * 10 + indirect_ro[word_offset + 2];
+    }
+    return;
+}
+@workgroup_size(64)
+export "gpu" fn stage_integrated_15(
+    items: []PackedItem,
+    keys: []u32,
+    weights: []f32,
+    aux_a: []u32,
+    aux_b: []u32,
+    aux_c: []u32,
+    aux_d: []u32,
+    aux_e: []u32,
+    var out_vals: []f32,
+    var out_tags: []u32,
+    counters: []sync::AtomicU32,
+    cfg: WorkConfig,
+    frame: FrameData,
+    round_seed: u32,
+    limit: i64
+) -> void {
+    var shared_bins = gpu::group_array<[2056]sync::AtomicI32>();
+    let l = gpu::local_index();
+    for 0..33 |part| {
+        let slot = part * 64 + l;
+        if slot < 2056 {
+            shared_bins[slot].store(0, sync::Ordering::Relaxed);
+        }
+    }
+    gpu::barrier();
+    let tid = gpu::thread_index();
+    if tid < limit {
+        let item = items[tid];
+        let v3 = f32x4 { item.pos[0], item.pos[1], item.pos[2], cast<f32>(0.0) };
+        let transformed = gpu::mat3_mul_vec(frame.mat, v3) + frame.origin;
+        let h = gpu::unpack_half4(item.halfs);
+        let prod = gpu::dot3(transformed, h) * cfg.scale + cfg.bias * weights[tid];
+        let aux_mix = aux_a[tid] + aux_b[tid] * 2 + aux_c[tid] * 3 + aux_d[tid] * 5 + aux_e[tid] * 7;
+        let bin = cast<i64>((keys[tid] + item.key + aux_mix + round_seed + cfg.tag) % 2056);
+        let _ = shared_bins[bin].fetch_add(1, sync::Ordering::Relaxed);
+        out_vals[tid] = prod;
+        out_tags[tid] = float::bits_f32(prod) ^ item.flags ^ aux_mix ^ round_seed ^ cfg.tag;
+    }
+    gpu::barrier();
+    var local_total: i32 = 0;
+    for 0..33 |part| {
+        let slot = part * 64 + l;
+        if slot < 2056 {
+            local_total = local_total + shared_bins[slot].load(sync::Ordering::Relaxed);
+        }
+    }
+    if local_total > 0 {
+        let _ = counters[0].fetch_add(cast<u32>(local_total), sync::Ordering::Relaxed);
+    }
+    if l == 0 {
+        let _ = counters[1].fetch_add(1, sync::Ordering::Relaxed);
+    }
+    return;
+}
+@workgroup_size(64)
+export "gpu" fn wide_29_views(
+    v0: []u32,
+    v1: []u32,
+    v2: []u32,
+    v3: []u32,
+    v4: []u32,
+    v5: []u32,
+    v6: []u32,
+    v7: []u32,
+    v8: []u32,
+    v9: []u32,
+    v10: []u32,
+    v11: []u32,
+    v12: []u32,
+    v13: []u32,
+    v14: []u32,
+    v15: []u32,
+    v16: []u32,
+    v17: []u32,
+    v18: []u32,
+    v19: []u32,
+    v20: []u32,
+    v21: []u32,
+    v22: []u32,
+    v23: []u32,
+    v24: []u32,
+    v25: []u32,
+    v26: []u32,
+    v27: []u32,
+    var out: []u32
+) -> void {
+    let i = gpu::thread_index();
+    if i < mem::count<u32>(out) {
+        let s0 = v0[i] + v1[i] + v2[i] + v3[i] + v4[i] + v5[i] + v6[i];
+        let s1 = v7[i] + v8[i] + v9[i] + v10[i] + v11[i] + v12[i] + v13[i];
+        let s2 = v14[i] + v15[i] + v16[i] + v17[i] + v18[i] + v19[i] + v20[i];
+        let s3 = v21[i] + v22[i] + v23[i] + v24[i] + v25[i] + v26[i] + v27[i];
+        out[i] = s0 + s1 + s2 + s3;
+    }
+    return;
+}

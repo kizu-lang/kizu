@@ -15,13 +15,16 @@ const memory_host_coherent: u32 = 4;
 const memory_host_cached: u32 = 8;
 const usage_transfer: u32 = 3;
 const usage_storage: u32 = 0x20;
+const usage_indirect: u32 = 0x100;
 const usage_device_address: u32 = 0x20000;
 const allocate_device_address: u32 = 2;
 const shader_stage_compute: u32 = 0x20;
 const stage_require_full_subgroups: u32 = 2;
+const stage_draw_indirect: u32 = 0x2;
 const stage_compute: u32 = 0x800;
 const stage_transfer: u32 = 0x1000;
 const stage_host: u32 = 0x4000;
+const access_indirect_read: u32 = 0x1;
 const access_shader_read: u32 = 0x20;
 const access_shader_write: u32 = 0x40;
 const access_transfer_read: u32 = 0x800;
@@ -128,6 +131,7 @@ struct Calls {
     cmd_bind_pipeline: usize,
     cmd_push_constants: usize,
     cmd_dispatch: usize,
+    cmd_dispatch_indirect: usize,
     cmd_pipeline_barrier: usize,
     cmd_copy_buffer: usize,
     queue_submit: usize,
@@ -176,6 +180,7 @@ fn no_calls() -> Calls {
         cmd_bind_pipeline: 0,
         cmd_push_constants: 0,
         cmd_dispatch: 0,
+        cmd_dispatch_indirect: 0,
         cmd_pipeline_barrier: 0,
         cmd_copy_buffer: 0,
         queue_submit: 0,
@@ -844,6 +849,7 @@ fn (var self: Vulkan) load_device_calls() -> std::gpu::Error!void {
     self.calls.cmd_bind_pipeline = self.device_proc(c"vkCmdBindPipeline");
     self.calls.cmd_push_constants = self.device_proc(c"vkCmdPushConstants");
     self.calls.cmd_dispatch = self.device_proc(c"vkCmdDispatch");
+    self.calls.cmd_dispatch_indirect = self.device_proc(c"vkCmdDispatchIndirect");
     self.calls.cmd_pipeline_barrier = self.device_proc(c"vkCmdPipelineBarrier");
     self.calls.cmd_copy_buffer = self.device_proc(c"vkCmdCopyBuffer");
     self.calls.queue_submit = self.device_proc(c"vkQueueSubmit");
@@ -861,7 +867,8 @@ fn (var self: Vulkan) load_device_calls() -> std::gpu::Error!void {
         c.destroy_pipeline == 0 or c.create_command_pool == 0 or c.destroy_command_pool == 0 or
         c.allocate_command_buffers == 0 or c.reset_command_buffer == 0 or
         c.begin_command_buffer == 0 or c.end_command_buffer == 0 or c.cmd_bind_pipeline == 0 or
-        c.cmd_push_constants == 0 or c.cmd_dispatch == 0 or c.cmd_pipeline_barrier == 0 or
+        c.cmd_push_constants == 0 or c.cmd_dispatch == 0 or c.cmd_dispatch_indirect == 0 or
+        c.cmd_pipeline_barrier == 0 or
         c.cmd_copy_buffer == 0 or c.queue_submit == 0 or c.create_fence == 0 or
         c.destroy_fence == 0 or c.wait_for_fences == 0 or c.reset_fences == 0 {
         return std::gpu::Error::DriverError;
@@ -1050,7 +1057,7 @@ fn (self: Vulkan) make_buffer(bytes: i64, usage: u32, first: u32, second: u32) -
 }
 
 pub fn (self: Vulkan) new_buffer(bytes: i64) -> std::gpu::Error!Memory {
-    return self.make_buffer(bytes, usage_storage | usage_device_address, self.shared_types, self.local_types);
+    return self.make_buffer(bytes, usage_storage | usage_indirect | usage_device_address, self.shared_types, self.local_types);
 }
 
 fn (self: Vulkan) barrier(commands: usize, source_stage: u32, source_access: u32, target_stage: u32, target_access: u32) -> void {
@@ -1075,7 +1082,8 @@ fn (self: Vulkan) start_recording(commands: usize) -> std::gpu::Error!void {
         return failure(result);
     }
     self.barrier(commands, stage_compute | stage_transfer, access_shader_write | access_transfer_write,
-        stage_compute | stage_transfer, access_shader_read | access_shader_write | access_transfer_read | access_transfer_write);
+        stage_draw_indirect | stage_compute | stage_transfer,
+        access_indirect_read | access_shader_read | access_shader_write | access_transfer_read | access_transfer_write);
     return;
 }
 
@@ -1135,7 +1143,9 @@ pub fn (self: Vulkan) transfer(memory: Memory, offset: i64, host: usize, size: i
         put64(region, 0, cast<u64>(offset));
         call5_void(self.calls.cmd_copy_buffer, self.transfers, memory.object, staging.object, 1, region);
     }
-    self.barrier(self.transfers, stage_transfer, access_transfer_write, stage_host | stage_compute, access_host_read | access_shader_read);
+    self.barrier(self.transfers, stage_transfer, access_transfer_write,
+        stage_host | stage_compute | stage_draw_indirect,
+        access_host_read | access_shader_read | access_indirect_read);
     try self.submit(self.transfers);
     if !upload {
         copy_bytes(host, staging.contents, size);
@@ -1413,17 +1423,45 @@ pub fn (self: Vulkan) begin() -> std::gpu::Error!usize {
     return self.commands;
 }
 
+struct BarrierMasks {
+    src_stage: u32,
+    src_access: u32,
+    dst_stage: u32,
+    dst_access: u32,
+}
+
+fn dispatch_barrier_masks(after_indirect: bool, indirect: bool) -> BarrierMasks {
+    var src_stage = stage_compute;
+    var src_access = access_shader_write;
+    var dst_stage = stage_compute;
+    var dst_access = access_shader_read | access_shader_write;
+    if after_indirect {
+        src_stage = src_stage | stage_draw_indirect;
+        src_access = src_access | access_indirect_read;
+    }
+    if indirect {
+        dst_stage = dst_stage | stage_draw_indirect;
+        dst_access = dst_access | access_indirect_read;
+    }
+    return BarrierMasks {
+        src_stage: src_stage,
+        src_access: src_access,
+        dst_stage: dst_stage,
+        dst_access: dst_access,
+    };
+}
+
 pub fn (self: Vulkan) record(
     buffer: usize,
     program: Program,
     arguments: Arguments,
-    groups_x: i64,
-    groups_y: i64,
-    groups_z: i64,
-    first: bool
+    dispatch: Dispatch,
+    first: bool,
+    after_indirect: bool
 ) -> void {
     if !first {
-        self.barrier(buffer, stage_compute, access_shader_write, stage_compute, access_shader_read | access_shader_write);
+        let masks = dispatch_barrier_masks(after_indirect, dispatch.indirect);
+        self.barrier(buffer, masks.src_stage, masks.src_access, masks.dst_stage, masks.dst_access);
     }
     call3_void(self.calls.cmd_bind_pipeline, buffer, 1, program.object);
     var push_words = [65]u64{};
@@ -1438,7 +1476,11 @@ pub fn (self: Vulkan) record(
     let slots = arguments.count + arguments.views + 1;
     put64(push, (slots - 1) * 8, self.status.address);
     call6_void(self.calls.cmd_push_constants, buffer, program.layout, cast<usize>(shader_stage_compute), 0, cast<usize>(slots * 8), push);
-    call4_void(self.calls.cmd_dispatch, buffer, cast<usize>(groups_x), cast<usize>(groups_y), cast<usize>(groups_z));
+    if dispatch.indirect {
+        call3_void(self.calls.cmd_dispatch_indirect, buffer, dispatch.buffer, cast<usize>(dispatch.offset));
+        return;
+    }
+    call4_void(self.calls.cmd_dispatch, buffer, cast<usize>(dispatch.groups_x), cast<usize>(dispatch.groups_y), cast<usize>(dispatch.groups_z));
     return;
 }
 
