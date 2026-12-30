@@ -310,6 +310,7 @@ fn immutable_gpu_views(var r: mem::Region, module: Module, function: Function) -
 struct GpuUniformity {
     values: map::Map<i64, GpuFact>,
     views: map::Map<i64, Name>,
+    constants: map::Map<i64, bool>,
     control: array::Array<GpuFact>,
 }
 
@@ -325,6 +326,11 @@ fn (self: GpuUniformity) arguments(node: InstrNode, inputs: u64) -> GpuFact {
             fact = fact.join(self.value(arg.name));
         }
         i = i + 1;
+    }
+    var fi = 0;
+    while node.fields.get(fi) |field| {
+        fact = fact.join(self.value(field.value.name));
+        fi = fi + 1;
     }
     return fact;
 }
@@ -350,8 +356,21 @@ fn (self: GpuUniformity) infer(module: Module, function: FunctionNode, node: Ins
             return gpu_fact(GpuScope::Varying);
         },
         RefLoad => {
+            if node.args.get(0) |arg| {
+                if self.constants.contains(name_id(arg.name)) {
+                    return self.value(arg.name);
+                }
+            }
             let init = self.views.get(name_id(node.result.name)) orelse return gpu_fact(GpuScope::Varying);
             return self.value(init);
+        },
+        FieldRef => {
+            if node.args.get(0) |arg| {
+                if self.constants.contains(name_id(arg.name)) {
+                    return self.value(arg.name);
+                }
+            }
+            return gpu_fact(GpuScope::Varying);
         },
         GpuSimdSum => return gpu_fact(GpuScope::Subgroup),
         GpuSimdMax => return gpu_fact(GpuScope::Subgroup),
@@ -390,17 +409,22 @@ fn gpu_uniformity(
     var state = GpuUniformity {
         values: map::new<i64, GpuFact>(var r),
         views: immutable_gpu_views(var r, module, source),
+        constants: map::new<i64, bool>(var r),
         control: array::with_capacity<GpuFact>(var r, flow.count)
     };
+    let is_gpu_entry = module.names.is(function.export_abi, "gpu");
     var index = 0;
     while function.params.get(index) |param| {
         var fact = gpu_fact(GpuScope::Workgroup);
-        if !module.names.is(function.export_abi, "gpu") {
+        if !is_gpu_entry {
             if index < 64 {
                 fact.inputs = cast<u64>(1) << cast<u64>(index);
             } else {
                 fact.scope = GpuScope::Varying;
             }
+        } else if module.names.is_reference_type(param.type_name) and
+            !module.names.is_mutable_reference_type(param.type_name) {
+            let _ = state.constants.put(var r, name_id(param.name), true);
         }
         let _ = state.values.put(var r, name_id(param.name), fact);
         index = index + 1;
@@ -419,6 +443,15 @@ fn gpu_uniformity(
                 let node = module.instrs.at(instr.node);
                 if is_empty(node.result.name) {
                     continue;
+                }
+                if (node.op == Op::Id or node.op == Op::FieldAddr or node.op == Op::BufferAddr or node.op == Op::Cast) and
+                    !state.constants.contains(name_id(node.result.name)) {
+                    if node.args.get(0) |arg| {
+                        if state.constants.contains(name_id(arg.name)) {
+                            let _ = state.constants.put(var r, name_id(node.result.name), true);
+                            changed = true;
+                        }
+                    }
                 }
                 let old = state.value(node.result.name);
                 let next = old.join(state.infer(module, function, node, usage));

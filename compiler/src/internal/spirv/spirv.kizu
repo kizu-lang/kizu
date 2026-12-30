@@ -3,6 +3,7 @@ import compiler::internal::diagnostic;
 import compiler::internal::ir;
 import compiler::internal::msl;
 import compiler::internal::typ;
+import std::arena;
 import std::array;
 import std::map;
 import std::mem;
@@ -15,6 +16,7 @@ enum Role {
 
 struct Root {
     variable: i64,
+    elem_type_id: i64,
     element: msl::Scalar,
     count: i64,
     class: i64,
@@ -69,6 +71,14 @@ struct Emitter {
     variables: array::Array<u32>,
     body: array::Array<u32>,
     types: map::Map<i64, i64>,
+    type_key_arena: arena::Arena<string::String>,
+    val_types: map::Map<[]u8, i64>,
+    mem_types: map::Map<[]u8, i64>,
+    block_types: map::Map<[]u8, i64>,
+    ptr_classes: map::Map<i64, i64>,
+    direct_vars: map::Map<i64, bool>,
+    root_idx_ptrs: map::Map<i64, bool>,
+    buffer_as_bytes_slots: map::Map<i64, bool>,
     integers8: map::Map<i64, i64>,
     integers16: map::Map<i64, i64>,
     integers32: map::Map<i64, i64>,
@@ -193,6 +203,14 @@ pub fn emit_in_region_opt(
         variables: array::new<u32>(var r),
         body: array::new<u32>(var r),
         types: map::new<i64, i64>(var r),
+        type_key_arena: arena::new<string::String>(var r),
+        val_types: map::new<[]u8, i64>(var r),
+        mem_types: map::new<[]u8, i64>(var r),
+        block_types: map::new<[]u8, i64>(var r),
+        ptr_classes: map::new<i64, i64>(var r),
+        direct_vars: map::new<i64, bool>(var r),
+        root_idx_ptrs: map::new<i64, bool>(var r),
+        buffer_as_bytes_slots: map::new<i64, bool>(var r),
         integers8: map::new<i64, i64>(var r),
         integers16: map::new<i64, i64>(var r),
         integers32: map::new<i64, i64>(var r),
@@ -756,11 +774,6 @@ fn (var self: Emitter) scalar_type(var r: mem::Region, kind: msl::Scalar) -> i64
     return self.int_type(var r, width_of(kind));
 }
 
-fn (var self: Emitter) root_type(var r: mem::Region, root: Root) -> i64 {
-    let element = self.scalar_type(var r, root.element);
-    return self.array_type(var r, element, root.count);
-}
-
 fn (self: Emitter) signature_matches(index: i64, result: i64, params: array::Array<i64>) -> bool {
     let first = self.signature_starts.get_or_panic(index);
     var last = self.signature_pool.len();
@@ -1277,14 +1290,20 @@ fn (var self: Emitter) set_root(var r: mem::Region, name: ir::Name, root: Root) 
     return;
 }
 
-fn (var self: Emitter) new_root(var r: mem::Region, name: ir::Name, element: msl::Scalar, count: i64, class: i64) -> void {
+fn (var self: Emitter) new_root_typed(var r: mem::Region, module: ir::Module, name: ir::Name, elem_bytes: []u8, count: i64, class: i64) -> void {
     if self.roots.contains(self.key(name)) {
         return;
     }
-    let element_type = self.scalar_type(var r, element);
+    let element_type = self.val_type_bytes(var r, module, elem_bytes);
+    var scalar_fallback = msl::Scalar::U32;
+    if msl::shape_of(elem_bytes) |s| {
+        if s.form == msl::Form::Value {
+            scalar_fallback = s.element;
+        }
+    }
     let storage = self.array_type(var r, element_type, count);
     let variable = self.global_variable(var r, class, storage, 0);
-    let root = Root { variable: variable, element: element, count: count, class: class };
+    let root = Root { variable: variable, elem_type_id: element_type, element: scalar_fallback, count: count, class: class };
     let _ = self.root_info.put(var r, variable, root);
     self.use_global(var r, variable);
     self.set_root(var r, name, root);
@@ -1296,10 +1315,6 @@ fn (var self: Emitter) inherit_root(var r: mem::Region, node: ir::InstrNode) -> 
         self.set_root(var r, node.result.name, root);
     }
     return;
-}
-
-fn (self: Emitter) use_count(name: ir::Name) -> i64 {
-    return self.uses.get(self.key(name)) orelse 0;
 }
 
 fn (var self: Emitter) count_use(var r: mem::Region, name: ir::Name) -> void {
@@ -1377,12 +1392,10 @@ fn (var self: Emitter) emit_function(
                 self.return_type = self.coop_matrix_type(var r, mshape.elem, mshape.dim, use_kind);
             }
         } else {
-            let shape = msl::shape_named(module, node.return_type) orelse return unsupported(var r, module, ast::zero_span(),
-                "a kernel calls a function returning `", node.return_type);
-            if shape.form != msl::Form::Value {
+            if classify_spv_type(module, node.return_type) != SpvCategory::Value {
                 return unsupported(var r, module, ast::zero_span(), "a kernel calls a function returning `", node.return_type);
             }
-            self.return_type = self.scalar_type(var r, shape.element);
+            self.return_type = self.val_type_named(var r, module, node.return_type);
         }
     } else {
         self.return_type = self.void_type(var r);
@@ -1423,9 +1436,11 @@ fn (var self: Emitter) emit_function(
             }
             continue;
         }
-        let shape = msl::shape_named(module, param.type_name) orelse return unsupported(var r, module, ast::zero_span(),
-            "a kernel parameter has type `", param.type_name);
-        if shape.form == msl::Form::View {
+        let cat = classify_spv_type(module, param.type_name);
+        if cat == SpvCategory::Invalid or cat == SpvCategory::ViewSlot {
+            return unsupported(var r, module, ast::zero_span(), "a kernel parameter has type `", param.type_name);
+        }
+        if cat == SpvCategory::View {
             if role == Role::Helper {
                 code_pos = code_pos + 1;
             }
@@ -1439,8 +1454,29 @@ fn (var self: Emitter) emit_function(
                 param_ids.push(var r, first_param);
                 param_ids.push(var r, second_param);
             }
+        } else if cat == SpvCategory::Pointer {
+            var pclass: i64 = 0;
+            if role == Role::Helper {
+                pclass = codes.get_or_panic(code_pos);
+                code_pos = code_pos + 1;
+            }
+            var type_id: i64 = wide;
+            if pclass > 0 {
+                let pt = ir::name_text(module.names, module.scalar_type(param.type_name));
+                let pt_bytes = pt.as_bytes();
+                let elem = spv_pointee_bytes(pt_bytes);
+                let elem_id = self.val_type_bytes(var r, module, elem);
+                type_id = self.pointer_type(var r, pclass, elem_id);
+            }
+            let param_key = self.key(param.name);
+            let _ = self.value_types.put(var r, param_key, TypePair { first_type: type_id, second_type: 0 });
+            if role == Role::Helper {
+                param_types.push(var r, type_id);
+                let param_id = self.fresh();
+                param_ids.push(var r, param_id);
+            }
         } else {
-            let type_id = self.scalar_type(var r, shape.element);
+            let type_id = self.val_type_named(var r, module, param.type_name);
             let param_key = self.key(param.name);
             let _ = self.value_types.put(var r, param_key, TypePair { first_type: type_id, second_type: 0 });
             if role == Role::Helper {
@@ -1542,18 +1578,31 @@ fn (var self: Emitter) assign_param_roots(
             }
             continue;
         }
-        let shape = msl::shape_named(module, param.type_name) orelse return unsupported(var r, module, ast::zero_span(),
-            "a kernel parameter has type `", param.type_name);
-        if shape.form == msl::Form::Value {
-            if (shape.element == msl::Scalar::Bool or shape.element == msl::Scalar::F32x4 or
-                shape.element == msl::Scalar::I32x4 or shape.element == msl::Scalar::U32x4) and
-                self.role == Role::Kernel {
-                return unsupported(var r, module, ast::zero_span(), "a kernel parameter has type `", param.type_name);
+        let cat = classify_spv_type(module, param.type_name);
+        if cat == SpvCategory::Invalid or cat == SpvCategory::ViewSlot {
+            return unsupported(var r, module, ast::zero_span(), "a kernel parameter has type `", param.type_name);
+        }
+        if cat == SpvCategory::Value {
+            if self.role == Role::Kernel {
+                let pt = ir::name_text(module.names, module.scalar_type(param.type_name));
+                if ir::gpu_scalar_info(pt.as_bytes()) == null {
+                    return unsupported(var r, module, ast::zero_span(), "a kernel parameter has type `", param.type_name);
+                }
             }
             continue;
         }
-        if shape.form != msl::Form::View {
-            return unsupported(var r, module, ast::zero_span(), "a kernel parameter has type `", param.type_name);
+        if cat == SpvCategory::Pointer {
+            if self.role == Role::Helper {
+                let code = codes.get_or_panic(view_position);
+                self.set_ptr_class(var r, param.name, code);
+                if code > 0 {
+                    let _ = self.direct_vars.put(var r, self.key(param.name), true);
+                }
+                view_position = view_position + 1;
+            } else {
+                self.set_ptr_class(var r, param.name, 0);
+            }
+            continue;
         }
         if self.role == Role::Helper {
             let code = codes.get_or_panic(view_position);
@@ -1582,6 +1631,16 @@ fn (var self: Emitter) study_values(var r: mem::Region, module: ir::Module, node
             while instr_node.args.get(arg_index) |arg| {
                 arg_index = arg_index + 1;
                 self.count_use(var r, arg.name);
+            }
+            var fi = 0;
+            while instr_node.fields.get(fi) |field| {
+                fi = fi + 1;
+                self.count_use(var r, field.value.name);
+            }
+            if instr_node.op == ir::Op::BufferAsBytes {
+                if instr_node.args.get(0) |slot_arg| {
+                    let _ = self.buffer_as_bytes_slots.put(var r, self.key(slot_arg.name), true);
+                }
             }
             var incoming_index = 0;
             while instr_node.incoming.get(incoming_index) |incoming| {
@@ -1650,19 +1709,23 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
             }
         },
         GpuGroupScratch => {
-            let shape = msl::shape_named(module, node.result.type_name) orelse return;
-            self.new_root(var r, result, shape.element, -1, 4);
-        },
-        GpuGroupArray => {
-            let shape = msl::shape_named(module, node.result.type_name) orelse return;
-            self.new_root(var r, result, shape.element, shape.count, 4);
-        },
-        BufferNew => {
-            let shape = msl::shape_named(module, node.result.type_name) orelse return;
-            if shape.form == msl::Form::Array {
-                self.new_root(var r, result, shape.element, shape.count, 6);
+            let rt = ir::name_text(module.names, node.result.type_name);
+            let rt_bytes = rt.as_bytes();
+            let elem = spv_view_elem_bytes(rt_bytes);
+            if mem::len(elem) > 0 {
+                self.new_root_typed(var r, module, result, elem, -1, 4);
             }
         },
+        GpuGroupArray => {
+            let rt = ir::name_text(module.names, node.result.type_name);
+            let rb = rt.as_bytes();
+            if ir::layout_buffer_count(rb) |count| {
+                let elem = ir::layout_buffer_elem(rb);
+                self.new_root_typed(var r, module, result, elem, count, 4);
+                self.set_ptr_class(var r, result, 4);
+            }
+        },
+        BufferNew => {},
         RefLoad => {
             if matrix_shape_named(module, node.result.type_name) |mshape| {
                 if mshape.is_ab {
@@ -1673,13 +1736,8 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
                 }
                 return;
             }
-            let shape = msl::shape_named(module, node.result.type_name) orelse return;
-            if shape.form == msl::Form::View {
+            if classify_spv_type(module, node.result.type_name) == SpvCategory::View {
                 self.inherit_root(var r, node);
-                return;
-            }
-            if shape.form == msl::Form::Array {
-                self.new_root(var r, result, shape.element, shape.count, 6);
             }
         },
         RefStore => {
@@ -1707,34 +1765,123 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
                 }
                 return;
             }
-            let shape = msl::shape_named(module, source.type_name) orelse return;
-            if shape.form == msl::Form::View {
+            let cat = classify_spv_type(module, source.type_name);
+            if cat == SpvCategory::View {
                 self.inherit_root(var r, node);
                 return;
             }
-            if shape.form == msl::Form::Array {
-                if self.use_count(source.name) == 1 {
-                    if self.root_of(source.name) |root| {
-                        self.set_root(var r, result, root);
-                        return;
-                    }
-                    return;
-                }
-                if self.root_of(source.name) |_| {
-                    self.new_root(var r, result, shape.element, shape.count, 6);
-                }
+            if cat != SpvCategory::Value {
                 return;
             }
-            if shape.form == msl::Form::Value {
-                self.new_root(var r, result, shape.element, 1, 6);
+            if self.root_of(source.name) |root| {
+                if root.class == 4 {
+                    self.set_root(var r, result, root);
+                    self.set_ptr_class(var r, result, 4);
+                    let _ = self.direct_vars.put(var r, self.key(result), true);
+                    return;
+                }
+            }
+            let st = ir::name_text(module.names, source.type_name);
+            let sb = st.as_bytes();
+            if ir::layout_buffer_count(sb) |count| {
+                if self.buffer_as_bytes_slots.contains(self.key(result)) {
+                    let elem = ir::layout_buffer_elem(sb);
+                    self.new_root_typed(var r, module, result, elem, count, 6);
+                    self.set_ptr_class(var r, result, 6);
+                    let _ = self.direct_vars.put(var r, self.key(result), true);
+                    return;
+                }
+            }
+            self.set_ptr_class(var r, result, 7);
+            let _ = self.direct_vars.put(var r, self.key(result), true);
+        },
+        SlicePtr => {
+            let view = node.args.get_or_panic(0).name;
+            if self.root_of(view) |root| {
+                self.set_root(var r, result, root);
+                self.set_ptr_class(var r, result, root.class);
+                let _ = self.root_idx_ptrs.put(var r, self.key(result), true);
+            } else {
+                self.set_ptr_class(var r, result, 0);
             }
         },
-        BufferAddr => self.inherit_root(var r, node),
-        BufferAsBytes => self.inherit_root(var r, node),
+        PtrOffset => {
+            let base = node.args.get_or_panic(0).name;
+            if self.root_idx_ptrs.contains(self.key(base)) {
+                if self.root_of(base) |root| {
+                    self.set_root(var r, result, root);
+                    self.set_ptr_class(var r, result, root.class);
+                    let _ = self.root_idx_ptrs.put(var r, self.key(result), true);
+                }
+            } else {
+                let pc = self.ptr_class_of(base);
+                self.set_ptr_class(var r, result, pc);
+            }
+        },
+        Cast => {
+            if classify_spv_type(module, node.result.type_name) == SpvCategory::Pointer {
+                let src = node.args.get_or_panic(0).name;
+                if self.root_idx_ptrs.contains(self.key(src)) {
+                    if self.root_of(src) |root| {
+                        self.set_ptr_class(var r, result, root.class);
+                        let rt = ir::name_text(module.names, module.scalar_type(node.result.type_name));
+                        if spv_is_raw_ptr(rt.as_bytes()) {
+                            self.set_root(var r, result, root);
+                            let _ = self.root_idx_ptrs.put(var r, self.key(result), true);
+                        }
+                    }
+                } else {
+                    let pc = self.ptr_class_of(src);
+                    self.set_ptr_class(var r, result, pc);
+                    if self.direct_vars.contains(self.key(src)) {
+                        let _ = self.direct_vars.put(var r, self.key(result), true);
+                    }
+                }
+            }
+        },
+        FieldAddr => {
+            let base = node.args.get_or_panic(0).name;
+            let pc = self.ptr_class_of(base);
+            self.set_ptr_class(var r, result, pc);
+        },
+        BufferAddr => {
+            let base = node.args.get_or_panic(0).name;
+            if self.root_of(base) |root| {
+                if root.class == 4 {
+                    self.set_ptr_class(var r, result, 4);
+                    return;
+                }
+            }
+            let pc = self.ptr_class_of(base);
+            self.set_ptr_class(var r, result, pc);
+        },
+        BufferAsBytes => {
+            let slot = node.args.get_or_panic(0);
+            if self.root_of(slot.name) |root| {
+                self.set_root(var r, result, root);
+            } else if self.ptr_class_of(slot.name) > 0 {
+                let st = ir::name_text(module.names, module.scalar_type(slot.type_name));
+                let st_bytes = st.as_bytes();
+                let arr_bytes = spv_pointee_bytes(st_bytes);
+                if ir::layout_buffer_count(arr_bytes) |count| {
+                    let elem = ir::layout_buffer_elem(arr_bytes);
+                    self.new_root_typed(var r, module, result, elem, count, 6);
+                }
+            }
+        },
         SliceSlice => self.inherit_root(var r, node),
         Id => {
             self.inherit_root(var r, node);
             let source = node.args.get_or_panic(0).name;
+            if self.ptr_classes.get(self.key(source)) |pclass| {
+                self.set_ptr_class(var r, result, pclass);
+            }
+            if self.direct_vars.contains(self.key(source)) {
+                let _ = self.direct_vars.put(var r, self.key(result), true);
+            }
+            if self.root_idx_ptrs.contains(self.key(source)) {
+                let _ = self.root_idx_ptrs.put(var r, self.key(result), true);
+            }
             if self.bool_literals.get(self.key(source)) |flag| {
                 let _ = self.bool_literals.put(var r, self.key(result), flag);
             }
@@ -1910,11 +2057,15 @@ fn (var self: Emitter) study_block(
             arg_index = arg_index + 1;
             self.record_ssa_use(var r, parents, arg.name, cur_scope);
         }
+        var fi = 0;
+        while instr_node.fields.get(fi) |field| {
+            fi = fi + 1;
+            self.record_ssa_use(var r, parents, field.value.name, cur_scope);
+        }
         if ir::is_atomic_op(instr_node.op) {
             let pointer = instr_node.args.get_or_panic(0);
             if self.usage.address(function.name, pointer.name) |addr| {
-                self.record_ssa_use(var r, parents, addr.base.name, cur_scope);
-                self.record_ssa_use(var r, parents, addr.index.name, cur_scope);
+                self.record_ssa_use(var r, parents, addr.cell.name, cur_scope);
             }
         }
         self.record_ssa_def(var r, instr_node.result.name, cur_scope);
@@ -2043,81 +2194,102 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
         self.declare_matrix(var r, node, mshape);
         return null;
     }
-    let shape = msl::shape_named(module, result.type_name) orelse return unsupported(var r, module, node.span,
-        "a kernel computes a value of type `", result.type_name);
+    let cat = classify_spv_type(module, result.type_name);
+    if cat == SpvCategory::Invalid {
+        return unsupported(var r, module, node.span, "a kernel computes a value of type `", result.type_name);
+    }
     let key = self.key(result.name);
     let wide = self.i64_type(var r);
-    match shape.form {
-        Value => {
-            if node.op == ir::Op::Const {
-                if self.constant_value(var r, module, node, shape.element) |failed| {
-                    return move failed;
+    if cat == SpvCategory::Value {
+        if node.op == ir::Op::GpuGroupArray {
+            return null;
+        }
+        if node.op == ir::Op::Const {
+            let shape = msl::shape_named(module, result.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel has a constant of type `", result.type_name);
+            if self.constant_value(var r, module, node, shape.element) |failed| {
+                return move failed;
+            }
+            let produced = self.produced;
+            let _ = self.direct.put(var r, key, produced);
+            return null;
+        }
+        if node.op == ir::Op::Cast {
+            let source = node.args.get_or_panic(0);
+            if self.wide_constants.get(self.key(source.name)) |literal| {
+                let shape = msl::shape_named(module, result.type_name) orelse return unsupported(var r, module, node.span,
+                    "a kernel casts an f64 constant to `", result.type_name);
+                if shape.element != msl::Scalar::F32 {
+                    return unsupported(var r, module, node.span, "a kernel casts an f64 constant to `", result.type_name);
                 }
-                let produced = self.produced;
-                let _ = self.direct.put(var r, key, produced);
+                let literal_text = ir::name_text(module.names, literal);
+                let literal_bytes = literal_text.as_bytes();
+                let parsed = parse_float_in(var r, literal_bytes) orelse return fail(var r, module, node.span,
+                    "a kernel has the float literal `", literal, "`, which does not parse");
+                let constant = self.float_constant(var r, msl::binary32_bits(cast<f32>(parsed)));
+                let _ = self.direct.put(var r, key, constant);
                 return null;
             }
-            if node.op == ir::Op::Cast {
-                let source = node.args.get_or_panic(0);
-                if self.wide_constants.get(self.key(source.name)) |literal| {
-                    if shape.element != msl::Scalar::F32 {
-                        return unsupported(var r, module, node.span, "a kernel casts an f64 constant to `", result.type_name);
-                    }
-                    let literal_text = ir::name_text(module.names, literal);
-                    let literal_bytes = literal_text.as_bytes();
-                    let parsed = parse_float_in(var r, literal_bytes) orelse return fail(var r, module, node.span,
-                        "a kernel has the float literal `", literal, "`, which does not parse");
-                    let constant = self.float_constant(var r, msl::binary32_bits(cast<f32>(parsed)));
-                    let _ = self.direct.put(var r, key, constant);
-                    return null;
-                }
-            }
-            let type_id = self.scalar_type(var r, shape.element);
-            let _ = self.value_types.put(var r, key, TypePair { first_type: type_id, second_type: 0 });
-            if self.escaped.contains(key) {
-                let variable = self.function_variable(var r, type_id);
-                let _ = self.homes.put(var r, key, Home { first: variable, first_type: type_id, second: 0, second_type: 0 });
-            }
-        },
-        View => {
-            if node.op == ir::Op::Phi {
-                if self.root_of(result.name) |root| {
-                    var index = 0;
-                    while node.incoming.get(index) |edge| {
-                        index = index + 1;
-                        let other = self.root_of(edge.value.name) orelse return unsupported(var r, module, node.span,
-                            "a kernel joins an unknown storage root for `", result.type_name);
-                        if root.variable != other.variable {
-                            return fail(var r, module, node.span, "cannot select between distinct local arrays of type `",
-                                result.type_name, "`");
-                        }
-                    }
-                }
-            }
-            self.declare_view(var r, node, wide, false);
-        },
-        ViewSlot => self.declare_view(var r, node, wide, true),
-        Array => {
-            if node.op == ir::Op::Phi {
-                return unsupported(var r, module, node.span, "a kernel joins values of type `", result.type_name);
-            }
-            self.new_root(var r, result.name, shape.element, shape.count, 6);
-        },
-        Pointer => {
-            if node.op == ir::Op::Phi {
-                return unsupported(var r, module, node.span, "a kernel joins values of type `", result.type_name);
-            }
-            if !self.roots.contains(key) {
-                return unsupported(var r, module, node.span, "a kernel cannot tell where a pointer of type `", result.type_name);
-            }
-            let word_type = self.int_type(var r, 32);
-            let _ = self.value_types.put(var r, key, TypePair { first_type: word_type, second_type: 0 });
-            if self.escaped.contains(key) {
-                let variable = self.function_variable(var r, word_type);
-                let _ = self.homes.put(var r, key, Home { first: variable, first_type: word_type, second: 0, second_type: 0 });
-            }
-        },
+        }
+        let type_id = self.val_type_named(var r, module, result.type_name);
+        let _ = self.value_types.put(var r, key, TypePair { first_type: type_id, second_type: 0 });
+        if self.escaped.contains(key) {
+            let variable = self.function_variable(var r, type_id);
+            let _ = self.homes.put(var r, key, Home { first: variable, first_type: type_id, second: 0, second_type: 0 });
+        }
+        return null;
     }
+    if cat == SpvCategory::View {
+        if node.op == ir::Op::Phi {
+            if self.root_of(result.name) |root| {
+                var index = 0;
+                while node.incoming.get(index) |edge| {
+                    index = index + 1;
+                    let other = self.root_of(edge.value.name) orelse return unsupported(var r, module, node.span,
+                        "a kernel joins an unknown storage root for `", result.type_name);
+                    if root.variable != other.variable {
+                        return fail(var r, module, node.span, "cannot select between distinct local arrays of type `",
+                            result.type_name, "`");
+                    }
+                }
+            }
+        }
+        self.declare_view(var r, node, wide, false);
+        return null;
+    }
+    if cat == SpvCategory::ViewSlot {
+        self.declare_view(var r, node, wide, true);
+        return null;
+    }
+    if node.op == ir::Op::Phi {
+        if self.ptr_class_of(result.name) != 0 {
+            return unsupported(var r, module, node.span, "a kernel joins values of type `", result.type_name);
+        }
+    }
+    if self.root_idx_ptrs.contains(key) {
+        let word_type = self.int_type(var r, 32);
+        let _ = self.value_types.put(var r, key, TypePair { first_type: word_type, second_type: 0 });
+        if self.escaped.contains(key) {
+            let variable = self.function_variable(var r, word_type);
+            let _ = self.homes.put(var r, key, Home { first: variable, first_type: word_type, second: 0, second_type: 0 });
+        }
+        return null;
+    }
+    let pclass = self.ptr_class_of(result.name);
+    if pclass == 0 {
+        let _ = self.value_types.put(var r, key, TypePair { first_type: wide, second_type: 0 });
+        if self.escaped.contains(key) {
+            let variable = self.function_variable(var r, wide);
+            let _ = self.homes.put(var r, key, Home { first: variable, first_type: wide, second: 0, second_type: 0 });
+        }
+        return null;
+    }
+    let rt = ir::name_text(module.names, module.scalar_type(result.type_name));
+    let rt_bytes = rt.as_bytes();
+    let elem = spv_pointee_bytes(rt_bytes);
+    let elem_ty = self.val_type_bytes(var r, module, elem);
+    let ptr_ty = self.pointer_type(var r, pclass, elem_ty);
+    let _ = self.value_types.put(var r, key, TypePair { first_type: ptr_ty, second_type: 0 });
     return null;
 }
 
@@ -2319,14 +2491,6 @@ fn (var self: Emitter) read_i64(var r: mem::Region, module: ir::Module, value: i
     return self.op1(var r, 113, wide, raw);
 }
 
-fn (var self: Emitter) offset_of(var r: mem::Region, name: ir::Name) -> i64 {
-    let key = self.key(name);
-    if self.homes.contains(key) or self.ssa_first.contains(key) {
-        return self.read_first(var r, name);
-    }
-    return self.int_constant(var r, 32, 0);
-}
-
 fn (var self: Emitter) write_view(var r: mem::Region, name: ir::Name, first: i64, second: i64) -> void {
     self.write_pair(var r, name, first, second);
     return;
@@ -2343,11 +2507,21 @@ fn (var self: Emitter) copy_view(var r: mem::Region, target: ir::Name, source: i
 }
 
 fn (var self: Emitter) root_element(var r: mem::Region, root: Root, offset32: i64) -> Access {
-    let element_type = self.scalar_type(var r, root.element);
+    let element_type = if root.elem_type_id > 0 { root.elem_type_id } else { self.scalar_type(var r, root.element) };
     let pointer_type = self.pointer_type(var r, root.class, element_type);
     let pointer = self.op2(var r, 65, pointer_type, root.variable, offset32);
     self.use_global(var r, root.variable);
     return Access { pointer: pointer, element_type: element_type, aligned: 0 };
+}
+
+fn (var self: Emitter) materialize_ptr(var r: mem::Region, name: ir::Name) -> i64 {
+    if self.root_idx_ptrs.contains(self.key(name)) {
+        if self.root_of(name) |root| {
+            let idx = self.read(var r, name);
+            return self.root_element(var r, root, idx).pointer;
+        }
+    }
+    return self.read(var r, name);
 }
 
 fn (var self: Emitter) element_access(var r: mem::Region, module: ir::Module, view: ir::Name, element: msl::Scalar, index_val: ir::Value) -> Access {
@@ -2381,12 +2555,6 @@ fn (var self: Emitter) element_access(var r: mem::Region, module: ir::Module, vi
     return Access { pointer: pointer, element_type: element_type, aligned: size };
 }
 
-fn (var self: Emitter) pointer_access(var r: mem::Region, pointer: ir::Name) -> Access {
-    let root = self.root_of(pointer) orelse Root { variable: 0, element: msl::Scalar::I64, count: 0, class: 6 };
-    let offset = self.offset_of(var r, pointer);
-    return self.root_element(var r, root, offset);
-}
-
 fn (var self: Emitter) push_member(var r: mem::Region, index: i64, type_id: i64) -> i64 {
     let pointer_type = self.pointer_type(var r, 9, type_id);
     let member = self.int_constant(var r, 32, index);
@@ -2404,12 +2572,12 @@ fn (var self: Emitter) load_push_params(var r: mem::Region, module: ir::Module, 
         var ok = true;
         while node.params.get(position) |param| {
             position = position + 1;
-            if msl::shape_named(module, param.type_name) |shape| {
-                if shape.form == msl::Form::View {
-                    members.push(var scratch, wide);
-                } else {
-                    members.push(var scratch, self.scalar_type(var r, shape.element));
-                }
+            let cat = classify_spv_type(module, param.type_name);
+            if cat == SpvCategory::View or cat == SpvCategory::Pointer {
+                members.push(var scratch, wide);
+                member_count = member_count + 1;
+            } else if cat == SpvCategory::Value {
+                members.push(var scratch, self.val_type_named(var r, module, param.type_name));
                 member_count = member_count + 1;
             } else {
                 ok = false;
@@ -2421,52 +2589,45 @@ fn (var self: Emitter) load_push_params(var r: mem::Region, module: ir::Module, 
             position = 0;
             while node.params.get(position) |param| {
                 position = position + 1;
-                if msl::shape_named(module, param.type_name) |shape| {
-                    if shape.form == msl::Form::View {
-                        members.push(var scratch, wide);
-                        member_count = member_count + 1;
-                    }
-                } else {
-                    ok = false;
-                    break;
+                if classify_spv_type(module, param.type_name) == SpvCategory::View {
+                    members.push(var scratch, wide);
+                    member_count = member_count + 1;
                 }
             }
-            if ok {
-                self.status_member = member_count;
-                members.push(var scratch, wide);
-                let structure = self.fresh();
-                self.global_start(var r);
-                self.global_put(var r, structure);
-                var member_index = 0;
-                while members.get(member_index) |member| {
-                    member_index = member_index + 1;
-                    self.global_put(var r, member);
-                }
-                self.global_end(30);
-                self.decorate(var r, structure, 2);
-                member_index = 0;
-                while member_index < members.len() {
-                    self.member_offset(var r, structure, member_index, member_index * 8);
-                    member_index = member_index + 1;
-                }
-                let push = self.global_variable(var r, 9, structure, 0);
-                self.push = push;
-                self.use_global(var r, push);
-                var next_length = first_length;
-                position = 0;
-                while node.params.get(position) |param| {
-                    let index = position;
-                    position = position + 1;
-                    let shape = msl::shape_named(module, param.type_name) orelse break;
-                    if shape.form == msl::Form::View {
-                        let address = self.push_member(var r, index, wide);
-                        let length = self.push_member(var r, next_length, wide);
-                        self.write_view(var r, param.name, address, length);
-                        next_length = next_length + 1;
-                    } else {
-                        let value = self.push_member(var r, index, members.get_or_panic(index));
-                        self.write(var r, param.name, value);
-                    }
+            self.status_member = member_count;
+            members.push(var scratch, wide);
+            let structure = self.fresh();
+            self.global_start(var r);
+            self.global_put(var r, structure);
+            var member_index = 0;
+            while members.get(member_index) |member| {
+                member_index = member_index + 1;
+                self.global_put(var r, member);
+            }
+            self.global_end(30);
+            self.decorate(var r, structure, 2);
+            member_index = 0;
+            while member_index < members.len() {
+                self.member_offset(var r, structure, member_index, member_index * 8);
+                member_index = member_index + 1;
+            }
+            let push = self.global_variable(var r, 9, structure, 0);
+            self.push = push;
+            self.use_global(var r, push);
+            var next_length = first_length;
+            position = 0;
+            while node.params.get(position) |param| {
+                let index = position;
+                position = position + 1;
+                let cat = classify_spv_type(module, param.type_name);
+                if cat == SpvCategory::View {
+                    let address = self.push_member(var r, index, wide);
+                    let length = self.push_member(var r, next_length, wide);
+                    self.write_view(var r, param.name, address, length);
+                    next_length = next_length + 1;
+                } else {
+                    let value = self.push_member(var r, index, members.get_or_panic(index));
+                    self.write(var r, param.name, value);
                 }
             }
         }
@@ -2484,10 +2645,13 @@ fn (var self: Emitter) store_helper_params(var r: mem::Region, module: ir::Modul
             id_index = id_index + 1;
             continue;
         }
-        let shape = msl::shape_named(module, param.type_name) orelse return;
+        let cat = classify_spv_type(module, param.type_name);
+        if cat == SpvCategory::Invalid or cat == SpvCategory::ViewSlot {
+            return;
+        }
         let first = ids.get_or_panic(id_index);
         id_index = id_index + 1;
-        if shape.form == msl::Form::View {
+        if cat == SpvCategory::View {
             let second = ids.get_or_panic(id_index);
             id_index = id_index + 1;
             self.write_view(var r, param.name, first, second);
@@ -3458,30 +3622,36 @@ fn (var self: Emitter) emit_block(
 
 fn (var self: Emitter) emit_atomic(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let pointer = node.args.get_or_panic(0);
-    let cell = self.usage.address(self.function_name, pointer.name) orelse
+    let addr = self.usage.address(self.function_name, pointer.name) orelse
         return unsupported(var r, module, node.span, "unknown atomic address `", pointer.name);
-    let view = cell.base.name;
+    let cell = addr.cell.name;
+    let pclass = self.ptr_class_of(cell);
+    let word_type = self.int_type(var r, 32);
     let guard = self.begin_access(var r, false);
-    let access = self.element_access(var r, module, view, msl::Scalar::U32, cell.index);
-    let relaxed = self.int_constant(var r, 32, 0);
+    var ptr_id: i64 = 0;
     var scope: i64 = 0;
-    if self.root_of(view) |_| {
-        scope = self.int_constant(var r, 32, 2);
-    } else {
+    if pclass == 0 {
+        let addr64 = self.read(var r, cell);
+        let ptr_ty = self.pointer_type(var r, 5349, word_type);
+        ptr_id = self.op1(var r, 120, ptr_ty, addr64);
         scope = self.device_atomic_scope();
+    } else {
+        ptr_id = self.materialize_ptr(var r, cell);
+        scope = self.int_constant(var r, 32, 2);
     }
+    let relaxed = self.int_constant(var r, 32, 0);
     var result: i64 = 0;
     if node.op == ir::Op::AtomicLoad {
-        result = self.op3(var r, 227, access.element_type, access.pointer, scope, relaxed);
+        result = self.op3(var r, 227, word_type, ptr_id, scope, relaxed);
     } else {
         let value = self.read(var r, node.args.get_or_panic(1).name);
         self.start(var r);
         if node.op == ir::Op::AtomicRmw {
             result = self.fresh();
-            self.put(var r, access.element_type);
+            self.put(var r, word_type);
             self.put(var r, result);
         }
-        self.put(var r, access.pointer);
+        self.put(var r, ptr_id);
         self.put(var r, scope);
         self.put(var r, relaxed);
         self.put(var r, value);
@@ -3490,7 +3660,7 @@ fn (var self: Emitter) emit_atomic(var r: mem::Region, module: ir::Module, node:
     if node.op == ir::Op::AtomicStore {
         self.end_access(var r, guard);
     } else {
-        let old = self.end_load(var r, guard, access.element_type, result);
+        let old = self.end_load(var r, guard, word_type, result);
         self.write(var r, node.result.name, old);
     }
     return null;
@@ -3554,10 +3724,9 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         GpuStorePacked => return self.emit_gpu_store_packed(var r, module, node),
         GpuPrefetch => return null,
         BufferNew => {
-            let root = self.root_of(result) orelse return null;
-            let storage = self.root_type(var r, root);
-            let empty = self.null_constant(var r, storage);
-            self.store(var r, root.variable, empty);
+            let ty = self.val_type_named(var r, module, node.result.type_name);
+            let empty = self.null_constant(var r, ty);
+            self.write(var r, result, empty);
             return null;
         },
         LocalSlot => return self.emit_local_slot(var r, module, node),
@@ -3567,17 +3736,25 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 self.copy_matrix(var r, result, pointer);
                 return null;
             }
-            let shape = msl::shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
-                "a kernel loads a value of type `", node.result.type_name);
-            if shape.form == msl::Form::Array {
-                return self.copy_array(var r, module, node, result, pointer);
-            }
-            if shape.form == msl::Form::View {
+            let cat = classify_spv_type(module, node.result.type_name);
+            if cat == SpvCategory::View {
                 self.copy_view(var r, result, pointer);
                 return null;
             }
-            let access = self.pointer_access(var r, pointer);
-            let value = self.load_access(var r, access);
+            if cat != SpvCategory::Value {
+                return unsupported(var r, module, node.span, "a kernel loads a value of type `", node.result.type_name);
+            }
+            let pclass = self.ptr_class_of(pointer);
+            if pclass == 0 {
+                let addr64 = self.read(var r, pointer);
+                let rt = ir::name_text(module.names, module.scalar_type(node.result.type_name));
+                let loaded = self.load_device_value(var r, module, addr64, rt.as_bytes());
+                self.write(var r, result, loaded);
+                return null;
+            }
+            let ptr_id = self.materialize_ptr(var r, pointer);
+            let val_ty = self.val_type_named(var r, module, node.result.type_name);
+            let value = self.load_access(var r, Access { pointer: ptr_id, element_type: val_ty, aligned: 0 });
             self.write(var r, result, value);
             return null;
         },
@@ -3588,63 +3765,254 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 self.copy_matrix(var r, pointer, stored.name);
                 return null;
             }
-            let shape = msl::shape_named(module, stored.type_name) orelse return unsupported(var r, module, node.span,
-                "a kernel stores a value of type `", stored.type_name);
-            if shape.form == msl::Form::Array {
-                return self.copy_array(var r, module, node, pointer, stored.name);
-            }
-            if shape.form == msl::Form::View {
+            let cat = classify_spv_type(module, stored.type_name);
+            if cat == SpvCategory::View {
                 self.copy_view(var r, pointer, stored.name);
                 return null;
             }
+            if cat != SpvCategory::Value {
+                return unsupported(var r, module, node.span, "a kernel stores a value of type `", stored.type_name);
+            }
             let value = self.read(var r, stored.name);
-            let access = self.pointer_access(var r, pointer);
-            self.store_access(var r, access, value);
+            let pclass = self.ptr_class_of(pointer);
+            if pclass == 0 {
+                let addr64 = self.read(var r, pointer);
+                let st = ir::name_text(module.names, module.scalar_type(stored.type_name));
+                self.store_device_value(var r, module, addr64, st.as_bytes(), value);
+                return null;
+            }
+            let ptr_id = self.materialize_ptr(var r, pointer);
+            self.store_access(var r, Access { pointer: ptr_id, element_type: 0, aligned: 0 }, value);
+            return null;
+        },
+        FieldAddr => {
+            let base = node.args.get_or_panic(0);
+            let bt = ir::name_text(module.names, module.scalar_type(base.type_name));
+            let bt_bytes = bt.as_bytes();
+            let sbytes = spv_pointee_bytes(bt_bytes);
+            let pclass = self.ptr_class_of(base.name);
+            if pclass == 0 {
+                let fl = ir::gpu_field_layout(module, sbytes, node.operand) orelse
+                    return unsupported(var r, module, node.span, "a kernel takes field address on `", base.type_name);
+                let base64 = self.read(var r, base.name);
+                var addr64 = base64;
+                if fl.offset > 0 {
+                    let wide = self.i64_type(var r);
+                    let off = self.int_constant(var r, 64, fl.offset);
+                    addr64 = self.op2(var r, 128, wide, base64, off);
+                }
+                self.write(var r, result, addr64);
+                return null;
+            }
+            let fidx = spv_struct_field_index(module, sbytes, node.operand) orelse
+                return unsupported(var r, module, node.span, "a kernel takes field address on `", base.type_name);
+            let base_ptr = self.materialize_ptr(var r, base.name);
+            let rt = ir::name_text(module.names, module.scalar_type(node.result.type_name));
+            let rt_bytes = rt.as_bytes();
+            let elem_ty = self.val_type_bytes(var r, module, spv_pointee_bytes(rt_bytes));
+            let ptr_ty = self.pointer_type(var r, pclass, elem_ty);
+            let idx_c = self.int_constant(var r, 32, fidx);
+            let ptr = self.op2(var r, 65, ptr_ty, base_ptr, idx_c);
+            self.write(var r, result, ptr);
+            return null;
+        },
+        FieldRef => {
+            let base = node.args.get_or_panic(0);
+            let bt = ir::name_text(module.names, module.scalar_type(base.type_name));
+            let bt_bytes = bt.as_bytes();
+            let sbytes = spv_pointee_bytes(bt_bytes);
+            let rt = ir::name_text(module.names, module.scalar_type(node.result.type_name));
+            let pclass = self.ptr_class_of(base.name);
+            if pclass == 0 {
+                let fl = ir::gpu_field_layout(module, sbytes, node.operand) orelse
+                    return unsupported(var r, module, node.span, "a kernel reads field on `", base.type_name);
+                let base64 = self.read(var r, base.name);
+                var addr64 = base64;
+                if fl.offset > 0 {
+                    let wide = self.i64_type(var r);
+                    let off = self.int_constant(var r, 64, fl.offset);
+                    addr64 = self.op2(var r, 128, wide, base64, off);
+                }
+                let loaded = self.load_device_value(var r, module, addr64, rt.as_bytes());
+                self.write(var r, result, loaded);
+                return null;
+            }
+            let fidx = spv_struct_field_index(module, sbytes, node.operand) orelse
+                return unsupported(var r, module, node.span, "a kernel reads field on `", base.type_name);
+            let base_ptr = self.materialize_ptr(var r, base.name);
+            let elem_ty = self.val_type_bytes(var r, module, rt.as_bytes());
+            let ptr_ty = self.pointer_type(var r, pclass, elem_ty);
+            let idx_c = self.int_constant(var r, 32, fidx);
+            let ptr = self.op2(var r, 65, ptr_ty, base_ptr, idx_c);
+            let loaded = self.load_access(var r, Access { pointer: ptr, element_type: elem_ty, aligned: 0 });
+            self.write(var r, result, loaded);
+            return null;
+        },
+        FieldRefSet => {
+            let base = node.args.get_or_panic(0);
+            let fval = node.args.get_or_panic(1);
+            let bt = ir::name_text(module.names, module.scalar_type(base.type_name));
+            let bt_bytes = bt.as_bytes();
+            let sbytes = spv_pointee_bytes(bt_bytes);
+            let ft = ir::name_text(module.names, module.scalar_type(fval.type_name));
+            let value = self.read(var r, fval.name);
+            let pclass = self.ptr_class_of(base.name);
+            if pclass == 0 {
+                let fl = ir::gpu_field_layout(module, sbytes, node.operand) orelse
+                    return unsupported(var r, module, node.span, "a kernel writes field on `", base.type_name);
+                let base64 = self.read(var r, base.name);
+                var addr64 = base64;
+                if fl.offset > 0 {
+                    let wide = self.i64_type(var r);
+                    let off = self.int_constant(var r, 64, fl.offset);
+                    addr64 = self.op2(var r, 128, wide, base64, off);
+                }
+                self.store_device_value(var r, module, addr64, ft.as_bytes(), value);
+                return null;
+            }
+            let fidx = spv_struct_field_index(module, sbytes, node.operand) orelse
+                return unsupported(var r, module, node.span, "a kernel writes field on `", base.type_name);
+            let base_ptr = self.materialize_ptr(var r, base.name);
+            let elem_ty = self.val_type_bytes(var r, module, ft.as_bytes());
+            let ptr_ty = self.pointer_type(var r, pclass, elem_ty);
+            let idx_c = self.int_constant(var r, 32, fidx);
+            let ptr = self.op2(var r, 65, ptr_ty, base_ptr, idx_c);
+            self.store_access(var r, Access { pointer: ptr, element_type: elem_ty, aligned: 0 }, value);
+            return null;
+        },
+        SlicePtr => {
+            let view = node.args.get_or_panic(0);
+            if self.root_of(view.name) |_| {
+                if self.zero_offset.contains(self.key(view.name)) {
+                    let z = self.int_constant(var r, 32, 0);
+                    self.write(var r, result, z);
+                    let _ = self.zero_offset.put(var r, self.key(result), true);
+                } else {
+                    let word_type = self.int_type(var r, 32);
+                    let off64 = self.read_first(var r, view.name);
+                    let off32 = self.op1(var r, 113, word_type, off64);
+                    self.write(var r, result, off32);
+                }
+            } else {
+                let first = self.read_first(var r, view.name);
+                self.write(var r, result, first);
+            }
+            return null;
+        },
+        PtrOffset => {
+            let base = node.args.get_or_panic(0);
+            let off_arg = node.args.get_or_panic(1);
+            if self.root_idx_ptrs.contains(self.key(base.name)) {
+                let off32 = self.read_i32(var r, module, off_arg);
+                if self.zero_offset.contains(self.key(base.name)) {
+                    self.write(var r, result, off32);
+                } else {
+                    let word_type = self.int_type(var r, 32);
+                    let b32 = self.read(var r, base.name);
+                    let sum32 = self.op2(var r, 128, word_type, b32, off32);
+                    self.write(var r, result, sum32);
+                }
+                return null;
+            }
+            let bt = ir::name_text(module.names, module.scalar_type(base.type_name));
+            let bt_bytes = bt.as_bytes();
+            let elem = spv_pointee_bytes(bt_bytes);
+            let info = ir::gpu_type_info_bytes(module, elem) orelse
+                return unsupported(var r, module, node.span, "a kernel offsets pointer of type `", base.type_name);
+            let wide = self.i64_type(var r);
+            let base64 = self.read(var r, base.name);
+            let off64 = self.read_i64(var r, module, off_arg);
+            let scale = self.int_constant(var r, 64, info.stride);
+            let scaled = self.op2(var r, 132, wide, off64, scale);
+            let sum64 = self.op2(var r, 128, wide, base64, scaled);
+            self.write(var r, result, sum64);
             return null;
         },
         BufferAddr => {
-            let slot_name = node.args.get_or_panic(0).name;
-            let idx32 = self.read_i32(var r, module, node.args.get_or_panic(1));
-            if self.zero_offset.contains(self.key(slot_name)) {
-                self.write(var r, result, idx32);
+            let base_arg = node.args.get_or_panic(0);
+            let idx_arg = node.args.get_or_panic(1);
+            let rt = ir::name_text(module.names, module.scalar_type(node.result.type_name));
+            let rt_bytes = rt.as_bytes();
+            let elem_bytes = spv_pointee_bytes(rt_bytes);
+            let pclass = self.ptr_class_of(base_arg.name);
+            if pclass == 0 {
+                let info = ir::gpu_type_info_bytes(module, elem_bytes) orelse
+                    return unsupported(var r, module, node.span, "a kernel indexes an array of type `", base_arg.type_name);
+                let wide = self.i64_type(var r);
+                let base64 = self.read(var r, base_arg.name);
+                let idx64 = self.read_i64(var r, module, idx_arg);
+                let scale = self.int_constant(var r, 64, info.stride);
+                let scaled = self.op2(var r, 132, wide, idx64, scale);
+                let sum64 = self.op2(var r, 128, wide, base64, scaled);
+                self.write(var r, result, sum64);
                 return null;
             }
-            let word_type = self.int_type(var r, 32);
-            let base = self.offset_of(var r, slot_name);
-            let sum = self.op2(var r, 128, word_type, base, idx32);
-            self.write(var r, result, sum);
+            var base_ptr: i64 = 0;
+            if self.root_of(base_arg.name) |root| {
+                if !self.root_idx_ptrs.contains(self.key(base_arg.name)) {
+                    base_ptr = root.variable;
+                    self.use_global(var r, root.variable);
+                } else {
+                    base_ptr = self.materialize_ptr(var r, base_arg.name);
+                }
+            } else {
+                base_ptr = self.materialize_ptr(var r, base_arg.name);
+            }
+            let idx32 = self.read_i32(var r, module, idx_arg);
+            let elem_ty = self.val_type_bytes(var r, module, elem_bytes);
+            let ptr_ty = self.pointer_type(var r, pclass, elem_ty);
+            let ptr = self.op2(var r, 65, ptr_ty, base_ptr, idx32);
+            self.write(var r, result, ptr);
             return null;
         },
         BufferAsBytes => {
             let slot = node.args.get_or_panic(0);
-            let shape = msl::shape_named(module, slot.type_name) orelse return unsupported(var r, module, node.span,
+            let st = ir::name_text(module.names, module.scalar_type(slot.type_name));
+            let st_bytes = st.as_bytes();
+            let arr_bytes = spv_pointee_bytes(st_bytes);
+            let count = ir::layout_buffer_count(arr_bytes) orelse return unsupported(var r, module, node.span,
                 "a kernel views a value of type `", slot.type_name);
-            var base: i64 = 0;
-            if self.zero_offset.contains(self.key(slot.name)) {
-                base = self.int_constant(var r, 64, 0);
+            let length = self.int_constant(var r, 64, count);
+            if self.root_of(slot.name) |_| {
+                let zero = self.int_constant(var r, 64, 0);
                 let _ = self.zero_offset.put(var r, self.key(result), true);
-            } else {
-                let wide = self.i64_type(var r);
-                let base32 = self.offset_of(var r, slot.name);
-                base = self.op1(var r, 113, wide, base32);
+                self.write_view(var r, result, zero, length);
+                return null;
             }
-            let length = self.int_constant(var r, 64, shape.count);
-            self.write_view(var r, result, base, length);
-            return null;
+            if self.ptr_class_of(slot.name) == 0 {
+                let addr64 = self.read(var r, slot.name);
+                self.write_view(var r, result, addr64, length);
+                return null;
+            }
+            if self.root_of(result) |root| {
+                let arr_ty = self.val_type_bytes(var r, module, arr_bytes);
+                let ptr_id = self.materialize_ptr(var r, slot.name);
+                let arr_val = self.load_access(var r, Access { pointer: ptr_id, element_type: arr_ty, aligned: 0 });
+                self.store(var r, root.variable, arr_val);
+                self.use_global(var r, root.variable);
+                let zero = self.int_constant(var r, 64, 0);
+                let _ = self.zero_offset.put(var r, self.key(result), true);
+                self.write_view(var r, result, zero, length);
+                return null;
+            }
+            return unsupported(var r, module, node.span, "a kernel views a value of type `", slot.type_name);
         },
         SliceSlice => {
             let view = node.args.get_or_panic(0);
             let wide = self.i64_type(var r);
-            let low = self.read(var r, node.args.get_or_panic(1).name);
-            let high = self.read(var r, node.args.get_or_panic(2).name);
+            let low = self.read_i64(var r, module, node.args.get_or_panic(1));
+            let high = self.read_i64(var r, module, node.args.get_or_panic(2));
             let base = self.read_first(var r, view.name);
             var first: i64 = 0;
             if self.root_of(view.name) |_| {
                 first = self.op2(var r, 128, wide, base, low);
             } else {
-                let shape = msl::shape_named(module, view.type_name) orelse return unsupported(var r, module, node.span,
+                let vt = ir::name_text(module.names, module.scalar_type(view.type_name));
+                let vt_bytes = vt.as_bytes();
+                let elem = spv_view_elem_bytes(vt_bytes);
+                let info = ir::gpu_type_info_bytes(module, elem) orelse return unsupported(var r, module, node.span,
                     "a kernel slices a value of type `", view.type_name);
-                let scale = self.int_constant(var r, 64, width_of(shape.element) / 8);
+                let scale = self.int_constant(var r, 64, info.stride);
                 let scaled = self.op2(var r, 132, wide, low, scale);
                 first = self.op2(var r, 128, wide, base, scaled);
             }
@@ -3654,11 +4022,33 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         },
         SliceStore => {
             let view = node.args.get_or_panic(0);
-            let shape = msl::shape_named(module, view.type_name) orelse return unsupported(var r, module, node.span,
-                "a kernel stores into a value of type `", view.type_name);
+            let idx_val = node.args.get_or_panic(1);
             let value = self.read(var r, node.args.get_or_panic(2).name);
-            let access = self.element_access(var r, module, view.name, shape.element, node.args.get_or_panic(1));
-            self.store_access(var r, access, value);
+            if self.root_of(view.name) |root| {
+                let idx32 = self.read_i32(var r, module, idx_val);
+                var elem_idx = idx32;
+                if !self.zero_offset.contains(self.key(view.name)) {
+                    let word_type = self.int_type(var r, 32);
+                    let off64 = self.read_first(var r, view.name);
+                    let off32 = self.op1(var r, 113, word_type, off64);
+                    elem_idx = self.op2(var r, 128, word_type, off32, idx32);
+                }
+                let access = self.root_element(var r, root, elem_idx);
+                self.store_access(var r, access, value);
+                return null;
+            }
+            let vt = ir::name_text(module.names, module.scalar_type(view.type_name));
+            let vt_bytes = vt.as_bytes();
+            let elem = spv_view_elem_bytes(vt_bytes);
+            let info = ir::gpu_type_info_bytes(module, elem) orelse return unsupported(var r, module, node.span,
+                "a kernel stores into a value of type `", view.type_name);
+            let wide = self.i64_type(var r);
+            let idx64 = self.read_i64(var r, module, idx_val);
+            let base64 = self.read_first(var r, view.name);
+            let scale = self.int_constant(var r, 64, info.stride);
+            let scaled = self.op2(var r, 132, wide, idx64, scale);
+            let addr64 = self.op2(var r, 128, wide, base64, scaled);
+            self.store_device_value(var r, module, addr64, elem, value);
             return null;
         },
         Id => {
@@ -3667,14 +4057,10 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 self.copy_matrix(var r, result, source.name);
                 return null;
             }
-            let shape = msl::shape_named(module, source.type_name) orelse return unsupported(var r, module, node.span,
-                "a kernel copies a value of type `", source.type_name);
-            if shape.form == msl::Form::View or shape.form == msl::Form::ViewSlot {
+            let cat = classify_spv_type(module, source.type_name);
+            if cat == SpvCategory::View or cat == SpvCategory::ViewSlot {
                 self.copy_view(var r, result, source.name);
                 return null;
-            }
-            if shape.form == msl::Form::Array {
-                return self.copy_array(var r, module, node, result, source.name);
             }
         },
         Call => return self.emit_call(var r, module, node),
@@ -4238,31 +4624,6 @@ fn (var self: Emitter) emit_gpu_store_packed(var r: mem::Region, module: ir::Mod
     return null;
 }
 
-fn (var self: Emitter) copy_array(
-    var r: mem::Region,
-    module: ir::Module,
-    node: ir::InstrNode,
-    target: ir::Name,
-    source: ir::Name
-) -> ?diagnostic::Diagnostic {
-    let target_root = self.root_of(target) orelse return unsupported(var r, module, node.span,
-        "a kernel copies into an array of type `", node.result.type_name);
-    let source_root = self.root_of(source) orelse return unsupported(var r, module, node.span,
-        "a kernel copies from an array of type `", node.result.type_name);
-    if target_root.variable == source_root.variable {
-        return null;
-    }
-    if target_root.count != source_root.count or target_root.element != source_root.element {
-        return unsupported(var r, module, node.span, "a kernel copies arrays of different shapes into `", node.result.type_name);
-    }
-    let storage = self.root_type(var r, source_root);
-    let value = self.load(var r, storage, source_root.variable);
-    self.store(var r, target_root.variable, value);
-    self.use_global(var r, target_root.variable);
-    self.use_global(var r, source_root.variable);
-    return null;
-}
-
 fn (var self: Emitter) emit_local_slot(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let result = node.result.name;
     let source = node.args.get_or_panic(0);
@@ -4270,31 +4631,31 @@ fn (var self: Emitter) emit_local_slot(var r: mem::Region, module: ir::Module, n
         self.copy_matrix(var r, result, source.name);
         return null;
     }
-    let shape = msl::shape_named(module, source.type_name) orelse return unsupported(var r, module, node.span,
-        "a kernel takes the address of a value of type `", source.type_name);
-    if shape.form == msl::Form::View {
+    let cat = classify_spv_type(module, source.type_name);
+    if cat == SpvCategory::View {
         self.copy_view(var r, result, source.name);
         return null;
     }
-    let zero = self.int_constant(var r, 32, 0);
-    if shape.form == msl::Form::Array {
-        if self.copy_array(var r, module, node, result, source.name) |failed| {
-            return move failed;
-        }
-        self.write(var r, result, zero);
-        let _ = self.zero_offset.put(var r, self.key(result), true);
-        return null;
-    }
-    if shape.form != msl::Form::Value {
+    if cat != SpvCategory::Value {
         return unsupported(var r, module, node.span, "a kernel takes the address of a value of type `", source.type_name);
     }
-    let root = self.root_of(result) orelse return unsupported(var r, module, node.span,
-        "a kernel takes the address of a value of type `", source.type_name);
-    let value = self.read(var r, source.name);
-    let access = self.root_element(var r, root, zero);
-    self.store_access(var r, access, value);
-    self.write(var r, result, zero);
-    let _ = self.zero_offset.put(var r, self.key(result), true);
+    if self.root_of(result) |root| {
+        if root.class == 4 {
+            self.use_global(var r, root.variable);
+            self.write(var r, result, root.variable);
+            return null;
+        }
+        let val = self.read(var r, source.name);
+        self.store(var r, root.variable, val);
+        self.use_global(var r, root.variable);
+        self.write(var r, result, root.variable);
+        return null;
+    }
+    let ty = self.val_type_named(var r, module, source.type_name);
+    let var_id = self.function_variable(var r, ty);
+    let val = self.read(var r, source.name);
+    self.store(var r, var_id, val);
+    self.write(var r, result, var_id);
     return null;
 }
 
@@ -4307,6 +4668,9 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
     region scratch(r) {
         var codes = array::new<i64>(var scratch);
         var arguments = array::new<i64>(var scratch);
+        var cb_ptrs = array::new<i64>(var scratch);
+        var cb_tmps = array::new<i64>(var scratch);
+        var cb_types = array::new<i64>(var scratch);
         var index = 0;
         while node.args.get(index) |arg| {
             let arg_pos = index;
@@ -4336,9 +4700,12 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
                 arguments.push(var scratch, self.read_matrix(var r, arg.name, use_kind));
                 continue;
             }
-            let shape = msl::shape_named(module, arg.type_name) orelse return unsupported(var r, module, node.span,
-                "a kernel passes a value of type `", arg.type_name);
-            if shape.form == msl::Form::View {
+            let cat = classify_spv_type(module, arg.type_name);
+            var callee_cat = cat;
+            if callee_node.params.get(arg_pos) |cparam| {
+                callee_cat = classify_spv_type(module, cparam.type_name);
+            }
+            if cat == SpvCategory::View {
                 var code: i64 = 0;
                 if self.root_of(arg.name) |root| {
                     code = root.variable;
@@ -4348,8 +4715,71 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
                 arguments.push(var scratch, self.read_second(var r, arg.name));
                 continue;
             }
-            if shape.form != msl::Form::Value {
+            if cat == SpvCategory::Pointer {
+                if callee_cat == SpvCategory::Value {
+                    let at = ir::name_text(module.names, module.scalar_type(arg.type_name));
+                    let at_bytes = at.as_bytes();
+                    let elem = spv_pointee_bytes(at_bytes);
+                    let pclass = self.ptr_class_of(arg.name);
+                    if pclass == 0 {
+                        let addr64 = self.read(var r, arg.name);
+                        let loaded = self.load_device_value(var r, module, addr64, elem);
+                        arguments.push(var scratch, loaded);
+                    } else {
+                        let elem_ty = self.val_type_bytes(var r, module, elem);
+                        let ptr_id = self.materialize_ptr(var r, arg.name);
+                        let loaded = self.load_access(var r, Access { pointer: ptr_id, element_type: elem_ty, aligned: 0 });
+                        arguments.push(var scratch, loaded);
+                    }
+                    continue;
+                }
+                let pclass = self.ptr_class_of(arg.name);
+                if pclass == 0 {
+                    codes.push(var scratch, 0);
+                    arguments.push(var scratch, self.read(var r, arg.name));
+                    continue;
+                }
+                if self.direct_vars.contains(self.key(arg.name)) and !self.root_idx_ptrs.contains(self.key(arg.name)) {
+                    codes.push(var scratch, pclass);
+                    arguments.push(var scratch, self.read(var r, arg.name));
+                    continue;
+                }
+                let at = ir::name_text(module.names, module.scalar_type(arg.type_name));
+                let at_bytes = at.as_bytes();
+                let elem = spv_pointee_bytes(at_bytes);
+                if ir::gpu_type_info_bytes(module, elem) |info| {
+                    if info.has_atomic {
+                        return unsupported(var r, module, node.span, "a kernel passes a workgroup atomic pointer of type `", arg.type_name);
+                    }
+                }
+                let elem_ty = self.val_type_bytes(var r, module, elem);
+                let tmp = self.function_variable(var r, elem_ty);
+                let ptr_id = self.materialize_ptr(var r, arg.name);
+                let loaded = self.load_access(var r, Access { pointer: ptr_id, element_type: elem_ty, aligned: 0 });
+                self.store(var r, tmp, loaded);
+                codes.push(var scratch, 7);
+                arguments.push(var scratch, tmp);
+                if callee_node.params.get(arg_pos) |cparam| {
+                    let ct = ir::name_text(module.names, module.scalar_type(cparam.type_name));
+                    if spv_is_mutable_ptr(ct.as_bytes()) {
+                        cb_ptrs.push(var scratch, ptr_id);
+                        cb_tmps.push(var scratch, tmp);
+                        cb_types.push(var scratch, elem_ty);
+                    }
+                }
+                continue;
+            }
+            if cat != SpvCategory::Value {
                 return unsupported(var r, module, node.span, "a kernel passes a value of type `", arg.type_name);
+            }
+            if callee_cat == SpvCategory::Pointer {
+                let elem_ty = self.val_type_named(var r, module, arg.type_name);
+                let tmp = self.function_variable(var r, elem_ty);
+                let val_id = self.read(var r, arg.name);
+                self.store(var r, tmp, val_id);
+                codes.push(var scratch, 7);
+                arguments.push(var scratch, tmp);
+                continue;
             }
             arguments.push(var scratch, self.read(var r, arg.name));
         }
@@ -4388,9 +4818,10 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
                 }
             }
         } else {
-            let shape = msl::shape_named(module, callee_node.return_type) orelse return unsupported(var r, module, node.span,
-                "a kernel calls a function returning `", callee_node.return_type);
-            result_type = self.scalar_type(var r, shape.element);
+            if classify_spv_type(module, callee_node.return_type) != SpvCategory::Value {
+                return unsupported(var r, module, node.span, "a kernel calls a function returning `", callee_node.return_type);
+            }
+            result_type = self.val_type_named(var r, module, callee_node.return_type);
         }
         let callee_id = self.request_instance(var r, callee, codes);
         let id = self.fresh();
@@ -4406,6 +4837,14 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
         self.end(57);
         let caller = self.function;
         self.calls.push(var r, Pair { from: caller, to: callee_id });
+        var cbi = 0;
+        while cb_ptrs.get(cbi) |ptr_id| {
+            let tmp_id = cb_tmps.get_or_panic(cbi);
+            let elem_ty = cb_types.get_or_panic(cbi);
+            let updated = self.load(var r, elem_ty, tmp_id);
+            self.store_access(var r, Access { pointer: ptr_id, element_type: elem_ty, aligned: 0 }, updated);
+            cbi = cbi + 1;
+        }
         if !ir::is_empty(node.result.name) and !module.names.is(node.result.type_name, "void") {
             self.write(var r, node.result.name, id);
         }
@@ -4530,6 +4969,13 @@ fn (var self: Emitter) builtin_value(var r: mem::Region, code: i64, vector: bool
 }
 
 fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    var handled = false;
+    if self.emit_vector_ops(var r, module, node, var handled) |failed| {
+        return move failed;
+    }
+    if handled {
+        return null;
+    }
     let wide = self.i64_type(var r);
     let word_type = self.int_type(var r, 32);
     match node.op {
@@ -4952,10 +5398,18 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
                 self.start(var r);
                 self.put(var r, vec_type);
                 self.put(var r, id);
-                var lane_index = 0;
-                while lane_ids.get(lane_index) |lane_val| {
-                    lane_index = lane_index + 1;
-                    self.put(var r, lane_val);
+                if lane_ids.len() == 1 {
+                    let splat = lane_ids.get_or_panic(0);
+                    self.put(var r, splat);
+                    self.put(var r, splat);
+                    self.put(var r, splat);
+                    self.put(var r, splat);
+                } else {
+                    var lane_index = 0;
+                    while lane_ids.get(lane_index) |lane_val| {
+                        lane_index = lane_index + 1;
+                        self.put(var r, lane_val);
+                    }
                 }
                 self.end(80);
                 self.produced = id;
@@ -4977,10 +5431,30 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
         },
         SliceIndex => {
             let view = node.args.get_or_panic(0);
-            let shape = msl::shape_named(module, view.type_name) orelse return unsupported(var r, module, node.span,
-                "a kernel indexes a value of type `", view.type_name);
-            let access = self.element_access(var r, module, view.name, shape.element, node.args.get_or_panic(1));
-            self.produced = self.load_access(var r, access);
+            let idx_val = node.args.get_or_panic(1);
+            if self.root_of(view.name) |root| {
+                let idx32 = self.read_i32(var r, module, idx_val);
+                var elem_idx = idx32;
+                if !self.zero_offset.contains(self.key(view.name)) {
+                    let off64 = self.read_first(var r, view.name);
+                    let off32 = self.op1(var r, 113, word_type, off64);
+                    elem_idx = self.op2(var r, 128, word_type, off32, idx32);
+                }
+                let access = self.root_element(var r, root, elem_idx);
+                self.produced = self.load_access(var r, access);
+            } else {
+                let vt = ir::name_text(module.names, module.scalar_type(view.type_name));
+                let vt_bytes = vt.as_bytes();
+                let elem = spv_view_elem_bytes(vt_bytes);
+                let info = ir::gpu_type_info_bytes(module, elem) orelse return unsupported(var r, module, node.span,
+                    "a kernel indexes a value of type `", view.type_name);
+                let idx64 = self.read_i64(var r, module, idx_val);
+                let base64 = self.read_first(var r, view.name);
+                let scale = self.int_constant(var r, 64, info.stride);
+                let scaled = self.op2(var r, 132, wide, idx64, scale);
+                let addr64 = self.op2(var r, 128, wide, base64, scaled);
+                self.produced = self.load_device_value(var r, module, addr64, elem);
+            }
         },
         _ => {
             var message = string::new(var r);
@@ -4996,6 +5470,22 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
 
 fn (var self: Emitter) emit_cast(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let source_value = node.args.get_or_panic(0);
+    if classify_spv_type(module, node.result.type_name) == SpvCategory::Pointer {
+        let rt = ir::name_text(module.names, module.scalar_type(node.result.type_name));
+        if self.root_idx_ptrs.contains(self.key(source_value.name)) {
+            if spv_is_raw_ptr(rt.as_bytes()) {
+                self.produced = self.read(var r, source_value.name);
+            } else {
+                let root = self.root_of(source_value.name) orelse return unsupported(var r, module, node.span,
+                    "a kernel casts to `", node.result.type_name);
+                let idx32 = self.read(var r, source_value.name);
+                self.produced = self.root_element(var r, root, idx32).pointer;
+            }
+        } else {
+            self.produced = self.read(var r, source_value.name);
+        }
+        return null;
+    }
     let source = msl::shape_named(module, source_value.type_name) orelse return unsupported(var r, module, node.span,
         "a kernel casts from `", source_value.type_name);
     let target = msl::shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,

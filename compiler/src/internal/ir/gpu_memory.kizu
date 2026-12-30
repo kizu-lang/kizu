@@ -10,28 +10,31 @@ pub enum GpuSpace {
     DeviceRead,
     DeviceWrite,
     DeviceAtomic,
+    DeviceAtomicWrite,
+    Constant,
     Workgroup,
     WorkgroupAtomic,
     Private,
 }
 
 pub fn (self: GpuSpace) atomic() -> bool {
-    return self == GpuSpace::DeviceAtomic or self == GpuSpace::WorkgroupAtomic;
+    return self == GpuSpace::DeviceAtomic or self == GpuSpace::DeviceAtomicWrite or self == GpuSpace::WorkgroupAtomic;
 }
 
-enum GpuProjection {
-    Storage,
-    Pointer,
-    Cell,
-    Scalar,
+pub fn (self: GpuSpace) writable() -> bool {
+    return self == GpuSpace::DeviceWrite or self == GpuSpace::DeviceAtomicWrite or
+        self == GpuSpace::Workgroup or self == GpuSpace::WorkgroupAtomic or self == GpuSpace::Private;
+}
+
+pub fn (self: GpuSpace) workgroup() -> bool {
+    return self == GpuSpace::Workgroup or self == GpuSpace::WorkgroupAtomic;
 }
 
 pub struct GpuAddress {
     pub space: GpuSpace,
-    pub base: Value,
-    pub index: Value,
-    signed: bool,
-    projection: GpuProjection,
+    pub cell: Value,
+    pub signed: bool,
+    pub folded_value: bool,
 }
 
 pub struct GpuStorage {
@@ -76,21 +79,20 @@ pub fn (self: GpuUsage) folds_address(module: Module, function: Name, node: Inst
         return true;
     }
     let addr = self.address(function, node.result.name) orelse return false;
-    return addr.space.atomic() and addr.projection != GpuProjection::Storage;
+    return addr.folded_value;
 }
 
 struct GpuStorageType {
     count: i64,
-    width: i64,
+    stride: i64,
     atomic: bool,
-    signed: bool,
 }
 
 fn gpu_storage_type(module: Module, type_name: Name) -> ?GpuStorageType {
     let retained = name_text(module.names, type_name);
     let text = retained.as_bytes();
     let length = mem::len(text);
-    if length < 4 or text[0] != '[' {
+    if length < 3 or text[0] != '[' {
         return null;
     }
     var end = 1;
@@ -103,22 +105,19 @@ fn gpu_storage_type(module: Module, type_name: Name) -> ?GpuStorageType {
     var count: i64 = 0;
     if end > 1 {
         count = parse_i64(text[1..end]) orelse return null;
-        if count < 1 or count > 4294967295 {
+        if count < 1 or count > 2147483647 {
             return null;
         }
     }
     let element = text[end + 1..length];
-    let width = stdprim::gpu_storage_bytes(element);
-    if width == 0 {
+    let info = gpu_type_info_bytes(module, element) orelse return null;
+    if info.stride <= 0 {
         return null;
     }
-    var atomic = false;
-    var signed = false;
-    if stdprim::gpu_atomic_scalar(element) |scalar| {
-        atomic = true;
-        signed = mem::equal_bytes(scalar, "i32");
+    if count > 0 and count > 2147483647 / info.stride {
+        return null;
     }
-    return GpuStorageType { count: count, width: width, atomic: atomic, signed: signed };
+    return GpuStorageType { count: count, stride: info.stride, atomic: info.has_atomic };
 }
 
 fn gpu_group_type(module: Module, node: InstrNode) -> ?GpuStorageType {
@@ -134,9 +133,42 @@ pub fn gpu_atomic_view(module: Module, type_name: Name) -> bool {
     return storage.count == 0 and storage.atomic;
 }
 
-fn gpu_root(space: GpuSpace, base: Value, signed: bool) -> GpuAddress {
+pub fn gpu_type_has_atomic(module: Module, type_name: Name) -> bool {
+    let info = gpu_type_info(module, type_name) orelse return false;
+    return info.has_atomic;
+}
+
+fn gpu_deref_bytes(bytes: []u8) -> []u8 {
+    if mem::starts_with(bytes, "&var ") {
+        return bytes[5..mem::len(bytes)];
+    }
+    if mem::starts_with(bytes, "&") {
+        return bytes[1..mem::len(bytes)];
+    }
+    if mem::starts_with(bytes, "ptr<const ") and mem::ends_with(bytes, ">") {
+        return bytes[10..mem::len(bytes) - 1];
+    }
+    if mem::starts_with(bytes, "ptr<") and mem::ends_with(bytes, ">") {
+        return bytes[4..mem::len(bytes) - 1];
+    }
+    return bytes;
+}
+
+fn is_mutable_gpu_ptr_type(module: Module, type_name: Name) -> bool {
+    if module.names.is_mutable_reference_type(type_name) {
+        return true;
+    }
+    let retained = name_text(module.names, type_name);
+    let bytes = retained.as_bytes();
+    return mem::starts_with(bytes, "ptr<") and !mem::starts_with(bytes, "ptr<const ");
+}
+
+fn gpu_root(space: GpuSpace) -> GpuAddress {
     return GpuAddress {
-        space: space, base: base, index: empty_value(), signed: signed, projection: GpuProjection::Storage
+        space: space,
+        cell: empty_value(),
+        signed: false,
+        folded_value: false,
     };
 }
 
@@ -155,56 +187,53 @@ fn (self: GpuMemory) infer_address(module: Module, node: InstrNode) -> ?GpuAddre
         return null;
     }
     if node.op == Op::BufferNew {
-        return gpu_root(GpuSpace::Private, result, false);
+        return gpu_root(GpuSpace::Private);
     }
     if node.op == Op::Phi {
         var i = 0;
         while node.incoming.get(i) |edge| {
             i = i + 1;
             if self.address(edge.value.name) |source| {
-                return gpu_root(source.space, result, source.signed);
+                return gpu_root(source.space);
             }
         }
         return null;
     }
     let first = node.args.get(0) orelse return null;
-    if node.op == Op::LocalSlot and !module.names.is_slice_type(first.type_name) and
-        !module.names.is_buffer_type(first.type_name) {
-        return gpu_root(GpuSpace::Private, result, false);
+    if node.op == Op::LocalSlot {
+        if self.address(first.name) |source| {
+            return gpu_root(source.space);
+        }
+        return gpu_root(GpuSpace::Private);
     }
     var addr = self.address(first.name) orelse return null;
-    if node.op == Op::LocalSlot or node.op == Op::BufferAsBytes or node.op == Op::SliceSlice or
+    if node.op == Op::BufferAsBytes or node.op == Op::SliceSlice or
         (node.op == Op::RefLoad and module.names.is_slice_type(result.type_name)) {
-        return gpu_root(addr.space, result, addr.signed);
+        return gpu_root(addr.space);
     }
     if node.op == Op::Id {
-        if addr.projection == GpuProjection::Storage {
-            addr.base = result;
-        }
         return addr;
     }
-    if node.op == Op::SlicePtr {
-        addr.projection = GpuProjection::Pointer;
-    } else if node.op == Op::BufferAddr or node.op == Op::PtrOffset {
-        if !is_empty(addr.index.name) {
-            return null;
-        }
-        addr.index = node.args.get(1) orelse return null;
-        if node.op == Op::BufferAddr {
-            addr.projection = GpuProjection::Cell;
-        }
-    } else if node.op == Op::Cast {
-        if addr.projection == GpuProjection::Pointer and module.names.is_reference_type(result.type_name) {
-            addr.projection = GpuProjection::Cell;
-        }
-    } else if node.op == Op::FieldAddr {
-        if addr.projection == GpuProjection::Cell and module.names.is(node.operand, "value") {
-            addr.projection = GpuProjection::Scalar;
-        }
-    } else {
-        return null;
+    if node.op == Op::SlicePtr or node.op == Op::PtrOffset or node.op == Op::BufferAddr or node.op == Op::Cast {
+        return gpu_root(addr.space);
     }
-    return addr;
+    if node.op == Op::FieldAddr {
+        let base_text = name_text(module.names, first.type_name);
+        let base_bytes = base_text.as_bytes();
+        let base_elem = gpu_deref_bytes(base_bytes);
+        if module.names.is(node.operand, "value") {
+            if stdprim::gpu_atomic_scalar(base_elem) |scalar| {
+                return GpuAddress {
+                    space: addr.space,
+                    cell: first,
+                    signed: mem::equal_bytes(scalar, "i32"),
+                    folded_value: true,
+                };
+            }
+        }
+        return gpu_root(addr.space);
+    }
+    return null;
 }
 
 fn (self: GpuMemory) validate_atomic(var r: mem::Region, module: Module, node: InstrNode) -> ?diagnostic::Diagnostic {
@@ -218,7 +247,7 @@ fn (self: GpuMemory) validate_atomic(var r: mem::Region, module: Module, node: I
     let pointer = node.args.get_or_panic(0);
     let addr = self.address(pointer.name) orelse
         return gpu_memory_error(var r, node.span, "unknown GPU atomic address");
-    if !addr.space.atomic() or addr.projection != GpuProjection::Scalar or is_empty(addr.index.name) {
+    if !addr.space.atomic() or !addr.folded_value or is_empty(addr.cell.name) {
         return gpu_memory_error(var r, node.span, "GPU atomics require a device or workgroup atomic cell");
     }
     let scalar = if addr.signed { "i32" } else { "u32" };
@@ -234,6 +263,31 @@ fn (self: GpuMemory) validate_access(var r: mem::Region, module: Module, node: I
     if is_atomic_op(node.op) {
         return self.validate_atomic(var r, module, node);
     }
+    if node.op == Op::BufferNew {
+        if gpu_type_has_atomic(module, node.result.type_name) {
+            return gpu_memory_error(var r, node.span, "GPU atomic views require device or workgroup atomic storage");
+        }
+        return null;
+    }
+    if node.op == Op::StructNew {
+        if !module.is_atomic_cell(node.result.type_name) and gpu_type_has_atomic(module, node.result.type_name) {
+            return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed: cannot copy atomic struct by value");
+        }
+        return null;
+    }
+    if node.op == Op::LocalSlot {
+        if node.args.get(0) |init| {
+            let init_is_slice = module.names.is_slice_type(init.type_name);
+            var from_workgroup = false;
+            if self.address(init.name) |addr| {
+                from_workgroup = addr.space.workgroup();
+            }
+            if !init_is_slice and !from_workgroup and !module.is_atomic_cell(init.type_name) and gpu_type_has_atomic(module, init.type_name) {
+                return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed: cannot copy atomic struct by value");
+            }
+        }
+        return null;
+    }
     if node.op == Op::Phi and gpu_address_type(module, node.result.type_name) {
         let target = self.address(node.result.name) orelse
             return gpu_memory_error(var r, node.span, "unknown address space in GPU phi");
@@ -242,30 +296,118 @@ fn (self: GpuMemory) validate_access(var r: mem::Region, module: Module, node: I
             i = i + 1;
             let addr = self.address(edge.value.name) orelse
                 return gpu_memory_error(var r, node.span, "unknown address space in GPU phi");
-            if addr.space != target.space or addr.signed != target.signed or addr.projection != GpuProjection::Storage {
+            if addr.space != target.space or addr.folded_value {
                 return gpu_memory_error(var r, node.span, "GPU phi cannot mix address spaces or atomic cells");
             }
         }
+        return null;
+    }
+    if node.op == Op::Cast or node.op == Op::SlicePtr {
+        if node.args.get(0) |arg| {
+            if self.address(arg.name) |addr| {
+                if addr.folded_value {
+                    return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
+                }
+                if is_mutable_gpu_ptr_type(module, node.result.type_name) and !addr.space.writable() {
+                    if addr.space == GpuSpace::Constant {
+                        return gpu_memory_error(var r, node.span, "cannot convert GPU constant storage to mutable device storage");
+                    }
+                    return gpu_memory_error(var r, node.span, "cannot convert read-only GPU storage to mutable storage");
+                }
+            }
+        }
+        return null;
+    }
+    if node.op == Op::SliceIndex {
+        if node.args.get(0) |src| {
+            if self.address(src.name) |addr| {
+                if addr.space.atomic() or gpu_atomic_view(module, src.type_name) {
+                    return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
+                }
+            }
+        }
+        if gpu_type_has_atomic(module, node.result.type_name) {
+            return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
+        }
+        return null;
+    }
+    if node.op == Op::SliceStore or node.op == Op::GpuStorePacked or node.op == Op::VectorStore {
+        if node.args.get(0) |dst| {
+            if self.address(dst.name) |addr| {
+                if addr.space == GpuSpace::Constant {
+                    return gpu_memory_error(var r, node.span, "cannot write to GPU constant storage");
+                }
+                if addr.space.atomic() or gpu_atomic_view(module, dst.type_name) {
+                    return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
+                }
+                if !addr.space.writable() {
+                    return gpu_memory_error(var r, node.span, "cannot write to read-only GPU storage");
+                }
+            }
+        }
+        if node.args.get(2) |val| {
+            if gpu_type_has_atomic(module, val.type_name) {
+                return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
+            }
+        }
+        return null;
+    }
+    if node.op == Op::GpuSimdMatrixStoreF32 {
+        if node.args.get(1) |dst| {
+            if self.address(dst.name) |addr| {
+                if addr.space == GpuSpace::Constant {
+                    return gpu_memory_error(var r, node.span, "cannot write to GPU constant storage");
+                }
+                if addr.space.atomic() or gpu_atomic_view(module, dst.type_name) {
+                    return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
+                }
+                if !addr.space.writable() {
+                    return gpu_memory_error(var r, node.span, "cannot write to read-only GPU storage");
+                }
+            }
+        }
+        return null;
+    }
+    if node.op == Op::RefLoad or node.op == Op::FieldRef {
+        if node.args.get(0) |src| {
+            if self.address(src.name) |addr| {
+                if addr.folded_value {
+                    return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
+                }
+            }
+        }
+        if !module.names.is_slice_type(node.result.type_name) and gpu_type_has_atomic(module, node.result.type_name) {
+            return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
+        }
+        return null;
+    }
+    if node.op == Op::RefStore or node.op == Op::FieldRefSet {
+        if node.args.get(0) |dst| {
+            if self.address(dst.name) |addr| {
+                if addr.folded_value {
+                    return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
+                }
+                if addr.space == GpuSpace::Constant {
+                    return gpu_memory_error(var r, node.span, "cannot write to GPU constant storage");
+                }
+                if !addr.space.writable() {
+                    return gpu_memory_error(var r, node.span, "cannot write to read-only GPU storage");
+                }
+            }
+        }
+        if node.args.get(1) |val| {
+            if gpu_type_has_atomic(module, val.type_name) {
+                return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
+            }
+        }
+        return null;
     }
     var i = 0;
     while node.args.get(i) |arg| {
         i = i + 1;
         let addr = self.address(arg.name) orelse continue;
-        if !addr.space.atomic() {
+        if !addr.folded_value {
             continue;
-        }
-        if i == 1 and (node.op == Op::BufferAddr or node.op == Op::SlicePtr or node.op == Op::PtrOffset or
-            node.op == Op::FieldAddr or node.op == Op::Cast or node.op == Op::Id) {
-            if self.address(node.result.name) |_| {
-                continue;
-            }
-        }
-        if addr.projection == GpuProjection::Storage {
-            if node.op == Op::SliceLen or node.op == Op::LocalSlot or node.op == Op::Call or
-                ((node.op == Op::SliceSlice or node.op == Op::BufferAsBytes or node.op == Op::RefLoad) and
-                gpu_atomic_view(module, node.result.type_name)) {
-                continue;
-            }
         }
         return gpu_memory_error(var r, node.span, "ordinary access to GPU atomic storage is not allowed");
     }
@@ -275,22 +417,42 @@ fn (self: GpuMemory) validate_access(var r: mem::Region, module: Module, node: I
 fn (var self: GpuMemory in r) analyze(
     var r: mem::Region, module: Module, function: FunctionNode, spaces: array::Array<GpuSpace>
 ) -> ?diagnostic::Diagnostic {
+    let is_gpu_entry = module.names.is(function.export_abi, "gpu");
     var i = 0;
     while function.params.get(i) |param| {
         let position = i;
         i = i + 1;
-        if !module.names.is_slice_type(param.type_name) {
-            continue;
+        if module.names.is_slice_type(param.type_name) {
+            let shape = gpu_storage_type(module, param.type_name) orelse continue;
+            let writable = position < 64 and (function.var_params >> cast<u64>(position)) & 1 != 0;
+            var space = if writable { GpuSpace::DeviceWrite } else { GpuSpace::DeviceRead };
+            if shape.atomic {
+                space = if writable { GpuSpace::DeviceAtomicWrite } else { GpuSpace::DeviceAtomic };
+            }
+            let actual = spaces.get(position) orelse space;
+            let _ = self.addresses.put(var r, name_id(param.name), gpu_root(actual));
+        } else if module.names.is_reference_type(param.type_name) or module.names.is_pointer_value(param.type_name) {
+            if is_gpu_entry {
+                let text = name_text(module.names, param.type_name);
+                let text_bytes = text.as_bytes();
+                let elem = gpu_deref_bytes(text_bytes);
+                if gpu_type_info_bytes(module, elem) |info| {
+                    if info.kind != GpuTypeKind::Scalar {
+                        if is_mutable_gpu_ptr_type(module, param.type_name) {
+                            return gpu_memory_error(var r, ast::zero_span(), "GPU constant parameter cannot be mutable");
+                        }
+                        if info.has_atomic {
+                            return gpu_memory_error(var r, ast::zero_span(), "GPU constant parameter cannot contain atomic storage");
+                        }
+                        let _ = self.addresses.put(var r, name_id(param.name), gpu_root(GpuSpace::Constant));
+                    }
+                }
+            } else if spaces.get(position) |actual| {
+                let _ = self.addresses.put(var r, name_id(param.name), gpu_root(actual));
+            } else {
+                let _ = self.addresses.put(var r, name_id(param.name), gpu_root(GpuSpace::Private));
+            }
         }
-        let shape = gpu_storage_type(module, param.type_name) orelse continue;
-        let writable = position < 64 and (function.var_params >> cast<u64>(position)) & 1 != 0;
-        var space = if writable { GpuSpace::DeviceWrite } else { GpuSpace::DeviceRead };
-        if shape.atomic {
-            space = GpuSpace::DeviceAtomic;
-        }
-        let value = Value { name: param.name, type_name: param.type_name };
-        let actual = spaces.get(position) orelse space;
-        let _ = self.addresses.put(var r, name_id(param.name), gpu_root(actual, value, shape.signed));
     }
     var changed = true;
     while changed {
@@ -308,7 +470,7 @@ fn (var self: GpuMemory in r) analyze(
                     continue;
                 }
                 if node.op == Op::GpuGroupArray or node.op == Op::GpuGroupScratch {
-                    if !module.names.is(function.export_abi, "gpu") {
+                    if !is_gpu_entry {
                         return gpu_memory_error(var r, node.span, "workgroup storage requires a GPU entry point");
                     }
                     let shape = gpu_group_type(module, node) orelse
@@ -319,13 +481,17 @@ fn (var self: GpuMemory in r) analyze(
                         }
                         self.storage.scratch = node.result.type_name;
                     } else {
-                        self.storage.fixed_bytes = self.storage.fixed_bytes + (shape.count * shape.width + 15) / 16 * 16;
+                        let raw = shape.count * shape.stride;
+                        if raw > 999999999 {
+                            return gpu_memory_error(var r, node.span, "workgroup storage exceeds the GPU signature size limit");
+                        }
+                        self.storage.fixed_bytes = self.storage.fixed_bytes + (raw + 15) / 16 * 16;
                         if self.storage.fixed_bytes > 999999999 {
                             return gpu_memory_error(var r, node.span, "workgroup storage exceeds the GPU signature size limit");
                         }
                     }
                     let space = if shape.atomic { GpuSpace::WorkgroupAtomic } else { GpuSpace::Workgroup };
-                    let _ = self.addresses.put(var r, key, gpu_root(space, node.result, shape.signed));
+                    let _ = self.addresses.put(var r, key, gpu_root(space));
                     changed = true;
                 } else if self.infer_address(module, node) |addr| {
                     let _ = self.addresses.put(var r, key, addr);
@@ -346,9 +512,14 @@ fn (var self: GpuMemory in r) analyze(
                 return move problem;
             }
         }
-        if self.address(body.terminator.value.name) |returned| {
-            if returned.space.atomic() or returned.space == GpuSpace::Workgroup {
-                return gpu_memory_error(var r, body.terminator.span, "GPU storage may not escape its function");
+        if !is_empty(body.terminator.value.name) {
+            if gpu_type_has_atomic(module, body.terminator.value.type_name) {
+                return gpu_memory_error(var r, body.terminator.span, "cannot copy GPU atomic storage by value");
+            }
+            if self.address(body.terminator.value.name) |returned| {
+                if returned.space.atomic() or returned.space == GpuSpace::Workgroup or returned.space == GpuSpace::Constant {
+                    return gpu_memory_error(var r, body.terminator.span, "GPU storage may not escape its function");
+                }
             }
         }
     }
@@ -365,6 +536,8 @@ fn (self: GpuInvocation) key(var r: mem::Region, function: Name) -> string::Stri
             DeviceRead => 'r',
             DeviceWrite => 'w',
             DeviceAtomic => 'a',
+            DeviceAtomicWrite => 'A',
+            Constant => 'c',
             Workgroup => 'g',
             WorkgroupAtomic => 's',
             Private => 'p',
@@ -394,15 +567,43 @@ fn (self: GpuMemory) collect_calls(
             var index = 0;
             while callee.params.get(index) |param| {
                 let arg = call.args.get(index) orelse break;
+                let pos = index;
                 index = index + 1;
                 var space = GpuSpace::Private;
                 if module.names.is_slice_type(param.type_name) {
                     if self.address(arg.name) |actual| {
                         space = actual.space;
                     }
+                    let want_mut = pos < 64 and (callee.var_params >> cast<u64>(pos)) & 1 != 0;
+                    if want_mut and !space.writable() {
+                        if space == GpuSpace::Constant {
+                            return gpu_memory_error(var r, call.span, "cannot convert GPU constant storage to mutable device storage");
+                        }
+                        return gpu_memory_error(var r, call.span, "cannot pass read-only GPU storage as mutable");
+                    }
                     if gpu_atomic_view(module, param.type_name) != space.atomic() {
                         return gpu_memory_error(var r, call.span, "GPU atomic views require device or workgroup atomic storage");
                     }
+                } else if module.names.is_reference_type(param.type_name) or module.names.is_pointer_value(param.type_name) {
+                    if self.address(arg.name) |actual| {
+                        space = actual.space;
+                    }
+                    if is_mutable_gpu_ptr_type(module, param.type_name) and !space.writable() {
+                        if space == GpuSpace::Constant {
+                            return gpu_memory_error(var r, call.span, "cannot convert GPU constant storage to mutable device storage");
+                        }
+                        return gpu_memory_error(var r, call.span, "cannot pass read-only GPU storage as mutable");
+                    }
+                    let param_text = name_text(module.names, param.type_name);
+                    let param_bytes = param_text.as_bytes();
+                    let param_elem = gpu_deref_bytes(param_bytes);
+                    if gpu_type_info_bytes(module, param_elem) |info| {
+                        if info.has_atomic and !space.atomic() {
+                            return gpu_memory_error(var r, call.span, "GPU atomic views require device or workgroup atomic storage");
+                        }
+                    }
+                } else if gpu_type_has_atomic(module, param.type_name) {
+                    return gpu_memory_error(var r, call.span, "cannot copy GPU atomic storage by value");
                 }
                 spaces.push(var scratch, space);
             }

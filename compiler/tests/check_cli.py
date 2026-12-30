@@ -165,6 +165,46 @@ def exercise_gpu_storage(invoke, root):
             invoke("build", "--target", target, *flags, "-o", root / ("storage." + target), fixture)
 
 
+def exercise_gpu_data_math(invoke, root):
+    source = root / "gpu_data_math_neg.kizu"
+    reject_exports = (
+        ('unsafe struct BadPtr { p: ptr<f32>, }\nexport "gpu" fn k(xs: []BadPtr) { let _ = xs; }\n', "a gpu export takes"),
+        ('struct BadSlice { s: []f32, }\nexport "gpu" fn k(xs: []BadSlice) { let _ = xs; }\n', "a gpu export takes"),
+        ('resource struct BadRes { x: i32, }\nexport "gpu" fn k(xs: []BadRes) { let _ = xs; }\n', "a gpu export takes"),
+        ('union BadUnion { A(i32), B(f32), }\nexport "gpu" fn k(xs: []BadUnion) { let _ = xs; }\n', "a gpu export takes"),
+        ('struct BadOpt { x: ?f32, }\nexport "gpu" fn k(xs: []BadOpt) { let _ = xs; }\n', "a gpu export takes"),
+        ('import std::array;\nstruct BadArr { a: array::Array<f32>, }\nexport "gpu" fn k(xs: []BadArr) { let _ = xs; }\n', "a gpu export takes"),
+        ('import std::sync;\nstruct BadAtomic64 { c: sync::AtomicU64, }\nexport "gpu" fn k(xs: []BadAtomic64) { let _ = xs; }\n', "a gpu export takes"),
+        ('export "gpu" fn k(xs: []usize) { let _ = xs; }\n', "a gpu export takes"),
+        ('export "gpu" fn k(xs: []isize) { let _ = xs; }\n', "a gpu export takes"),
+        ('export "gpu" fn k(xs: []f64) { let _ = xs; }\n', "a gpu export takes"),
+        ('export "gpu" fn k(xs: []bool) { let _ = xs; }\n', "a gpu export takes"),
+        ('export "gpu" fn k(xs: []f32x8) { let _ = xs; }\n', "a gpu export takes"),
+        ('struct Empty {}\nexport "gpu" fn k(xs: []Empty) { let _ = xs; }\n', "a gpu export takes"),
+        ('struct Frame { a: f32x4, }\nexport "gpu" fn k(var cfg: Frame) { let _ = cfg; }\n', "a gpu export takes"),
+        ('import std::sync;\nstruct Bucket { tag: sync::AtomicU32, }\nexport "gpu" fn k(b: Bucket) { let _ = b; }\n', "a gpu export takes"),
+        ('struct Frame { a: f32, }\nexport "gpu" fn k(cfg: Frame) { cfg.a = cast<f32>(1.0); }\n', "cannot assign field"),
+        ('struct Frame { a: f32, }\nfn mutate(var x: Frame) { x.a = cast<f32>(1.0); }\nexport "gpu" fn k(cfg: Frame) { mutate(var cfg); }\n', "must be mutable"),
+        ('import std::sync;\nstruct Bucket { tag: sync::AtomicU32, v: f32, }\nexport "gpu" fn k(bs: []Bucket) { let copy = bs[0]; let _ = copy; }\n', "cannot copy an indexed atomic cell"),
+        ('import std::sync;\nstruct Bucket { tag: sync::AtomicU32, v: f32, }\nexport "gpu" fn k(var out: []u32) {\n    var local = Bucket { tag: sync::atomic_u32(0), v: cast<f32>(0.0) };\n    out[0] = local.tag.load(sync::Ordering::Relaxed);\n}\n', "cannot copy atomic struct by value"),
+        ('import std::gpu;\nimport std::sync;\nstruct Bucket { tag: sync::AtomicU32, v: f32, }\nexport "gpu" fn k(bs: []Bucket) {\n    var wg = gpu::group_array<[2]Bucket>();\n    wg[0] = Bucket { tag: sync::atomic_u32(1), v: cast<f32>(0.0) };\n    let _ = bs;\n}\n', "ordinary access to GPU atomic storage"),
+    )
+    for code, error in reject_exports:
+        source.write_text(code, encoding="utf-8")
+        invoke("check", source, error=error)
+    for code, error in (
+        ('import std::gpu;\nimport std::io;\nimport std::mem;\nstruct Empty {}\nfn f() -> gpu::Error!void {\n    var d = try gpu::open(io::blocking(), mem::page_allocator());\n    defer d.deinit(mem::page_allocator());\n    var b = try d.create_buffer<Empty>(io::blocking(), 1);\n    b.close(var d);\n    return;\n}\n', "GPU-storable"),
+        ('import std::gpu;\nimport std::io;\nimport std::mem;\nfn f() -> gpu::Error!void {\n    var d = try gpu::open(io::blocking(), mem::page_allocator());\n    defer d.deinit(mem::page_allocator());\n    var b = try d.create_buffer<f64>(io::blocking(), 1);\n    b.close(var d);\n    return;\n}\n', "GPU-storable"),
+        ('import std::gpu;\nimport std::io;\nimport std::mem;\nfn f() -> gpu::Error!void {\n    var d = try gpu::open(io::blocking(), mem::page_allocator());\n    defer d.deinit(mem::page_allocator());\n    var b = try d.create_buffer<usize>(io::blocking(), 1);\n    b.close(var d);\n    return;\n}\n', "GPU-storable"),
+    ):
+        source.write_text(code, encoding="utf-8")
+        invoke("check", source, error=error)
+    fixture = Path(__file__).resolve().parents[2] / "tests/behavior/fixtures/gpu/data_math.kizu"
+    for target in ("metal", "spirv", "ptx"):
+        for flags in ((), ("--opt", "--gpu-unchecked")):
+            invoke("build", "--target", target, *flags, "-o", root / ("data_math." + target), fixture)
+
+
 def exercise_main_exit_status(invoke, root):
     package = root / "exit_status"
     (package / "src" / "helper").mkdir(parents=True)
@@ -1765,6 +1805,7 @@ def exercise(kizu, root):
 
     exercise_gpu_convergence(invoke, root)
     exercise_gpu_storage(invoke, root)
+    exercise_gpu_data_math(invoke, root)
     exercise_main_exit_status(invoke, root)
     exercise_file_times(invoke, root)
     exercise_hostname_targets(invoke, root)

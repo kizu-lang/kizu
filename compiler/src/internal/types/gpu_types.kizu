@@ -1,0 +1,287 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import compiler::internal::stdprim;
+import compiler::internal::typ;
+import std::array;
+import std::map;
+import std::mem;
+
+struct GpuTypeCheck {
+    ok: bool,
+    size: i64,
+    align: i64,
+    stride: i64,
+    has_atomic: bool,
+    is_scalar: bool,
+}
+
+fn gpu_invalid_type() -> GpuTypeCheck {
+    return GpuTypeCheck {
+        ok: false,
+        size: 0,
+        align: 1,
+        stride: 0,
+        has_atomic: false,
+        is_scalar: false,
+    };
+}
+
+fn gpu_round_up(value: i64, align: i64) -> ?i64 {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        return value;
+    }
+    let pad = align - rem;
+    if value > 2147483647 - pad {
+        return null;
+    }
+    return value + pad;
+}
+
+fn (var self: Checker) gpu_storage_check(var r: mem::Region, tree: ast::Ast, value: Type) -> GpuTypeCheck {
+    var seen = array::new<Type>(var r);
+    return self.gpu_storage_check_walk(var r, tree, value, 0, var seen);
+}
+
+fn (var self: Checker) gpu_storage_check_walk(
+    var r: mem::Region,
+    tree: ast::Ast,
+    value: Type,
+    depth: i64,
+    var seen: array::Array<Type>
+) -> GpuTypeCheck {
+    if depth >= 32 {
+        return gpu_invalid_type();
+    }
+    if self.is_constrained_type(value) {
+        return gpu_invalid_type();
+    }
+    let retained = self.types.copy_text(var r, value);
+    let text = retained.as_bytes();
+    if mem::len(text) == 0 {
+        return gpu_invalid_type();
+    }
+    let scalar_bytes = stdprim::gpu_scalar_bytes(text);
+    if scalar_bytes > 0 {
+        return GpuTypeCheck {
+            ok: true,
+            size: scalar_bytes,
+            align: scalar_bytes,
+            stride: scalar_bytes,
+            has_atomic: false,
+            is_scalar: true,
+        };
+    }
+    if mem::equal_bytes(text, "f32x4") or mem::equal_bytes(text, "i32x4") or mem::equal_bytes(text, "u32x4") {
+        return GpuTypeCheck {
+            ok: true,
+            size: 16,
+            align: 16,
+            stride: 16,
+            has_atomic: false,
+            is_scalar: false,
+        };
+    }
+    if stdprim::is_atomic_cell(text) {
+        if stdprim::gpu_atomic_scalar(text) |_| {
+            return GpuTypeCheck {
+                ok: true,
+                size: 4,
+                align: 4,
+                stride: 4,
+                has_atomic: true,
+                is_scalar: false,
+            };
+        }
+        return gpu_invalid_type();
+    }
+    if self.types.buffer_size(value) |count| {
+        if count < 1 or count > 2147483647 {
+            return gpu_invalid_type();
+        }
+        let elem = self.types.buffer_elem(var r, value) orelse return gpu_invalid_type();
+        let inner = self.gpu_storage_check_walk(var r, tree, elem, depth + 1, var seen);
+        if !inner.ok or inner.stride <= 0 or count > 2147483647 / inner.stride {
+            return gpu_invalid_type();
+        }
+        let total = count * inner.stride;
+        if total % inner.align != 0 {
+            return gpu_invalid_type();
+        }
+        return GpuTypeCheck {
+            ok: true,
+            size: total,
+            align: inner.align,
+            stride: total,
+            has_atomic: inner.has_atomic,
+            is_scalar: false,
+        };
+    }
+    var seen_index = 0;
+    while seen.get(seen_index) |active| {
+        if same_type(active, value) {
+            return gpu_invalid_type();
+        }
+        seen_index = seen_index + 1;
+    }
+    let open = generic_base_end(text);
+    let base = if open > 0 { text[0..open] } else { text };
+    if self.base_is_resource(base) {
+        return gpu_invalid_type();
+    }
+    if self.metadata.impls.at(base) |methods| {
+        if methods.contains(typ::cleanup_method()) {
+            return gpu_invalid_type();
+        }
+    }
+    if open > 0 {
+        if self.metadata.impls.at(text) |methods| {
+            if methods.contains(typ::cleanup_method()) {
+                return gpu_invalid_type();
+            }
+        }
+    }
+    let struct_handle = self.metadata.structs.get(base) orelse return gpu_invalid_type();
+    match tree.declarations.at(struct_handle.node) {
+        Struct(declaration) => {
+            if declaration.fields.len() == 0 or declaration.is_resource {
+                return gpu_invalid_type();
+            }
+            let param_count = declaration.type_params.len();
+            var substitutions = map::new<[]u8, Type>(var r);
+            if param_count > 0 {
+                if open <= 0 or mem::len(text) < open + 2 {
+                    return gpu_invalid_type();
+                }
+                let arguments = text[(open + 1)..(mem::len(text) - 1)];
+                let args = split_generic_args(var r, arguments) orelse return gpu_invalid_type();
+                if args.len() != param_count {
+                    return gpu_invalid_type();
+                }
+                var p_idx = 0;
+                while declaration.type_params.get(p_idx) |param| {
+                    if args.at(p_idx) |arg| {
+                        let replacement = self.types.intern(var r, arg.as_bytes());
+                        let _ = substitutions.put(var r, semantic_text(tree, param), replacement);
+                    }
+                    p_idx = p_idx + 1;
+                }
+            } else if open >= 0 {
+                return gpu_invalid_type();
+            }
+            seen.push(var r, value);
+            var ok = true;
+            var offset: i64 = 0;
+            var align: i64 = 1;
+            var has_atomic = false;
+            var index = 0;
+            while declaration.fields.at(index) |field| {
+                index = index + 1;
+                if field.borrow or field.mut_borrow {
+                    ok = false;
+                    break;
+                }
+                let resolved = resolve_element_type_forms_in(var r, tree.types, field.type_name);
+                var field_type = self.intern_collection_text(var r, move resolved);
+                if param_count > 0 {
+                    field_type = self.types.substitute_type_params(var r, field_type, substitutions);
+                }
+                let inner = self.gpu_storage_check_walk(var r, tree, field_type, depth + 1, var seen);
+                if !inner.ok or inner.size <= 0 {
+                    ok = false;
+                    break;
+                }
+                var aligned: i64 = 0;
+                if gpu_round_up(offset, inner.align) |next| {
+                    aligned = next;
+                } else {
+                    ok = false;
+                    break;
+                }
+                if aligned > 2147483647 - inner.size {
+                    ok = false;
+                    break;
+                }
+                offset = aligned + inner.size;
+                if inner.align > align {
+                    align = inner.align;
+                }
+                if inner.has_atomic {
+                    has_atomic = true;
+                }
+            }
+            let _ = seen.pop_or_panic();
+            if !ok {
+                return gpu_invalid_type();
+            }
+            let total = gpu_round_up(offset, align) orelse return gpu_invalid_type();
+            if total <= 0 or total > 2147483647 {
+                return gpu_invalid_type();
+            }
+            if align != 1 and align != 2 and align != 4 and align != 8 and align != 16 {
+                return gpu_invalid_type();
+            }
+            return GpuTypeCheck {
+                ok: true,
+                size: total,
+                align: align,
+                stride: total,
+                has_atomic: has_atomic,
+                is_scalar: false,
+            };
+        },
+        _ => return gpu_invalid_type(),
+    }
+}
+
+fn (var self: Checker) check_gpu_exports(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> ?diagnostic::Diagnostic {
+    var decl_index = 0;
+    while program.declarations.get(decl_index) |declaration| {
+        decl_index = decl_index + 1;
+        match tree.declarations.at(declaration.node) {
+            Function(function) => {
+                let retained_abi = tree.texts.at(function.signature.export_abi.node);
+                if !mem::equal_bytes(retained_abi.as_bytes(), "gpu") {
+                    continue;
+                }
+                let retained_name = tree.texts.at(function.signature.name.node);
+                let handle = self.metadata.functions_by_name.get(retained_name.as_bytes()) orelse continue;
+                var param_count = 0;
+                if self.metadata.functions.at(handle.index) |meta| {
+                    param_count = meta.params.len();
+                }
+                var index = 0;
+                while index < param_count {
+                    var parameter_type = empty_type();
+                    var borrow = false;
+                    var mut_borrow = false;
+                    if self.metadata.functions.at(handle.index) |meta| {
+                        parameter_type = meta.params.get_or_panic(index);
+                        borrow = meta.borrow_params.get_or_panic(index);
+                        mut_borrow = meta.mut_borrow_params.get_or_panic(index);
+                    }
+                    var accepted = false;
+                    if !borrow or mut_borrow {
+                        if self.types.slice_elem(var r, parameter_type) |elem| {
+                            accepted = self.gpu_storage_check(var r, tree, elem).ok;
+                        } else if !mut_borrow {
+                            let info = self.gpu_storage_check(var r, tree, parameter_type);
+                            accepted = info.ok and !info.has_atomic;
+                        }
+                    }
+                    if !accepted {
+                        let issue = self.host_param_issue(function.signature, index, parameter_type);
+                        let problem = self.type_collection_diagnostic(var r, tree, TypeCollectionIssue::GpuExportParam(issue));
+                        return locate_decl(tree, move problem, declaration);
+                    }
+                    index = index + 1;
+                }
+            },
+            _ => {},
+        }
+    }
+    return null;
+}

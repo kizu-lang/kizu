@@ -1,11 +1,20 @@
 import std::mem;
 import std::string;
 
-const max_params: i64 = 32;
-const form_scalar: u8 = 0;
-const form_slice: u8 = 16;
-const form_mut_slice: u8 = 32;
-const form_atomic_slice: u8 = 48;
+pub const max_params: i64 = 32;
+
+pub const form_scalar: u8 = 0;
+
+pub const form_slice: u8 = 16;
+
+pub const form_mut_slice: u8 = 32;
+
+pub const form_atomic_slice: u8 = 48;
+
+pub const form_constant: u8 = 64;
+
+const max_type_depth: i64 = 32;
+const max_layout_bytes: i64 = 2147483647;
 
 pub struct Entry {
     pub fixed: bool,
@@ -16,8 +25,14 @@ pub struct Entry {
     pub shared_bytes: i64,
     pub fixed_bytes: i64,
     pub scratch_kind: u8,
+    pub scratch_stride: i64,
     pub param_count: i64,
     pub params: [32]u8,
+    pub param_desc_starts: [32]i64,
+    pub param_desc_ends: [32]i64,
+    pub param_strides: [32]i64,
+    pub line_start: i64,
+    pub line_end: i64,
 }
 
 pub enum ModuleFormat {
@@ -31,6 +46,15 @@ struct Record {
     name_start: i64,
     name_end: i64,
     entry: Entry,
+}
+
+struct ParsedType {
+    size: i64,
+    align: i64,
+    stride: i64,
+    elem_code: u8,
+    has_atomic: bool,
+    is_scalar: bool,
 }
 
 pub fn scalar_kind(element: u8) -> u8 {
@@ -49,6 +73,14 @@ pub fn atomic_slice_kind(element: u8) -> u8 {
     return form_atomic_slice | element;
 }
 
+pub fn constant_kind() -> u8 {
+    return form_constant;
+}
+
+pub fn param_form(kind: u8) -> u8 {
+    return kind & 240;
+}
+
 pub fn is_spirv(bytes: []u8) -> bool {
     let length = mem::len(bytes);
     return length >= 20 and length % 4 == 0 and word_at(bytes, 0) == 0x07230203;
@@ -60,7 +92,7 @@ pub fn module_format(bytes: []u8) -> ModuleFormat {
     }
     let length = mem::len(bytes);
     var at = 0;
-    while at < length and mem::starts_with(bytes[at..length], "// kizu-gpu-v1 ") {
+    while at < length and (mem::starts_with(bytes[at..length], "// kizu-gpu-v1 ") or mem::starts_with(bytes[at..length], "// kizu-gpu-v2 ")) {
         let end = line_end(bytes, at) orelse return ModuleFormat::Empty;
         at = end + 1;
     }
@@ -83,18 +115,19 @@ pub fn loads_on(format: ModuleFormat, backend: std::gpu::Backend) -> bool {
 }
 
 pub fn read_table(var r: mem::Region, module_bytes: []u8) -> ?string::String {
-    var table = string::new(var r);
+    var raw = string::new(var r);
     if is_spirv(module_bytes) {
-        if !spirv_records(var r, module_bytes, var table) {
+        if !spirv_records(var r, module_bytes, var raw) {
             return null;
         }
     } else {
-        msl_records(var r, module_bytes, var table);
+        msl_records(var r, module_bytes, var raw);
     }
-    if !valid_table(table.as_bytes()) {
+    var normalized = string::new(var r);
+    if !normalize_table(var r, raw.as_bytes(), var normalized) {
         return null;
     }
-    return move table;
+    return move normalized;
 }
 
 pub fn find_entry(table: []u8, name: []u8) -> ?Entry {
@@ -103,13 +136,152 @@ pub fn find_entry(table: []u8, name: []u8) -> ?Entry {
     while at < mem::len(table) {
         let end = line_end(table, at) orelse return null;
         let line = table[at..end];
-        let record = parse_record(line) orelse return null;
+        var record = parse_record(line) orelse return null;
         if mem::equal_bytes(line[record.name_start..record.name_end], name) {
+            record.entry.line_start = at;
+            record.entry.line_end = end;
             return record.entry;
         }
         at = end + 1;
     }
     return null;
+}
+
+pub fn atomic_type_matches(expected: []u8, got: []u8) -> bool {
+    if mem::equal_bytes(expected, got) {
+        return true;
+    }
+    var ep: i64 = 0;
+    var gp: i64 = 0;
+    if !atomic_desc_match_walk(expected, var ep, got, var gp, 0) {
+        return false;
+    }
+    return ep == mem::len(expected) and gp == mem::len(got);
+}
+
+fn atomic_desc_match_walk(expected: []u8, var ep: i64, got: []u8, var gp: i64, depth: i64) -> bool {
+    if depth > max_type_depth {
+        return false;
+    }
+    let elen = mem::len(expected);
+    let glen = mem::len(got);
+    if ep >= elen or gp >= glen {
+        return false;
+    }
+    if mem::starts_with(expected[ep..elen], "ai32") {
+        ep = ep + 4;
+        if mem::starts_with(got[gp..glen], "ai32") {
+            gp = gp + 4;
+            return true;
+        }
+        if mem::starts_with(got[gp..glen], "i32") and !is_desc_ident_at(got, gp + 3) {
+            gp = gp + 3;
+            return true;
+        }
+        return false;
+    }
+    if mem::starts_with(expected[ep..elen], "au32") {
+        ep = ep + 4;
+        if mem::starts_with(got[gp..glen], "au32") {
+            gp = gp + 4;
+            return true;
+        }
+        if mem::starts_with(got[gp..glen], "u32") and !is_desc_ident_at(got, gp + 3) {
+            gp = gp + 3;
+            return true;
+        }
+        return false;
+    }
+    if mem::starts_with(expected[ep..elen], "a(") {
+        if !mem::starts_with(got[gp..glen], "a(") {
+            return false;
+        }
+        let esemi = find_byte(expected, ep, ';') orelse return false;
+        let gsemi = find_byte(got, gp, ';') orelse return false;
+        if !mem::equal_bytes(expected[ep..esemi + 1], got[gp..gsemi + 1]) {
+            return false;
+        }
+        ep = esemi + 1;
+        gp = gsemi + 1;
+        if !atomic_desc_match_walk(expected, var ep, got, var gp, depth + 1) {
+            return false;
+        }
+        if ep >= elen or gp >= glen or expected[ep] != ')' or got[gp] != ')' {
+            return false;
+        }
+        ep = ep + 1;
+        gp = gp + 1;
+        return true;
+    }
+    if mem::starts_with(expected[ep..elen], "s(") {
+        if !mem::starts_with(got[gp..glen], "s(") {
+            return false;
+        }
+        let esemi = find_byte(expected, ep, ';') orelse return false;
+        let gsemi = find_byte(got, gp, ';') orelse return false;
+        if !mem::equal_bytes(expected[ep..esemi + 1], got[gp..gsemi + 1]) {
+            return false;
+        }
+        ep = esemi + 1;
+        gp = gsemi + 1;
+        var first = true;
+        while ep < elen and expected[ep] != ')' {
+            if !first {
+                if expected[ep] != ',' or gp >= glen or got[gp] != ',' {
+                    return false;
+                }
+                ep = ep + 1;
+                gp = gp + 1;
+            }
+            first = false;
+            let ecolon = find_byte(expected, ep, ':') orelse return false;
+            let gcolon = find_byte(got, gp, ':') orelse return false;
+            if !mem::equal_bytes(expected[ep..ecolon + 1], got[gp..gcolon + 1]) {
+                return false;
+            }
+            ep = ecolon + 1;
+            gp = gcolon + 1;
+            if !atomic_desc_match_walk(expected, var ep, got, var gp, depth + 1) {
+                return false;
+            }
+        }
+        if ep >= elen or gp >= glen or expected[ep] != ')' or got[gp] != ')' {
+            return false;
+        }
+        ep = ep + 1;
+        gp = gp + 1;
+        return true;
+    }
+    let e_start = ep;
+    while ep < elen and is_name_byte(expected[ep]) {
+        ep = ep + 1;
+    }
+    let g_start = gp;
+    while gp < glen and is_name_byte(got[gp]) {
+        gp = gp + 1;
+    }
+    if ep == e_start {
+        return false;
+    }
+    return mem::equal_bytes(expected[e_start..ep], got[g_start..gp]);
+}
+
+fn find_byte(bytes: []u8, start: i64, target: u8) -> ?i64 {
+    var at = start;
+    while at < mem::len(bytes) {
+        if bytes[at] == target {
+            return at;
+        }
+        at = at + 1;
+    }
+    return null;
+}
+
+fn is_desc_ident_at(bytes: []u8, index: i64) -> bool {
+    if index >= mem::len(bytes) {
+        return false;
+    }
+    return is_name_byte(bytes[index]);
 }
 
 fn element_name(code: u8) -> []u8 {
@@ -162,7 +334,7 @@ fn msl_records(var r: mem::Region, bytes: []u8, var table: string::String) -> vo
     while at < mem::len(bytes) {
         let end = line_end(bytes, at) orelse return;
         let line = bytes[at..end];
-        if !mem::starts_with(line, "// kizu-gpu-v1 ") {
+        if !mem::starts_with(line, "// kizu-gpu-v") {
             return;
         }
         table.append_bytes(var r, line[3..mem::len(line)]);
@@ -196,7 +368,7 @@ fn spirv_records(var r: mem::Region, bytes: []u8, var table: string::String) -> 
                 return false;
             }
             let text = bytes[start..end];
-            if mem::starts_with(text, "kizu-gpu-v1 ") {
+            if mem::starts_with(text, "kizu-gpu-v") {
                 table.append_bytes(var r, text);
                 table.append_byte(var r, '\n');
             }
@@ -206,27 +378,149 @@ fn spirv_records(var r: mem::Region, bytes: []u8, var table: string::String) -> 
     return true;
 }
 
-fn valid_table(table: []u8) -> bool {
+fn normalize_table(var r: mem::Region, table: []u8, var out: string::String) -> bool {
     let header_end = line_end(table, 0) orelse return false;
     let header = table[0..header_end];
-    if !mem::starts_with(header, "kizu-gpu-v1 entries=") {
+    var is_v1 = false;
+    if mem::starts_with(header, "kizu-gpu-v1 entries=") {
+        is_v1 = true;
+    } else if !mem::starts_with(header, "kizu-gpu-v2 entries=") {
         return false;
     }
     let expected = parse_decimal(header[20..header_end]) orelse return false;
+    out.append_bytes(var r, "kizu-gpu-v2 entries=");
+    out.append_bytes(var r, header[20..header_end]);
+    out.append_byte(var r, '\n');
     var seen = 0;
     var at = header_end + 1;
     while at < mem::len(table) {
         let end = line_end(table, at) orelse return false;
-        let _ = parse_record(table[at..end]) orelse return false;
+        let line = table[at..end];
+        if is_v1 {
+            if !normalize_v1_record(var r, line, var out) {
+                return false;
+            }
+        } else {
+            if !mem::starts_with(line, "kizu-gpu-v2 entry=") {
+                return false;
+            }
+            let _ = parse_record(line) orelse return false;
+            out.append_bytes(var r, line);
+            out.append_byte(var r, '\n');
+        }
         seen = seen + 1;
         at = end + 1;
     }
     return seen == expected;
 }
 
+fn normalize_v1_record(var r: mem::Region, line: []u8, var out: string::String) -> bool {
+    if !mem::starts_with(line, "kizu-gpu-v1 entry=") {
+        return false;
+    }
+    let rec = parse_record_v1(line) orelse return false;
+    let length = mem::len(line);
+    out.append_bytes(var r, "kizu-gpu-v2 entry=");
+    out.append_bytes(var r, line[rec.name_start..rec.name_end]);
+    out.append_bytes(var r, " workgroup=");
+    if rec.entry.fixed {
+        out.append_bytes(var r, "fixed:");
+        append_dec(var r, var out, rec.entry.workgroup_x);
+        out.append_byte(var r, ',');
+        append_dec(var r, var out, rec.entry.workgroup_y);
+        out.append_byte(var r, ',');
+        append_dec(var r, var out, rec.entry.workgroup_z);
+    } else {
+        out.append_bytes(var r, "spec:64");
+    }
+    if rec.entry.shared_bytes > 0 {
+        out.append_bytes(var r, " shared=");
+        append_dec(var r, var out, rec.entry.shared_bytes);
+    } else if rec.entry.fixed_bytes > 0 {
+        out.append_bytes(var r, " static=");
+        append_dec(var r, var out, rec.entry.fixed_bytes);
+    }
+    if rec.entry.scratch_kind != 0 {
+        out.append_bytes(var r, " scratch=");
+        if param_form(rec.entry.scratch_kind) == form_atomic_slice {
+            out.append_byte(var r, 'a');
+        }
+        out.append_bytes(var r, element_name(rec.entry.scratch_kind & 15));
+    }
+    if rec.entry.full_subgroups {
+        out.append_bytes(var r, " subgroups=full");
+    }
+    out.append_bytes(var r, " params=");
+    let params_pos = find_subslice(line, " params=") orelse return false;
+    var at = params_pos + 8;
+    var first = true;
+    while at < length {
+        if !first {
+            if line[at] != ',' {
+                return false;
+            }
+            at = at + 1;
+            out.append_byte(var r, '|');
+        }
+        first = false;
+        let colon = find_byte(line, at, ':') orelse return false;
+        var end = colon + 1;
+        while end < length and line[end] != ',' {
+            end = end + 1;
+        }
+        let form = line[at..colon];
+        let elem = line[colon + 1..end];
+        out.append_bytes(var r, form);
+        out.append_byte(var r, ':');
+        if mem::equal_bytes(form, "atomic_slice") {
+            out.append_byte(var r, 'a');
+        }
+        out.append_bytes(var r, elem);
+        at = end;
+    }
+    out.append_byte(var r, '\n');
+    return true;
+}
+
+fn find_subslice(haystack: []u8, needle: []u8) -> ?i64 {
+    let hlen = mem::len(haystack);
+    let nlen = mem::len(needle);
+    if nlen == 0 or nlen > hlen {
+        return null;
+    }
+    var i: i64 = 0;
+    while i + nlen <= hlen {
+        if mem::equal_bytes(haystack[i..i + nlen], needle) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn append_dec(var r: mem::Region, var out: string::String, value: i64) -> void {
+    if value == 0 {
+        out.append_byte(var r, '0');
+        return;
+    }
+    var n = value;
+    var buf = [24]u8{};
+    var pos: i64 = 0;
+    while n > 0 {
+        buf[pos] = cast<u8>(48 + (n % 10));
+        pos = pos + 1;
+        n = n / 10;
+    }
+    while pos > 0 {
+        pos = pos - 1;
+        out.append_byte(var r, buf[pos]);
+    }
+    return;
+}
+
 fn parse_decimal(text: []u8) -> ?i64 {
     let length = mem::len(text);
-    if length == 0 or length > 9 {
+    if length == 0 or length > 10 {
         return null;
     }
     var value: i64 = 0;
@@ -235,9 +529,20 @@ fn parse_decimal(text: []u8) -> ?i64 {
         if byte < '0' or byte > '9' {
             return null;
         }
-        value = value * 10 + cast<i64>(byte - '0');
+        let digit = cast<i64>(byte - '0');
+        if value > (max_layout_bytes - digit) / 10 {
+            return null;
+        }
+        value = value * 10 + digit;
     }
     return value;
+}
+
+fn parse_small_decimal(text: []u8) -> ?i64 {
+    if mem::len(text) > 9 {
+        return null;
+    }
+    return parse_decimal(text);
 }
 
 fn digits_end(text: []u8, start: i64) -> i64 {
@@ -253,7 +558,342 @@ fn is_name_byte(byte: u8) -> bool {
         (byte >= '0' and byte <= '9') or byte == '_';
 }
 
+fn round_up_layout(value: i64, align: i64) -> ?i64 {
+    if align <= 0 or value < 0 {
+        return null;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        return value;
+    }
+    let add = align - rem;
+    if value > max_layout_bytes - add {
+        return null;
+    }
+    return value + add;
+}
+
+fn parse_type_desc(bytes: []u8, var pos: i64, depth: i64) -> ?ParsedType {
+    if depth > max_type_depth {
+        return null;
+    }
+    let length = mem::len(bytes);
+    if pos >= length {
+        return null;
+    }
+    if mem::starts_with(bytes[pos..length], "a(") {
+        pos = pos + 2;
+        let c_end = digits_end(bytes, pos);
+        let count = parse_decimal(bytes[pos..c_end]) orelse return null;
+        if count < 1 or c_end >= length or bytes[c_end] != ',' {
+            return null;
+        }
+        pos = c_end + 1;
+        let s_end = digits_end(bytes, pos);
+        let elem_stride = parse_decimal(bytes[pos..s_end]) orelse return null;
+        if elem_stride < 1 or s_end >= length or bytes[s_end] != ';' {
+            return null;
+        }
+        pos = s_end + 1;
+        let inner = parse_type_desc(bytes, var pos, depth + 1) orelse return null;
+        if pos >= length or bytes[pos] != ')' {
+            return null;
+        }
+        pos = pos + 1;
+        if elem_stride != inner.stride {
+            return null;
+        }
+        if count > max_layout_bytes / elem_stride {
+            return null;
+        }
+        let total = count * elem_stride;
+        return ParsedType {
+            size: total,
+            align: inner.align,
+            stride: total,
+            elem_code: 0,
+            has_atomic: inner.has_atomic,
+            is_scalar: false,
+        };
+    }
+    if mem::starts_with(bytes[pos..length], "s(") {
+        pos = pos + 2;
+        let sz_end = digits_end(bytes, pos);
+        let size = parse_decimal(bytes[pos..sz_end]) orelse return null;
+        if size < 1 or sz_end >= length or bytes[sz_end] != ',' {
+            return null;
+        }
+        pos = sz_end + 1;
+        let al_end = digits_end(bytes, pos);
+        let align = parse_decimal(bytes[pos..al_end]) orelse return null;
+        if (align != 1 and align != 2 and align != 4 and align != 8 and align != 16) or al_end >= length or bytes[al_end] != ',' {
+            return null;
+        }
+        pos = al_end + 1;
+        let st_end = digits_end(bytes, pos);
+        let stride = parse_decimal(bytes[pos..st_end]) orelse return null;
+        if stride < 1 or st_end >= length or bytes[st_end] != ';' {
+            return null;
+        }
+        pos = st_end + 1;
+        var expected_offset: i64 = 0;
+        var max_align: i64 = 1;
+        var has_atomic = false;
+        var fields: i64 = 0;
+        while pos < length and bytes[pos] != ')' {
+            if fields > 0 {
+                if bytes[pos] != ',' {
+                    return null;
+                }
+                pos = pos + 1;
+            }
+            let off_end = digits_end(bytes, pos);
+            let off = parse_decimal(bytes[pos..off_end]) orelse return null;
+            if off_end >= length or bytes[off_end] != ':' {
+                return null;
+            }
+            pos = off_end + 1;
+            let ft = parse_type_desc(bytes, var pos, depth + 1) orelse return null;
+            let aligned = round_up_layout(expected_offset, ft.align) orelse return null;
+            if off != aligned {
+                return null;
+            }
+            if aligned > max_layout_bytes - ft.size {
+                return null;
+            }
+            expected_offset = aligned + ft.size;
+            if ft.align > max_align {
+                max_align = ft.align;
+            }
+            if ft.has_atomic {
+                has_atomic = true;
+            }
+            fields = fields + 1;
+        }
+        if fields == 0 or pos >= length or bytes[pos] != ')' {
+            return null;
+        }
+        pos = pos + 1;
+        if align != max_align {
+            return null;
+        }
+        let total = round_up_layout(expected_offset, align) orelse return null;
+        if size != total or stride != total {
+            return null;
+        }
+        return ParsedType {
+            size: total,
+            align: align,
+            stride: total,
+            elem_code: 0,
+            has_atomic: has_atomic,
+            is_scalar: false,
+        };
+    }
+    let start = pos;
+    while pos < length and is_name_byte(bytes[pos]) {
+        pos = pos + 1;
+    }
+    let token = bytes[start..pos];
+    if mem::equal_bytes(token, "i8") {
+        return ParsedType { size: 1, align: 1, stride: 1, elem_code: 1, has_atomic: false, is_scalar: true };
+    }
+    if mem::equal_bytes(token, "i16") {
+        return ParsedType { size: 2, align: 2, stride: 2, elem_code: 2, has_atomic: false, is_scalar: true };
+    }
+    if mem::equal_bytes(token, "i32") {
+        return ParsedType { size: 4, align: 4, stride: 4, elem_code: 3, has_atomic: false, is_scalar: true };
+    }
+    if mem::equal_bytes(token, "i64") {
+        return ParsedType { size: 8, align: 8, stride: 8, elem_code: 4, has_atomic: false, is_scalar: true };
+    }
+    if mem::equal_bytes(token, "u8") {
+        return ParsedType { size: 1, align: 1, stride: 1, elem_code: 5, has_atomic: false, is_scalar: true };
+    }
+    if mem::equal_bytes(token, "u16") {
+        return ParsedType { size: 2, align: 2, stride: 2, elem_code: 6, has_atomic: false, is_scalar: true };
+    }
+    if mem::equal_bytes(token, "u32") {
+        return ParsedType { size: 4, align: 4, stride: 4, elem_code: 7, has_atomic: false, is_scalar: true };
+    }
+    if mem::equal_bytes(token, "u64") {
+        return ParsedType { size: 8, align: 8, stride: 8, elem_code: 8, has_atomic: false, is_scalar: true };
+    }
+    if mem::equal_bytes(token, "f32") {
+        return ParsedType { size: 4, align: 4, stride: 4, elem_code: 9, has_atomic: false, is_scalar: true };
+    }
+    if mem::equal_bytes(token, "f32x4") or mem::equal_bytes(token, "i32x4") or mem::equal_bytes(token, "u32x4") {
+        return ParsedType { size: 16, align: 16, stride: 16, elem_code: 0, has_atomic: false, is_scalar: false };
+    }
+    if mem::equal_bytes(token, "ai32") {
+        return ParsedType { size: 4, align: 4, stride: 4, elem_code: 3, has_atomic: true, is_scalar: false };
+    }
+    if mem::equal_bytes(token, "au32") {
+        return ParsedType { size: 4, align: 4, stride: 4, elem_code: 7, has_atomic: true, is_scalar: false };
+    }
+    return null;
+}
+
+fn empty_entry() -> Entry {
+    return Entry {
+        fixed: false,
+        full_subgroups: false,
+        workgroup_x: 64,
+        workgroup_y: 1,
+        workgroup_z: 1,
+        shared_bytes: 0,
+        fixed_bytes: 0,
+        scratch_kind: 0,
+        scratch_stride: 0,
+        param_count: 0,
+        params: [32]u8{},
+        param_desc_starts: [32]i64{},
+        param_desc_ends: [32]i64{},
+        param_strides: [32]i64{},
+        line_start: 0,
+        line_end: 0,
+    };
+}
+
+fn parse_workgroup_and_shared(line: []u8, var at: i64, var entry: Entry) -> bool {
+    let length = mem::len(line);
+    if mem::starts_with(line[at..length], "spec:64") {
+        at = at + 7;
+    } else if mem::starts_with(line[at..length], "fixed:") {
+        entry.fixed = true;
+        var axis = 0;
+        at = at + 6;
+        while axis < 3 {
+            let end = digits_end(line, at);
+            let value = parse_small_decimal(line[at..end]) orelse return false;
+            if value < 1 {
+                return false;
+            }
+            if axis == 0 {
+                entry.workgroup_x = value;
+            } else if axis == 1 {
+                entry.workgroup_y = value;
+            } else {
+                entry.workgroup_z = value;
+            }
+            at = end;
+            axis = axis + 1;
+            if axis < 3 {
+                if at >= length or line[at] != ',' {
+                    return false;
+                }
+                at = at + 1;
+            }
+        }
+        if entry.workgroup_x > max_layout_bytes / entry.workgroup_y or
+            entry.workgroup_x * entry.workgroup_y > max_layout_bytes / entry.workgroup_z {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if mem::starts_with(line[at..length], " shared=") {
+        at = at + 8;
+        let end = digits_end(line, at);
+        entry.shared_bytes = parse_small_decimal(line[at..end]) orelse return false;
+        at = end;
+    } else if mem::starts_with(line[at..length], " static=") {
+        at = at + 8;
+        let end = digits_end(line, at);
+        entry.fixed_bytes = parse_small_decimal(line[at..end]) orelse return false;
+        at = end;
+    }
+    return true;
+}
+
 fn parse_record(line: []u8) -> ?Record {
+    if mem::starts_with(line, "kizu-gpu-v1 entry=") {
+        return parse_record_v1(line);
+    }
+    let length = mem::len(line);
+    if !mem::starts_with(line, "kizu-gpu-v2 entry=") {
+        return null;
+    }
+    var at = 18;
+    let name_start = at;
+    while at < length and is_name_byte(line[at]) {
+        at = at + 1;
+    }
+    let name_end = at;
+    if name_end == name_start or !mem::starts_with(line[at..length], " workgroup=") {
+        return null;
+    }
+    at = at + 11;
+    var entry = empty_entry();
+    if !parse_workgroup_and_shared(line, var at, var entry) {
+        return null;
+    }
+    if mem::starts_with(line[at..length], " scratch=") {
+        at = at + 9;
+        let pt = parse_type_desc(line, var at, 0) orelse return null;
+        entry.scratch_stride = pt.stride;
+        entry.scratch_kind = if pt.has_atomic { form_atomic_slice | pt.elem_code } else { form_slice | pt.elem_code };
+    }
+    if mem::starts_with(line[at..length], " subgroups=full") {
+        entry.full_subgroups = true;
+        at = at + 15;
+    }
+    if !mem::starts_with(line[at..length], " params=") {
+        return null;
+    }
+    at = at + 8;
+    while at < length {
+        if entry.param_count > 0 {
+            if line[at] != '|' {
+                return null;
+            }
+            at = at + 1;
+        }
+        var colon = at;
+        while colon < length and line[colon] != ':' {
+            colon = colon + 1;
+        }
+        if colon >= length {
+            return null;
+        }
+        let form = form_code(line[at..colon]) orelse return null;
+        let desc_start = colon + 1;
+        at = desc_start;
+        let pt = parse_type_desc(line, var at, 0) orelse return null;
+        let desc_end = at;
+        if at < length and line[at] != '|' {
+            return null;
+        }
+        if form == form_scalar {
+            if !pt.is_scalar or pt.has_atomic {
+                return null;
+            }
+        } else if form == form_constant {
+            if pt.is_scalar or pt.has_atomic {
+                return null;
+            }
+        } else if form == form_atomic_slice {
+            if !pt.has_atomic {
+                return null;
+            }
+        } else {
+            if pt.has_atomic {
+                return null;
+            }
+        }
+        if entry.param_count < max_params {
+            let idx = entry.param_count;
+            entry.params[idx] = form | pt.elem_code;
+            entry.param_desc_starts[idx] = desc_start;
+            entry.param_desc_ends[idx] = desc_end;
+            entry.param_strides[idx] = pt.stride;
+        }
+        entry.param_count = entry.param_count + 1;
+    }
+    return Record { name_start: name_start, name_end: name_end, entry: entry };
+}
+
+fn parse_record_v1(line: []u8) -> ?Record {
     let length = mem::len(line);
     if !mem::starts_with(line, "kizu-gpu-v1 entry=") {
         return null;
@@ -268,59 +908,9 @@ fn parse_record(line: []u8) -> ?Record {
         return null;
     }
     at = at + 11;
-    var entry = Entry {
-        fixed: false,
-        full_subgroups: false,
-        workgroup_x: 64,
-        workgroup_y: 1,
-        workgroup_z: 1,
-        shared_bytes: 0,
-        fixed_bytes: 0,
-        scratch_kind: 0,
-        param_count: 0,
-        params: [32]u8{},
-    };
-    if mem::starts_with(line[at..length], "spec:64") {
-        at = at + 7;
-    } else if mem::starts_with(line[at..length], "fixed:") {
-        entry.fixed = true;
-        var axis = 0;
-        at = at + 6;
-        while axis < 3 {
-            let end = digits_end(line, at);
-            let value = parse_decimal(line[at..end]) orelse return null;
-            if value < 1 {
-                return null;
-            }
-            if axis == 0 {
-                entry.workgroup_x = value;
-            } else if axis == 1 {
-                entry.workgroup_y = value;
-            } else {
-                entry.workgroup_z = value;
-            }
-            at = end;
-            axis = axis + 1;
-            if axis < 3 {
-                if at >= length or line[at] != ',' {
-                    return null;
-                }
-                at = at + 1;
-            }
-        }
-    } else {
+    var entry = empty_entry();
+    if !parse_workgroup_and_shared(line, var at, var entry) {
         return null;
-    }
-    if mem::starts_with(line[at..length], " shared=") {
-        at = at + 8;
-        let end = digits_end(line, at);
-        entry.shared_bytes = parse_decimal(line[at..end]) orelse return null;
-        at = end;
-    } else if mem::starts_with(line[at..length], " static=") {
-        at = at + 8;
-        let end = digits_end(line, at);
-        entry.fixed_bytes = parse_decimal(line[at..end]) orelse return null;
-        at = end;
     }
     if mem::starts_with(line[at..length], " scratch=") {
         at = at + 9;
@@ -333,7 +923,9 @@ fn parse_record(line: []u8) -> ?Record {
         while at < length and is_name_byte(line[at]) {
             at = at + 1;
         }
-        entry.scratch_kind = storage_kind(form, line[start..at]) orelse return null;
+        let kind = storage_kind(form, line[start..at]) orelse return null;
+        entry.scratch_kind = kind;
+        entry.scratch_stride = scalar_bytes(kind);
     }
     if mem::starts_with(line[at..length], " subgroups=full") {
         entry.full_subgroups = true;
@@ -362,9 +954,16 @@ fn parse_record(line: []u8) -> ?Record {
             end = end + 1;
         }
         let form = form_code(line[at..colon]) orelse return null;
+        if form == form_constant {
+            return null;
+        }
         let kind = storage_kind(form, line[colon + 1..end]) orelse return null;
         if entry.param_count < max_params {
-            entry.params[entry.param_count] = kind;
+            let idx = entry.param_count;
+            entry.params[idx] = kind;
+            entry.param_desc_starts[idx] = colon + 1;
+            entry.param_desc_ends[idx] = end;
+            entry.param_strides[idx] = scalar_bytes(kind);
         }
         entry.param_count = entry.param_count + 1;
         at = end;
@@ -375,6 +974,9 @@ fn parse_record(line: []u8) -> ?Record {
 fn form_code(text: []u8) -> ?u8 {
     if mem::equal_bytes(text, "scalar") {
         return form_scalar;
+    }
+    if mem::equal_bytes(text, "constant") {
+        return form_constant;
     }
     if mem::equal_bytes(text, "slice") {
         return form_slice;

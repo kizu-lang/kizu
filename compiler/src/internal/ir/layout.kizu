@@ -1,0 +1,171 @@
+import compiler::internal::stdprim;
+import compiler::internal::typ;
+import std::mem;
+
+pub struct BasicLayout {
+    pub size: i64,
+    pub align: i64,
+    pub known: bool,
+}
+
+pub fn layout_round_up(value: i64, align: i64) -> ?i64 {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        return value;
+    }
+    let pad = align - rem;
+    if value > 9223372036854775807 - pad {
+        return null;
+    }
+    return value + pad;
+}
+
+pub fn layout_enum_size(tag_count: i64) -> i64 {
+    if tag_count <= 256 {
+        return 1;
+    }
+    if tag_count <= 65536 {
+        return 2;
+    }
+    return 4;
+}
+
+pub fn layout_buffer_count(bytes: []u8) -> ?i64 {
+    let length = mem::len(bytes);
+    if length < 3 or bytes[0] != '[' {
+        return null;
+    }
+    var at = 1;
+    var count = 0;
+    while at < length and bytes[at] >= '0' and bytes[at] <= '9' {
+        let digit = cast<i64>(bytes[at] - '0');
+        if count > (9223372036854775807 - digit) / 10 {
+            return null;
+        }
+        count = count * 10 + digit;
+        at = at + 1;
+    }
+    if at == 1 or at + 1 >= length or bytes[at] != ']' {
+        return null;
+    }
+    return count;
+}
+
+pub fn layout_buffer_elem(bytes: []u8) -> []u8 {
+    var at = 1;
+    while at < mem::len(bytes) and bytes[at] != ']' {
+        at = at + 1;
+    }
+    if at + 1 >= mem::len(bytes) {
+        return bytes[0..0];
+    }
+    return bytes[at + 1..mem::len(bytes)];
+}
+
+pub fn basic_type_layout(module: Module, bytes: []u8, depth: i64, ptr_bytes: i64) -> BasicLayout {
+    if depth > 64 or mem::len(bytes) == 0 {
+        return BasicLayout { size: 0, align: 1, known: false };
+    }
+    if mem::equal_bytes(bytes, "void") {
+        return BasicLayout { size: 0, align: 1, known: true };
+    }
+    if mem::equal_bytes(bytes, "u8") or mem::equal_bytes(bytes, "i8") or mem::equal_bytes(bytes, "bool") {
+        return BasicLayout { size: 1, align: 1, known: true };
+    }
+    if mem::equal_bytes(bytes, "u16") or mem::equal_bytes(bytes, "i16") {
+        return BasicLayout { size: 2, align: 2, known: true };
+    }
+    if mem::equal_bytes(bytes, "u32") or mem::equal_bytes(bytes, "i32") or mem::equal_bytes(bytes, "f32") {
+        return BasicLayout { size: 4, align: 4, known: true };
+    }
+    if mem::equal_bytes(bytes, "u64") or mem::equal_bytes(bytes, "i64") or mem::equal_bytes(bytes, "f64") {
+        return BasicLayout { size: 8, align: 8, known: true };
+    }
+    if mem::equal_bytes(bytes, "usize") or mem::equal_bytes(bytes, "isize") {
+        if ptr_bytes != 4 and ptr_bytes != 8 {
+            return BasicLayout { size: 0, align: 1, known: false };
+        }
+        return BasicLayout { size: ptr_bytes, align: ptr_bytes, known: true };
+    }
+    if mem::equal_bytes(bytes, "$v2f64") {
+        return BasicLayout { size: 16, align: 16, known: true };
+    }
+    if stdprim::is_atomic_cell(bytes) {
+        if stdprim::gpu_atomic_scalar(bytes) |_| {
+            return BasicLayout { size: 4, align: 4, known: true };
+        }
+        if mem::equal_bytes(bytes, "std::sync::AtomicBool") {
+            return BasicLayout { size: 1, align: 1, known: true };
+        }
+        if mem::equal_bytes(bytes, "std::sync::AtomicUsize") {
+            if ptr_bytes != 4 and ptr_bytes != 8 {
+                return BasicLayout { size: 0, align: 1, known: false };
+            }
+            return BasicLayout { size: ptr_bytes, align: ptr_bytes, known: true };
+        }
+        return BasicLayout { size: 8, align: 8, known: true };
+    }
+    if typ::is_vector(bytes) {
+        let vb = typ::vector_bytes(bytes);
+        if vb > 0 {
+            return BasicLayout { size: vb, align: 16, known: true };
+        }
+        return BasicLayout { size: 0, align: 1, known: false };
+    }
+    if module.has_constrained_types {
+        if module.names.lookup(bytes) |nominal| {
+            let scalar = module.scalar_type(nominal);
+            if !same_name(nominal, scalar) {
+                let stext = name_text(module.names, scalar);
+                return basic_type_layout(module, stext.as_bytes(), depth + 1, ptr_bytes);
+            }
+        }
+    }
+    if module.enums.at(bytes) |declared| {
+        let width = layout_enum_size(declared.tags.len());
+        return BasicLayout { size: width, align: width, known: true };
+    }
+    if module.error_sets.contains(bytes) {
+        return BasicLayout { size: 8, align: 8, known: true };
+    }
+    if layout_buffer_count(bytes) |count| {
+        let elem = layout_buffer_elem(bytes);
+        let inner = basic_type_layout(module, elem, depth + 1, ptr_bytes);
+        if !inner.known or inner.size <= 0 or count < 0 or count > 9223372036854775807 / inner.size {
+            return BasicLayout { size: 0, align: 1, known: false };
+        }
+        return BasicLayout { size: count * inner.size, align: inner.align, known: true };
+    }
+    if module.structs.at(bytes) |declared| {
+        var size = 0;
+        var align = 1;
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let field_text = name_text(module.names, field.type_name);
+            let inner = basic_type_layout(module, field_text.as_bytes(), depth + 1, ptr_bytes);
+            if !inner.known {
+                return BasicLayout { size: 0, align: 1, known: false };
+            }
+            if inner.size == 0 {
+                continue;
+            }
+            let aligned = layout_round_up(size, inner.align) orelse
+                return BasicLayout { size: 0, align: 1, known: false };
+            if aligned > 9223372036854775807 - inner.size {
+                return BasicLayout { size: 0, align: 1, known: false };
+            }
+            size = aligned + inner.size;
+            if inner.align > align {
+                align = inner.align;
+            }
+        }
+        let total = layout_round_up(size, align) orelse
+            return BasicLayout { size: 0, align: 1, known: false };
+        return BasicLayout { size: total, align: align, known: true };
+    }
+    return BasicLayout { size: 0, align: 1, known: false };
+}

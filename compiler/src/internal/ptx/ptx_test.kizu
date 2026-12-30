@@ -905,6 +905,9 @@ fn shared_tiles_module(var r: mem::Region, first_type: []u8, third_type: []u8) -
     let p_out = module.names.intern(var r, "%out");
     params.push(var r, ir::Param { name: p_out, type_name: t_bytes, passing: ir::Passing::Value });
     let kernel = make_ptx_kernel(var r, var module, "tiles", params, 128);
+    if module.function_nodes.at_mut(kernel.node) |var k_node| {
+        k_node.var_params = 1;
+    }
     let blk = add_ptx_block(var r, var module, kernel, "entry");
     let out = ir::Value { name: p_out, type_name: t_bytes };
     let zero = add_ptx_const(var r, var module, blk, "%z", t_i64, "0");
@@ -918,7 +921,7 @@ fn shared_tiles_module(var r: mem::Region, first_type: []u8, third_type: []u8) -
     return move module;
 }
 
-test "ptx emit writes the kizu-gpu-v1 table before .version and defaults to sm_80" {
+test "ptx emit writes the kizu-gpu-v2 table before .version and defaults to sm_80" {
     region r(mem::page_backing()) {
         var module = ir::new_module(var r);
         let t_f32 = module.names.intern(var r, "f32");
@@ -944,9 +947,9 @@ test "ptx emit writes the kizu-gpu-v1 table before .version and defaults to sm_8
         }
         let bytes = out.as_bytes();
         let expected =
-            \\// kizu-gpu-v1 entries=2
-            \\// kizu-gpu-v1 entry=fixed_k workgroup=fixed:128,1,1 params=scalar:f32
-            \\// kizu-gpu-v1 entry=spec_k workgroup=spec:64 params=slice:f32,scalar:f32
+            \\// kizu-gpu-v2 entries=2
+            \\// kizu-gpu-v2 entry=fixed_k workgroup=fixed:128,1,1 params=scalar:f32
+            \\// kizu-gpu-v2 entry=spec_k workgroup=spec:64 params=slice:f32|scalar:f32
             \\.version 7.5
             \\.target sm_80
             \\.address_size 64
@@ -1042,8 +1045,8 @@ test "ptx emit moves group arrays past 48 KiB into one dynamic shared block and 
         }
         let big_bytes = big_out.as_bytes();
         let expected =
-            \\// kizu-gpu-v1 entries=1
-            \\// kizu-gpu-v1 entry=tiles workgroup=fixed:128,1,1 shared=81936 params=slice:u8
+            \\// kizu-gpu-v2 entries=1
+            \\// kizu-gpu-v2 entry=tiles workgroup=fixed:128,1,1 shared=81936 params=mut_slice:u8
             \\.version 7.5
             \\.target sm_80
             \\.address_size 64
@@ -1066,7 +1069,7 @@ test "ptx emit moves group arrays past 48 KiB into one dynamic shared block and 
             testing::fail("expected ptx emit to succeed for a 48 KiB shared kernel");
         }
         let small_bytes = small_out.as_bytes();
-        testing::expect(contains_bytes(small_bytes, "entry=tiles workgroup=fixed:128,1,1 params=slice:u8\n"));
+        testing::expect(contains_bytes(small_bytes, "entry=tiles workgroup=fixed:128,1,1 params=mut_slice:u8\n"));
         testing::expect(!contains_bytes(small_bytes, "__kz_dyn_sh"));
         testing::expect_equal<i64>(3, count_bytes(small_bytes, ".shared .align 16 .b8 __sh_"));
         validate_ptxas(var r, small_bytes, "sm_80");
@@ -1153,5 +1156,81 @@ test "ptx emit lowers ldmatrix from shared memory to u32x4 and rejects other sta
         } else {
             testing::fail("expected ptx emit to reject ldmatrix from global memory");
         }
+    }
+}
+
+test "ptx emit lowers struct constant, vector compare/select/any/all/convert, and kizu-gpu-v2 signature" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let s_name = module.names.intern(var r, "Pair16");
+        let fn_v = module.names.intern(var r, "v");
+        let t_f32x4 = module.names.intern(var r, "f32x4");
+        let t_u32x4 = module.names.intern(var r, "u32x4");
+        let t_i32x4 = module.names.intern(var r, "i32x4");
+        let t_ref = module.names.intern(var r, "&Pair16");
+        let t_slice = module.names.intern(var r, "[]Pair16");
+        let n_out = module.names.intern(var r, "%out");
+        let n_cfg = module.names.intern(var r, "%cfg");
+        var s_fields = array::new<ir::Field>(var r);
+        s_fields.push(var r, ir::Field { name: fn_v, type_name: t_f32x4 });
+        let _ = module.structs.put(var r, "Pair16", ir::Struct { name: s_name, fields: move s_fields });
+
+        var params = array::new<ir::Param>(var r);
+        params.push(var r, ir::Param { name: n_out, type_name: t_slice, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: n_cfg, type_name: t_ref, passing: ir::Passing::CopyAddress });
+        let kernel = make_ptx_kernel(var r, var module, "struct_vec_k", params, 64);
+        if module.function_nodes.at_mut(kernel.node) |var k_node| {
+            k_node.var_params = 1;
+        }
+        let blk = add_ptx_block(var r, var module, kernel, "entry");
+        let t_i64 = module.names.intern(var r, "i64");
+        let c0 = add_ptx_const(var r, var module, blk, "%c0", t_i64, "0");
+        let v_cfg = ir::Value { name: n_cfg, type_name: t_ref };
+        let v_out = ir::Value { name: n_out, type_name: t_slice };
+        let fv = ir::Value { name: module.names.intern(var r, "%fv"), type_name: t_f32x4 };
+        var n_fr = ir::blank_instr_in(var r, fv, ir::Op::FieldRef, fn_v, ir::empty_name());
+        n_fr.args.push(var r, v_cfg);
+        let _ = module.add_instr(var r, blk, move n_fr);
+        let mask = ir::Value { name: module.names.intern(var r, "%m"), type_name: t_u32x4 };
+        let op_lt = module.names.intern(var r, "<");
+        var n_cmp = ir::blank_instr_in(var r, mask, ir::Op::VectorCompare, op_lt, ir::empty_name());
+        n_cmp.args.push(var r, fv);
+        n_cmp.args.push(var r, fv);
+        let _ = module.add_instr(var r, blk, move n_cmp);
+        let conv = ir::Value { name: module.names.intern(var r, "%cv"), type_name: t_i32x4 };
+        var n_cv = ir::blank_instr_in(var r, conv, ir::Op::VectorConvert, ir::empty_name(), ir::empty_name());
+        n_cv.args.push(var r, fv);
+        let _ = module.add_instr(var r, blk, move n_cv);
+        let back = ir::Value { name: module.names.intern(var r, "%bk"), type_name: t_f32x4 };
+        var n_bk = ir::blank_instr_in(var r, back, ir::Op::VectorConvert, ir::empty_name(), ir::empty_name());
+        n_bk.args.push(var r, conv);
+        let _ = module.add_instr(var r, blk, move n_bk);
+        let sel = ir::Value { name: module.names.intern(var r, "%sel"), type_name: t_f32x4 };
+        var n_sel = ir::blank_instr_in(var r, sel, ir::Op::VectorSelect, ir::empty_name(), ir::empty_name());
+        n_sel.args.push(var r, mask);
+        n_sel.args.push(var r, fv);
+        n_sel.args.push(var r, back);
+        let _ = module.add_instr(var r, blk, move n_sel);
+        let built = ir::Value { name: module.names.intern(var r, "%built"), type_name: s_name };
+        var n_sn = ir::blank_instr_in(var r, built, ir::Op::StructNew, ir::empty_name(), ir::empty_name());
+        n_sn.fields.push(var r, ir::FieldArg { name: fn_v, value: sel });
+        let _ = module.add_instr(var r, blk, move n_sn);
+        let v_void = ir::Value { name: ir::empty_name(), type_name: module.names.intern(var r, "void") };
+        var n_st = ir::blank_instr_in(var r, v_void, ir::Op::SliceStore, ir::empty_name(), ir::empty_name());
+        n_st.args.push(var r, v_out);
+        n_st.args.push(var r, c0);
+        n_st.args.push(var r, built);
+        let _ = module.add_instr(var r, blk, move n_st);
+        set_ptx_return_void(var r, var module, blk);
+
+        var out = string::new(var r);
+        if emit_in_region_opt(var r, module, var out, false, "sm_80") |_| {
+            testing::fail("expected ptx emit to succeed for struct constant and vector ops");
+        }
+        let bytes = out.as_bytes();
+        testing::expect(contains_bytes(bytes, "params=mut_slice:s(16,16,16;0:f32x4)|constant:s(16,16,16;0:f32x4)"));
+        testing::expect(contains_bytes(bytes, "cvt.rzi.s32.f32"));
+        testing::expect(contains_bytes(bytes, "cvt.rn.f32.s32"));
+        validate_ptxas(var r, bytes, "sm_80");
     }
 }

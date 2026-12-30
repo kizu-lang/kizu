@@ -1,0 +1,299 @@
+import std::float;
+import std::gpu;
+import std::math;
+import std::mem;
+import std::simd;
+import std::sync;
+
+pub struct Vec3Rec {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+pub struct Half4Rec {
+    pub h: [4]u16,
+}
+
+pub struct Small6 {
+    pub a: u16,
+    pub b: u16,
+    pub c: u16,
+}
+
+pub struct Vec4Rec {
+    pub v: f32x4,
+}
+
+pub struct Pack32 {
+    pub pos: [3]f32,
+    pub tag: u32,
+    pub halfs: [4]u16,
+    pub flags: [2]i16,
+    pub k: i32,
+}
+
+pub struct Frame48 {
+    pub a: f32x4,
+    pub b: f32x4,
+    pub c: f32x4,
+}
+
+pub struct Frame96 {
+    pub m: gpu::Mat3,
+    pub origin: f32x4,
+    pub scale: f32x4,
+    pub code: i32,
+    pub pad_u: u32,
+    pub weight: f32,
+    pub tag: u32,
+}
+
+pub struct Item112 {
+    pub a: f32x4,
+    pub b: f32x4,
+    pub c: f32x4,
+    pub d: f32x4,
+    pub e: f32x4,
+    pub small: i8,
+    pub pair: i16,
+    pub vec: f32x4,
+}
+
+pub struct Record160 {
+    pub head: Item112,
+    pub mat: gpu::Mat3,
+}
+
+pub struct TagBox {
+    pub raw: f32,
+    pub check: u32,
+}
+
+pub struct Bucket {
+    pub tag: sync::AtomicU32,
+    pub weight: f32,
+    pub code: i32,
+    pub count: sync::AtomicI32,
+}
+
+fn transform_vec3(v: Vec3Rec, gain: f32) -> Vec3Rec {
+    return Vec3Rec {
+        x: v.x * gain + cast<f32>(1.0),
+        y: v.y * gain + cast<f32>(2.0),
+        z: v.z * gain + cast<f32>(3.0),
+    };
+}
+
+fn bump_pack32(var p: Pack32, add_k: i32) -> void {
+    p.k = p.k + add_k;
+    p.pos[1] = p.pos[1] + cast<f32>(0.5);
+    return;
+}
+
+fn pass_tag(box_in: TagBox) -> TagBox {
+    return TagBox { raw: box_in.raw, check: box_in.check };
+}
+
+fn read_const_small6(cfg: Small6) -> u32 {
+    return cast<u32>(cfg.a) + cast<u32>(cfg.b) * 10 + cast<u32>(cfg.c) * 100;
+}
+
+export "gpu" fn layout_small(
+    in12: []Vec3Rec,
+    var out12: []Vec3Rec,
+    in8: []Half4Rec,
+    var out8: []Half4Rec,
+    in16: []Vec4Rec,
+    var out16: []Vec4Rec,
+    in32: []Pack32,
+    var out32: []Pack32,
+    cfg: Frame48,
+    s6: Small6
+) -> void {
+    let i = gpu::thread_index();
+    let n = mem::count<Vec3Rec>(in12);
+    if i >= n {
+        return;
+    }
+    let gain = cfg.a[0];
+    let s6_sum = read_const_small6(s6);
+    out12[i] = transform_vec3(in12[i], gain);
+    let h = in8[i];
+    let u = gpu::unpack_half4(h.h);
+    let doubled = u + u;
+    out8[i] = Half4Rec { h: gpu::pack_half4(doubled) };
+    out16[i] = Vec4Rec { v: in16[i].v + cfg.b };
+    var p = in32[i];
+    bump_pack32(var p, cast<i32>(s6_sum));
+    p.flags[0] = cast<i16>(cast<i32>(p.flags[0]) + cast<i32>(p.flags[1]));
+    out32[i] = p;
+    return;
+}
+
+export "gpu" fn layout_large(
+    in48: []Frame48,
+    var out48: []Frame48,
+    in96: []Frame96,
+    var out96: []Frame96,
+    in112: []Item112,
+    var out112: []Item112,
+    in160: []Record160,
+    var out160: []Record160
+) -> void {
+    let i = gpu::thread_index();
+    if i >= mem::count<Frame48>(in48) {
+        return;
+    }
+    let f48 = in48[i];
+    let two = f32x4 { cast<f32>(2.0), cast<f32>(2.0), cast<f32>(2.0), cast<f32>(2.0) };
+    out48[i] = Frame48 { a: f48.a + f48.b, b: f48.b + f48.c, c: f48.c * two };
+    var f96 = in96[i];
+    f96.origin = gpu::mat3_mul_vec(f96.m, f96.origin) + f96.scale;
+    f96.code = f96.code + cast<i32>(f96.pad_u);
+    out96[i] = f96;
+    var it = in112[i];
+    let s8 = cast<i32>(it.small);
+    let s16 = cast<i32>(it.pair);
+    it.vec = it.vec + f32x4 { cast<f32>(s8), cast<f32>(s16), cast<f32>(s8 + s16), cast<f32>(0.0) };
+    out112[i] = it;
+    var rec = in160[i];
+    rec.head.vec = gpu::mat3_mul_vec(rec.mat, rec.head.vec);
+    out160[i] = rec;
+    return;
+}
+
+export "gpu" fn vector_buffers(
+    fa: []f32x4,
+    fb: []f32x4,
+    var fout: []f32x4,
+    ia: []i32x4,
+    var iout: []i32x4,
+    ua: []u32x4,
+    var uout: []u32x4
+) -> void {
+    let i = gpu::thread_index();
+    if i >= mem::count<f32x4>(fa) {
+        return;
+    }
+    let a = fa[i];
+    let b = fb[i];
+    let lt_mask = simd::lt_f32x4(a, b);
+    let chosen = simd::select_f32x4(lt_mask, a, b);
+    let any_lt = simd::any_u32x4(lt_mask);
+    let all_lt = simd::all_u32x4(lt_mask);
+    var bonus = cast<f32>(0.0);
+    if any_lt {
+        bonus = bonus + cast<f32>(1.0);
+    }
+    if all_lt {
+        bonus = bonus + cast<f32>(10.0);
+    }
+    fout[i] = chosen + f32x4 { bonus, bonus, bonus, bonus };
+    let iv = ia[i];
+    let conv = simd::i32x4_from_f32x4(a);
+    let iv_lt = simd::lt_i32x4(iv, conv);
+    iout[i] = simd::select_i32x4(iv_lt, conv, iv);
+    let uv = ua[i];
+    let uv_gt = simd::lt_u32x4(u32x4 { 10, 20, 30, 40 }, uv);
+    uout[i] = simd::select_u32x4(uv_gt, uv, lt_mask);
+    return;
+}
+
+export "gpu" fn math_and_mat3(
+    va: []f32x4,
+    vb: []f32x4,
+    mats: []gpu::Mat3,
+    var out_vec: []f32x4,
+    var out_mat: []gpu::Mat3,
+    var out_scalars: []f32
+) -> void {
+    let i = gpu::thread_index();
+    if i >= mem::count<gpu::Mat3>(mats) {
+        return;
+    }
+    let a = va[i];
+    let b = vb[i];
+    let m = mats[i];
+    let mt = gpu::mat3_transpose(m);
+    let m_scaled = gpu::mat3_scale(mt, cast<f32>(2.0));
+    let m_added = gpu::mat3_add(m_scaled, gpu::mat3_identity());
+    out_mat[i] = m_added;
+    let c = gpu::cross3(a, b);
+    let n3 = gpu::normalize3(c);
+    let mv = gpu::mat3_mul_vec(mt, a);
+    out_vec[i * 3] = n3;
+    out_vec[i * 3 + 1] = mv;
+    out_vec[i * 3 + 2] = gpu::mat3_col(mt, 1);
+    let d3 = gpu::dot3(a, b);
+    let l3 = gpu::length3(a);
+    let d4 = gpu::dot4(gpu::normalize4(f32x4 { cast<f32>(3.0), cast<f32>(4.0), cast<f32>(0.0), cast<f32>(0.0) }), f32x4 { cast<f32>(1.0), cast<f32>(0.0), cast<f32>(0.0), cast<f32>(0.0) });
+    out_scalars[i * 8] = d3;
+    out_scalars[i * 8 + 1] = l3;
+    out_scalars[i * 8 + 2] = d4;
+    out_scalars[i * 8 + 3] = math::clamp<f32>(d3, -cast<f32>(2.0), cast<f32>(2.0));
+    out_scalars[i * 8 + 4] = math::mix<f32>(cast<f32>(10.0), cast<f32>(20.0), cast<f32>(0.25));
+    out_scalars[i * 8 + 5] = math::smoothstep<f32>(cast<f32>(0.0), cast<f32>(10.0), cast<f32>(5.0));
+    out_scalars[i * 8 + 6] = math::sign<f32>(-cast<f32>(3.5));
+    out_scalars[i * 8 + 7] = math::saturate<f32>(cast<f32>(1.75));
+    return;
+}
+
+export "gpu" fn half_and_tags(
+    in_f: []f32x4,
+    var out_h: []Half4Rec,
+    var out_u: []f32x4,
+    in_tags: []u32,
+    var out_tags: []u32
+) -> void {
+    let i = gpu::thread_index();
+    if i < mem::count<f32x4>(in_f) {
+        let packed = gpu::pack_half4(in_f[i]);
+        out_h[i] = Half4Rec { h: packed };
+        out_u[i] = gpu::unpack_half4(packed);
+    }
+    if i < mem::count<u32>(in_tags) {
+        let bits = in_tags[i];
+        let boxed = pass_tag(TagBox { raw: float::from_bits_f32(bits), check: bits ^ 0x55aa55aa });
+        out_tags[i] = float::bits_f32(boxed.raw);
+    }
+    return;
+}
+
+@workgroup_size(64, 1, 1)
+export "gpu" fn atomic_buckets(
+    buckets: []Bucket,
+    var out_prev: []u32
+) -> void {
+    var wg = gpu::group_array<[4]Bucket>();
+    let lid = gpu::local_index();
+    if lid < 4 {
+        wg[lid].tag.store(0, sync::Ordering::Relaxed);
+        wg[lid].count.store(0, sync::Ordering::Relaxed);
+        wg[lid].weight = cast<f32>(lid);
+        wg[lid].code = cast<i32>(lid * 10);
+    }
+    gpu::barrier();
+    let slot = lid % 4;
+    let _ = wg[slot].tag.fetch_add(1, sync::Ordering::Relaxed);
+    let _ = wg[slot].count.fetch_add(-1, sync::Ordering::Relaxed);
+    gpu::barrier();
+    if lid < 4 {
+        let t = wg[lid].tag.load(sync::Ordering::Relaxed);
+        let c = wg[lid].count.load(sync::Ordering::Relaxed);
+        let prev = buckets[lid].tag.fetch_add(t, sync::Ordering::Relaxed);
+        let _ = buckets[lid].count.fetch_add(c, sync::Ordering::Relaxed);
+        out_prev[lid] = prev;
+    }
+    return;
+}
+export "gpu" fn const_alias(
+    var dst: []Frame48,
+    cfg: Frame48
+) -> void {
+    let i = gpu::thread_index();
+    if i < mem::count<Frame48>(dst) {
+        dst[i] = Frame48 { a: cfg.a, b: cfg.b, c: cfg.c };
+    }
+    return;
+}

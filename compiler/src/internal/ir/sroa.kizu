@@ -1,3 +1,4 @@
+import compiler::internal::stdprim;
 import std::array;
 import std::map;
 import std::mem;
@@ -43,7 +44,7 @@ fn promote_struct_slots(
         var root = 0;
         while scan.slots.get(root) |slot| {
             root = root + 1;
-            if check_promotable_struct_slot(module, scan, root - 1, slot, var budget) |cand| {
+            if check_promotable_struct_slot(module, scan, root - 1, slot, is_gpu, var budget) |cand| {
                 struct_candidates.push(var scratch, cand);
             } else if promotable_scalar_slot(module, scan, root - 1, slot) {
                 scalar_candidates.push(var scratch, root - 1);
@@ -127,7 +128,7 @@ fn promote_struct_slots(
 }
 
 fn promotable_scalar_slot(module: Module, scan: SlotScan, root: i64, slot: SlotRoot) -> bool {
-    if slot.escaped {
+    if slot.escaped or slot_contains_atomic(module, slot.init.type_name, 0) {
         return false;
     }
     let ty = slot.init.type_name;
@@ -321,7 +322,47 @@ fn struct_declared_field_count(module: Module, type_name: Name) -> i64 {
     return 0;
 }
 
-fn struct_all_forward_scalars(module: Module, type_name: Name) -> bool {
+fn slot_bytes_contain_atomic(module: Module, bytes: []u8, depth: i64) -> bool {
+    if depth >= 32 {
+        return true;
+    }
+    if stdprim::is_atomic_cell(bytes) {
+        return true;
+    }
+    if layout_buffer_count(bytes) |_| {
+        return slot_bytes_contain_atomic(module, layout_buffer_elem(bytes), depth + 1);
+    }
+    if module.structs.at(bytes) |declared| {
+        var i = 0;
+        while declared.fields.get(i) |field| {
+            i = i + 1;
+            let ft = name_text(module.names, field.type_name);
+            if slot_bytes_contain_atomic(module, ft.as_bytes(), depth + 1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn slot_contains_atomic(module: Module, type_name: Name, depth: i64) -> bool {
+    let text = name_text(module.names, type_name);
+    return slot_bytes_contain_atomic(module, text.as_bytes(), depth);
+}
+
+fn is_sroa_field_type(module: Module, type_name: Name, is_gpu: bool) -> bool {
+    if is_forward_scalar(module, type_name) {
+        return true;
+    }
+    if is_gpu {
+        return module.names.is(type_name, "f32x4") or
+            module.names.is(type_name, "i32x4") or
+            module.names.is(type_name, "u32x4");
+    }
+    return false;
+}
+
+fn struct_all_forward_scalars(module: Module, type_name: Name, is_gpu: bool) -> bool {
     let spelled = name_text(module.names, type_name);
     let bytes = spelled.as_bytes();
     if module.structs.at(bytes) |declared| {
@@ -331,7 +372,7 @@ fn struct_all_forward_scalars(module: Module, type_name: Name) -> bool {
         var index = 0;
         while declared.fields.get(index) |field| {
             index = index + 1;
-            if !is_forward_scalar(module, field.type_name) {
+            if !is_sroa_field_type(module, field.type_name, is_gpu) {
                 return false;
             }
         }
@@ -340,8 +381,8 @@ fn struct_all_forward_scalars(module: Module, type_name: Name) -> bool {
     return false;
 }
 
-fn check_promotable_struct_slot(module: Module, scan: SlotScan, root: i64, slot: SlotRoot, var budget: i64) -> ?SroaCandidate {
-    if slot.escaped or module.is_atomic_cell(slot.init.type_name) {
+fn check_promotable_struct_slot(module: Module, scan: SlotScan, root: i64, slot: SlotRoot, is_gpu: bool, var budget: i64) -> ?SroaCandidate {
+    if slot.escaped or slot_contains_atomic(module, slot.init.type_name, 0) {
         return null;
     }
     var from_struct_new = false;
@@ -356,7 +397,7 @@ fn check_promotable_struct_slot(module: Module, scan: SlotScan, root: i64, slot:
             var fi = 0;
             while node.fields.get(fi) |field| {
                 fi = fi + 1;
-                if !is_forward_scalar(module, field.value.type_name) {
+                if !is_sroa_field_type(module, field.value.type_name, is_gpu) {
                     return null;
                 }
             }
@@ -364,7 +405,7 @@ fn check_promotable_struct_slot(module: Module, scan: SlotScan, root: i64, slot:
         }
     }
     if !from_struct_new {
-        if !struct_all_forward_scalars(module, slot.init.type_name) {
+        if !struct_all_forward_scalars(module, slot.init.type_name, is_gpu) {
             return null;
         }
         field_count = struct_declared_field_count(module, slot.init.type_name);
@@ -881,7 +922,7 @@ fn check_promotable_array_slot(
     is_gpu: bool,
     var array_budget: i64
 ) -> ?ArraySroaCandidate {
-    if max_len <= 0 or slot.escaped {
+    if max_len <= 0 or slot.escaped or slot_contains_atomic(module, slot.init.type_name, 0) {
         return null;
     }
     var count: i64 = 0;

@@ -2,6 +2,7 @@ import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::ir;
 import compiler::internal::msl;
+import compiler::internal::stdprim;
 import std::array;
 import std::map;
 import std::mem;
@@ -33,6 +34,7 @@ enum ValKind {
     Mat16I32,
     View,
     Array,
+    Struct,
     Ptr,
     ViewSlot,
 }
@@ -41,6 +43,9 @@ struct ValType {
     kind: ValKind,
     elem: msl::Scalar,
     count: i64,
+    size: i64,
+    align: i64,
+    elem_stride: i64,
 }
 
 struct HelperReq {
@@ -246,6 +251,9 @@ fn ptx_space_char(space: i64) -> u8 {
     if space == 2 {
         return 'g';
     }
+    if space == 3 {
+        return 'u';
+    }
     return 'd';
 }
 
@@ -256,62 +264,89 @@ fn space_from_char(ch: u8) -> i64 {
     if ch == 'g' {
         return 2;
     }
+    if ch == 'u' {
+        return 3;
+    }
     return 0;
 }
 
-fn val_type_of_bytes(text: []u8) -> ?ValType {
+fn scalar_fallback(bytes: []u8) -> msl::Scalar {
+    if msl::shape_of(bytes) |s| {
+        if s.form == msl::Form::Value {
+            return s.element;
+        }
+    }
+    if stdprim::gpu_atomic_scalar(bytes) |sc| {
+        return if mem::equal_bytes(sc, "i32") { msl::Scalar::I32 } else { msl::Scalar::U32 };
+    }
+    return msl::Scalar::U8;
+}
+
+fn val_type_of_bytes(module: ir::Module, text: []u8) -> ?ValType {
     if mem::equal_bytes(text, "void") {
-        return ValType { kind: ValKind::Void, elem: msl::Scalar::I32, count: 0 };
+        return ValType { kind: ValKind::Void, elem: msl::Scalar::I32, count: 0, size: 0, align: 1, elem_stride: 0 };
     }
     if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16F16") {
-        return ValType { kind: ValKind::Mat16F16, elem: msl::Scalar::U16, count: 4 };
+        return ValType { kind: ValKind::Mat16F16, elem: msl::Scalar::U16, count: 4, size: 16, align: 16, elem_stride: 2 };
     }
     if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16F32") {
-        return ValType { kind: ValKind::Mat16F32, elem: msl::Scalar::F32, count: 8 };
+        return ValType { kind: ValKind::Mat16F32, elem: msl::Scalar::F32, count: 8, size: 32, align: 16, elem_stride: 4 };
     }
     if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16I8") {
-        return ValType { kind: ValKind::Mat16I8, elem: msl::Scalar::I8, count: 4 };
+        return ValType { kind: ValKind::Mat16I8, elem: msl::Scalar::I8, count: 4, size: 16, align: 16, elem_stride: 1 };
     }
     if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16I32") {
-        return ValType { kind: ValKind::Mat16I32, elem: msl::Scalar::I32, count: 8 };
+        return ValType { kind: ValKind::Mat16I32, elem: msl::Scalar::I32, count: 8, size: 32, align: 16, elem_stride: 4 };
     }
-    let len = mem::len(text);
-    if len > 0 and text[0] == '&' {
-        var st: i64 = 1;
-        if len > 5 and text[1] == 'v' and text[2] == 'a' and text[3] == 'r' and text[4] == ' ' {
-            st = 5;
-        }
-        let inner = text[st..len];
+    if ptx_unwrap_ptr(text) |inner| {
         if mem::equal_bytes(inner, "std::gpu::SimdMatrix16x16F16") {
-            return ValType { kind: ValKind::Ptr, elem: msl::Scalar::U16, count: -16 };
+            return ValType { kind: ValKind::Ptr, elem: msl::Scalar::U16, count: -16, size: 16, align: 16, elem_stride: 16 };
         }
         if mem::equal_bytes(inner, "std::gpu::SimdMatrix16x16F32") {
-            return ValType { kind: ValKind::Ptr, elem: msl::Scalar::F32, count: -32 };
+            return ValType { kind: ValKind::Ptr, elem: msl::Scalar::F32, count: -32, size: 32, align: 16, elem_stride: 32 };
+        }
+        if mem::starts_with(inner, "[]") {
+            let elem = inner[2..mem::len(inner)];
+            let info = ir::gpu_type_info_bytes(module, elem) orelse return null;
+            return ValType { kind: ValKind::ViewSlot, elem: scalar_fallback(elem), count: 0, size: 16, align: 8, elem_stride: info.stride };
+        }
+        if mem::equal_bytes(inner, "bool") {
+            return ValType { kind: ValKind::Ptr, elem: msl::Scalar::Bool, count: 0, size: 1, align: 1, elem_stride: 1 };
+        }
+        let info = ir::gpu_type_info_bytes(module, inner) orelse return null;
+        return ValType { kind: ValKind::Ptr, elem: scalar_fallback(inner), count: info.count, size: info.size, align: info.align, elem_stride: info.stride };
+    }
+    if mem::starts_with(text, "[]") {
+        let elem = text[2..mem::len(text)];
+        let info = ir::gpu_type_info_bytes(module, elem) orelse return null;
+        return ValType { kind: ValKind::View, elem: scalar_fallback(elem), count: 0, size: info.size, align: info.align, elem_stride: info.stride };
+    }
+    if msl::shape_of(text) |shape| {
+        if shape.form == msl::Form::Value {
+            let sb = scalar_bytes(shape.element);
+            return ValType { kind: scalar_val_kind(shape.element), elem: shape.element, count: 0, size: sb, align: sb, elem_stride: sb };
         }
     }
-    let shape = msl::shape_of(text) orelse return null;
-    if shape.form == msl::Form::Value {
-        return ValType { kind: scalar_val_kind(shape.element), elem: shape.element, count: 0 };
+    if stdprim::gpu_atomic_scalar(text) |sc| {
+        let s = if mem::equal_bytes(sc, "i32") { msl::Scalar::I32 } else { msl::Scalar::U32 };
+        return ValType { kind: scalar_val_kind(s), elem: s, count: 0, size: 4, align: 4, elem_stride: 4 };
     }
-    if shape.form == msl::Form::View {
-        return ValType { kind: ValKind::View, elem: shape.element, count: 0 };
+    let info = ir::gpu_type_info_bytes(module, text) orelse return null;
+    if info.kind == ir::GpuTypeKind::Array {
+        let elem = ir::layout_buffer_elem(text);
+        let elem_info = ir::gpu_type_info_bytes(module, elem) orelse return null;
+        return ValType { kind: ValKind::Array, elem: scalar_fallback(elem), count: info.count, size: info.size, align: info.align, elem_stride: elem_info.stride };
     }
-    if shape.form == msl::Form::Array {
-        return ValType { kind: ValKind::Array, elem: shape.element, count: shape.count };
-    }
-    if shape.form == msl::Form::Pointer {
-        return ValType { kind: ValKind::Ptr, elem: shape.element, count: shape.count };
-    }
-    if shape.form == msl::Form::ViewSlot {
-        return ValType { kind: ValKind::ViewSlot, elem: shape.element, count: 0 };
+    if info.kind == ir::GpuTypeKind::Struct {
+        return ValType { kind: ValKind::Struct, elem: msl::Scalar::U8, count: 0, size: info.size, align: info.align, elem_stride: info.stride };
     }
     return null;
 }
 
 fn val_type_named(module: ir::Module, name: ir::Name) -> ?ValType {
-    let text = ir::name_text(module.names, name);
+    let text = ir::name_text(module.names, module.scalar_type(name));
     let bytes = text.as_bytes();
-    return val_type_of_bytes(bytes);
+    return val_type_of_bytes(module, bytes);
 }
 
 fn is_ptx_reg_scalar_i32(kind: ValKind) -> bool {
@@ -321,7 +356,7 @@ fn is_ptx_reg_scalar_i32(kind: ValKind) -> bool {
 
 fn is_ptx_reg_scalar_i64(kind: ValKind) -> bool {
     return kind == ValKind::I64 or kind == ValKind::U64 or
-        kind == ValKind::Array or kind == ValKind::Ptr or kind == ValKind::ViewSlot;
+        kind == ValKind::Array or kind == ValKind::Struct or kind == ValKind::Ptr or kind == ValKind::ViewSlot;
 }
 
 fn append_int(var r: mem::Region, var out: string::String, value: i64) -> void {
@@ -547,6 +582,7 @@ fn (var self: Emitter) alloc_val_reg(vt: ValType, mat_role: i64) -> i64 {
         Mat16I32 => self.alloc_r_n(8),
         View => self.alloc_rd_n(2),
         Array => self.alloc_rd(),
+        Struct => self.alloc_rd(),
         Ptr => self.alloc_rd(),
         ViewSlot => self.alloc_rd(),
     };
@@ -864,6 +900,8 @@ fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, 
                     sig_pos = sig_pos + 1;
                 }
                 let _ = self.val_spaces.put(var r, ir::name_id(param.name), sp);
+            } else if vt.kind == ValKind::Array or vt.kind == ValKind::Struct {
+                let _ = self.val_spaces.put(var r, ir::name_id(param.name), 1);
             } else if vt.kind == ValKind::Mat16F16 or vt.kind == ValKind::Mat16I8 {
                 var mr: i64 = 1;
                 if sig_pos < mem::len(sig_bytes) {
@@ -908,6 +946,21 @@ fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, 
                 let c = self.use_counts.get(ak) orelse 0;
                 let _ = self.use_counts.put(var r, ak, c + 1);
             }
+            var f_idx: i64 = 0;
+            while in_node.fields.get(f_idx) |field| {
+                f_idx = f_idx + 1;
+                let fk = ir::name_id(field.value.name);
+                let c = self.use_counts.get(fk) orelse 0;
+                let _ = self.use_counts.put(var r, fk, c + 1);
+            }
+            if ir::is_atomic_op(in_node.op) {
+                let ptr_arg = in_node.args.get_or_panic(0);
+                if self.usage.address(node.name, ptr_arg.name) |addr| {
+                    let ck = ir::name_id(addr.cell.name);
+                    let c = self.use_counts.get(ck) orelse 0;
+                    let _ = self.use_counts.put(var r, ck, c + 1);
+                }
+            }
             var inc_idx: i64 = 0;
             while in_node.incoming.get(inc_idx) |inc| {
                 inc_idx = inc_idx + 1;
@@ -947,6 +1000,8 @@ fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, 
                 var next_sp: i64 = -1;
                 match in_node.op {
                     BufferNew => { next_sp = 1; },
+                    StructNew => { next_sp = 1; },
+                    FieldSet => { next_sp = 1; },
                     GpuGroupArray => { next_sp = 2; },
                     GpuGroupScratch => { next_sp = 2; },
                     LocalSlot => {
@@ -954,8 +1009,13 @@ fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, 
                         if val_type_named(module, src.type_name) |svt| {
                             if svt.kind == ValKind::View {
                                 next_sp = self.space_of(src.name);
-                            } else if svt.kind == ValKind::Array and (self.use_counts.get(ir::name_id(src.name)) orelse 0) == 1 {
-                                next_sp = self.space_of(src.name);
+                            } else if (svt.kind == ValKind::Array or svt.kind == ValKind::Struct) and self.space_of(src.name) == 2 {
+                                next_sp = 2;
+                                let _ = self.aliased_slots.put(var r, rk, true);
+                            } else if (svt.kind == ValKind::Array or svt.kind == ValKind::Struct) and
+                                (self.use_counts.get(ir::name_id(src.name)) orelse 0) == 1 and
+                                self.space_of(src.name) == 1 {
+                                next_sp = 1;
                                 let _ = self.aliased_slots.put(var r, rk, true);
                             } else {
                                 next_sp = 1;
@@ -968,20 +1028,76 @@ fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, 
                         if val_type_named(module, in_node.result.type_name) |rvt| {
                             if rvt.kind == ValKind::View {
                                 next_sp = self.space_of(in_node.args.get_or_panic(0).name);
+                            } else if rvt.kind == ValKind::Array or rvt.kind == ValKind::Struct {
+                                next_sp = 1;
+                            }
+                        }
+                    },
+                    Field => {
+                        if val_type_named(module, in_node.result.type_name) |rvt| {
+                            if rvt.kind == ValKind::Array or rvt.kind == ValKind::Struct {
+                                next_sp = 1;
+                            }
+                        }
+                    },
+                    FieldRef => {
+                        if val_type_named(module, in_node.result.type_name) |rvt| {
+                            if rvt.kind == ValKind::Array or rvt.kind == ValKind::Struct {
+                                next_sp = 1;
+                            }
+                        }
+                    },
+                    SliceIndex => {
+                        if val_type_named(module, in_node.result.type_name) |rvt| {
+                            if rvt.kind == ValKind::Array or rvt.kind == ValKind::Struct {
+                                next_sp = 1;
+                            }
+                        }
+                    },
+                    Call => {
+                        if val_type_named(module, in_node.result.type_name) |rvt| {
+                            if rvt.kind == ValKind::Array or rvt.kind == ValKind::Struct {
+                                next_sp = 1;
+                            }
+                        }
+                    },
+                    FieldAddr => { next_sp = self.space_of(in_node.args.get_or_panic(0).name); },
+                    SlicePtr => { next_sp = self.space_of(in_node.args.get_or_panic(0).name); },
+                    PtrOffset => { next_sp = self.space_of(in_node.args.get_or_panic(0).name); },
+                    Cast => {
+                        if val_type_named(module, in_node.result.type_name) |rvt| {
+                            if rvt.kind == ValKind::Ptr {
+                                next_sp = self.space_of(in_node.args.get_or_panic(0).name);
                             }
                         }
                     },
                     BufferAddr => { next_sp = self.space_of(in_node.args.get_or_panic(0).name); },
                     BufferAsBytes => { next_sp = self.space_of(in_node.args.get_or_panic(0).name); },
                     SliceSlice => { next_sp = self.space_of(in_node.args.get_or_panic(0).name); },
-                    Id => { next_sp = self.space_of(in_node.args.get_or_panic(0).name); },
+                    Id => {
+                        if val_type_named(module, in_node.result.type_name) |rvt| {
+                            if rvt.kind == ValKind::Array or rvt.kind == ValKind::Struct {
+                                next_sp = 1;
+                            } else {
+                                next_sp = self.space_of(in_node.args.get_or_panic(0).name);
+                            }
+                        } else {
+                            next_sp = self.space_of(in_node.args.get_or_panic(0).name);
+                        }
+                    },
                     Phi => {
-                        var inc_idx: i64 = 0;
-                        while in_node.incoming.get(inc_idx) |inc| {
-                            inc_idx = inc_idx + 1;
-                            if self.val_spaces.get(ir::name_id(inc.value.name)) |sp| {
-                                next_sp = sp;
-                                break;
+                        if val_type_named(module, in_node.result.type_name) |rvt| {
+                            if rvt.kind == ValKind::Array or rvt.kind == ValKind::Struct {
+                                next_sp = 1;
+                            } else {
+                                var inc_idx: i64 = 0;
+                                while in_node.incoming.get(inc_idx) |inc| {
+                                    inc_idx = inc_idx + 1;
+                                    if self.val_spaces.get(ir::name_id(inc.value.name)) |sp| {
+                                        next_sp = sp;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     },
@@ -1105,8 +1221,13 @@ fn (var self: Emitter) emit_phi_edge_copies(var r: mem::Region, module: ir::Modu
             inc_idx = inc_idx + 1;
             if ir::same_name(inc.block, from_block) {
                 let src_reg = self.reg_of(inc.value.name);
-                let src_mr = self.mat_role_of(inc.value.name);
-                self.emit_mov_val(var r, vt, dst_phi, src_reg, dst_mr, src_mr);
+                if vt.kind == ValKind::Array or vt.kind == ValKind::Struct {
+                    let src_sp = self.space_of(inc.value.name);
+                    self.emit_mem_copy_aligned(var r, 1, dst_phi, src_sp, src_reg, vt.size, vt.align);
+                } else {
+                    let src_mr = self.mat_role_of(inc.value.name);
+                    self.emit_mov_val(var r, vt, dst_phi, src_reg, dst_mr, src_mr);
+                }
                 break;
             }
         }
@@ -1126,8 +1247,38 @@ fn (var self: Emitter) emit_block_phi_defs(var r: mem::Region, module: ir::Modul
         let key = ir::name_id(in_node.result.name);
         let dst_reg = self.val_regs.get(key) orelse continue;
         let phi_reg = self.phi_regs.get(key) orelse continue;
-        let mr = self.mat_role_of(in_node.result.name);
-        self.emit_mov_val(var r, vt, dst_reg, phi_reg, mr, mr);
+        if vt.kind == ValKind::Array or vt.kind == ValKind::Struct {
+            self.emit_mem_copy_aligned(var r, 1, dst_reg, 1, phi_reg, vt.size, vt.align);
+        } else {
+            let mr = self.mat_role_of(in_node.result.name);
+            self.emit_mov_val(var r, vt, dst_reg, phi_reg, mr, mr);
+        }
+    }
+    return;
+}
+
+fn (var self: Emitter) init_agg_phi_buffers(var r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> void {
+    var b_idx: i64 = 0;
+    while node.blocks.get(b_idx) |block| {
+        b_idx = b_idx + 1;
+        let bn = module.blocks.at(block.node);
+        var i_idx: i64 = 0;
+        while bn.instrs.get(i_idx) |instr| {
+            i_idx = i_idx + 1;
+            let in_node = module.instrs.at(instr.node);
+            if in_node.op != ir::Op::Phi {
+                continue;
+            }
+            let vt = val_type_named(module, in_node.result.type_name) orelse continue;
+            if vt.kind != ValKind::Array and vt.kind != ValKind::Struct {
+                continue;
+            }
+            let key = ir::name_id(in_node.result.name);
+            let dst_reg = self.val_regs.get(key) orelse continue;
+            let phi_reg = self.phi_regs.get(key) orelse continue;
+            self.alloc_local_buf(var r, vt.size, dst_reg);
+            self.alloc_local_buf(var r, vt.size, phi_reg);
+        }
     }
     return;
 }
@@ -1186,6 +1337,12 @@ fn append_func_proto(
         out.append_bytes(var r, "(");
         if rvt.kind == ValKind::Pred or is_ptx_reg_scalar_i32(rvt.kind) {
             out.append_bytes(var r, ".param .b32 kz_rv");
+        } else if rvt.kind == ValKind::Array or rvt.kind == ValKind::Struct {
+            out.append_bytes(var r, ".param .align ");
+            append_int(var r, var out, rvt.align);
+            out.append_bytes(var r, " .b8 kz_rv[");
+            append_int(var r, var out, rvt.size);
+            out.append_bytes(var r, "]");
         } else if is_ptx_reg_scalar_i64(rvt.kind) {
             out.append_bytes(var r, ".param .b64 kz_rv");
         } else if rvt.kind == ValKind::F32 {
@@ -1227,6 +1384,14 @@ fn append_func_proto(
         } else if pvt.kind == ValKind::Pred or is_ptx_reg_scalar_i32(pvt.kind) {
             out.append_bytes(var r, ".param .b32 kz_p");
             append_int(var r, var out, p_idx);
+        } else if pvt.kind == ValKind::Array or pvt.kind == ValKind::Struct {
+            out.append_bytes(var r, ".param .align ");
+            append_int(var r, var out, pvt.align);
+            out.append_bytes(var r, " .b8 kz_p");
+            append_int(var r, var out, p_idx);
+            out.append_bytes(var r, "[");
+            append_int(var r, var out, pvt.size);
+            out.append_bytes(var r, "]");
         } else if is_ptx_reg_scalar_i64(pvt.kind) {
             out.append_bytes(var r, ".param .b64 kz_p");
             append_int(var r, var out, p_idx);
@@ -1439,6 +1604,9 @@ fn (var self: Emitter) emit_function(
                 self.b_str(var r, ", [kz_p");
                 self.b_int(var r, p_idx);
                 self.b_str(var r, "];\n");
+            } else if pvt.kind == ValKind::Array or pvt.kind == ValKind::Struct {
+                self.alloc_local_buf(var r, pvt.size, reg);
+                self.emit_param_load_bytes(var r, "    ", reg, "kz_p", p_idx, pvt.size, pvt.align);
             } else if is_ptx_reg_scalar_i64(pvt.kind) {
                 self.b_str(var r, "    ld.param.b64 ");
                 self.b_rd(var r, reg);
@@ -1509,6 +1677,7 @@ fn (var self: Emitter) emit_function(
             self.b_str(var r, ", [kz_pending];\n");
         }
     }
+    self.init_agg_phi_buffers(var r, module, node);
 
     var b_idx: i64 = 0;
     while node.blocks.get(b_idx) |block| {
@@ -1598,6 +1767,9 @@ fn (var self: Emitter) emit_function(
                         self.b_str(var r, "    st.param.b32 [kz_rv], ");
                         self.b_r(var r, reg);
                         self.b_str(var r, ";\n");
+                    } else if rvt.kind == ValKind::Array or rvt.kind == ValKind::Struct {
+                        let ret_sp = self.space_of(term.value.name);
+                        self.emit_param_store_bytes(var r, "    ", "kz_rv", -1, ret_sp, reg, rvt.size, rvt.align);
                     } else if is_ptx_reg_scalar_i64(rvt.kind) {
                         self.b_str(var r, "    st.param.b64 [kz_rv], ");
                         self.b_rd(var r, reg);
