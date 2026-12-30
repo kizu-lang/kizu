@@ -1,5 +1,6 @@
 import std::io;
 import std::mem;
+import std::string;
 import std::testing;
 
 fn (move self: Device) drop_for_test(allocator: Allocator) -> void {
@@ -35,4 +36,144 @@ test "write_buffer and read_buffer reject a buffer from another device" {
     } else |err| {
         testing::expect(err == Error::SignatureMismatch);
     }
+}
+
+fn (move self: Pipeline) drop_for_test(allocator: Allocator) -> void {
+    self.signature.deinit(allocator);
+    return;
+}
+
+fn make_test_buffer<T>(object: usize, device_id: usize, length: i64) -> Buffer<T> {
+    return Buffer<T> {
+        memory: std::gpu::internal::Memory { object: object, memory: 0, address: cast<u64>(object), contents: 0, cached: false },
+        device_id: device_id,
+        length: length,
+    };
+}
+
+fn make_test_pipeline(allocator: Allocator, device_id: usize, sig_line: []u8) -> Pipeline {
+    if std::gpu::internal::find_entry(sig_line, "k") |entry| {
+        var sig = string::new_alloc(allocator);
+        if sig.append_bytes_alloc(allocator, sig_line[entry.line_start..entry.line_end]) {} else |_| {}
+        return Pipeline {
+            program: std::gpu::internal::Program { object: 0x100, layout: 0, shared_bytes: 0, scratch_count: 0 },
+            device_id: device_id,
+            wg_x: entry.workgroup_x,
+            wg_y: entry.workgroup_y,
+            wg_z: entry.workgroup_z,
+            param_count: entry.param_count,
+            params: entry.params,
+            param_desc_starts: entry.param_desc_starts,
+            param_desc_ends: entry.param_desc_ends,
+            signature: move sig,
+        };
+    }
+    testing::fail("invalid test signature");
+    return Pipeline {
+        program: std::gpu::internal::Program { object: 0, layout: 0, shared_bytes: 0, scratch_count: 0 },
+        device_id: device_id,
+        wg_x: 1,
+        wg_y: 1,
+        wg_z: 1,
+        param_count: 0,
+        params: [32]u8{},
+        param_desc_starts: [32]i64{},
+        param_desc_ends: [32]i64{},
+        signature: string::new_alloc(allocator),
+    };
+}
+
+fn expect_gpu_error(result: Error!void, expected: Error) -> void {
+    if result {
+        testing::fail("expected gpu error");
+    } else |err| {
+        testing::expect(err == expected);
+    }
+    return;
+}
+
+test "dispatch_indirect validates bounds, overflow, devices, aliasing, and preserves cursor on CUDA MissingFeature" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    var device = new_device(std::gpu::internal::closed_driver(Backend::Cuda), allocator);
+    defer device.drop_for_test(allocator);
+    let dev_id = device.driver.identity();
+
+    var enc = try device.begin_commands(stdio);
+    defer enc.cancel(var device);
+
+    var args = make_test_buffer<u32>(0x1000, dev_id, 8);
+    defer args.drop_for_test();
+    var foreign_args = make_test_buffer<u32>(0x2000, dev_id + 1, 8);
+    defer foreign_args.drop_for_test();
+    var short_args = make_test_buffer<u32>(0x3000, dev_id, 2);
+    defer short_args.drop_for_test();
+    var huge_args = make_test_buffer<u32>(0x4000, dev_id, 9223372036854775807);
+    defer huge_args.drop_for_test();
+
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 0), Error::SignatureMismatch);
+
+    let foreign_pipe = make_test_pipeline(allocator, dev_id + 1, "kizu-gpu-v1 entries=1\nkizu-gpu-v1 entry=k workgroup=fixed:64,1,1 params=mut_slice:u32,slice:u32\n");
+    defer foreign_pipe.drop_for_test(allocator);
+    expect_gpu_error(enc.bind_pipeline(foreign_pipe), Error::SignatureMismatch);
+
+    let pipe_mut = make_test_pipeline(allocator, dev_id, "kizu-gpu-v1 entries=1\nkizu-gpu-v1 entry=k workgroup=fixed:64,1,1 params=mut_slice:u32,slice:u32\n");
+    defer pipe_mut.drop_for_test(allocator);
+    try enc.bind_pipeline(pipe_mut);
+    try enc.arg_slice_mut<u32>(var args, 0, 3);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 4), Error::SignatureMismatch);
+    testing::expect_equal<i64>(1, enc.arguments.count);
+    try enc.arg_slice<u32>(args, 4, 4);
+    testing::expect_equal<i64>(2, enc.arguments.count);
+
+    expect_gpu_error(unsafe enc.dispatch_indirect(foreign_args, 0), Error::SignatureMismatch);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, -1), Error::LengthMismatch);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, -9223372036854775807 - 1), Error::LengthMismatch);
+    expect_gpu_error(unsafe enc.dispatch_indirect(short_args, 0), Error::LengthMismatch);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 6), Error::LengthMismatch);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 8), Error::LengthMismatch);
+    expect_gpu_error(unsafe enc.dispatch_indirect(huge_args, 2305843009213693949), Error::LengthMismatch);
+    expect_gpu_error(unsafe enc.dispatch_indirect(huge_args, 9223372036854775807), Error::LengthMismatch);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 0), Error::AliasedMutableBuffer);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 2), Error::AliasedMutableBuffer);
+    testing::expect_equal<i64>(2, enc.arguments.count);
+    testing::expect_equal<i64>(0, enc.dispatches);
+
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 3), Error::MissingFeature);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 4), Error::MissingFeature);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 5), Error::MissingFeature);
+    testing::expect_equal<i64>(2, enc.arguments.count);
+    testing::expect_equal<i64>(0, enc.dispatches);
+
+    expect_gpu_error(enc.dispatch(grid_1d(0)), Error::InvalidGridSize);
+    expect_gpu_error(enc.dispatch(grid_3d(1, 0, 1)), Error::InvalidGridSize);
+    expect_gpu_error(enc.dispatch(grid_3d(1, 1, 0)), Error::InvalidGridSize);
+    testing::expect_equal<i64>(2, enc.arguments.count);
+    testing::expect_equal<i64>(0, enc.dispatches);
+
+    let pipe_atomic = make_test_pipeline(allocator, dev_id, "kizu-gpu-v1 entries=1\nkizu-gpu-v1 entry=k workgroup=fixed:64,1,1 params=atomic_slice:u32\n");
+    defer pipe_atomic.drop_for_test(allocator);
+    try enc.bind_pipeline(pipe_atomic);
+    try enc.arg_atomic_slice<u32>(var args, 1, 2);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 0), Error::AliasedMutableBuffer);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 2), Error::AliasedMutableBuffer);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 3), Error::MissingFeature);
+    testing::expect_equal<i64>(1, enc.arguments.count);
+    testing::expect_equal<i64>(0, enc.dispatches);
+
+    var const_buf = make_test_buffer<TestTag>(0x1000, dev_id, 2);
+    defer const_buf.drop_for_test();
+    let pipe_const = make_test_pipeline(allocator, dev_id, "kizu-gpu-v2 entries=1\nkizu-gpu-v2 entry=k workgroup=fixed:64,1,1 params=constant:s(16,4,16;0:u32,4:u32,8:u32,12:u32)\n");
+    defer pipe_const.drop_for_test(allocator);
+    try enc.bind_pipeline(pipe_const);
+    try enc.arg_constant<TestTag>(const_buf, 0);
+    expect_gpu_error(unsafe enc.dispatch_indirect(args, 0), Error::MissingFeature);
+    testing::expect_equal<i64>(1, enc.arguments.count);
+}
+
+struct TestTag {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
 }

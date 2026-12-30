@@ -54,9 +54,19 @@ pub struct Candidates {
     pub ranks: [16]i64,
 }
 
+pub struct Dispatch {
+    pub indirect: bool,
+    pub groups_x: i64,
+    pub groups_y: i64,
+    pub groups_z: i64,
+    pub buffer: usize,
+    pub offset: i64,
+}
+
 pub struct Commands {
     pub buffer: usize,
     pub encoder: usize,
+    pub previous_indirect: bool,
     allocator: Allocator,
     queue: array::Array<CudaDispatch>,
 }
@@ -83,6 +93,28 @@ pub fn retired_program(program: Program) -> Retired {
 
 pub fn retired_memory(memory: Memory) -> Retired {
     return Retired { kind: retired_buffer, object: memory.object, extra: memory.memory };
+}
+
+pub fn direct_dispatch(groups_x: i64, groups_y: i64, groups_z: i64) -> Dispatch {
+    return Dispatch {
+        indirect: false,
+        groups_x: groups_x,
+        groups_y: groups_y,
+        groups_z: groups_z,
+        buffer: 0,
+        offset: 0,
+    };
+}
+
+pub fn indirect_dispatch(memory: Memory, byte_offset: i64) -> Dispatch {
+    return Dispatch {
+        indirect: true,
+        groups_x: 0,
+        groups_y: 0,
+        groups_z: 0,
+        buffer: memory.object,
+        offset: byte_offset,
+    };
 }
 
 pub fn no_arguments() -> Arguments {
@@ -330,10 +362,10 @@ fn open_local(allocator: Allocator, backend: std::gpu::Backend, index: i64) -> s
 
 pub fn (self: Driver) identity() -> usize {
     comptime if std::target::is_darwin() {
-        return self.metal.device;
+        return self.metal.queue;
     }
     if self.on_cuda() {
-        return self.cuda.context;
+        return self.cuda.stream;
     }
     return self.vulkan.device;
 }
@@ -502,42 +534,48 @@ pub fn (self: Driver) grid_fits(x: i64, y: i64, z: i64) -> bool {
 pub fn (self: Driver) begin(allocator: Allocator) -> std::gpu::Error!Commands {
     var buffer: usize = 0;
     var encoder: usize = 0;
-    comptime if std::target::is_darwin() {
-        let started = try self.metal.begin();
-        buffer = started.buffer;
-        encoder = started.encoder;
-    } else {
-        if !self.on_cuda() {
+    if self.backend != std::gpu::Backend::Cuda {
+        comptime if std::target::is_darwin() {
+            let started = try self.metal.begin();
+            buffer = started.buffer;
+            encoder = started.encoder;
+        } else {
             buffer = try self.vulkan.begin();
         }
     }
-    return Commands { buffer: buffer, encoder: encoder, allocator: allocator, queue: array::new_alloc<CudaDispatch>(allocator) };
+    return Commands {
+        buffer: buffer,
+        encoder: encoder,
+        previous_indirect: false,
+        allocator: allocator,
+        queue: array::new_alloc<CudaDispatch>(allocator),
+    };
 }
 
 pub fn (self: Driver) record(
     var commands: Commands,
     program: Program,
     arguments: Arguments,
-    groups_x: i64,
-    groups_y: i64,
-    groups_z: i64,
+    dispatch: Dispatch,
     wg_x: i64,
     wg_y: i64,
     wg_z: i64,
     first: bool
 ) -> std::gpu::Error!void {
-    comptime if std::target::is_darwin() {
-        self.metal.record(commands, program, arguments, groups_x, groups_y, groups_z, wg_x, wg_y, wg_z, first);
-    } else {
-        if self.on_cuda() {
-            let dispatch = self.cuda.dispatch(program, arguments, groups_x, groups_y, groups_z, wg_x, wg_y, wg_z);
-            if commands.queue.push_alloc(commands.allocator, dispatch) {} else |_| {
-                return std::gpu::Error::OutOfMemory;
-            }
-        } else {
-            self.vulkan.record(commands.buffer, program, arguments, groups_x, groups_y, groups_z, first);
+    if self.backend == std::gpu::Backend::Cuda {
+        let queued = try self.cuda.dispatch(program, arguments, dispatch, wg_x, wg_y, wg_z);
+        if commands.queue.push_alloc(commands.allocator, queued) {} else |_| {
+            return std::gpu::Error::OutOfMemory;
         }
+        commands.previous_indirect = dispatch.indirect;
+        return;
     }
+    comptime if std::target::is_darwin() {
+        self.metal.record(commands, program, arguments, dispatch, wg_x, wg_y, wg_z, first);
+    } else {
+        self.vulkan.record(commands.buffer, program, arguments, dispatch, first, commands.previous_indirect);
+    }
+    commands.previous_indirect = dispatch.indirect;
     return;
 }
 
@@ -558,10 +596,10 @@ fn (self: Driver) submit(commands: Commands) -> std::gpu::Error!void {
 }
 
 pub fn (self: Driver) abandon(move commands: Commands) -> void {
-    comptime if std::target::is_darwin() {
-        self.metal.abandon(commands);
-    } else {
-        if !self.on_cuda() {
+    if self.backend != std::gpu::Backend::Cuda {
+        comptime if std::target::is_darwin() {
+            self.metal.abandon(commands);
+        } else {
             self.vulkan.abandon(commands.buffer);
         }
     }

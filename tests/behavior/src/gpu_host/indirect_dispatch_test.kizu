@@ -1,0 +1,820 @@
+import std::array;
+import std::float;
+import std::gpu;
+import std::io;
+import std::mem;
+import std::process;
+import std::string;
+import std::testing;
+
+struct IndirectWorkConfig {
+    scale: f32,
+    bias: f32,
+    count: u32,
+    tag: u32,
+}
+
+struct IndirectFrameData {
+    mat: gpu::Mat3,
+    origin: f32x4,
+}
+
+struct IndirectPackedItem {
+    pos: [3]f32,
+    halfs: [4]u16,
+    key: u32,
+    flags: u32,
+}
+
+fn check_pipeline_case(
+    stdio: Io,
+    var device: gpu::Device,
+    init_pipe: gpu::Pipeline,
+    count_pipe: gpu::Pipeline,
+    scan_pipe: gpu::Pipeline,
+    compact_pipe: gpu::Pipeline,
+    consume_pipe: gpu::Pipeline,
+    verify_pipe: gpu::Pipeline,
+    n: i64,
+    threshold: u32,
+    args_len: i64,
+    word_offset: i64,
+    all_active: bool
+) -> gpu::Error!void {
+    let num_groups = if n == 0 { 1 } else { (n - 1) / 64 + 1 };
+    var items = [4096]u32{};
+    var expected_count: i64 = 0;
+    var expected_sum: u32 = 0;
+    var expected_xor: u32 = 0;
+    var expected_freq = [8192]u32{};
+    for 0..n |i| {
+        let raw = if all_active {
+            cast<u32>((i * 2 + 1) + cast<i64>(threshold))
+        } else {
+            cast<u32>((i * 17 + 5) % 2048)
+        };
+        items[i] = raw;
+        if (raw & 1) != 0 and raw >= threshold {
+            let transformed = raw * 3 + 7;
+            expected_count = expected_count + 1;
+            expected_sum = expected_sum + transformed;
+            expected_xor = expected_xor ^ transformed;
+            let bucket = cast<i64>(transformed % 8192);
+            expected_freq[bucket] = expected_freq[bucket] + 1;
+        }
+    }
+    let buf_n = if n == 0 { 1 } else { n };
+    var d_items = try device.create_buffer<u32>(stdio, buf_n);
+    defer d_items.close(var device);
+    var d_flags = try device.create_buffer<u32>(stdio, buf_n);
+    defer d_flags.close(var device);
+    var d_local = try device.create_buffer<u32>(stdio, buf_n);
+    defer d_local.close(var device);
+    var d_group_totals = try device.create_buffer<u32>(stdio, num_groups);
+    defer d_group_totals.close(var device);
+    var d_group_offsets = try device.create_buffer<u32>(stdio, num_groups);
+    defer d_group_offsets.close(var device);
+    var d_compacted = try device.create_buffer<u32>(stdio, buf_n);
+    defer d_compacted.close(var device);
+    var d_indirect = try device.create_buffer<u32>(stdio, args_len);
+    defer d_indirect.close(var device);
+    var d_active = try device.create_buffer<u32>(stdio, 1);
+    defer d_active.close(var device);
+    var d_cursor = try device.create_buffer<u32>(stdio, 1);
+    defer d_cursor.close(var device);
+    var d_out = try device.create_buffer<u32>(stdio, buf_n);
+    defer d_out.close(var device);
+    var d_verify = try device.create_buffer<u32>(stdio, 4);
+    defer d_verify.close(var device);
+
+    var sentinel = [4096]u32{};
+    for 0..buf_n |i| {
+        sentinel[i] = 0xdeadbeef;
+    }
+    {
+        let src_items = items.as_slice();
+        try device.write_buffer<u32>(stdio, var d_items, 0, src_items[0..buf_n]);
+        let src_sentinel = sentinel.as_slice();
+        try device.write_buffer<u32>(stdio, var d_out, 0, src_sentinel[0..buf_n]);
+    }
+
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+
+        try enc.bind_pipeline(init_pipe);
+        try enc.arg_view_mut<u32>(var d_group_totals);
+        try enc.arg_view_mut<u32>(var d_group_offsets);
+        try enc.arg_view_mut<u32>(var d_indirect);
+        try enc.arg_view_mut<u32>(var d_active);
+        try enc.arg_view_mut<u32>(var d_cursor);
+        try enc.arg_view_mut<u32>(var d_verify);
+        try enc.arg_val<i64>(word_offset);
+        try enc.dispatch(gpu::grid_1d(1));
+
+        try enc.bind_pipeline(count_pipe);
+        try enc.arg_view<u32>(d_items);
+        try enc.arg_view_mut<u32>(var d_flags);
+        try enc.arg_view_mut<u32>(var d_local);
+        try enc.arg_view_mut<u32>(var d_group_totals);
+        try enc.arg_val<i64>(n);
+        try enc.arg_val<u32>(threshold);
+        try enc.dispatch(gpu::grid_1d(num_groups));
+
+        try enc.bind_pipeline(scan_pipe);
+        try enc.arg_view<u32>(d_group_totals);
+        try enc.arg_view_mut<u32>(var d_group_offsets);
+        try enc.arg_view_mut<u32>(var d_indirect);
+        try enc.arg_view_mut<u32>(var d_active);
+        try enc.arg_val<i64>(num_groups);
+        try enc.arg_val<i64>(word_offset);
+        try enc.dispatch(gpu::grid_1d(1));
+
+        try enc.bind_pipeline(compact_pipe);
+        try enc.arg_view<u32>(d_items);
+        try enc.arg_view<u32>(d_flags);
+        try enc.arg_view<u32>(d_local);
+        try enc.arg_view<u32>(d_group_offsets);
+        try enc.arg_view_mut<u32>(var d_compacted);
+        try enc.arg_val<i64>(n);
+        try enc.dispatch(gpu::grid_1d(num_groups));
+
+        try enc.bind_pipeline(consume_pipe);
+        try enc.arg_view<u32>(d_compacted);
+        try enc.arg_view<u32>(d_active);
+        try enc.arg_atomic_slice<u32>(var d_cursor, 0, 1);
+        try enc.arg_view_mut<u32>(var d_out);
+        try unsafe enc.dispatch_indirect(d_indirect, word_offset);
+
+        try enc.bind_pipeline(verify_pipe);
+        try enc.arg_view<u32>(d_out);
+        try enc.arg_view<u32>(d_active);
+        try enc.arg_view<u32>(d_cursor);
+        try enc.arg_view_mut<u32>(var d_verify);
+        try enc.dispatch(gpu::grid_1d(1));
+
+        try enc.submit_and_wait(var device, stdio);
+    }
+
+    var verify_res = [4]u32{};
+    try device.read_buffer<u32>(stdio, d_verify, 0, var verify_res.as_mut_slice());
+    testing::expect_equal<u32>(cast<u32>(expected_count), verify_res[0]);
+    testing::expect_equal<u32>(cast<u32>(expected_count), verify_res[1]);
+    testing::expect_equal<u32>(expected_sum, verify_res[2]);
+    testing::expect_equal<u32>(expected_xor, verify_res[3]);
+
+    var args_res = [16]u32{};
+    {
+        var view = args_res.as_mut_slice();
+        try device.read_buffer<u32>(stdio, d_indirect, 0, var view[0..args_len]);
+    }
+    let expected_groups: u32 = if expected_count == 0 { 0 } else { cast<u32>((expected_count - 1) / 64 + 1) };
+    testing::expect_equal<u32>(expected_groups, args_res[word_offset]);
+    testing::expect_equal<u32>(1, args_res[word_offset + 1]);
+    testing::expect_equal<u32>(1, args_res[word_offset + 2]);
+    if word_offset + 3 < args_len {
+        testing::expect_equal<u32>(cast<u32>(expected_count), args_res[word_offset + 3]);
+    }
+
+    var actual = [4096]u32{};
+    {
+        var out_view = actual.as_mut_slice();
+        try device.read_buffer<u32>(stdio, d_out, 0, var out_view[0..buf_n]);
+    }
+    var actual_freq = [8192]u32{};
+    for 0..expected_count |i| {
+        let bucket = cast<i64>(actual[i] % 8192);
+        actual_freq[bucket] = actual_freq[bucket] + 1;
+    }
+    for 0..8192 |b| {
+        testing::expect_equal<u32>(expected_freq[b], actual_freq[b]);
+    }
+    for expected_count..buf_n |i| {
+        testing::expect_equal<u32>(0xdeadbeef, actual[i]);
+    }
+    return;
+}
+
+fn check_full_pipeline_matrix(
+    stdio: Io,
+    var device: gpu::Device,
+    var r: mem::Region,
+    library: gpu::Library
+) -> gpu::Error!void {
+    var init_pipe = try device.create_pipeline(stdio, var r, library, "init_pipeline");
+    defer init_pipe.close(var device);
+    var count_pipe = try device.create_pipeline(stdio, var r, library, "count_active");
+    defer count_pipe.close(var device);
+    var scan_pipe = try device.create_pipeline(stdio, var r, library, "exclusive_scan_groups");
+    defer scan_pipe.close(var device);
+    var compact_pipe = try device.create_pipeline(stdio, var r, library, "compact_active");
+    defer compact_pipe.close(var device);
+    var consume_pipe = try device.create_pipeline(stdio, var r, library, "consume_indirect");
+    defer consume_pipe.close(var device);
+    var verify_pipe = try device.create_pipeline(stdio, var r, library, "verify_output");
+    defer verify_pipe.close(var device);
+
+    try check_pipeline_case(stdio, var device, init_pipe, count_pipe, scan_pipe, compact_pipe, consume_pipe, verify_pipe, 128, 99999, 4, 0, false);
+    try check_pipeline_case(stdio, var device, init_pipe, count_pipe, scan_pipe, compact_pipe, consume_pipe, verify_pipe, 64, 99999, 5, 1, false);
+    try check_pipeline_case(stdio, var device, init_pipe, count_pipe, scan_pipe, compact_pipe, consume_pipe, verify_pipe, 1, 1, 4, 0, true);
+    try check_pipeline_case(stdio, var device, init_pipe, count_pipe, scan_pipe, compact_pipe, consume_pipe, verify_pipe, 71, 100, 3, 0, false);
+    try check_pipeline_case(stdio, var device, init_pipe, count_pipe, scan_pipe, compact_pipe, consume_pipe, verify_pipe, 139, 50, 5, 1, false);
+    try check_pipeline_case(stdio, var device, init_pipe, count_pipe, scan_pipe, compact_pipe, consume_pipe, verify_pipe, 257, 17, 8, 4, false);
+    try check_pipeline_case(stdio, var device, init_pipe, count_pipe, scan_pipe, compact_pipe, consume_pipe, verify_pipe, 193, 25, 7, 4, false);
+    try check_pipeline_case(stdio, var device, init_pipe, count_pipe, scan_pipe, compact_pipe, consume_pipe, verify_pipe, 4096, 1, 8, 4, true);
+    return;
+}
+
+fn expected_3d_contrib(gx: u32, gy: u32, gz: u32, var threads: u32, var codes: u32, var tags: u32) -> void {
+    let groups = gx * gy * gz;
+    threads = threads + groups * 8;
+    let tag = gx + gy * 10 + gz * 100;
+    tags = tags + groups * tag;
+    for 0..cast<i64>(gx) |x| {
+        for 0..cast<i64>(gy) |y| {
+            for 0..cast<i64>(gz) |z| {
+                codes = codes + cast<u32>((x + 1) * 100 + (y + 1) * 10 + (z + 1));
+            }
+        }
+    }
+    return;
+}
+
+fn check_multi_record_and_reuse(
+    stdio: Io,
+    var device: gpu::Device,
+    var r: mem::Region,
+    library: gpu::Library
+) -> gpu::Error!void {
+    var write_rec = try device.create_pipeline(stdio, var r, library, "write_indirect_record");
+    defer write_rec.close(var device);
+    var accum_3d = try device.create_pipeline(stdio, var r, library, "accumulate_3d_indirect");
+    defer accum_3d.close(var device);
+    var disjoint_pipe = try device.create_pipeline(stdio, var r, library, "write_disjoint_word");
+    defer disjoint_pipe.close(var device);
+
+    var d_args = try device.create_buffer<u32>(stdio, 16);
+    defer d_args.close(var device);
+    var d_accum = try device.create_buffer<u32>(stdio, 3);
+    defer d_accum.close(var device);
+    let zeros3 = [3]u32{};
+    try device.write_buffer<u32>(stdio, var d_accum, 0, zeros3.as_slice());
+
+    let offsets = [4]i64{ 0, 4, 8, 13 };
+    let dims_x = [4]u32{ 2, 0, 3, 1 };
+    let dims_y = [4]u32{ 1, 1, 2, 3 };
+    let dims_z = [4]u32{ 1, 1, 2, 1 };
+    var exp_threads: u32 = 0;
+    var exp_codes: u32 = 0;
+    var exp_tags: u32 = 0;
+
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        for 0..4 |k| {
+            try enc.bind_pipeline(write_rec);
+            try enc.arg_view_mut<u32>(var d_args);
+            try enc.arg_val<i64>(offsets[k]);
+            try enc.arg_val<u32>(dims_x[k]);
+            try enc.arg_val<u32>(dims_y[k]);
+            try enc.arg_val<u32>(dims_z[k]);
+            try enc.arg_val<u32>(cast<u32>(k + 10));
+            try enc.dispatch(gpu::grid_1d(1));
+        }
+        for 0..4 |k| {
+            try enc.bind_pipeline(accum_3d);
+            try enc.arg_view<u32>(d_args);
+            try enc.arg_val<i64>(offsets[k]);
+            try enc.arg_atomic_slice<u32>(var d_accum, 0, 3);
+            try unsafe enc.dispatch_indirect(d_args, offsets[k]);
+            expected_3d_contrib(dims_x[k], dims_y[k], dims_z[k], var exp_threads, var exp_codes, var exp_tags);
+        }
+        try enc.bind_pipeline(disjoint_pipe);
+        try enc.arg_slice<u32>(d_args, 0, 3);
+        try enc.arg_slice_mut<u32>(var d_args, 3, 1);
+        try enc.arg_val<i64>(0);
+        try unsafe enc.dispatch_indirect(d_args, 0);
+        try enc.submit_and_wait(var device, stdio);
+    }
+
+    var got = [3]u32{};
+    try device.read_buffer<u32>(stdio, d_accum, 0, var got.as_mut_slice());
+    testing::expect_equal<u32>(exp_threads, got[0]);
+    testing::expect_equal<u32>(exp_codes, got[1]);
+    testing::expect_equal<u32>(exp_tags, got[2]);
+
+    var args_out = [16]u32{};
+    try device.read_buffer<u32>(stdio, d_args, 0, var args_out.as_mut_slice());
+    testing::expect_equal<u32>(211, args_out[3]);
+
+    try device.write_buffer<u32>(stdio, var d_accum, 0, zeros3.as_slice());
+    let rx = [6]u32{ 5, 0, 4, 2, 1, 3 };
+    let ry = [6]u32{ 1, 1, 2, 2, 1, 1 };
+    let rz = [6]u32{ 1, 1, 1, 2, 1, 2 };
+    exp_threads = 0;
+    exp_codes = 0;
+    exp_tags = 0;
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        for 0..6 |round| {
+            try enc.bind_pipeline(write_rec);
+            try enc.arg_view_mut<u32>(var d_args);
+            try enc.arg_val<i64>(0);
+            try enc.arg_val<u32>(rx[round]);
+            try enc.arg_val<u32>(ry[round]);
+            try enc.arg_val<u32>(rz[round]);
+            try enc.arg_val<u32>(cast<u32>(round));
+            try enc.dispatch(gpu::grid_1d(1));
+
+            try enc.bind_pipeline(accum_3d);
+            try enc.arg_view<u32>(d_args);
+            try enc.arg_val<i64>(0);
+            try enc.arg_atomic_slice<u32>(var d_accum, 0, 3);
+            try unsafe enc.dispatch_indirect(d_args, 0);
+            expected_3d_contrib(rx[round], ry[round], rz[round], var exp_threads, var exp_codes, var exp_tags);
+        }
+        try enc.submit_and_wait(var device, stdio);
+    }
+    try device.read_buffer<u32>(stdio, d_accum, 0, var got.as_mut_slice());
+    testing::expect_equal<u32>(exp_threads, got[0]);
+    testing::expect_equal<u32>(exp_codes, got[1]);
+    testing::expect_equal<u32>(exp_tags, got[2]);
+    return;
+}
+
+fn check_integrated_15_and_limits(
+    stdio: Io,
+    var device: gpu::Device,
+    var r: mem::Region,
+    library: gpu::Library
+) -> gpu::Error!void {
+    var write_rec = try device.create_pipeline(stdio, var r, library, "write_indirect_record");
+    defer write_rec.close(var device);
+
+    if device.create_pipeline(stdio, var r, library, "stage_integrated_15") |pipe15| {
+        defer pipe15.close(var device);
+        let limit: i64 = 135;
+        let groups: u32 = 3;
+        var items = array::new<IndirectPackedItem>(var r);
+        var keys = [135]u32{};
+        var weights = [135]f32{};
+        var aux_a = [135]u32{};
+        var aux_b = [135]u32{};
+        var aux_c = [135]u32{};
+        var aux_d = [135]u32{};
+        var aux_e = [135]u32{};
+        for 0..135 |i| {
+            let hvec = f32x4 {
+                cast<f32>(1.0 + cast<f32>(i % 4) * cast<f32>(0.25)),
+                cast<f32>(0.5),
+                cast<f32>(1.5),
+                cast<f32>(0.0),
+            };
+            items.push(var r, IndirectPackedItem {
+                pos: [3]f32{ cast<f32>(i % 7), cast<f32>((i + 2) % 5), cast<f32>((i + 3) % 3) },
+                halfs: gpu::pack_half4(hvec),
+                key: cast<u32>(i * 11 + 3),
+                flags: cast<u32>(0xa500 + i),
+            });
+            keys[i] = cast<u32>(i * 7 + 1);
+            weights[i] = cast<f32>(cast<i64>(i % 9) - 4);
+            aux_a[i] = cast<u32>(i + 1);
+            aux_b[i] = cast<u32>(i + 2);
+            aux_c[i] = cast<u32>(i + 3);
+            aux_d[i] = cast<u32>(i + 4);
+            aux_e[i] = cast<u32>(i + 5);
+        }
+        let cfg = [1]IndirectWorkConfig{
+            IndirectWorkConfig { scale: cast<f32>(2.0), bias: cast<f32>(0.5), count: 135, tag: 0x1357 },
+        };
+        let frame = [1]IndirectFrameData{
+            IndirectFrameData {
+                mat: gpu::Mat3 {
+                    cols: [3]f32x4{
+                        f32x4 { cast<f32>(1.0), cast<f32>(0.5), cast<f32>(0.0), cast<f32>(0.0) },
+                        f32x4 { cast<f32>(0.0), cast<f32>(2.0), cast<f32>(0.25), cast<f32>(0.0) },
+                        f32x4 { cast<f32>(0.5), cast<f32>(0.0), cast<f32>(1.5), cast<f32>(0.0) },
+                    },
+                },
+                origin: f32x4 { cast<f32>(1.0), cast<f32>(-0.5), cast<f32>(0.25), cast<f32>(0.0) },
+            },
+        };
+        var d_items = try device.create_buffer<IndirectPackedItem>(stdio, 135);
+        defer d_items.close(var device);
+        var d_keys = try device.create_buffer<u32>(stdio, 135);
+        defer d_keys.close(var device);
+        var d_weights = try device.create_buffer<f32>(stdio, 135);
+        defer d_weights.close(var device);
+        var d_a = try device.create_buffer<u32>(stdio, 135);
+        defer d_a.close(var device);
+        var d_b = try device.create_buffer<u32>(stdio, 135);
+        defer d_b.close(var device);
+        var d_c = try device.create_buffer<u32>(stdio, 135);
+        defer d_c.close(var device);
+        var d_d = try device.create_buffer<u32>(stdio, 135);
+        defer d_d.close(var device);
+        var d_e = try device.create_buffer<u32>(stdio, 135);
+        defer d_e.close(var device);
+        var d_vals = try device.create_buffer<f32>(stdio, 135);
+        defer d_vals.close(var device);
+        var d_tags = try device.create_buffer<u32>(stdio, 135);
+        defer d_tags.close(var device);
+        var d_counters = try device.create_buffer<u32>(stdio, 2);
+        defer d_counters.close(var device);
+        var d_cfg = try device.create_buffer<IndirectWorkConfig>(stdio, 1);
+        defer d_cfg.close(var device);
+        var d_frame = try device.create_buffer<IndirectFrameData>(stdio, 1);
+        defer d_frame.close(var device);
+        var d_args = try device.create_buffer<u32>(stdio, 4);
+        defer d_args.close(var device);
+
+        try device.write_buffer<IndirectPackedItem>(stdio, var d_items, 0, items.as_slice());
+        try device.write_buffer<u32>(stdio, var d_keys, 0, keys.as_slice());
+        try device.write_buffer<f32>(stdio, var d_weights, 0, weights.as_slice());
+        try device.write_buffer<u32>(stdio, var d_a, 0, aux_a.as_slice());
+        try device.write_buffer<u32>(stdio, var d_b, 0, aux_b.as_slice());
+        try device.write_buffer<u32>(stdio, var d_c, 0, aux_c.as_slice());
+        try device.write_buffer<u32>(stdio, var d_d, 0, aux_d.as_slice());
+        try device.write_buffer<u32>(stdio, var d_e, 0, aux_e.as_slice());
+        let zeros2 = [2]u32{};
+        try device.write_buffer<u32>(stdio, var d_counters, 0, zeros2.as_slice());
+        try device.write_buffer<IndirectWorkConfig>(stdio, var d_cfg, 0, cfg.as_slice());
+        try device.write_buffer<IndirectFrameData>(stdio, var d_frame, 0, frame.as_slice());
+
+        let round_seed: u32 = 0x2468;
+        {
+            var enc = try device.begin_commands(stdio);
+            errdefer enc.cancel(var device);
+            try enc.bind_pipeline(write_rec);
+            try enc.arg_view_mut<u32>(var d_args);
+            try enc.arg_val<i64>(0);
+            try enc.arg_val<u32>(groups);
+            try enc.arg_val<u32>(1);
+            try enc.arg_val<u32>(1);
+            try enc.arg_val<u32>(135);
+            try enc.dispatch(gpu::grid_1d(1));
+
+            try enc.bind_pipeline(pipe15);
+            try enc.arg_view<IndirectPackedItem>(d_items);
+            try enc.arg_view<u32>(d_keys);
+            try enc.arg_view<f32>(d_weights);
+            try enc.arg_view<u32>(d_a);
+            try enc.arg_view<u32>(d_b);
+            try enc.arg_view<u32>(d_c);
+            try enc.arg_view<u32>(d_d);
+            try enc.arg_view<u32>(d_e);
+            try enc.arg_view_mut<f32>(var d_vals);
+            try enc.arg_view_mut<u32>(var d_tags);
+            try enc.arg_atomic_slice<u32>(var d_counters, 0, 2);
+            try enc.arg_constant<IndirectWorkConfig>(d_cfg, 0);
+            try enc.arg_constant<IndirectFrameData>(d_frame, 0);
+            try enc.arg_val<u32>(round_seed);
+            try enc.arg_val<i64>(limit);
+            try unsafe enc.dispatch_indirect(d_args, 0);
+            try enc.submit_and_wait(var device, stdio);
+        }
+
+        var got_vals = [135]f32{};
+        var got_tags = [135]u32{};
+        var got_counters = [2]u32{};
+        try device.read_buffer<f32>(stdio, d_vals, 0, var got_vals.as_mut_slice());
+        try device.read_buffer<u32>(stdio, d_tags, 0, var got_tags.as_mut_slice());
+        try device.read_buffer<u32>(stdio, d_counters, 0, var got_counters.as_mut_slice());
+        testing::expect_equal<u32>(135, got_counters[0]);
+        testing::expect_equal<u32>(groups, got_counters[1]);
+        for 0..135 |i| {
+            let item = items.get(i) orelse continue;
+            let v3 = f32x4 { item.pos[0], item.pos[1], item.pos[2], cast<f32>(0.0) };
+            let transformed = gpu::mat3_mul_vec(frame[0].mat, v3) + frame[0].origin;
+            let h = gpu::unpack_half4(item.halfs);
+            let exp_val = gpu::dot3(transformed, h) * cfg[0].scale + cfg[0].bias * weights[i];
+            let aux_mix = aux_a[i] + aux_b[i] * 2 + aux_c[i] * 3 + aux_d[i] * 5 + aux_e[i] * 7;
+            let exp_tag = float::bits_f32(exp_val) ^ item.flags ^ aux_mix ^ round_seed ^ cfg[0].tag;
+            testing::expect_equal<f32>(exp_val, got_vals[i]);
+            testing::expect_equal<u32>(exp_tag, got_tags[i]);
+        }
+    } else |err| {
+        testing::expect(device.backend() == gpu::Backend::Vulkan and err == gpu::Error::TooManyArguments);
+    }
+
+    if device.create_pipeline(stdio, var r, library, "wide_29_views") |pipe29| {
+        defer pipe29.close(var device);
+        var d_src = try device.create_buffer<u32>(stdio, 28 * 64);
+        defer d_src.close(var device);
+        var d_out = try device.create_buffer<u32>(stdio, 64);
+        defer d_out.close(var device);
+        var d_args = try device.create_buffer<u32>(stdio, 4);
+        defer d_args.close(var device);
+        var src_data = [1792]u32{};
+        for 0..28 |slot| {
+            for 0..64 |lane| {
+                src_data[slot * 64 + lane] = cast<u32>((slot + 1) * 10 + lane);
+            }
+        }
+        try device.write_buffer<u32>(stdio, var d_src, 0, src_data.as_slice());
+        {
+            var enc = try device.begin_commands(stdio);
+            errdefer enc.cancel(var device);
+            try enc.bind_pipeline(write_rec);
+            try enc.arg_view_mut<u32>(var d_args);
+            try enc.arg_val<i64>(0);
+            try enc.arg_val<u32>(1);
+            try enc.arg_val<u32>(1);
+            try enc.arg_val<u32>(1);
+            try enc.arg_val<u32>(0);
+            try enc.dispatch(gpu::grid_1d(1));
+
+            try enc.bind_pipeline(pipe29);
+            for 0..28 |slot| {
+                try enc.arg_slice<u32>(d_src, slot * 64, 64);
+            }
+            try enc.arg_view_mut<u32>(var d_out);
+            try unsafe enc.dispatch_indirect(d_args, 0);
+            try enc.submit_and_wait(var device, stdio);
+        }
+        var out29 = [64]u32{};
+        try device.read_buffer<u32>(stdio, d_out, 0, var out29.as_mut_slice());
+        for 0..64 |lane| {
+            var expected: u32 = 0;
+            for 0..28 |slot| {
+                expected = expected + cast<u32>((slot + 1) * 10 + lane);
+            }
+            testing::expect_equal<u32>(expected, out29[lane]);
+        }
+    } else |err| {
+        testing::expect(device.backend() == gpu::Backend::Vulkan and err == gpu::Error::TooManyArguments);
+    }
+
+    if device.backend() == gpu::Backend::Metal {
+        var mod30 = string::from_bytes(var r, "// kizu-gpu-v1 entries=1\n// kizu-gpu-v1 entry=k30 workgroup=fixed:1,1,1 params=");
+        for 0..30 |p| {
+            if p > 0 {
+                mod30.append_bytes(var r, ",");
+            }
+            mod30.append_bytes(var r, "scalar:u32");
+        }
+        mod30.append_bytes(var r, "\n#include <metal_stdlib>\nusing namespace metal;\nkernel void ok() {}\n");
+        var lib30 = try device.create_library(stdio, var r, mod30.as_bytes());
+        defer lib30.close(var device);
+        if device.create_pipeline(stdio, var r, lib30, "k30") |unexpected| {
+            unexpected.close(var device);
+            testing::fail("expected Metal to reject 30-argument pipeline");
+        } else |err| {
+            testing::expect(err == gpu::Error::TooManyArguments);
+        }
+    }
+    return;
+}
+
+fn check_soundness_and_deferred_release(
+    stdio: Io,
+    allocator: Allocator,
+    var device: gpu::Device,
+    var r: mem::Region,
+    library: gpu::Library,
+    kernels: []u8
+) -> gpu::Error!void {
+    var write_rec = try device.create_pipeline(stdio, var r, library, "write_indirect_record");
+    defer write_rec.close(var device);
+    var accum_3d = try device.create_pipeline(stdio, var r, library, "accumulate_3d_indirect");
+    defer accum_3d.close(var device);
+    var disjoint_pipe = try device.create_pipeline(stdio, var r, library, "write_disjoint_word");
+    defer disjoint_pipe.close(var device);
+
+    var device2 = try gpu::open_backend(stdio, allocator, device.backend());
+    defer device2.deinit(allocator);
+    var lib2 = try device2.create_library(stdio, var r, kernels);
+    defer lib2.close(var device2);
+    var pipe2 = try device2.create_pipeline(stdio, var r, lib2, "accumulate_3d_indirect");
+    defer pipe2.close(var device2);
+    var foreign_args = try device2.create_buffer<u32>(stdio, 4);
+    defer foreign_args.close(var device2);
+
+    if device.create_pipeline(stdio, var r, lib2, "accumulate_3d_indirect") |bad_pipe| {
+        bad_pipe.close(var device);
+        testing::fail("expected foreign library rejection");
+    } else |err| {
+        testing::expect(err == gpu::Error::SignatureMismatch);
+    }
+
+    var d_args = try device.create_buffer<u32>(stdio, 8);
+    defer d_args.close(var device);
+    var d_short = try device.create_buffer<u32>(stdio, 2);
+    defer d_short.close(var device);
+    var d_accum = try device.create_buffer<u32>(stdio, 3);
+    defer d_accum.close(var device);
+    let initial_args = [8]u32{ 2, 1, 1, 0, 1, 2, 1, 0 };
+    try device.write_buffer<u32>(stdio, var d_args, 0, initial_args.as_slice());
+    let zeros3 = [3]u32{};
+    try device.write_buffer<u32>(stdio, var d_accum, 0, zeros3.as_slice());
+
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        expect_failure(unsafe enc.dispatch_indirect(d_args, 0), gpu::Error::SignatureMismatch);
+        expect_failure(enc.bind_pipeline(pipe2), gpu::Error::SignatureMismatch);
+
+        try enc.bind_pipeline(disjoint_pipe);
+        try enc.arg_slice<u32>(d_args, 0, 3);
+        try enc.arg_slice_mut<u32>(var d_args, 3, 1);
+        expect_failure(unsafe enc.dispatch_indirect(d_args, 0), gpu::Error::SignatureMismatch);
+        try enc.arg_val<i64>(0);
+
+        expect_failure(unsafe enc.dispatch_indirect(foreign_args, 0), gpu::Error::SignatureMismatch);
+        expect_failure(unsafe enc.dispatch_indirect(d_args, -1), gpu::Error::LengthMismatch);
+        expect_failure(unsafe enc.dispatch_indirect(d_short, 0), gpu::Error::LengthMismatch);
+        expect_failure(unsafe enc.dispatch_indirect(d_args, 6), gpu::Error::LengthMismatch);
+        expect_failure(unsafe enc.dispatch_indirect(d_args, 2305843009213693949), gpu::Error::LengthMismatch);
+        expect_failure(unsafe enc.dispatch_indirect(d_args, 1), gpu::Error::AliasedMutableBuffer);
+        expect_failure(unsafe enc.dispatch_indirect(d_args, 3), gpu::Error::AliasedMutableBuffer);
+        expect_failure(enc.dispatch(gpu::grid_1d(0)), gpu::Error::InvalidGridSize);
+
+        try unsafe enc.dispatch_indirect(d_args, 0);
+
+        try enc.bind_pipeline(accum_3d);
+        try enc.arg_slice<u32>(d_args, 4, 4);
+        try enc.arg_val<i64>(0);
+        try enc.arg_atomic_slice<u32>(var d_args, 0, 3);
+        expect_failure(unsafe enc.dispatch_indirect(d_args, 0), gpu::Error::AliasedMutableBuffer);
+        expect_failure(unsafe enc.dispatch_indirect(d_args, 2), gpu::Error::AliasedMutableBuffer);
+        try unsafe enc.dispatch_indirect(d_args, 4);
+        try enc.submit_and_wait(var device, stdio);
+    }
+
+    var after = [8]u32{};
+    try device.read_buffer<u32>(stdio, d_args, 0, var after.as_mut_slice());
+    testing::expect_equal<u32>(211, after[3]);
+    var exp_t: u32 = 0;
+    var exp_c: u32 = 0;
+    var exp_tag: u32 = 0;
+    expected_3d_contrib(1, 2, 1, var exp_t, var exp_c, var exp_tag);
+    testing::expect_equal<u32>(2 + exp_t, after[0]);
+    testing::expect_equal<u32>(1 + exp_c, after[1]);
+    testing::expect_equal<u32>(1 + exp_tag, after[2]);
+
+    try device.write_buffer<u32>(stdio, var d_accum, 0, zeros3.as_slice());
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        var temp_args = try device.create_buffer<u32>(stdio, 4);
+        errdefer temp_args.close(var device);
+        try enc.bind_pipeline(write_rec);
+        try enc.arg_view_mut<u32>(var temp_args);
+        try enc.arg_val<i64>(0);
+        try enc.arg_val<u32>(3);
+        try enc.arg_val<u32>(1);
+        try enc.arg_val<u32>(2);
+        try enc.arg_val<u32>(99);
+        try enc.dispatch(gpu::grid_1d(1));
+
+        try enc.bind_pipeline(accum_3d);
+        try enc.arg_view<u32>(temp_args);
+        try enc.arg_val<i64>(0);
+        try enc.arg_atomic_slice<u32>(var d_accum, 0, 3);
+        try unsafe enc.dispatch_indirect(temp_args, 0);
+        temp_args.close(var device);
+        try enc.submit_and_wait(var device, stdio);
+    }
+    var deferred_out = [3]u32{};
+    try device.read_buffer<u32>(stdio, d_accum, 0, var deferred_out.as_mut_slice());
+    exp_t = 0;
+    exp_c = 0;
+    exp_tag = 0;
+    expected_3d_contrib(3, 1, 2, var exp_t, var exp_c, var exp_tag);
+    testing::expect_equal<u32>(exp_t, deferred_out[0]);
+    testing::expect_equal<u32>(exp_c, deferred_out[1]);
+    testing::expect_equal<u32>(exp_tag, deferred_out[2]);
+
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        var cancelled_args = try device.create_buffer<u32>(stdio, 4);
+        errdefer cancelled_args.close(var device);
+        try enc.bind_pipeline(write_rec);
+        try enc.arg_view_mut<u32>(var cancelled_args);
+        try enc.arg_val<i64>(0);
+        try enc.arg_val<u32>(5);
+        try enc.arg_val<u32>(1);
+        try enc.arg_val<u32>(1);
+        try enc.arg_val<u32>(1);
+        try enc.dispatch(gpu::grid_1d(1));
+
+        try enc.bind_pipeline(accum_3d);
+        try enc.arg_view<u32>(cancelled_args);
+        try enc.arg_val<i64>(0);
+        try enc.arg_atomic_slice<u32>(var d_accum, 0, 3);
+        try unsafe enc.dispatch_indirect(cancelled_args, 0);
+        cancelled_args.close(var device);
+        enc.cancel(var device);
+    }
+    try device.read_buffer<u32>(stdio, d_accum, 0, var deferred_out.as_mut_slice());
+    testing::expect_equal<u32>(exp_t, deferred_out[0]);
+    testing::expect_equal<u32>(exp_c, deferred_out[1]);
+    testing::expect_equal<u32>(exp_tag, deferred_out[2]);
+    return;
+}
+
+fn check_cuda_missing_feature(
+    stdio: Io,
+    var device: gpu::Device,
+    var r: mem::Region,
+    library: gpu::Library
+) -> gpu::Error!void {
+    var write_rec = try device.create_pipeline(stdio, var r, library, "write_indirect_record");
+    defer write_rec.close(var device);
+    var d_args = try device.create_buffer<u32>(stdio, 4);
+    defer d_args.close(var device);
+    var d_out = try device.create_buffer<u32>(stdio, 4);
+    defer d_out.close(var device);
+    let initial = [4]u32{ 1, 1, 1, 0 };
+    try device.write_buffer<u32>(stdio, var d_args, 0, initial.as_slice());
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(write_rec);
+        try enc.arg_view_mut<u32>(var d_out);
+        try enc.arg_val<i64>(0);
+        try enc.arg_val<u32>(7);
+        try enc.arg_val<u32>(8);
+        try enc.arg_val<u32>(9);
+        try enc.arg_val<u32>(10);
+        expect_failure(unsafe enc.dispatch_indirect(d_args, 0), gpu::Error::MissingFeature);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.submit_and_wait(var device, stdio);
+    }
+    var got = [4]u32{};
+    try device.read_buffer<u32>(stdio, d_out, 0, var got.as_mut_slice());
+    testing::expect_equal<u32>(7, got[0]);
+    testing::expect_equal<u32>(8, got[1]);
+    testing::expect_equal<u32>(9, got[2]);
+    testing::expect_equal<u32>(10, got[3]);
+    return;
+}
+
+fn run_indirect_suite(
+    stdio: Io,
+    allocator: Allocator,
+    var device: gpu::Device,
+    var r: mem::Region,
+    kernels: []u8
+) -> gpu::Error!void {
+    var library = try device.create_library(stdio, var r, kernels);
+    defer library.close(var device);
+    if device.backend() == gpu::Backend::Cuda {
+        return check_cuda_missing_feature(stdio, var device, var r, library);
+    }
+    try check_full_pipeline_matrix(stdio, var device, var r, library);
+    try check_multi_record_and_reuse(stdio, var device, var r, library);
+    try check_integrated_15_and_limits(stdio, var device, var r, library);
+    try check_soundness_and_deferred_release(stdio, allocator, var device, var r, library, kernels);
+    return;
+}
+
+fn verify_metal_werror(stdio: Io, var r: mem::Region, opt: bool) -> void {
+    comptime if std::target::is_darwin() {
+        let output_path = build_module_with(var r, "tests/behavior/fixtures/gpu/indirect_dispatch.kizu", "indirect_dispatch", "metal", opt);
+        var air_path = string::from_bytes(var r, output_path.as_bytes());
+        air_path.append_bytes(var r, ".air");
+        var metal_argv = array::new<string::String>(var r);
+        push_arg(var r, var metal_argv, "xcrun");
+        push_arg(var r, var metal_argv, "-sdk");
+        push_arg(var r, var metal_argv, "macosx");
+        push_arg(var r, var metal_argv, "metal");
+        push_arg(var r, var metal_argv, "-std=metal3.1");
+        push_arg(var r, var metal_argv, "-Werror");
+        push_arg(var r, var metal_argv, "-c");
+        push_arg(var r, var metal_argv, "-x");
+        push_arg(var r, var metal_argv, "metal");
+        push_arg(var r, var metal_argv, output_path.as_bytes());
+        push_arg(var r, var metal_argv, "-o");
+        push_arg(var r, var metal_argv, air_path.as_bytes());
+        if process::run(stdio, var r, metal_argv) |result| {
+            testing::expect_equal<i64>(0, result.status);
+        } else |_| {
+            testing::fail("xcrun metal -std=metal3.1 -Werror did not run");
+        }
+    }
+    return;
+}
+
+test "gpu indirect dispatch runs single-encoder pipelines, buffer reuse, 15-arg integration, and soundness checks" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        if device.backend() == gpu::Backend::Metal {
+            verify_metal_werror(stdio, var r, false);
+            verify_metal_werror(stdio, var r, true);
+        }
+        let target = target_of(device.backend());
+        let plain = compile_fixture(var r, "indirect_dispatch", target);
+        must(run_indirect_suite(stdio, allocator, var device, var r, plain.as_bytes()));
+        let optimized = compile_fixture_opt(var r, "indirect_dispatch", target);
+        must(run_indirect_suite(stdio, allocator, var device, var r, optimized.as_bytes()));
+    }
+}
