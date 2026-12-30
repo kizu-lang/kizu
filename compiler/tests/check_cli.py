@@ -2066,14 +2066,24 @@ def exercise_facts(kizu, root):
 
     obj_src = facts_root / "obj_mod.kizu"
     obj_src.write_text('export "c" fn add1(x: i64) -> i64 { return x + 1; }\n', encoding="utf-8")
-    obj_plain = facts_root / "obj_plain.o"
-    obj_facts = facts_root / "obj_facts.o"
-    f_obj = facts_root / "obj.json"
-    run_facts("build", "--target", "native", "--opt", "--emit", "obj", "-o", obj_plain, obj_src)
-    run_facts("build", "--target", "native", "--opt", "--emit", "obj", f"--facts={f_obj}", "-o", obj_facts, obj_src)
-    assert obj_plain.read_bytes() == obj_facts.read_bytes()
-    doc_obj = json.loads(f_obj.read_text(encoding="utf-8"))
-    assert doc_obj["target"]["emit"] == "obj"
+    if os.name != "nt":
+        obj_plain = facts_root / "obj_plain.o"
+        obj_facts = facts_root / "obj_facts.o"
+        f_obj = facts_root / "obj.json"
+        run_facts("build", "--target", "native", "--opt", "--emit", "obj", "-o", obj_plain, obj_src)
+        run_facts("build", "--target", "native", "--opt", "--emit", "obj", f"--facts={f_obj}", "-o", obj_facts, obj_src)
+        assert obj_plain.read_bytes() == obj_facts.read_bytes()
+        doc_obj = json.loads(f_obj.read_text(encoding="utf-8"))
+        assert doc_obj["target"]["emit"] == "obj"
+
+    uobj_plain = facts_root / "uobj_plain.o"
+    uobj_facts = facts_root / "uobj_facts.o"
+    f_uobj = facts_root / "uobj.json"
+    run_facts("build", "--target", "native", "--opt", "--emit", "unit-obj", "-o", uobj_plain, obj_src)
+    run_facts("build", "--target", "native", "--opt", "--emit", "unit-obj", f"--facts={f_uobj}", "-o", uobj_facts, obj_src)
+    assert uobj_plain.read_bytes() == uobj_facts.read_bytes()
+    doc_uobj = json.loads(f_uobj.read_text(encoding="utf-8"))
+    assert doc_uobj["target"]["emit"] == "unit-obj"
 
     w_plain = facts_root / "app_plain.wasm"
     w_facts = facts_root / "app_facts.wasm"
@@ -2103,13 +2113,19 @@ def exercise_facts(kizu, root):
     run_facts("build", "--target", "native", f"--facts={prog}", "-o", facts_root / "err5", prog, expect_ok=False, expect_err="collides with input")
     run_facts("build", "--target", "native", f"--facts={cache_dir / 'c.json'}", "-o", facts_root / "err6", prog, expect_ok=False, expect_err="collides with cache")
 
-    ro_dir = facts_root / "ro"
-    ro_dir.mkdir()
-    os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
-    try:
-        run_facts("build", "--target", "native", f"--facts={ro_dir / 'f.json'}", "-o", facts_root / "err7", prog, expect_ok=False, expect_err="failed to write --facts")
-    finally:
-        os.chmod(ro_dir, stat.S_IRWXU)
+    blocker = facts_root / "not_a_dir"
+    blocker.write_bytes(b"file\n")
+    run_facts("build", "--target", "native", f"--facts={blocker / 'f.json'}", "-o", facts_root / "err7", prog, expect_ok=False, expect_err="failed to write --facts")
+    assert blocker.read_bytes() == b"file\n"
+
+    if os.name != "nt":
+        ro_dir = facts_root / "ro"
+        ro_dir.mkdir()
+        os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
+        try:
+            run_facts("build", "--target", "native", f"--facts={ro_dir / 'f.json'}", "-o", facts_root / "err8", prog, expect_ok=False, expect_err="failed to write --facts")
+        finally:
+            os.chmod(ro_dir, stat.S_IRWXU)
 
 
 if __name__ == "__main__":

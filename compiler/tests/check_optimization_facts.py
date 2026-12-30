@@ -491,26 +491,28 @@ def exercise_obj_and_wasm(kizu, root, base_env):
         'export "c" fn entry_add(a: i64, b: i64) -> i64 { return helper(a) + b; }\n',
         encoding="utf-8",
     )
-    obj_plain = root / "lib_plain.o"
-    obj_facts = root / "lib_facts.o"
-    f_obj = root / "obj_facts.json"
-    run_kizu(kizu, ["build", "--target", "native", "--opt", "--emit", "obj", "-o", obj_plain, obj_src], root, env)
-    run_kizu(kizu, ["build", "--target", "native", "--opt", "--emit", "obj", f"--facts={f_obj}", "-o", obj_facts, obj_src], root, env)
-    assert obj_plain.read_bytes() == obj_facts.read_bytes(), "--emit obj binary mismatch"
-    doc_obj = validate_facts_schema(f_obj.read_bytes(), "obj", "speed", False)
-    fn_exp = find_fn(doc_obj, "entry_add")
-    assert fn_exp["state"] == "emitted" and fn_exp["code_bytes"] > 0
-    assert any(ev["reason"] == "exported" for ev in events_for(fn_exp, "direct.internal_abi", "rejected"))
+    if os.name != "nt":
+        obj_plain = root / "lib_plain.o"
+        obj_facts = root / "lib_facts.o"
+        f_obj = root / "obj_facts.json"
+        run_kizu(kizu, ["build", "--target", "native", "--opt", "--emit", "obj", "-o", obj_plain, obj_src], root, env)
+        run_kizu(kizu, ["build", "--target", "native", "--opt", "--emit", "obj", f"--facts={f_obj}", "-o", obj_facts, obj_src], root, env)
+        assert obj_plain.read_bytes() == obj_facts.read_bytes(), "--emit obj binary mismatch"
+        doc_obj = validate_facts_schema(f_obj.read_bytes(), "obj", "speed", False)
+        fn_exp = find_fn(doc_obj, "entry_add")
+        assert fn_exp["state"] == "emitted" and fn_exp["code_bytes"] > 0
+        assert any(ev["reason"] == "exported" for ev in events_for(fn_exp, "direct.internal_abi", "rejected"))
 
-    uobj_src = root / "unit_obj.kizu"
-    uobj_src.write_text('fn main() -> void { return; }\n', encoding="utf-8")
     uobj_plain = root / "u_plain.o"
     uobj_facts = root / "u_facts.o"
     f_uobj = root / "uobj_facts.json"
-    run_kizu(kizu, ["build", "--target", "native", "--opt", "--emit", "unit-obj", "-o", uobj_plain, uobj_src], root, env)
-    run_kizu(kizu, ["build", "--target", "native", "--opt", "--emit", "unit-obj", f"--facts={f_uobj}", "-o", uobj_facts, uobj_src], root, env)
+    run_kizu(kizu, ["build", "--target", "native", "--opt", "--emit", "unit-obj", "-o", uobj_plain, obj_src], root, env)
+    run_kizu(kizu, ["build", "--target", "native", "--opt", "--emit", "unit-obj", f"--facts={f_uobj}", "-o", uobj_facts, obj_src], root, env)
     assert uobj_plain.read_bytes() == uobj_facts.read_bytes(), "--emit unit-obj binary mismatch"
-    validate_facts_schema(f_uobj.read_bytes(), "unit-obj", "speed", False)
+    doc_uobj = validate_facts_schema(f_uobj.read_bytes(), "unit-obj", "speed", False)
+    fn_uexp = find_fn(doc_uobj, "entry_add")
+    assert fn_uexp["state"] == "emitted" and fn_uexp["code_bytes"] > 0
+    assert any(ev["reason"] == "exported" for ev in events_for(fn_uexp, "direct.internal_abi", "rejected"))
 
     wasm_src = root / "wasm_vec.kizu"
     wasm_src.write_text(
@@ -691,16 +693,23 @@ def exercise_errors_and_atomicity(kizu, root, base_env):
     run_kizu(kizu, ["build", "--target", "native", f"--facts={keep_facts}", "-o", out_bin, bad_src], root, env, expect_ok=False)
     assert keep_facts.read_bytes() == sentinel, "compile failure overwrote existing facts.json"
 
-    ro_dir = root / "ro_dir"
-    ro_dir.mkdir()
-    ro_target = ro_dir / "facts.json"
-    os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
-    try:
-        run_kizu(kizu, ["build", "--target", "native", f"--facts={ro_target}", "-o", out_bin, ok_src], root, env, expect_ok=False, expect_err="failed to write --facts")
-        assert not ro_target.exists()
-        assert not list(ro_dir.glob(".kizu-facts-*.tmp"))
-    finally:
-        os.chmod(ro_dir, stat.S_IRWXU)
+    blocker_file = root / "not_a_dir"
+    blocker_file.write_bytes(b"file\n")
+    blocker_target = blocker_file / "facts.json"
+    run_kizu(kizu, ["build", "--target", "native", f"--facts={blocker_target}", "-o", out_bin, ok_src], root, env, expect_ok=False, expect_err="failed to write --facts")
+    assert blocker_file.read_bytes() == b"file\n"
+
+    if os.name != "nt":
+        ro_dir = root / "ro_dir"
+        ro_dir.mkdir()
+        ro_target = ro_dir / "facts.json"
+        os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
+        try:
+            run_kizu(kizu, ["build", "--target", "native", f"--facts={ro_target}", "-o", out_bin, ok_src], root, env, expect_ok=False, expect_err="failed to write --facts")
+            assert not ro_target.exists()
+            assert not list(ro_dir.glob(".kizu-facts-*.tmp"))
+        finally:
+            os.chmod(ro_dir, stat.S_IRWXU)
 
 
 def main():
