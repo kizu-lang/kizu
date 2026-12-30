@@ -1649,6 +1649,49 @@ fn (var self: Lowerer) lower_struct(var r: mem::Region, tree: ast::Ast, declared
     return;
 }
 
+fn (var self: Lowerer) ensure_gpu_struct_instances(var r: mem::Region, tree: ast::Ast, raw: Name, depth: i64) -> void {
+    if is_empty(raw) or depth >= 32 {
+        return;
+    }
+    self.ensure_struct_instance(var r, tree, raw);
+    var cur = raw;
+    while true {
+        if self.is_reference_type(cur) {
+            cur = self.deref_type(var r, cur);
+            continue;
+        }
+        if self.module.names.is_buffer_type(cur) {
+            cur = self.module.names.buffer_elem(var r, cur);
+            continue;
+        }
+        if self.module.names.is_slice_type(cur) {
+            cur = self.module.names.view_elem(var r, cur);
+            continue;
+        }
+        break;
+    }
+    region tmp_r(r) {
+        var fields = array::new<Name>(var tmp_r);
+        with self.module.names |names| {
+            let text = name_text(names, cur);
+            let text_bytes = text.as_bytes();
+            if self.module.structs.at(text_bytes) |declared| {
+                var i = 0;
+                while declared.fields.get(i) |field| {
+                    i = i + 1;
+                    fields.push(var tmp_r, field.type_name);
+                }
+            }
+        }
+        var i = 0;
+        while fields.get(i) |ft| {
+            i = i + 1;
+            self.ensure_gpu_struct_instances(var r, tree, ft, depth + 1);
+        }
+    }
+    return;
+}
+
 fn (var self: Lowerer) ensure_struct_instance(var r: mem::Region, tree: ast::Ast, raw: Name) -> void {
     if is_empty(raw) {
         return;
@@ -1803,21 +1846,35 @@ fn (var self: Lowerer) lower_signature(var r: mem::Region, tree: ast::Ast, decl:
     var params = array::new<Param>(var r);
     let count = self.decl_param_count(decl);
     let extern_abi = self.decl_facts.at(decl.node).extern_abi;
+    let export_abi = self.decl_facts.at(decl.node).export_abi;
+    let is_gpu_export = self.name_is(export_abi, "gpu");
     let scoped = self.name_is(self.decl_facts.at(decl.node).name, "std::thread::scope");
     var has_caller_storage = false;
     var index = 0;
     while index < count {
         let facts = self.decl_param(decl, index);
         index = index + 1;
-        if self.has_generic_unions or self.has_generic_structs {
-            let type_name = self.resolve_bound_type(var r, facts.type_name);
-            self.ensure_struct_instance(var r, tree, type_name);
+        let resolved_type = self.resolve_bound_type(var r, facts.type_name);
+        if is_gpu_export {
+            self.ensure_gpu_struct_instances(var r, tree, resolved_type, 0);
+        } else if self.has_generic_unions or self.has_generic_structs {
+            self.ensure_struct_instance(var r, tree, resolved_type);
         }
         if self.module.has_atomic_cells and facts.borrow and !facts.mut_borrow {
-            let resolved = self.resolve_bound_type(var r, facts.type_name);
-            self.prepare_atomic_members(var r, tree, resolved);
+            self.prepare_atomic_members(var r, tree, resolved_type);
         }
         var lowered = self.lower_param(var r, facts);
+        if is_gpu_export and !self.module.names.is_slice_type(resolved_type) {
+            var is_scalar = false;
+            with self.module.names |names| {
+                let text = name_text(names, resolved_type);
+                is_scalar = gpu_scalar_info(text.as_bytes()) != null;
+            }
+            if !is_scalar {
+                lowered.type_name = self.module.names.prefixed(var r, "&", resolved_type);
+                lowered.passing = Passing::CopyAddress;
+            }
+        }
         if scoped and index == 3 {
             let elem = self.resolve_bound_type(var r, facts.type_name);
             lowered.type_name = self.module.names.prefixed(var r, "&", elem);
@@ -1840,7 +1897,6 @@ fn (var self: Lowerer) lower_signature(var r: mem::Region, tree: ast::Ast, decl:
     }
     let returned = self.lower_return_type(var r, resolved);
     let requires_unsafe = self.decl_facts.at(decl.node).requires_unsafe;
-    let export_abi = self.decl_facts.at(decl.node).export_abi;
     let c_abi = self.name_is(extern_abi, "c") or self.name_is(export_abi, "c");
     var pointer_return = resolved;
     if is_empty(pointer_return) {

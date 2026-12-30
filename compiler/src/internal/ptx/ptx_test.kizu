@@ -1,3 +1,4 @@
+import compiler::internal::ast;
 import compiler::internal::fsutil;
 import compiler::internal::ir;
 import compiler::internal::stdtarget;
@@ -905,6 +906,9 @@ fn shared_tiles_module(var r: mem::Region, first_type: []u8, third_type: []u8) -
     let p_out = module.names.intern(var r, "%out");
     params.push(var r, ir::Param { name: p_out, type_name: t_bytes, passing: ir::Passing::Value });
     let kernel = make_ptx_kernel(var r, var module, "tiles", params, 128);
+    if module.function_nodes.at_mut(kernel.node) |var k_node| {
+        k_node.var_params = 1;
+    }
     let blk = add_ptx_block(var r, var module, kernel, "entry");
     let out = ir::Value { name: p_out, type_name: t_bytes };
     let zero = add_ptx_const(var r, var module, blk, "%z", t_i64, "0");
@@ -918,7 +922,7 @@ fn shared_tiles_module(var r: mem::Region, first_type: []u8, third_type: []u8) -
     return move module;
 }
 
-test "ptx emit writes the kizu-gpu-v1 table before .version and defaults to sm_80" {
+test "ptx emit writes the kizu-gpu-v2 table before .version and defaults to sm_80" {
     region r(mem::page_backing()) {
         var module = ir::new_module(var r);
         let t_f32 = module.names.intern(var r, "f32");
@@ -944,9 +948,9 @@ test "ptx emit writes the kizu-gpu-v1 table before .version and defaults to sm_8
         }
         let bytes = out.as_bytes();
         let expected =
-            \\// kizu-gpu-v1 entries=2
-            \\// kizu-gpu-v1 entry=fixed_k workgroup=fixed:128,1,1 params=scalar:f32
-            \\// kizu-gpu-v1 entry=spec_k workgroup=spec:64 params=slice:f32,scalar:f32
+            \\// kizu-gpu-v2 entries=2
+            \\// kizu-gpu-v2 entry=fixed_k workgroup=fixed:128,1,1 params=scalar:f32
+            \\// kizu-gpu-v2 entry=spec_k workgroup=spec:64 params=slice:f32|scalar:f32
             \\.version 7.5
             \\.target sm_80
             \\.address_size 64
@@ -1042,8 +1046,8 @@ test "ptx emit moves group arrays past 48 KiB into one dynamic shared block and 
         }
         let big_bytes = big_out.as_bytes();
         let expected =
-            \\// kizu-gpu-v1 entries=1
-            \\// kizu-gpu-v1 entry=tiles workgroup=fixed:128,1,1 shared=81936 params=slice:u8
+            \\// kizu-gpu-v2 entries=1
+            \\// kizu-gpu-v2 entry=tiles workgroup=fixed:128,1,1 shared=81936 params=mut_slice:u8
             \\.version 7.5
             \\.target sm_80
             \\.address_size 64
@@ -1066,7 +1070,7 @@ test "ptx emit moves group arrays past 48 KiB into one dynamic shared block and 
             testing::fail("expected ptx emit to succeed for a 48 KiB shared kernel");
         }
         let small_bytes = small_out.as_bytes();
-        testing::expect(contains_bytes(small_bytes, "entry=tiles workgroup=fixed:128,1,1 params=slice:u8\n"));
+        testing::expect(contains_bytes(small_bytes, "entry=tiles workgroup=fixed:128,1,1 params=mut_slice:u8\n"));
         testing::expect(!contains_bytes(small_bytes, "__kz_dyn_sh"));
         testing::expect_equal<i64>(3, count_bytes(small_bytes, ".shared .align 16 .b8 __sh_"));
         validate_ptxas(var r, small_bytes, "sm_80");
@@ -1153,5 +1157,327 @@ test "ptx emit lowers ldmatrix from shared memory to u32x4 and rejects other sta
         } else {
             testing::fail("expected ptx emit to reject ldmatrix from global memory");
         }
+    }
+}
+
+test "ptx emit lowers struct constant, vector compare/select/any/all/convert, and kizu-gpu-v2 signature" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let s_name = module.names.intern(var r, "Pair16");
+        let fn_v = module.names.intern(var r, "v");
+        let t_f32x4 = module.names.intern(var r, "f32x4");
+        let t_u32x4 = module.names.intern(var r, "u32x4");
+        let t_i32x4 = module.names.intern(var r, "i32x4");
+        let t_ref = module.names.intern(var r, "&Pair16");
+        let t_slice = module.names.intern(var r, "[]Pair16");
+        let n_out = module.names.intern(var r, "%out");
+        let n_cfg = module.names.intern(var r, "%cfg");
+        var s_fields = array::new<ir::Field>(var r);
+        s_fields.push(var r, ir::Field { name: fn_v, type_name: t_f32x4 });
+        let _ = module.structs.put(var r, "Pair16", ir::Struct { name: s_name, fields: move s_fields });
+
+        var params = array::new<ir::Param>(var r);
+        params.push(var r, ir::Param { name: n_out, type_name: t_slice, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: n_cfg, type_name: t_ref, passing: ir::Passing::CopyAddress });
+        let kernel = make_ptx_kernel(var r, var module, "struct_vec_k", params, 64);
+        if module.function_nodes.at_mut(kernel.node) |var k_node| {
+            k_node.var_params = 1;
+        }
+        let blk = add_ptx_block(var r, var module, kernel, "entry");
+        let t_i64 = module.names.intern(var r, "i64");
+        let c0 = add_ptx_const(var r, var module, blk, "%c0", t_i64, "0");
+        let v_cfg = ir::Value { name: n_cfg, type_name: t_ref };
+        let v_out = ir::Value { name: n_out, type_name: t_slice };
+        let fv = ir::Value { name: module.names.intern(var r, "%fv"), type_name: t_f32x4 };
+        var n_fr = ir::blank_instr_in(var r, fv, ir::Op::FieldRef, fn_v, ir::empty_name());
+        n_fr.args.push(var r, v_cfg);
+        let _ = module.add_instr(var r, blk, move n_fr);
+        let mask = ir::Value { name: module.names.intern(var r, "%m"), type_name: t_u32x4 };
+        let op_lt = module.names.intern(var r, "<");
+        var n_cmp = ir::blank_instr_in(var r, mask, ir::Op::VectorCompare, op_lt, ir::empty_name());
+        n_cmp.args.push(var r, fv);
+        n_cmp.args.push(var r, fv);
+        let _ = module.add_instr(var r, blk, move n_cmp);
+        let conv = ir::Value { name: module.names.intern(var r, "%cv"), type_name: t_i32x4 };
+        var n_cv = ir::blank_instr_in(var r, conv, ir::Op::VectorConvert, ir::empty_name(), ir::empty_name());
+        n_cv.args.push(var r, fv);
+        let _ = module.add_instr(var r, blk, move n_cv);
+        let back = ir::Value { name: module.names.intern(var r, "%bk"), type_name: t_f32x4 };
+        var n_bk = ir::blank_instr_in(var r, back, ir::Op::VectorConvert, ir::empty_name(), ir::empty_name());
+        n_bk.args.push(var r, conv);
+        let _ = module.add_instr(var r, blk, move n_bk);
+        let sel = ir::Value { name: module.names.intern(var r, "%sel"), type_name: t_f32x4 };
+        var n_sel = ir::blank_instr_in(var r, sel, ir::Op::VectorSelect, ir::empty_name(), ir::empty_name());
+        n_sel.args.push(var r, mask);
+        n_sel.args.push(var r, fv);
+        n_sel.args.push(var r, back);
+        let _ = module.add_instr(var r, blk, move n_sel);
+        let built = ir::Value { name: module.names.intern(var r, "%built"), type_name: s_name };
+        var n_sn = ir::blank_instr_in(var r, built, ir::Op::StructNew, ir::empty_name(), ir::empty_name());
+        n_sn.fields.push(var r, ir::FieldArg { name: fn_v, value: sel });
+        let _ = module.add_instr(var r, blk, move n_sn);
+        let v_void = ir::Value { name: ir::empty_name(), type_name: module.names.intern(var r, "void") };
+        var n_st = ir::blank_instr_in(var r, v_void, ir::Op::SliceStore, ir::empty_name(), ir::empty_name());
+        n_st.args.push(var r, v_out);
+        n_st.args.push(var r, c0);
+        n_st.args.push(var r, built);
+        let _ = module.add_instr(var r, blk, move n_st);
+        set_ptx_return_void(var r, var module, blk);
+
+        var out = string::new(var r);
+        if emit_in_region_opt(var r, module, var out, false, "sm_80") |_| {
+            testing::fail("expected ptx emit to succeed for struct constant and vector ops");
+        }
+        let bytes = out.as_bytes();
+        testing::expect(contains_bytes(bytes, "params=mut_slice:s(16,16,16;0:f32x4)|constant:s(16,16,16;0:f32x4)"));
+        testing::expect(contains_bytes(bytes, "cvt.rzi.s32.f32"));
+        testing::expect(contains_bytes(bytes, "cvt.rn.f32.s32"));
+        validate_ptxas(var r, bytes, "sm_80");
+    }
+}
+
+test "ptx emit copies local struct LocalSlot instead of aliasing across loop iterations" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let s_pair = module.names.intern(var r, "PairF32");
+        let fn_x = module.names.intern(var r, "x");
+        let fn_y = module.names.intern(var r, "y");
+        let t_f32 = module.names.intern(var r, "f32");
+        let t_i64 = module.names.intern(var r, "i64");
+        let t_bool = module.names.intern(var r, "bool");
+        let t_mut_pair = module.names.intern(var r, "&var PairF32");
+        let t_slice_f32 = module.names.intern(var r, "[]f32");
+        var s_fields = array::new<ir::Field>(var r);
+        s_fields.push(var r, ir::Field { name: fn_x, type_name: t_f32 });
+        s_fields.push(var r, ir::Field { name: fn_y, type_name: t_f32 });
+        let _ = module.structs.put(var r, "PairF32", ir::Struct { name: s_pair, fields: move s_fields });
+
+        var params = array::new<ir::Param>(var r);
+        let p_out = module.names.intern(var r, "%out");
+        params.push(var r, ir::Param { name: p_out, type_name: t_slice_f32, passing: ir::Passing::Value });
+        let kernel = make_ptx_kernel(var r, var module, "loop_copy_k", params, 32);
+        if module.function_nodes.at_mut(kernel.node) |var k_node| {
+            k_node.var_params = 1;
+        }
+        let b_entry = add_ptx_block(var r, var module, kernel, "entry");
+        let b_loop = add_ptx_block(var r, var module, kernel, "loop");
+        let b_exit = add_ptx_block(var r, var module, kernel, "exit");
+        let entry_name = module.names.intern(var r, "entry");
+        let loop_name = module.names.intern(var r, "loop");
+        let exit_name = module.names.intern(var r, "exit");
+
+        let c1 = add_ptx_const(var r, var module, b_entry, "%c1", t_f32, "1.0");
+        let c2 = add_ptx_const(var r, var module, b_entry, "%c2", t_f32, "2.0");
+        let c0_f = add_ptx_const(var r, var module, b_entry, "%c0f", t_f32, "0.0");
+        let c0_i = add_ptx_const(var r, var module, b_entry, "%c0i", t_i64, "0");
+        let c1_i = add_ptx_const(var r, var module, b_entry, "%c1i", t_i64, "1");
+        let c4_i = add_ptx_const(var r, var module, b_entry, "%c4i", t_i64, "4");
+        let init_val = ir::Value { name: module.names.intern(var r, "%init"), type_name: s_pair };
+        var n_init = ir::blank_instr_in(var r, init_val, ir::Op::StructNew, ir::empty_name(), ir::empty_name());
+        n_init.fields.push(var r, ir::FieldArg { name: fn_x, value: c1 });
+        n_init.fields.push(var r, ir::FieldArg { name: fn_y, value: c2 });
+        let _ = module.add_instr(var r, b_entry, move n_init);
+        if module.blocks.at_mut(b_entry.node) |var bn| {
+            bn.terminator = ir::Terminator {
+                op: ir::TermOp::Jump,
+                cond: ir::empty_value(),
+                value: ir::empty_value(),
+                target: loop_name,
+                else_target: ir::empty_name(),
+                span: ast::zero_span(),
+            };
+        }
+
+        let phi_i = ir::Value { name: module.names.intern(var r, "%i"), type_name: t_i64 };
+        let next_i = ir::Value { name: module.names.intern(var r, "%ni"), type_name: t_i64 };
+        var n_phi_i = ir::blank_instr_in(var r, phi_i, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        n_phi_i.incoming.push(var r, ir::Incoming { block: entry_name, value: c0_i });
+        n_phi_i.incoming.push(var r, ir::Incoming { block: loop_name, value: next_i });
+        let _ = module.add_instr(var r, b_loop, move n_phi_i);
+
+        let phi_sum = ir::Value { name: module.names.intern(var r, "%sum"), type_name: t_f32 };
+        let next_sum = ir::Value { name: module.names.intern(var r, "%nsum"), type_name: t_f32 };
+        var n_phi_s = ir::blank_instr_in(var r, phi_sum, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        n_phi_s.incoming.push(var r, ir::Incoming { block: entry_name, value: c0_f });
+        n_phi_s.incoming.push(var r, ir::Incoming { block: loop_name, value: next_sum });
+        let _ = module.add_instr(var r, b_loop, move n_phi_s);
+
+        let slot = ir::Value { name: module.names.intern(var r, "%v"), type_name: t_mut_pair };
+        var n_slot = ir::blank_instr_in(var r, slot, ir::Op::LocalSlot, ir::empty_name(), ir::empty_name());
+        n_slot.args.push(var r, init_val);
+        let _ = module.add_instr(var r, b_loop, move n_slot);
+
+        let vx0 = ir::Value { name: module.names.intern(var r, "%vx0"), type_name: t_f32 };
+        var n_fr = ir::blank_instr_in(var r, vx0, ir::Op::FieldRef, fn_x, ir::empty_name());
+        n_fr.args.push(var r, slot);
+        let _ = module.add_instr(var r, b_loop, move n_fr);
+
+        let fi = ir::Value { name: module.names.intern(var r, "%fi"), type_name: t_f32 };
+        var n_cast = ir::blank_instr_in(var r, fi, ir::Op::Cast, ir::empty_name(), ir::empty_name());
+        n_cast.args.push(var r, phi_i);
+        let _ = module.add_instr(var r, b_loop, move n_cast);
+
+        let op_add = module.names.intern(var r, "+");
+        let op_lt = module.names.intern(var r, "<");
+        let vx1 = ir::Value { name: module.names.intern(var r, "%vx1"), type_name: t_f32 };
+        var n_addx = ir::blank_instr_in(var r, vx1, ir::Op::Binary, op_add, ir::empty_name());
+        n_addx.args.push(var r, vx0);
+        n_addx.args.push(var r, fi);
+        let _ = module.add_instr(var r, b_loop, move n_addx);
+
+        let v_void = ir::Value { name: ir::empty_name(), type_name: module.names.intern(var r, "void") };
+        var n_fset = ir::blank_instr_in(var r, v_void, ir::Op::FieldRefSet, fn_x, ir::empty_name());
+        n_fset.args.push(var r, slot);
+        n_fset.args.push(var r, vx1);
+        let _ = module.add_instr(var r, b_loop, move n_fset);
+
+        let vx2 = ir::Value { name: module.names.intern(var r, "%vx2"), type_name: t_f32 };
+        var n_fr2 = ir::blank_instr_in(var r, vx2, ir::Op::FieldRef, fn_x, ir::empty_name());
+        n_fr2.args.push(var r, slot);
+        let _ = module.add_instr(var r, b_loop, move n_fr2);
+
+        var n_adds = ir::blank_instr_in(var r, next_sum, ir::Op::Binary, op_add, ir::empty_name());
+        n_adds.args.push(var r, phi_sum);
+        n_adds.args.push(var r, vx2);
+        let _ = module.add_instr(var r, b_loop, move n_adds);
+
+        var n_addi = ir::blank_instr_in(var r, next_i, ir::Op::Binary, op_add, ir::empty_name());
+        n_addi.args.push(var r, phi_i);
+        n_addi.args.push(var r, c1_i);
+        let _ = module.add_instr(var r, b_loop, move n_addi);
+
+        let cond = ir::Value { name: module.names.intern(var r, "%cond"), type_name: t_bool };
+        var n_lt = ir::blank_instr_in(var r, cond, ir::Op::Binary, op_lt, ir::empty_name());
+        n_lt.args.push(var r, next_i);
+        n_lt.args.push(var r, c4_i);
+        let _ = module.add_instr(var r, b_loop, move n_lt);
+        if module.blocks.at_mut(b_loop.node) |var bn| {
+            bn.terminator = ir::Terminator {
+                op: ir::TermOp::Branch,
+                cond: cond,
+                value: ir::empty_value(),
+                target: loop_name,
+                else_target: exit_name,
+                span: ast::zero_span(),
+            };
+        }
+
+        var n_st = ir::blank_instr_in(var r, v_void, ir::Op::SliceStore, ir::empty_name(), ir::empty_name());
+        n_st.args.push(var r, ir::Value { name: p_out, type_name: t_slice_f32 });
+        n_st.args.push(var r, c0_i);
+        n_st.args.push(var r, next_sum);
+        let _ = module.add_instr(var r, b_exit, move n_st);
+        set_ptx_return_void(var r, var module, b_exit);
+
+        var out = string::new(var r);
+        if emit_in_region_opt(var r, module, var out, false, "sm_80") |_| {
+            testing::fail("expected ptx emit to succeed for loop_copy");
+        }
+        let bytes = out.as_bytes();
+        testing::expect(count_bytes(bytes, ".local .align 16 .b8 __loc_") >= 2);
+        validate_ptxas(var r, bytes, "sm_80");
+        validate_ptxas(var r, bytes, "sm_89");
+    }
+}
+
+test "ptx emit loads vector pointer arg for value helper param and rejects unsupported VectorConvert" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let t_f32x4 = module.names.intern(var r, "f32x4");
+        let t_ref_f32x4 = module.names.intern(var r, "&f32x4");
+        let t_slice_f32x4 = module.names.intern(var r, "[]f32x4");
+        let t_i64 = module.names.intern(var r, "i64");
+        let helper_name = module.names.intern(var r, "app::id_vec");
+        var h_params = array::new<ir::Param>(var r);
+        let hp_v = module.names.intern(var r, "%v");
+        h_params.push(var r, ir::Param { name: hp_v, type_name: t_f32x4, passing: ir::Passing::Value });
+        let h_node = ir::FunctionNode {
+            name: helper_name,
+            params: move h_params,
+            return_type: t_f32x4,
+            blocks: array::new<ir::Block>(var r),
+            export_abi: ir::empty_name(),
+            export_name: helper_name,
+            workgroup_x: 0,
+            workgroup_y: 0,
+            workgroup_z: 0,
+            var_params: 0,
+            module: ir::empty_name(),
+            instance: false,
+            cpu: stdtarget::Cpu::Baseline,
+        };
+        let helper = ir::Function { node: module.function_nodes.add(var r, move h_node) };
+        module.functions.push(var r, helper);
+        let h_blk = add_ptx_block(var r, var module, helper, "entry");
+        if module.blocks.at_mut(h_blk.node) |var bn| {
+            bn.terminator = ir::Terminator {
+                op: ir::TermOp::Return,
+                cond: ir::empty_value(),
+                value: ir::Value { name: hp_v, type_name: t_f32x4 },
+                target: ir::empty_name(),
+                else_target: ir::empty_name(),
+                span: ast::zero_span(),
+            };
+        }
+
+        var k_params = array::new<ir::Param>(var r);
+        let p_out = module.names.intern(var r, "%out");
+        let p_cfg = module.names.intern(var r, "%cfg");
+        k_params.push(var r, ir::Param { name: p_out, type_name: t_slice_f32x4, passing: ir::Passing::Value });
+        k_params.push(var r, ir::Param { name: p_cfg, type_name: t_ref_f32x4, passing: ir::Passing::CopyAddress });
+        let kernel = make_ptx_kernel(var r, var module, "ptr_vec_call_k", k_params, 32);
+        if module.function_nodes.at_mut(kernel.node) |var k_node| {
+            k_node.var_params = 1;
+        }
+        let k_blk = add_ptx_block(var r, var module, kernel, "entry");
+        let c0 = add_ptx_const(var r, var module, k_blk, "%c0", t_i64, "0");
+        let res = ir::Value { name: module.names.intern(var r, "%res"), type_name: t_f32x4 };
+        var n_call = ir::blank_instr_in(var r, res, ir::Op::Call, helper_name, ir::empty_name());
+        n_call.args.push(var r, ir::Value { name: p_cfg, type_name: t_ref_f32x4 });
+        let _ = module.add_instr(var r, k_blk, move n_call);
+        let v_void = ir::Value { name: ir::empty_name(), type_name: module.names.intern(var r, "void") };
+        var n_st = ir::blank_instr_in(var r, v_void, ir::Op::SliceStore, ir::empty_name(), ir::empty_name());
+        n_st.args.push(var r, ir::Value { name: p_out, type_name: t_slice_f32x4 });
+        n_st.args.push(var r, c0);
+        n_st.args.push(var r, res);
+        let _ = module.add_instr(var r, k_blk, move n_st);
+        set_ptx_return_void(var r, var module, k_blk);
+
+        var out = string::new(var r);
+        if emit_in_region_opt(var r, module, var out, false, "sm_80") |_| {
+            testing::fail("expected ptx emit to succeed for ptr-to-vector helper arg");
+        }
+        let bytes = out.as_bytes();
+        testing::expect(contains_bytes(bytes, "ld.global.v4.f32 "));
+        validate_ptxas(var r, bytes, "sm_80");
+
+        var bad_mod = ir::new_module(var r);
+        let bf = bad_mod.names.intern(var r, "f32x4");
+        let bu = bad_mod.names.intern(var r, "u32x4");
+        let bsf = bad_mod.names.intern(var r, "[]f32x4");
+        let bi64 = bad_mod.names.intern(var r, "i64");
+        var bparams = array::new<ir::Param>(var r);
+        let bp_in = bad_mod.names.intern(var r, "%in");
+        bparams.push(var r, ir::Param { name: bp_in, type_name: bsf, passing: ir::Passing::Value });
+        let bk = make_ptx_kernel(var r, var bad_mod, "bad_vconv_k", bparams, 32);
+        let bb = add_ptx_block(var r, var bad_mod, bk, "entry");
+        let bc0 = add_ptx_const(var r, var bad_mod, bb, "%c0", bi64, "0");
+        let bval = ir::Value { name: bad_mod.names.intern(var r, "%v"), type_name: bf };
+        var bidx = ir::blank_instr_in(var r, bval, ir::Op::SliceIndex, ir::empty_name(), ir::empty_name());
+        bidx.args.push(var r, ir::Value { name: bp_in, type_name: bsf });
+        bidx.args.push(var r, bc0);
+        let _ = bad_mod.add_instr(var r, bb, move bidx);
+        let bcv = ir::Value { name: bad_mod.names.intern(var r, "%cv"), type_name: bu };
+        var n_bcv = ir::blank_instr_in(var r, bcv, ir::Op::VectorConvert, ir::empty_name(), ir::empty_name());
+        n_bcv.args.push(var r, bval);
+        let _ = bad_mod.add_instr(var r, bb, move n_bcv);
+        set_ptx_return_void(var r, var bad_mod, bb);
+
+        var bad_out = string::new(var r);
+        var rejected = false;
+        if emit_in_region_opt(var r, bad_mod, var bad_out, false, "sm_80") |_| {
+            rejected = true;
+        }
+        testing::expect(rejected);
     }
 }

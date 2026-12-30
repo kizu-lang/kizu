@@ -1,0 +1,292 @@
+import compiler::internal::stdprim;
+import std::mem;
+import std::string;
+
+const gpu_max_layout_bytes: i64 = 2147483647;
+const gpu_max_layout_depth: i64 = 32;
+
+pub enum GpuTypeKind {
+    Scalar,
+    Vector,
+    Atomic,
+    Array,
+    Struct,
+}
+
+pub struct GpuTypeInfo {
+    pub kind: GpuTypeKind,
+    pub size: i64,
+    pub align: i64,
+    pub stride: i64,
+    pub has_atomic: bool,
+    pub count: i64,
+}
+
+pub struct GpuFieldLayout {
+    pub index: i64,
+    pub offset: i64,
+    pub type_name: Name,
+    pub info: GpuTypeInfo,
+}
+
+pub fn gpu_scalar_info(name: []u8) -> ?GpuTypeInfo {
+    let bytes = stdprim::gpu_scalar_bytes(name);
+    if bytes <= 0 {
+        return null;
+    }
+    return GpuTypeInfo {
+        kind: GpuTypeKind::Scalar,
+        size: bytes,
+        align: bytes,
+        stride: bytes,
+        has_atomic: false,
+        count: 0,
+    };
+}
+
+pub fn gpu_vector_info(name: []u8) -> ?GpuTypeInfo {
+    if mem::equal_bytes(name, "f32x4") or mem::equal_bytes(name, "i32x4") or mem::equal_bytes(name, "u32x4") {
+        return GpuTypeInfo {
+            kind: GpuTypeKind::Vector,
+            size: 16,
+            align: 16,
+            stride: 16,
+            has_atomic: false,
+            count: 4,
+        };
+    }
+    return null;
+}
+
+pub fn gpu_atomic_info(name: []u8) -> ?GpuTypeInfo {
+    if stdprim::gpu_atomic_scalar(name) |_| {
+        return GpuTypeInfo {
+            kind: GpuTypeKind::Atomic,
+            size: 4,
+            align: 4,
+            stride: 4,
+            has_atomic: true,
+            count: 0,
+        };
+    }
+    return null;
+}
+
+pub fn gpu_type_info(module: Module, type_name: Name) -> ?GpuTypeInfo {
+    let retained = name_text(module.names, type_name);
+    return gpu_type_info_bytes(module, retained.as_bytes());
+}
+
+pub fn gpu_type_info_bytes(module: Module, bytes: []u8) -> ?GpuTypeInfo {
+    var active = [32]i64{};
+    return gpu_type_info_walk(module, bytes, 0, var active, 0);
+}
+
+fn gpu_type_info_walk(
+    module: Module,
+    bytes: []u8,
+    depth: i64,
+    var active: [32]i64,
+    active_len: i64
+) -> ?GpuTypeInfo {
+    if depth >= gpu_max_layout_depth or mem::len(bytes) == 0 {
+        return null;
+    }
+    if gpu_scalar_info(bytes) |info| {
+        return info;
+    }
+    if gpu_vector_info(bytes) |info| {
+        return info;
+    }
+    if stdprim::is_atomic_cell(bytes) {
+        if gpu_atomic_info(bytes) |info| {
+            return info;
+        }
+        return null;
+    }
+    if layout_buffer_count(bytes) |count| {
+        if count < 1 or count > gpu_max_layout_bytes {
+            return null;
+        }
+        let elem = layout_buffer_elem(bytes);
+        let inner = gpu_type_info_walk(module, elem, depth + 1, var active, active_len) orelse return null;
+        if inner.stride <= 0 or count > gpu_max_layout_bytes / inner.stride {
+            return null;
+        }
+        let total = count * inner.stride;
+        if total % inner.align != 0 {
+            return null;
+        }
+        return GpuTypeInfo {
+            kind: GpuTypeKind::Array,
+            size: total,
+            align: inner.align,
+            stride: total,
+            has_atomic: inner.has_atomic,
+            count: count,
+        };
+    }
+    if module.structs.at(bytes) |declared| {
+        if declared.fields.len() == 0 {
+            return null;
+        }
+        let struct_id = name_id(declared.name);
+        for 0..active_len |i| {
+            if active[i] == struct_id {
+                return null;
+            }
+        }
+        if active_len >= gpu_max_layout_depth {
+            return null;
+        }
+        active[active_len] = struct_id;
+        var offset: i64 = 0;
+        var align: i64 = 1;
+        var has_atomic = false;
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let field_text = name_text(module.names, field.type_name);
+            let inner = gpu_type_info_walk(module, field_text.as_bytes(), depth + 1, var active, active_len + 1) orelse return null;
+            if inner.size <= 0 {
+                return null;
+            }
+            let aligned = layout_round_up(offset, inner.align) orelse return null;
+            if aligned > gpu_max_layout_bytes - inner.size {
+                return null;
+            }
+            offset = aligned + inner.size;
+            if inner.align > align {
+                align = inner.align;
+            }
+            if inner.has_atomic {
+                has_atomic = true;
+            }
+        }
+        let total = layout_round_up(offset, align) orelse return null;
+        if total <= 0 or total > gpu_max_layout_bytes {
+            return null;
+        }
+        if align != 1 and align != 2 and align != 4 and align != 8 and align != 16 {
+            return null;
+        }
+        let host = basic_type_layout(module, bytes, 0, 8);
+        if !host.known or host.size != total or host.align != align {
+            return null;
+        }
+        return GpuTypeInfo {
+            kind: GpuTypeKind::Struct,
+            size: total,
+            align: align,
+            stride: total,
+            has_atomic: has_atomic,
+            count: declared.fields.len(),
+        };
+    }
+    return null;
+}
+
+pub fn gpu_field_layout(module: Module, struct_bytes: []u8, field_name: Name) -> ?GpuFieldLayout {
+    if module.structs.at(struct_bytes) |declared| {
+        var offset: i64 = 0;
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            let inner = gpu_type_info(module, field.type_name) orelse return null;
+            let aligned = layout_round_up(offset, inner.align) orelse return null;
+            if same_name(field.name, field_name) {
+                return GpuFieldLayout {
+                    index: index,
+                    offset: aligned,
+                    type_name: field.type_name,
+                    info: inner,
+                };
+            }
+            offset = aligned + inner.size;
+            index = index + 1;
+        }
+    }
+    return null;
+}
+
+pub fn append_gpu_type_desc(var r: mem::Region, module: Module, type_name: Name, var out: string::String) -> bool {
+    let retained = name_text(module.names, type_name);
+    return append_gpu_type_desc_bytes(var r, module, retained.as_bytes(), var out);
+}
+
+pub fn append_gpu_type_desc_bytes(var r: mem::Region, module: Module, bytes: []u8, var out: string::String) -> bool {
+    let info = gpu_type_info_bytes(module, bytes) orelse return false;
+    return append_gpu_type_desc_walk(var r, module, bytes, info, var out);
+}
+
+fn append_gpu_type_desc_walk(
+    var r: mem::Region,
+    module: Module,
+    bytes: []u8,
+    info: GpuTypeInfo,
+    var out: string::String
+) -> bool {
+    match info.kind {
+        Scalar => {
+            out.append_bytes(var r, bytes);
+            return true;
+        },
+        Vector => {
+            out.append_bytes(var r, bytes);
+            return true;
+        },
+        Atomic => {
+            if stdprim::gpu_atomic_scalar(bytes) |scalar| {
+                out.append_byte(var r, 'a');
+                out.append_bytes(var r, scalar);
+                return true;
+            }
+            return false;
+        },
+        Array => {
+            let elem = layout_buffer_elem(bytes);
+            let inner = gpu_type_info_bytes(module, elem) orelse return false;
+            out.append_bytes(var r, "a(");
+            append_i64(var r, var out, info.count);
+            out.append_byte(var r, ',');
+            append_i64(var r, var out, inner.stride);
+            out.append_byte(var r, ';');
+            if !append_gpu_type_desc_walk(var r, module, elem, inner, var out) {
+                return false;
+            }
+            out.append_byte(var r, ')');
+            return true;
+        },
+        Struct => {
+            if module.structs.at(bytes) |declared| {
+                out.append_bytes(var r, "s(");
+                append_i64(var r, var out, info.size);
+                out.append_byte(var r, ',');
+                append_i64(var r, var out, info.align);
+                out.append_byte(var r, ',');
+                append_i64(var r, var out, info.stride);
+                out.append_byte(var r, ';');
+                var offset: i64 = 0;
+                var index = 0;
+                while declared.fields.get(index) |field| {
+                    if index > 0 {
+                        out.append_byte(var r, ',');
+                    }
+                    let field_text = name_text(module.names, field.type_name);
+                    let field_bytes = field_text.as_bytes();
+                    let inner = gpu_type_info_bytes(module, field_bytes) orelse return false;
+                    let aligned = layout_round_up(offset, inner.align) orelse return false;
+                    append_i64(var r, var out, aligned);
+                    out.append_byte(var r, ':');
+                    if !append_gpu_type_desc_walk(var r, module, field_bytes, inner, var out) {
+                        return false;
+                    }
+                    offset = aligned + inner.size;
+                    index = index + 1;
+                }
+                out.append_byte(var r, ')');
+                return true;
+            }
+            return false;
+        },
+    }
+}

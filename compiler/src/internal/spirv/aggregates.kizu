@@ -1,0 +1,724 @@
+import compiler::internal::diagnostic;
+import compiler::internal::ir;
+import compiler::internal::msl;
+import compiler::internal::stdprim;
+import std::array;
+import std::mem;
+import std::string;
+
+enum SpvCategory {
+    Invalid,
+    Value,
+    View,
+    Pointer,
+    ViewSlot,
+}
+
+fn spv_unwrap_ptr(bytes: []u8) -> ?[]u8 {
+    if mem::starts_with(bytes, "&var ") {
+        return bytes[5..mem::len(bytes)];
+    }
+    if mem::starts_with(bytes, "&") {
+        return bytes[1..mem::len(bytes)];
+    }
+    if mem::starts_with(bytes, "ptr<const ") and mem::ends_with(bytes, ">") {
+        return bytes[10..mem::len(bytes) - 1];
+    }
+    if mem::starts_with(bytes, "ptr<") and mem::ends_with(bytes, ">") {
+        return bytes[4..mem::len(bytes) - 1];
+    }
+    return null;
+}
+
+fn spv_is_mutable_ptr(bytes: []u8) -> bool {
+    if mem::starts_with(bytes, "&var ") {
+        return true;
+    }
+    return mem::starts_with(bytes, "ptr<") and !mem::starts_with(bytes, "ptr<const ");
+}
+
+fn spv_is_raw_ptr(bytes: []u8) -> bool {
+    return mem::starts_with(bytes, "ptr<") and mem::ends_with(bytes, ">");
+}
+
+fn spv_pointee_bytes(bytes: []u8) -> []u8 {
+    if spv_unwrap_ptr(bytes) |inner| {
+        return inner;
+    }
+    return bytes;
+}
+
+fn spv_view_elem_bytes(bytes: []u8) -> []u8 {
+    if mem::starts_with(bytes, "[]") {
+        return bytes[2..mem::len(bytes)];
+    }
+    if spv_unwrap_ptr(bytes) |inner| {
+        if mem::starts_with(inner, "[]") {
+            return inner[2..mem::len(inner)];
+        }
+    }
+    return bytes[0..0];
+}
+
+fn spv_is_valid_value_bytes(module: ir::Module, bytes: []u8) -> bool {
+    if mem::equal_bytes(bytes, "bool") {
+        return true;
+    }
+    if ir::gpu_type_info_bytes(module, bytes) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn classify_spv_type(module: ir::Module, type_name: ir::Name) -> SpvCategory {
+    let retained = ir::name_text(module.names, module.scalar_type(type_name));
+    let bytes = retained.as_bytes();
+    if mem::starts_with(bytes, "[]") {
+        let elem = bytes[2..mem::len(bytes)];
+        if ir::gpu_type_info_bytes(module, elem) |_| {
+            return SpvCategory::View;
+        }
+        return SpvCategory::Invalid;
+    }
+    if spv_unwrap_ptr(bytes) |inner| {
+        if mem::starts_with(inner, "[]") {
+            let elem = inner[2..mem::len(inner)];
+            if ir::gpu_type_info_bytes(module, elem) |_| {
+                return SpvCategory::ViewSlot;
+            }
+            return SpvCategory::Invalid;
+        }
+        if spv_is_valid_value_bytes(module, inner) {
+            return SpvCategory::Pointer;
+        }
+        return SpvCategory::Invalid;
+    }
+    if spv_is_valid_value_bytes(module, bytes) {
+        return SpvCategory::Value;
+    }
+    return SpvCategory::Invalid;
+}
+
+fn spv_struct_field_index(module: ir::Module, struct_bytes: []u8, field_name: ir::Name) -> ?i64 {
+    if module.structs.at(struct_bytes) |declared| {
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            if ir::same_name(field.name, field_name) {
+                return index;
+            }
+            index = index + 1;
+        }
+    }
+    return null;
+}
+
+fn (var self: Emitter) put_val_type(var r: mem::Region, bytes: []u8, id: i64) -> void {
+    let copy = string::from_bytes(var r, bytes);
+    let handle = self.type_key_arena.add(var r, move copy);
+    let retained = self.type_key_arena.at(handle);
+    let key = retained.as_bytes();
+    let _ = self.val_types.put(var r, key, id);
+    return;
+}
+
+fn (var self: Emitter) put_mem_type(var r: mem::Region, bytes: []u8, id: i64) -> void {
+    let copy = string::from_bytes(var r, bytes);
+    let handle = self.type_key_arena.add(var r, move copy);
+    let retained = self.type_key_arena.at(handle);
+    let key = retained.as_bytes();
+    let _ = self.mem_types.put(var r, key, id);
+    return;
+}
+
+fn (var self: Emitter) put_block_type(var r: mem::Region, bytes: []u8, id: i64) -> void {
+    let copy = string::from_bytes(var r, bytes);
+    let handle = self.type_key_arena.add(var r, move copy);
+    let retained = self.type_key_arena.at(handle);
+    let key = retained.as_bytes();
+    let _ = self.block_types.put(var r, key, id);
+    return;
+}
+
+fn (var self: Emitter) vector4_bool_type(var r: mem::Region) -> i64 {
+    let element = self.bool_type(var r);
+    return self.simple_type(var r, 1305, 23, element, 4, 2);
+}
+
+fn (var self: Emitter) val_type_named(var r: mem::Region, module: ir::Module, type_name: ir::Name) -> i64 {
+    let retained = ir::name_text(module.names, module.scalar_type(type_name));
+    return self.val_type_bytes(var r, module, retained.as_bytes());
+}
+
+fn (var self: Emitter) val_type_bytes(var r: mem::Region, module: ir::Module, bytes: []u8) -> i64 {
+    if self.val_types.get(bytes) |id| {
+        return id;
+    }
+    if msl::shape_of(bytes) |shape| {
+        if shape.form == msl::Form::Value {
+            return self.scalar_type(var r, shape.element);
+        }
+    }
+    if stdprim::gpu_atomic_scalar(bytes) |_| {
+        return self.int_type(var r, 32);
+    }
+    if ir::layout_buffer_count(bytes) |count| {
+        let elem = ir::layout_buffer_elem(bytes);
+        let elem_id = self.val_type_bytes(var r, module, elem);
+        let id = self.array_type(var r, elem_id, count);
+        self.put_val_type(var r, bytes, id);
+        return id;
+    }
+    if module.structs.at(bytes) |declared| {
+        region scratch(r) {
+            var members = array::new<i64>(var scratch);
+            var i = 0;
+            while declared.fields.get(i) |field| {
+                i = i + 1;
+                let ft = ir::name_text(module.names, field.type_name);
+                members.push(var scratch, self.val_type_bytes(var r, module, ft.as_bytes()));
+            }
+            let id = self.fresh();
+            self.global_start(var r);
+            self.global_put(var r, id);
+            i = 0;
+            while members.get(i) |member| {
+                i = i + 1;
+                self.global_put(var r, member);
+            }
+            self.global_end(30);
+            self.put_val_type(var r, bytes, id);
+            return id;
+        }
+    }
+    return self.int_type(var r, 32);
+}
+
+fn (var self: Emitter) mark_device_width(bytes: []u8) -> void {
+    if mem::equal_bytes(bytes, "i8") or mem::equal_bytes(bytes, "u8") {
+        self.device8 = true;
+    }
+    if mem::equal_bytes(bytes, "i16") or mem::equal_bytes(bytes, "u16") {
+        self.device16 = true;
+    }
+    return;
+}
+
+fn (var self: Emitter) mem_type_bytes(var r: mem::Region, module: ir::Module, bytes: []u8) -> i64 {
+    if self.mem_types.get(bytes) |id| {
+        return id;
+    }
+    self.mark_device_width(bytes);
+    if msl::shape_of(bytes) |shape| {
+        if shape.form == msl::Form::Value {
+            return self.scalar_type(var r, shape.element);
+        }
+    }
+    if stdprim::gpu_atomic_scalar(bytes) |_| {
+        return self.int_type(var r, 32);
+    }
+    if ir::layout_buffer_count(bytes) |count| {
+        let elem = ir::layout_buffer_elem(bytes);
+        let elem_info = ir::gpu_type_info_bytes(module, elem) orelse return self.int_type(var r, 32);
+        let elem_id = self.mem_type_bytes(var r, module, elem);
+        let len_id = self.int_constant(var r, 32, count);
+        let id = self.fresh();
+        self.global_start(var r);
+        self.global_put(var r, id);
+        self.global_put(var r, elem_id);
+        self.global_put(var r, len_id);
+        self.global_end(28);
+        self.decorate_value(var r, id, 6, elem_info.stride);
+        self.put_mem_type(var r, bytes, id);
+        return id;
+    }
+    if module.structs.at(bytes) |declared| {
+        region scratch(r) {
+            var members = array::new<i64>(var scratch);
+            var offsets = array::new<i64>(var scratch);
+            var offset: i64 = 0;
+            var i = 0;
+            while declared.fields.get(i) |field| {
+                i = i + 1;
+                let ft = ir::name_text(module.names, field.type_name);
+                let fb = ft.as_bytes();
+                let finfo = ir::gpu_type_info_bytes(module, fb) orelse return self.int_type(var r, 32);
+                let aligned = ir::layout_round_up(offset, finfo.align) orelse return self.int_type(var r, 32);
+                offsets.push(var scratch, aligned);
+                members.push(var scratch, self.mem_type_bytes(var r, module, fb));
+                offset = aligned + finfo.size;
+            }
+            let id = self.fresh();
+            self.global_start(var r);
+            self.global_put(var r, id);
+            i = 0;
+            while members.get(i) |member| {
+                i = i + 1;
+                self.global_put(var r, member);
+            }
+            self.global_end(30);
+            i = 0;
+            while offsets.get(i) |off| {
+                self.member_offset(var r, id, i, off);
+                i = i + 1;
+            }
+            self.put_mem_type(var r, bytes, id);
+            return id;
+        }
+    }
+    return self.int_type(var r, 32);
+}
+
+fn (var self: Emitter) block_type_bytes(var r: mem::Region, module: ir::Module, bytes: []u8) -> i64 {
+    if self.block_types.get(bytes) |id| {
+        return id;
+    }
+    if ir::layout_buffer_count(bytes) |_| {
+        let arr_mem = self.mem_type_bytes(var r, module, bytes);
+        let id = self.fresh();
+        self.global_start(var r);
+        self.global_put(var r, id);
+        self.global_put(var r, arr_mem);
+        self.global_end(30);
+        self.decorate(var r, id, 2);
+        self.member_offset(var r, id, 0, 0);
+        self.put_block_type(var r, bytes, id);
+        return id;
+    }
+    if module.structs.at(bytes) |declared| {
+        region scratch(r) {
+            var members = array::new<i64>(var scratch);
+            var offsets = array::new<i64>(var scratch);
+            var offset: i64 = 0;
+            var i = 0;
+            while declared.fields.get(i) |field| {
+                i = i + 1;
+                let ft = ir::name_text(module.names, field.type_name);
+                let fb = ft.as_bytes();
+                let finfo = ir::gpu_type_info_bytes(module, fb) orelse return self.int_type(var r, 32);
+                let aligned = ir::layout_round_up(offset, finfo.align) orelse return self.int_type(var r, 32);
+                offsets.push(var scratch, aligned);
+                members.push(var scratch, self.mem_type_bytes(var r, module, fb));
+                offset = aligned + finfo.size;
+            }
+            let id = self.fresh();
+            self.global_start(var r);
+            self.global_put(var r, id);
+            i = 0;
+            while members.get(i) |member| {
+                i = i + 1;
+                self.global_put(var r, member);
+            }
+            self.global_end(30);
+            self.decorate(var r, id, 2);
+            i = 0;
+            while offsets.get(i) |off| {
+                self.member_offset(var r, id, i, off);
+                i = i + 1;
+            }
+            self.put_block_type(var r, bytes, id);
+            return id;
+        }
+    }
+    return self.mem_type_bytes(var r, module, bytes);
+}
+
+fn (var self: Emitter) load_mem_ptr_raw(var r: mem::Region, module: ir::Module, ptr_id: i64, bytes: []u8) -> i64 {
+    let info = ir::gpu_type_info_bytes(module, bytes) orelse return 0;
+    if info.kind == ir::GpuTypeKind::Scalar or info.kind == ir::GpuTypeKind::Vector or info.kind == ir::GpuTypeKind::Atomic {
+        self.mark_device_width(bytes);
+        let leaf_ty = self.val_type_bytes(var r, module, bytes);
+        return self.load_raw(var r, Access { pointer: ptr_id, element_type: leaf_ty, aligned: info.align });
+    }
+    if info.kind == ir::GpuTypeKind::Array {
+        let elem = ir::layout_buffer_elem(bytes);
+        let elem_mem_ty = self.mem_type_bytes(var r, module, elem);
+        let elem_ptr_ty = self.pointer_type(var r, 5349, elem_mem_ty);
+        region scratch(r) {
+            var elems = array::new<i64>(var scratch);
+            for 0..info.count |i| {
+                let idx_c = self.int_constant(var r, 32, i);
+                let ep = self.op2(var r, 65, elem_ptr_ty, ptr_id, idx_c);
+                elems.push(var scratch, self.load_mem_ptr_raw(var r, module, ep, elem));
+            }
+            let arr_val_ty = self.val_type_bytes(var r, module, bytes);
+            let out = self.fresh();
+            self.start(var r);
+            self.put(var r, arr_val_ty);
+            self.put(var r, out);
+            var i = 0;
+            while elems.get(i) |ev| {
+                i = i + 1;
+                self.put(var r, ev);
+            }
+            self.end(80);
+            return out;
+        }
+    }
+    if module.structs.at(bytes) |declared| {
+        region scratch(r) {
+            var fields = array::new<i64>(var scratch);
+            var i = 0;
+            while declared.fields.get(i) |field| {
+                let ft = ir::name_text(module.names, field.type_name);
+                let fb = ft.as_bytes();
+                let f_mem_ty = self.mem_type_bytes(var r, module, fb);
+                let f_ptr_ty = self.pointer_type(var r, 5349, f_mem_ty);
+                let idx_c = self.int_constant(var r, 32, i);
+                let fp = self.op2(var r, 65, f_ptr_ty, ptr_id, idx_c);
+                fields.push(var scratch, self.load_mem_ptr_raw(var r, module, fp, fb));
+                i = i + 1;
+            }
+            let s_val_ty = self.val_type_bytes(var r, module, bytes);
+            let out = self.fresh();
+            self.start(var r);
+            self.put(var r, s_val_ty);
+            self.put(var r, out);
+            i = 0;
+            while fields.get(i) |fv| {
+                i = i + 1;
+                self.put(var r, fv);
+            }
+            self.end(80);
+            return out;
+        }
+    }
+    return 0;
+}
+
+fn (var self: Emitter) store_mem_ptr_raw(var r: mem::Region, module: ir::Module, ptr_id: i64, bytes: []u8, val_id: i64) -> void {
+    let info = ir::gpu_type_info_bytes(module, bytes) orelse return;
+    if info.kind == ir::GpuTypeKind::Scalar or info.kind == ir::GpuTypeKind::Vector or info.kind == ir::GpuTypeKind::Atomic {
+        self.mark_device_width(bytes);
+        self.start(var r);
+        self.put(var r, ptr_id);
+        self.put(var r, val_id);
+        self.put(var r, 2);
+        self.put(var r, info.align);
+        self.end(62);
+        return;
+    }
+    if info.kind == ir::GpuTypeKind::Array {
+        let elem = ir::layout_buffer_elem(bytes);
+        let elem_val_ty = self.val_type_bytes(var r, module, elem);
+        let elem_mem_ty = self.mem_type_bytes(var r, module, elem);
+        let elem_ptr_ty = self.pointer_type(var r, 5349, elem_mem_ty);
+        for 0..info.count |i| {
+            let ev = self.op2(var r, 81, elem_val_ty, val_id, i);
+            let idx_c = self.int_constant(var r, 32, i);
+            let ep = self.op2(var r, 65, elem_ptr_ty, ptr_id, idx_c);
+            self.store_mem_ptr_raw(var r, module, ep, elem, ev);
+        }
+        return;
+    }
+    if module.structs.at(bytes) |declared| {
+        var i = 0;
+        while declared.fields.get(i) |field| {
+            let ft = ir::name_text(module.names, field.type_name);
+            let fb = ft.as_bytes();
+            let f_val_ty = self.val_type_bytes(var r, module, fb);
+            let f_mem_ty = self.mem_type_bytes(var r, module, fb);
+            let f_ptr_ty = self.pointer_type(var r, 5349, f_mem_ty);
+            let fv = self.op2(var r, 81, f_val_ty, val_id, i);
+            let idx_c = self.int_constant(var r, 32, i);
+            let fp = self.op2(var r, 65, f_ptr_ty, ptr_id, idx_c);
+            self.store_mem_ptr_raw(var r, module, fp, fb, fv);
+            i = i + 1;
+        }
+    }
+    return;
+}
+
+fn (var self: Emitter) load_device_value(var r: mem::Region, module: ir::Module, addr64: i64, bytes: []u8) -> i64 {
+    let info = ir::gpu_type_info_bytes(module, bytes) orelse return 0;
+    let val_ty = self.val_type_bytes(var r, module, bytes);
+    let guard = self.begin_access(var r, false);
+    var loaded: i64 = 0;
+    if info.kind == ir::GpuTypeKind::Scalar or info.kind == ir::GpuTypeKind::Vector or info.kind == ir::GpuTypeKind::Atomic {
+        self.mark_device_width(bytes);
+        let ptr_ty = self.pointer_type(var r, 5349, val_ty);
+        let ptr = self.op1(var r, 120, ptr_ty, addr64);
+        loaded = self.load_raw(var r, Access { pointer: ptr, element_type: val_ty, aligned: info.align });
+    } else if info.kind == ir::GpuTypeKind::Array {
+        let blk_ty = self.block_type_bytes(var r, module, bytes);
+        let blk_ptr_ty = self.pointer_type(var r, 5349, blk_ty);
+        let blk_ptr = self.op1(var r, 120, blk_ptr_ty, addr64);
+        let arr_mem_ty = self.mem_type_bytes(var r, module, bytes);
+        let arr_ptr_ty = self.pointer_type(var r, 5349, arr_mem_ty);
+        let zero = self.int_constant(var r, 32, 0);
+        let arr_ptr = self.op2(var r, 65, arr_ptr_ty, blk_ptr, zero);
+        loaded = self.load_mem_ptr_raw(var r, module, arr_ptr, bytes);
+    } else {
+        let blk_ty = self.block_type_bytes(var r, module, bytes);
+        let blk_ptr_ty = self.pointer_type(var r, 5349, blk_ty);
+        let blk_ptr = self.op1(var r, 120, blk_ptr_ty, addr64);
+        loaded = self.load_mem_ptr_raw(var r, module, blk_ptr, bytes);
+    }
+    return self.end_load(var r, guard, val_ty, loaded);
+}
+
+fn (var self: Emitter) store_device_value(var r: mem::Region, module: ir::Module, addr64: i64, bytes: []u8, val_id: i64) -> void {
+    let info = ir::gpu_type_info_bytes(module, bytes) orelse return;
+    let guard = self.begin_access(var r, false);
+    if info.kind == ir::GpuTypeKind::Scalar or info.kind == ir::GpuTypeKind::Vector or info.kind == ir::GpuTypeKind::Atomic {
+        self.mark_device_width(bytes);
+        let val_ty = self.val_type_bytes(var r, module, bytes);
+        let ptr_ty = self.pointer_type(var r, 5349, val_ty);
+        let ptr = self.op1(var r, 120, ptr_ty, addr64);
+        self.start(var r);
+        self.put(var r, ptr);
+        self.put(var r, val_id);
+        self.put(var r, 2);
+        self.put(var r, info.align);
+        self.end(62);
+    } else if info.kind == ir::GpuTypeKind::Array {
+        let blk_ty = self.block_type_bytes(var r, module, bytes);
+        let blk_ptr_ty = self.pointer_type(var r, 5349, blk_ty);
+        let blk_ptr = self.op1(var r, 120, blk_ptr_ty, addr64);
+        let arr_mem_ty = self.mem_type_bytes(var r, module, bytes);
+        let arr_ptr_ty = self.pointer_type(var r, 5349, arr_mem_ty);
+        let zero = self.int_constant(var r, 32, 0);
+        let arr_ptr = self.op2(var r, 65, arr_ptr_ty, blk_ptr, zero);
+        self.store_mem_ptr_raw(var r, module, arr_ptr, bytes, val_id);
+    } else {
+        let blk_ty = self.block_type_bytes(var r, module, bytes);
+        let blk_ptr_ty = self.pointer_type(var r, 5349, blk_ty);
+        let blk_ptr = self.op1(var r, 120, blk_ptr_ty, addr64);
+        self.store_mem_ptr_raw(var r, module, blk_ptr, bytes, val_id);
+    }
+    self.end_access(var r, guard);
+    return;
+}
+
+fn (self: Emitter) ptr_class_of(name: ir::Name) -> i64 {
+    return self.ptr_classes.get(self.key(name)) orelse 0;
+}
+
+fn (var self: Emitter) set_ptr_class(var r: mem::Region, name: ir::Name, class: i64) -> void {
+    let _ = self.ptr_classes.put(var r, self.key(name), class);
+    return;
+}
+
+fn (var self: Emitter) composite4_const(var r: mem::Region, vec_type: i64, lane_const: i64) -> i64 {
+    let id = self.fresh();
+    self.global_start(var r);
+    self.global_put(var r, vec_type);
+    self.global_put(var r, id);
+    self.global_put(var r, lane_const);
+    self.global_put(var r, lane_const);
+    self.global_put(var r, lane_const);
+    self.global_put(var r, lane_const);
+    self.global_end(44);
+    return id;
+}
+
+fn (var self: Emitter) emit_vector_ops(var r: mem::Region, module: ir::Module, node: ir::InstrNode, var handled: bool) -> ?diagnostic::Diagnostic {
+    handled = false;
+    match node.op {
+        FloatSqrt => {
+            handled = true;
+            let shape = msl::shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel computes a value of type `", node.result.type_name);
+            let ty = self.scalar_type(var r, shape.element);
+            let val = self.read(var r, node.args.get_or_panic(0).name);
+            let glsl = self.glsl;
+            self.produced = self.op3(var r, 12, ty, glsl, 31, val);
+            return null;
+        },
+        VectorCompare => {
+            handled = true;
+            let left = node.args.get_or_panic(0);
+            let shape = msl::shape_named(module, left.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel compares values of type `", left.type_name);
+            let op_text = ir::name_text(module.names, node.operand);
+            let opcode = binary_opcode(op_text.as_bytes(), shape.element);
+            if opcode == 0 {
+                return fail(var r, module, node.span, "a kernel uses the vector comparison `", node.operand, "`");
+            }
+            let bool4 = self.vector4_bool_type(var r);
+            let u32x4 = self.vector4_uint_type(var r);
+            let a = self.read(var r, left.name);
+            let b = self.read(var r, node.args.get_or_panic(1).name);
+            let cond = self.op2(var r, opcode, bool4, a, b);
+            let all_one = self.int_constant(var r, 32, -1);
+            let ones = self.composite4_const(var r, u32x4, all_one);
+            let zeros = self.null_constant(var r, u32x4);
+            self.produced = self.op3(var r, 169, u32x4, cond, ones, zeros);
+            return null;
+        },
+        VectorSelect => {
+            handled = true;
+            let res_shape = msl::shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel selects a value of type `", node.result.type_name);
+            let res_ty = self.scalar_type(var r, res_shape.element);
+            let bool4 = self.vector4_bool_type(var r);
+            if module.names.is(node.operand, "pmin") or module.names.is(node.operand, "pmax") {
+                let a = self.read(var r, node.args.get_or_panic(0).name);
+                let b = self.read(var r, node.args.get_or_panic(1).name);
+                let cmp_op: i64 = if module.names.is(node.operand, "pmin") { 184 } else { 186 };
+                let cond = self.op2(var r, cmp_op, bool4, a, b);
+                self.produced = self.op3(var r, 169, res_ty, cond, a, b);
+                return null;
+            }
+            let u32x4 = self.vector4_uint_type(var r);
+            let mask = self.read(var r, node.args.get_or_panic(0).name);
+            let on_true = self.read(var r, node.args.get_or_panic(1).name);
+            let on_false = self.read(var r, node.args.get_or_panic(2).name);
+            let zeros = self.null_constant(var r, u32x4);
+            let cond = self.op2(var r, 171, bool4, mask, zeros);
+            self.produced = self.op3(var r, 169, res_ty, cond, on_true, on_false);
+            return null;
+        },
+        VectorAny => {
+            handled = true;
+            let bool_ty = self.bool_type(var r);
+            let bool4 = self.vector4_bool_type(var r);
+            let u32x4 = self.vector4_uint_type(var r);
+            let mask = self.read(var r, node.args.get_or_panic(0).name);
+            let zeros = self.null_constant(var r, u32x4);
+            let cond = self.op2(var r, 171, bool4, mask, zeros);
+            self.produced = self.op1(var r, 154, bool_ty, cond);
+            return null;
+        },
+        VectorAll => {
+            handled = true;
+            let bool_ty = self.bool_type(var r);
+            let bool4 = self.vector4_bool_type(var r);
+            let u32x4 = self.vector4_uint_type(var r);
+            let mask = self.read(var r, node.args.get_or_panic(0).name);
+            let zeros = self.null_constant(var r, u32x4);
+            let cond = self.op2(var r, 171, bool4, mask, zeros);
+            self.produced = self.op1(var r, 155, bool_ty, cond);
+            return null;
+        },
+        VectorConvert => {
+            handled = true;
+            let src = node.args.get_or_panic(0);
+            let src_shape = msl::shape_named(module, src.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel converts from `", src.type_name);
+            let dst_shape = msl::shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel converts to `", node.result.type_name);
+            let v = self.read(var r, src.name);
+            if src_shape.element == msl::Scalar::F32x4 and dst_shape.element == msl::Scalar::I32x4 {
+                let bool4 = self.vector4_bool_type(var r);
+                let f32x4 = self.vector4_float_type(var r);
+                let u32x4 = self.vector4_uint_type(var r);
+                let nan_m = self.op1(var r, 156, bool4, v);
+                let min_fc = self.float_constant(var r, 0xcf000000);
+                let min_f = self.composite4_const(var r, f32x4, min_fc);
+                let max_fc = self.float_constant(var r, 0x4f000000);
+                let max_f = self.composite4_const(var r, f32x4, max_fc);
+                let lo_m = self.op2(var r, 188, bool4, v, min_f);
+                let hi_m = self.op2(var r, 190, bool4, v, max_f);
+                let bad1 = self.op2(var r, 166, bool4, nan_m, lo_m);
+                let bad = self.op2(var r, 166, bool4, bad1, hi_m);
+                let fzero = self.null_constant(var r, f32x4);
+                let safe = self.op3(var r, 169, f32x4, bad, fzero, v);
+                let res0 = self.op1(var r, 110, u32x4, safe);
+                let min_ic = self.int_constant(var r, 32, -2147483648);
+                let min_i = self.composite4_const(var r, u32x4, min_ic);
+                let max_ic = self.int_constant(var r, 32, 2147483647);
+                let max_i = self.composite4_const(var r, u32x4, max_ic);
+                let izero = self.null_constant(var r, u32x4);
+                let res1 = self.op3(var r, 169, u32x4, lo_m, min_i, res0);
+                let res2 = self.op3(var r, 169, u32x4, hi_m, max_i, res1);
+                self.produced = self.op3(var r, 169, u32x4, nan_m, izero, res2);
+                return null;
+            }
+            if src_shape.element == msl::Scalar::I32x4 and dst_shape.element == msl::Scalar::F32x4 {
+                let f32x4 = self.vector4_float_type(var r);
+                self.produced = self.op1(var r, 111, f32x4, v);
+                return null;
+            }
+            if src_shape.element == msl::Scalar::U32x4 and dst_shape.element == msl::Scalar::F32x4 {
+                let f32x4 = self.vector4_float_type(var r);
+                self.produced = self.op1(var r, 112, f32x4, v);
+                return null;
+            }
+            return unsupported(var r, module, node.span, "a kernel converts vector to `", node.result.type_name);
+        },
+        VectorReduceAdd => {
+            handled = true;
+            let ft = self.float_type(var r);
+            let v = self.read(var r, node.args.get_or_panic(0).name);
+            let l0 = self.op2(var r, 81, ft, v, 0);
+            let l1 = self.op2(var r, 81, ft, v, 1);
+            let l2 = self.op2(var r, 81, ft, v, 2);
+            let l3 = self.op2(var r, 81, ft, v, 3);
+            let s01 = self.op2(var r, 129, ft, l0, l1);
+            self.decorate(var r, s01, 42);
+            let s23 = self.op2(var r, 129, ft, l2, l3);
+            self.decorate(var r, s23, 42);
+            let sum = self.op2(var r, 129, ft, s01, s23);
+            self.decorate(var r, sum, 42);
+            self.produced = sum;
+            return null;
+        },
+        StructNew => {
+            handled = true;
+            let stext = ir::name_text(module.names, node.result.type_name);
+            let sbytes = stext.as_bytes();
+            if module.structs.at(sbytes) |declared| {
+                let sty = self.val_type_bytes(var r, module, sbytes);
+                region scratch(r) {
+                    var vals = array::new<i64>(var scratch);
+                    var fi = 0;
+                    while declared.fields.get(fi) |decl_field| {
+                        fi = fi + 1;
+                        var fval: i64 = 0;
+                        var ai = 0;
+                        while node.fields.get(ai) |arg_field| {
+                            ai = ai + 1;
+                            if ir::same_name(arg_field.name, decl_field.name) {
+                                fval = self.read(var r, arg_field.value.name);
+                                break;
+                            }
+                        }
+                        if fval == 0 {
+                            let fty = self.val_type_named(var r, module, decl_field.type_name);
+                            fval = self.null_constant(var r, fty);
+                        }
+                        vals.push(var scratch, fval);
+                    }
+                    let id = self.fresh();
+                    self.start(var r);
+                    self.put(var r, sty);
+                    self.put(var r, id);
+                    var vi = 0;
+                    while vals.get(vi) |v| {
+                        vi = vi + 1;
+                        self.put(var r, v);
+                    }
+                    self.end(80);
+                    self.produced = id;
+                }
+                return null;
+            }
+            return unsupported(var r, module, node.span, "a kernel constructs a value of type `", node.result.type_name);
+        },
+        Field => {
+            handled = true;
+            let base = node.args.get_or_panic(0);
+            let btext = ir::name_text(module.names, base.type_name);
+            let idx = spv_struct_field_index(module, btext.as_bytes(), node.operand) orelse
+                return unsupported(var r, module, node.span, "a kernel reads field on `", base.type_name);
+            let fty = self.val_type_named(var r, module, node.result.type_name);
+            let sval = self.read(var r, base.name);
+            self.produced = self.op2(var r, 81, fty, sval, idx);
+            return null;
+        },
+        FieldSet => {
+            handled = true;
+            let base = node.args.get_or_panic(0);
+            let farg = node.args.get_or_panic(1);
+            let btext = ir::name_text(module.names, base.type_name);
+            let idx = spv_struct_field_index(module, btext.as_bytes(), node.operand) orelse
+                return unsupported(var r, module, node.span, "a kernel updates field on `", base.type_name);
+            let sty = self.val_type_named(var r, module, node.result.type_name);
+            let sval = self.read(var r, base.name);
+            let fval = self.read(var r, farg.name);
+            self.produced = self.op3(var r, 82, sty, fval, sval, idx);
+            return null;
+        },
+        _ => return null,
+    }
+}
