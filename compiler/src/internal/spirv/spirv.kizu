@@ -16,6 +16,7 @@ enum Role {
 
 struct Root {
     variable: i64,
+    base_name: ir::Name,
     elem_type_id: i64,
     element: msl::Scalar,
     count: i64,
@@ -1290,6 +1291,13 @@ fn (var self: Emitter) set_root(var r: mem::Region, name: ir::Name, root: Root) 
     return;
 }
 
+fn same_root(a: Root, b: Root) -> bool {
+    if a.variable > 0 or b.variable > 0 {
+        return a.variable == b.variable;
+    }
+    return ir::same_name(a.base_name, b.base_name);
+}
+
 fn (var self: Emitter) new_root_typed(var r: mem::Region, module: ir::Module, name: ir::Name, elem_bytes: []u8, count: i64, class: i64) -> void {
     if self.roots.contains(self.key(name)) {
         return;
@@ -1303,9 +1311,40 @@ fn (var self: Emitter) new_root_typed(var r: mem::Region, module: ir::Module, na
     }
     let storage = self.array_type(var r, element_type, count);
     let variable = self.global_variable(var r, class, storage, 0);
-    let root = Root { variable: variable, elem_type_id: element_type, element: scalar_fallback, count: count, class: class };
+    let root = Root { variable: variable, base_name: ir::empty_name(), elem_type_id: element_type, element: scalar_fallback, count: count, class: class };
     let _ = self.root_info.put(var r, variable, root);
     self.use_global(var r, variable);
+    self.set_root(var r, name, root);
+    return;
+}
+
+fn (var self: Emitter) new_ptr_root(
+    var r: mem::Region,
+    module: ir::Module,
+    name: ir::Name,
+    base_name: ir::Name,
+    elem_bytes: []u8,
+    count: i64,
+    class: i64
+) -> void {
+    if self.roots.contains(self.key(name)) {
+        return;
+    }
+    let element_type = self.val_type_bytes(var r, module, elem_bytes);
+    var scalar_fallback = msl::Scalar::U32;
+    if msl::shape_of(elem_bytes) |s| {
+        if s.form == msl::Form::Value {
+            scalar_fallback = s.element;
+        }
+    }
+    let root = Root {
+        variable: 0,
+        base_name: base_name,
+        elem_type_id: element_type,
+        element: scalar_fallback,
+        count: count,
+        class: class,
+    };
     self.set_root(var r, name, root);
     return;
 }
@@ -1657,7 +1696,7 @@ fn (var self: Emitter) study_values(var r: mem::Region, module: ir::Module, node
         }
     }
     var round = 0;
-    while round < 4 {
+    while round < 8 {
         round = round + 1;
         block_index = 0;
         while node.blocks.get(block_index) |block| {
@@ -1857,15 +1896,20 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
         },
         BufferAsBytes => {
             let slot = node.args.get_or_panic(0);
-            if self.root_of(slot.name) |root| {
-                self.set_root(var r, result, root);
-            } else if self.ptr_class_of(slot.name) > 0 {
+            if !self.root_idx_ptrs.contains(self.key(slot.name)) {
+                if self.root_of(slot.name) |root| {
+                    self.set_root(var r, result, root);
+                    return;
+                }
+            }
+            let pclass = self.ptr_class_of(slot.name);
+            if pclass > 0 {
                 let st = ir::name_text(module.names, module.scalar_type(slot.type_name));
                 let st_bytes = st.as_bytes();
                 let arr_bytes = spv_pointee_bytes(st_bytes);
                 if ir::layout_buffer_count(arr_bytes) |count| {
                     let elem = ir::layout_buffer_elem(arr_bytes);
-                    self.new_root_typed(var r, module, result, elem, count, 6);
+                    self.new_ptr_root(var r, module, result, slot.name, elem, count, pclass);
                 }
             }
         },
@@ -1892,6 +1936,7 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
         },
         Phi => {
             let role = self.matrix_role(result);
+            let is_ptr = classify_spv_type(module, node.result.type_name) == SpvCategory::Pointer;
             var incoming_index = 0;
             while node.incoming.get(incoming_index) |incoming| {
                 incoming_index = incoming_index + 1;
@@ -1900,6 +1945,12 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
                 }
                 if self.root_of(incoming.value.name) |root| {
                     self.set_root(var r, result, root);
+                }
+                if is_ptr {
+                    let pc = self.ptr_class_of(incoming.value.name);
+                    if pc > 0 {
+                        self.set_ptr_class(var r, result, pc);
+                    }
                 }
             }
         },
@@ -1946,6 +1997,21 @@ fn (var self: Emitter) record_ssa_use(var r: mem::Region, parents: array::Array<
     return;
 }
 
+fn (var self: Emitter) record_root_base_uses(var r: mem::Region, parents: array::Array<i64>, name: ir::Name, scope: i64) -> void {
+    var cur = name;
+    var depth: i64 = 0;
+    while depth < 16 {
+        depth = depth + 1;
+        let root = self.root_of(cur) orelse return;
+        if root.variable > 0 or ir::is_empty(root.base_name) {
+            return;
+        }
+        self.record_ssa_use(var r, parents, root.base_name, scope);
+        cur = root.base_name;
+    }
+    return;
+}
+
 fn (var self: Emitter) study_phi_uses(
     var r: mem::Region,
     module: ir::Module,
@@ -1972,6 +2038,7 @@ fn (var self: Emitter) study_phi_uses(
             incoming_index = incoming_index + 1;
             if ir::same_name(incoming.block, from) {
                 self.record_ssa_use(var r, parents, incoming.value.name, scope);
+                self.record_root_base_uses(var r, parents, incoming.value.name, scope);
             }
         }
     }
@@ -2056,6 +2123,7 @@ fn (var self: Emitter) study_block(
         while instr_node.args.get(arg_index) |arg| {
             arg_index = arg_index + 1;
             self.record_ssa_use(var r, parents, arg.name, cur_scope);
+            self.record_root_base_uses(var r, parents, arg.name, cur_scope);
         }
         var fi = 0;
         while instr_node.fields.get(fi) |field| {
@@ -2066,6 +2134,7 @@ fn (var self: Emitter) study_block(
             let pointer = instr_node.args.get_or_panic(0);
             if self.usage.address(function.name, pointer.name) |addr| {
                 self.record_ssa_use(var r, parents, addr.cell.name, cur_scope);
+                self.record_root_base_uses(var r, parents, addr.cell.name, cur_scope);
             }
         }
         self.record_ssa_def(var r, instr_node.result.name, cur_scope);
@@ -2247,7 +2316,7 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
                     index = index + 1;
                     let other = self.root_of(edge.value.name) orelse return unsupported(var r, module, node.span,
                         "a kernel joins an unknown storage root for `", result.type_name);
-                    if root.variable != other.variable {
+                    if !same_root(root, other) {
                         return fail(var r, module, node.span, "cannot select between distinct local arrays of type `",
                             result.type_name, "`");
                     }
@@ -2500,7 +2569,7 @@ fn (var self: Emitter) copy_view(var r: mem::Region, target: ir::Name, source: i
     let first = self.read_first(var r, source);
     let second = self.read_second(var r, source);
     self.write_view(var r, target, first, second);
-    if self.zero_offset.contains(self.key(source)) {
+    if self.zero_offset.contains(self.key(source)) and !self.homes.contains(self.key(target)) {
         let _ = self.zero_offset.put(var r, self.key(target), true);
     }
     return;
@@ -2509,8 +2578,14 @@ fn (var self: Emitter) copy_view(var r: mem::Region, target: ir::Name, source: i
 fn (var self: Emitter) root_element(var r: mem::Region, root: Root, offset32: i64) -> Access {
     let element_type = if root.elem_type_id > 0 { root.elem_type_id } else { self.scalar_type(var r, root.element) };
     let pointer_type = self.pointer_type(var r, root.class, element_type);
-    let pointer = self.op2(var r, 65, pointer_type, root.variable, offset32);
-    self.use_global(var r, root.variable);
+    var base_ptr: i64 = 0;
+    if root.variable > 0 {
+        base_ptr = root.variable;
+        self.use_global(var r, root.variable);
+    } else {
+        base_ptr = self.materialize_ptr(var r, root.base_name);
+    }
+    let pointer = self.op2(var r, 65, pointer_type, base_ptr, offset32);
     return Access { pointer: pointer, element_type: element_type, aligned: 0 };
 }
 
@@ -3635,9 +3710,11 @@ fn (var self: Emitter) emit_atomic(var r: mem::Region, module: ir::Module, node:
         let ptr_ty = self.pointer_type(var r, 5349, word_type);
         ptr_id = self.op1(var r, 120, ptr_ty, addr64);
         scope = self.device_atomic_scope();
-    } else {
+    } else if pclass == 4 {
         ptr_id = self.materialize_ptr(var r, cell);
         scope = self.int_constant(var r, 32, 2);
+    } else {
+        return unsupported(var r, module, node.span, "a kernel performs atomic access on non-shared storage `", cell);
     }
     let relaxed = self.int_constant(var r, 32, 0);
     var result: i64 = 0;
@@ -3767,6 +3844,17 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             }
             let cat = classify_spv_type(module, stored.type_name);
             if cat == SpvCategory::View {
+                if self.root_of(pointer) |ptr_root| {
+                    let val_root = self.root_of(stored.name) orelse return fail(var r, module, node.span,
+                        "cannot reassign slice variable between distinct arrays of type `", stored.type_name, "`");
+                    if !same_root(ptr_root, val_root) {
+                        return fail(var r, module, node.span,
+                            "cannot reassign slice variable between distinct arrays of type `", stored.type_name, "`");
+                    }
+                } else if self.root_of(stored.name) |_| {
+                    return fail(var r, module, node.span,
+                        "cannot assign local array slice to device slice variable of type `", stored.type_name, "`");
+                }
                 self.copy_view(var r, pointer, stored.name);
                 return null;
             }
@@ -3914,6 +4002,9 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 }
                 return null;
             }
+            if self.ptr_class_of(base.name) > 0 {
+                return unsupported(var r, module, node.span, "a kernel offsets pointer of type `", base.type_name);
+            }
             let bt = ir::name_text(module.names, module.scalar_type(base.type_name));
             let bt_bytes = bt.as_bytes();
             let elem = spv_pointee_bytes(bt_bytes);
@@ -3949,7 +4040,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             }
             var base_ptr: i64 = 0;
             if self.root_of(base_arg.name) |root| {
-                if !self.root_idx_ptrs.contains(self.key(base_arg.name)) {
+                if root.variable > 0 and !self.root_idx_ptrs.contains(self.key(base_arg.name)) {
                     base_ptr = root.variable;
                     self.use_global(var r, root.variable);
                 } else {
@@ -3973,26 +4064,20 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let count = ir::layout_buffer_count(arr_bytes) orelse return unsupported(var r, module, node.span,
                 "a kernel views a value of type `", slot.type_name);
             let length = self.int_constant(var r, 64, count);
-            if self.root_of(slot.name) |_| {
+            if self.root_of(result) |root| {
+                if root.variable == 0 and self.escaped.contains(self.key(root.base_name)) and
+                    !self.direct_vars.contains(self.key(root.base_name)) and
+                    !self.root_idx_ptrs.contains(self.key(root.base_name)) {
+                    return unsupported(var r, module, node.span, "a kernel views an escaping subobject of type `", slot.type_name);
+                }
                 let zero = self.int_constant(var r, 64, 0);
                 let _ = self.zero_offset.put(var r, self.key(result), true);
                 self.write_view(var r, result, zero, length);
                 return null;
             }
-            if self.ptr_class_of(slot.name) == 0 {
+            if self.ptr_class_of(slot.name) == 0 and classify_spv_type(module, slot.type_name) == SpvCategory::Pointer {
                 let addr64 = self.read(var r, slot.name);
                 self.write_view(var r, result, addr64, length);
-                return null;
-            }
-            if self.root_of(result) |root| {
-                let arr_ty = self.val_type_bytes(var r, module, arr_bytes);
-                let ptr_id = self.materialize_ptr(var r, slot.name);
-                let arr_val = self.load_access(var r, Access { pointer: ptr_id, element_type: arr_ty, aligned: 0 });
-                self.store(var r, root.variable, arr_val);
-                self.use_global(var r, root.variable);
-                let zero = self.int_constant(var r, 64, 0);
-                let _ = self.zero_offset.put(var r, self.key(result), true);
-                self.write_view(var r, result, zero, length);
                 return null;
             }
             return unsupported(var r, module, node.span, "a kernel views a value of type `", slot.type_name);
@@ -4708,6 +4793,9 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
             if cat == SpvCategory::View {
                 var code: i64 = 0;
                 if self.root_of(arg.name) |root| {
+                    if root.variable == 0 {
+                        return unsupported(var r, module, node.span, "a kernel passes a subobject slice of type `", arg.type_name);
+                    }
                     code = root.variable;
                 }
                 codes.push(var scratch, code);
@@ -4743,6 +4831,9 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
                     codes.push(var scratch, pclass);
                     arguments.push(var scratch, self.read(var r, arg.name));
                     continue;
+                }
+                if pclass == 4 {
+                    return unsupported(var r, module, node.span, "a kernel passes a workgroup subobject pointer of type `", arg.type_name);
                 }
                 let at = ir::name_text(module.names, module.scalar_type(arg.type_name));
                 let at_bytes = at.as_bytes();
