@@ -1,4 +1,5 @@
 import std::crypto;
+import std::fmt;
 import std::fs;
 import std::io;
 import std::mem;
@@ -6,7 +7,112 @@ import std::string;
 import std::testing;
 import std::time;
 
-error Failure = testing::VirtualIoError or fs::Error;
+error Failure = testing::VirtualIoError or fs::Error or mem::Error;
+
+fn fs_err_tag(err: fs::Error) -> []u8 {
+    return match err {
+        fs::Error::InvalidPath => "InvalidPath",
+        fs::Error::NotFound => "NotFound",
+        fs::Error::PermissionDenied => "PermissionDenied",
+        fs::Error::IsDirectory => "IsDirectory",
+        fs::Error::NotDirectory => "NotDirectory",
+        fs::Error::AlreadyExists => "AlreadyExists",
+        fs::Error::DirectoryNotEmpty => "DirectoryNotEmpty",
+        fs::Error::NoSpaceLeft => "NoSpaceLeft",
+        fs::Error::TooManyOpenFiles => "TooManyOpenFiles",
+        fs::Error::ReadFailed => "ReadFailed",
+        fs::Error::WriteFailed => "WriteFailed",
+        fs::Error::OutOfMemory => "OutOfMemory",
+        fs::Error::OperationFailed => "OperationFailed",
+        fs::Error::IoFailing => "IoFailing",
+        fs::Error::LimitExceeded => "LimitExceeded",
+        fs::Error::IoMismatch => "IoMismatch",
+    };
+}
+
+fn run_replay(allocator: Allocator) -> Failure!string::String {
+    var out = string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    var state = try testing::virtual_io_new(allocator, time::instant(50), time::unix(1000));
+    defer state.deinit(allocator);
+    let handle = testing::virtual_io(var state);
+
+    try fs::create_dir(handle, "dir");
+    try fs::write_file(handle, "dir/item", "init");
+
+    try testing::inject_fs(handle, 0, testing::FsFault::DenyOpen);
+    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(2));
+    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(10));
+    try testing::inject_fs(handle, 0, testing::FsFault::ZeroWrite);
+    try testing::inject_fs(handle, 1, testing::FsFault::WriteFailed);
+    try testing::inject_fs(handle, 0, testing::FsFault::NoSpaceLeft);
+    try testing::inject_fs(handle, 0, testing::FsFault::ReadFailed);
+    try testing::inject_fs(handle, 0, testing::FsFault::RenameDenied);
+
+    if fs::write_file(handle, "dir/item", "denied") {
+        testing::fail("DenyOpen did not fire");
+    } else |err| {
+        try out.append_bytes_alloc(allocator, fs_err_tag(err));
+        try out.append_byte_alloc(allocator, '|');
+    }
+    if fs::write_file(handle, "dir/item", "short") {
+        testing::fail("ShortWrite did not fail write_file");
+    } else |err| {
+        try out.append_bytes_alloc(allocator, fs_err_tag(err));
+        try out.append_byte_alloc(allocator, '|');
+    }
+    let after_short = try fs::read_file_alloc(handle, allocator, "dir/item", mem::Limit::Unlimited);
+    defer after_short.deinit(allocator);
+    try out.append_bytes_alloc(allocator, after_short.as_bytes());
+    try out.append_byte_alloc(allocator, '|');
+
+    try fs::write_file(handle, "dir/item", "fits");
+    if fs::write_file(handle, "dir/item", "zero") {
+        testing::fail("ZeroWrite did not fail write_file");
+    } else |err| {
+        try out.append_bytes_alloc(allocator, fs_err_tag(err));
+        try out.append_byte_alloc(allocator, '|');
+    }
+    try fs::write_file(handle, "dir/item", "skip0");
+    if fs::write_file(handle, "dir/item", "fail") {
+        testing::fail("WriteFailed did not fire");
+    } else |err| {
+        try out.append_bytes_alloc(allocator, fs_err_tag(err));
+        try out.append_byte_alloc(allocator, '|');
+    }
+    if fs::write_file(handle, "dir/item", "full") {
+        testing::fail("NoSpaceLeft did not fire");
+    } else |err| {
+        try out.append_bytes_alloc(allocator, fs_err_tag(err));
+        try out.append_byte_alloc(allocator, '|');
+    }
+    try fs::write_file(handle, "dir/item", "final");
+    if fs::read_file_alloc(handle, allocator, "dir/item", mem::Limit::Unlimited) |data| {
+        data.deinit(allocator);
+        testing::fail("ReadFailed did not fire");
+    } else |err| {
+        try out.append_bytes_alloc(allocator, fs_err_tag(err));
+        try out.append_byte_alloc(allocator, '|');
+    }
+    if fs::rename(handle, "dir/item", "dir/moved") {
+        testing::fail("RenameDenied did not fire");
+    } else |err| {
+        try out.append_bytes_alloc(allocator, fs_err_tag(err));
+        try out.append_byte_alloc(allocator, '|');
+    }
+    try testing::inject_fs(handle, 0, testing::FsFault::SyncFailed);
+    try testing::inject_fs(handle, 0, testing::FsFault::CloseFailed);
+    try fs::rename(handle, "dir/item", "dir/moved");
+    time::sleep(handle, time::millis(25));
+    let moved = try fs::read_file_alloc(handle, allocator, "dir/moved", mem::Limit::Unlimited);
+    defer moved.deinit(allocator);
+    try out.append_bytes_alloc(allocator, moved.as_bytes());
+    try out.append_byte_alloc(allocator, '|');
+    try fmt::append_i64_alloc(allocator, var out, time::monotonic_millis(handle));
+    try out.append_byte_alloc(allocator, ',');
+    try fmt::append_i64_alloc(allocator, var out, time::unix_millis(handle));
+    return move out;
+}
 
 fn main() -> Failure!void {
     let allocator = mem::page_allocator();
@@ -102,5 +208,27 @@ fn main() -> Failure!void {
     } else |err| {
         testing::expect(err == io::Error::IoFailing);
     }
+    if testing::inject_fs(io::blocking(), 0, testing::FsFault::DenyOpen) {
+        testing::fail("injected on blocking capability");
+    } else |err| {
+        testing::expect(err == testing::VirtualIoError::NotVirtual);
+    }
+    if testing::inject_fs(handle, -1, testing::FsFault::DenyOpen) {
+        testing::fail("accepted negative skip");
+    } else |err| {
+        testing::expect(err == testing::VirtualIoError::InvalidFault);
+    }
+    if testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(0)) {
+        testing::fail("accepted zero short write");
+    } else |err| {
+        testing::expect(err == testing::VirtualIoError::InvalidFault);
+    }
+    let replay_a = try run_replay(allocator);
+    defer replay_a.deinit(allocator);
+    let replay_b = try run_replay(allocator);
+    defer replay_b.deinit(allocator);
+    let expected = "PermissionDenied|WriteFailed|sh|WriteFailed|WriteFailed|NoSpaceLeft|ReadFailed|PermissionDenied|final|75,1025";
+    testing::expect(mem::equal_bytes(replay_a.as_bytes(), replay_b.as_bytes()));
+    testing::expect(mem::equal_bytes(replay_a.as_bytes(), expected));
     return;
 }

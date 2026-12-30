@@ -6,6 +6,7 @@ pub error FsError {
     NotDirectory,
     AlreadyExists,
     DirectoryNotEmpty,
+    NoSpaceLeft,
     TooManyOpenFiles,
     ReadFailed,
     WriteFailed,
@@ -75,6 +76,7 @@ pub struct MemFs {
     nodes: std::array::Array<Node>,
     open_files: std::array::Array<OpenFile>,
     open_dirs: std::array::Array<OpenDir>,
+    faults: FaultQueue,
     next_inode: i64,
     next_entry: i64,
     next_temp_sequence: u64,
@@ -87,6 +89,7 @@ fn new_fs(allocator: Allocator, wall_ms: i64) -> MemFs {
         nodes: std::array::new_alloc<Node>(allocator),
         open_files: std::array::new_alloc<OpenFile>(allocator),
         open_dirs: std::array::new_alloc<OpenDir>(allocator),
+        faults: new_fault_queue(allocator),
         next_inode: root_id,
         next_entry: 1,
         next_temp_sequence: 0,
@@ -98,6 +101,59 @@ fn (move self: MemFs) deinit(allocator: Allocator) -> void {
     self.nodes.deinit(allocator);
     self.open_files.deinit(allocator);
     self.open_dirs.deinit(allocator);
+    self.faults.deinit(allocator);
+    return;
+}
+
+fn (var self: MemFs) inject_fault(skip: i64, kind: FaultKind, limit: i64) -> bool {
+    return self.faults.push(self.allocator, skip, kind, limit);
+}
+
+fn (var self: MemFs) check_open_fault() -> FsError!void {
+    if self.faults.take(FaultOp::Open) |_| {
+        return FsError::PermissionDenied;
+    }
+    return;
+}
+
+fn (var self: MemFs) check_read_fault() -> FsError!void {
+    if self.faults.take(FaultOp::Read) |_| {
+        return FsError::ReadFailed;
+    }
+    return;
+}
+
+fn (var self: MemFs) apply_write_fault(requested: i64) -> FsError!i64 {
+    if self.faults.take(FaultOp::Write) |fault| {
+        match fault.kind {
+            ShortWrite => return if fault.limit < requested { fault.limit } else { requested },
+            ZeroWrite => return 0,
+            WriteFailed => return FsError::WriteFailed,
+            NoSpaceLeft => return FsError::NoSpaceLeft,
+            _ => return requested,
+        }
+    }
+    return requested;
+}
+
+fn (var self: MemFs) check_sync_fault() -> FsError!void {
+    if self.faults.take(FaultOp::Sync) |_| {
+        return FsError::OperationFailed;
+    }
+    return;
+}
+
+fn (var self: MemFs) check_close_fault() -> FsError!void {
+    if self.faults.take(FaultOp::Close) |_| {
+        return FsError::OperationFailed;
+    }
+    return;
+}
+
+fn (var self: MemFs) check_rename_fault() -> FsError!void {
+    if self.faults.take(FaultOp::Rename) |_| {
+        return FsError::PermissionDenied;
+    }
     return;
 }
 
@@ -306,6 +362,9 @@ pub fn (var self: MemFs) rename(from: []u8, to: []u8) -> FsError!void {
         if extra > 0 {
             node.name.reserve_alloc(allocator, extra) catch return FsError::OutOfMemory;
         }
+    }
+    try self.check_rename_fault();
+    if self.nodes.at_mut(index) |var node| {
         node.name.clear();
         node.name.append_bytes_alloc(allocator, name) catch std::internal::builtin::panic("reserved virtual name");
         node.parent_id = dest.parent_id;
@@ -340,6 +399,7 @@ fn (var self: MemFs) file_node(path: []u8, mode: i64) -> FsError!i64 {
         }
         let parent = self.stat(place.parent_id);
         try parent.directory_access(owner_write | owner_execute);
+        try self.check_open_fault();
         return self.insert(place.parent_id, path[place.start..place.end], false);
     }
     if mode == 3 {
@@ -347,6 +407,7 @@ fn (var self: MemFs) file_node(path: []u8, mode: i64) -> FsError!i64 {
     }
     let info = self.stat(place.id);
     try info.file_access(if mode == 0 { owner_read } else { owner_write });
+    try self.check_open_fault();
     if mode == 1 {
         let index = self.index_of(info.id);
         if self.nodes.at_mut(index) |var node| {
@@ -357,13 +418,17 @@ fn (var self: MemFs) file_node(path: []u8, mode: i64) -> FsError!i64 {
     return info.id;
 }
 
-pub fn (self: MemFs) read_file(
+pub fn (var self: MemFs) read_file(
     allocator: Allocator, path: []u8, var out: std::string::String, limit: i64
 ) -> FsError!void {
     let info = try self.metadata(path);
     try info.file_access(owner_read);
+    try self.check_open_fault();
     if limit >= 0 and info.size > limit {
         return FsError::LimitExceeded;
+    }
+    if info.size > 0 {
+        try self.check_read_fault();
     }
     if self.nodes.at(self.index_of(info.id)) |node| {
         out.append_bytes_alloc(allocator, node.contents.as_bytes()) catch return FsError::OutOfMemory;
@@ -372,7 +437,11 @@ pub fn (self: MemFs) read_file(
 }
 
 fn (var self: MemFs) write_at(id: i64, offset: i64, data: []u8) -> FsError!i64 {
-    let count = std::mem::len(data);
+    let total = std::mem::len(data);
+    if total == 0 {
+        return 0;
+    }
+    let count = try self.apply_write_fault(total);
     if count == 0 {
         return 0;
     }
@@ -430,9 +499,10 @@ pub struct Scan {
     upper_entry_id: i64,
 }
 
-pub fn (self: MemFs) scan(path: []u8) -> FsError!Scan {
+pub fn (var self: MemFs) scan(path: []u8) -> FsError!Scan {
     let info = try self.metadata(path);
     try info.directory_access(owner_read);
+    try self.check_open_fault();
     return Scan { node_id: info.id, last_entry_id: 0, upper_entry_id: self.next_entry - 1 };
 }
 

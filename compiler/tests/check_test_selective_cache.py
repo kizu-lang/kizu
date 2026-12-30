@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -724,6 +725,166 @@ def test_r1_soundness_regressions(kizu: str, lib_dir: str, tmp: Path) -> None:
     print("case R1-M1 (unnormalized KIZU_LIB_DIR normalization): ok", flush=True)
 
 
+def test_virtual_io_mixed_cache(kizu: str, lib_dir: str, tmp: Path) -> None:
+    pkg = tmp / "vio_mixed_pkg"
+    cache = tmp / "vio_mixed_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    write_file(pkg / "kizu.toml", '[package]\nname = "vio_mixed_pkg"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n')
+    calc_path = pkg / "src/calc/calc.kizu"
+    test_path = pkg / "src/calc/calc_test.kizu"
+
+    def write_calc(delta: int) -> None:
+        write_file(
+            calc_path,
+            f"pub fn compute(x: i64) -> i64 {{\n"
+            f"    return x * 3 + {delta};\n"
+            f"}}\n",
+        )
+
+    def write_tests(expected_pure: int, virtual_payload: str, virtual_fail: bool = False) -> None:
+        extra_fail = '    testing::fail("forced virtual failure");\n' if virtual_fail else ""
+        write_file(
+            test_path,
+            "import std::fs;\n"
+            "import std::mem;\n"
+            "import std::process;\n"
+            "import std::testing;\n"
+            "import std::time;\n\n"
+            'test "t_pure_calc" {\n'
+            f"    testing::expect_equal<i64>({expected_pure}, compute(4));\n"
+            "}\n\n"
+            'test "t_virtual_io" {\n'
+            "    let allocator = mem::page_allocator();\n"
+            "    var state = try testing::virtual_io_new(allocator, time::instant(10), time::unix(100));\n"
+            "    defer state.deinit(allocator);\n"
+            "    let handle = testing::virtual_io(var state);\n"
+            "    try testing::advance(handle, time::millis(5));\n"
+            "    time::sleep(handle, time::millis(3));\n"
+            "    testing::expect_equal<i64>(18, time::monotonic_millis(handle));\n"
+            "    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(2));\n"
+            f'    try fs::write_file_atomic_alloc(handle, allocator, "/item", "{virtual_payload}");\n'
+            '    let out = try fs::read_file_alloc(handle, allocator, "/item", mem::Limit::Unlimited);\n'
+            "    defer out.deinit(allocator);\n"
+            f'    testing::expect_equal<[]u8>("{virtual_payload}", out.as_bytes());\n'
+            + extra_fail
+            + "}\n\n"
+            'test "t_env_real" {\n'
+            '    if process::env("KIZU_VIO_CACHE_TOKEN") |val| {\n'
+            '        testing::expect_equal<[]u8>("active", val);\n'
+            "    } else {\n"
+            '        testing::fail("missing token");\n'
+            "    }\n"
+            "}\n",
+        )
+
+    env_ok = {"KIZU_VIO_CACHE_TOKEN": "active"}
+    write_calc(1)
+    write_tests(13, "hello")
+
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_env=env_ok)
+    assert res.returncode == 0, f"vio mixed cold failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (0, 3, 2), f"vio mixed cold trace mismatch: {trace_raw}"
+    cfiles = list_test_cache_files(cache)
+    assert len(cfiles) == 1 and cfiles[0].read_bytes()[:8] == b"KZTCK001", f"unexpected cache format: {cfiles}"
+
+    time.sleep(0.05)
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_env=env_ok)
+    assert res.returncode == 0, f"vio mixed warm failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (1, 2, 2), f"vio mixed warm trace mismatch: {trace_raw}"
+
+    time.sleep(0.05)
+    write_tests(13, "updated-payload")
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_env=env_ok)
+    assert res.returncode == 0, f"vio-only edit failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (1, 2, 2), f"vio-only edit must keep pure test cached: {trace_raw}"
+
+    time.sleep(0.05)
+    write_calc(2)
+    write_tests(14, "updated-payload")
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_env=env_ok)
+    assert res.returncode == 0, f"pure dep edit failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (0, 3, 2), f"pure dep edit must rerun pure test: {trace_raw}"
+
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_env=env_ok)
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (1, 2, 2), f"post-pure-edit warm mismatch: {trace_raw}"
+
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_args=["--no-cache"], extra_env=env_ok)
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (0, 3, 2), f"--no-cache mismatch: {trace_raw}"
+
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_args=["--filter", "t_pure_calc"], extra_env=env_ok)
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (0, 1, 0), f"--filter pure cold mismatch: {trace_raw}"
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_args=["--filter", "t_pure_calc"], extra_env=env_ok)
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (1, 0, 0), f"--filter pure warm mismatch: {trace_raw}"
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_args=["--filter", "t_virtual_io"], extra_env=env_ok)
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (0, 1, 1), f"--filter virtual cold mismatch: {trace_raw}"
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_args=["--filter", "t_virtual_io"], extra_env=env_ok)
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (0, 1, 1), f"--filter virtual warm must rerun: {trace_raw}"
+
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_args=["--seed", "101"], extra_env=env_ok)
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (0, 3, 2), f"--seed 101 cold mismatch: {trace_raw}"
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_args=["--seed", "101"], extra_env=env_ok)
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (1, 2, 2), f"--seed 101 warm mismatch: {trace_raw}"
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_args=["--seed", "202"], extra_env=env_ok)
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (0, 3, 2), f"--seed 202 must isolate cache: {trace_raw}"
+
+    for opt_flag in ("--opt", "--opt=size"):
+        res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_args=[opt_flag], extra_env=env_ok)
+        assert res.returncode == 0, f"{opt_flag} cold failed:\n{res.stderr}"
+        assert parse_trace(trace_raw) == (0, 3, 2), f"{opt_flag} cold mismatch: {trace_raw}"
+        res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_args=[opt_flag], extra_env=env_ok)
+        assert res.returncode == 0
+        assert parse_trace(trace_raw) == (1, 2, 2), f"{opt_flag} warm mismatch: {trace_raw}"
+
+    res, trace_raw, _ = run_test(kizu, lib_dir, cache, str(pkg), extra_env={"KIZU_VIO_CACHE_TOKEN": "bad"})
+    assert res.returncode != 0, "env change must fail even with cached pure test"
+    assert parse_trace(trace_raw) == (1, 2, 2), f"env failure trace mismatch: {trace_raw}"
+
+    fail_cache = tmp / "vio_fail_cache"
+    fail_cache.mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+    write_tests(14, "updated-payload", virtual_fail=True)
+    res, trace_raw, _ = run_test(kizu, lib_dir, fail_cache, str(pkg), extra_env=env_ok)
+    assert res.returncode != 0, "failing virtual test must fail"
+    assert parse_trace(trace_raw) == (0, 3, 2), f"failing virtual run trace mismatch: {trace_raw}"
+    assert len(list_test_cache_files(fail_cache)) == 0, "failed run must not save cache file"
+    time.sleep(0.05)
+    write_tests(14, "updated-payload", virtual_fail=False)
+    res, trace_raw, _ = run_test(kizu, lib_dir, fail_cache, str(pkg), extra_env=env_ok)
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (0, 3, 2), f"post-failure run must not hit failed cache: {trace_raw}"
+
+    std_copy = tmp / "std_copy"
+    shutil.copytree(lib_dir, std_copy)
+    std_cache = tmp / "vio_std_cache"
+    std_cache.mkdir(parents=True, exist_ok=True)
+    res, trace_raw, _ = run_test(kizu, str(std_copy), std_cache, str(pkg), extra_env=env_ok)
+    assert res.returncode == 0, f"std copy cold failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (0, 3, 2), f"std copy cold mismatch: {trace_raw}"
+    res, trace_raw, _ = run_test(kizu, str(std_copy), std_cache, str(pkg), extra_env=env_ok)
+    assert res.returncode == 0
+    assert parse_trace(trace_raw) == (1, 2, 2), f"std copy warm mismatch: {trace_raw}"
+    time.sleep(0.05)
+    testing_mod = std_copy / "std/src/testing/testing.kizu"
+    original_std = testing_mod.read_text(encoding="utf-8")
+    testing_mod.write_text(
+        original_std.replace("if !condition {", "if !(condition) {"),
+        encoding="utf-8",
+    )
+    res, trace_raw, _ = run_test(kizu, str(std_copy), std_cache, str(pkg), extra_env=env_ok)
+    assert res.returncode == 0, f"std edit run failed:\n{res.stderr}"
+    assert parse_trace(trace_raw) == (0, 3, 2), f"std change must invalidate cached pure test: {trace_raw}"
+    print("case VIO-MIXED (pure + VirtualIo + env selective cache & KZTCK001): ok", flush=True)
+
+
 def main() -> int:
     repo = Path(__file__).resolve().parents[2]
     kizu = sys.argv[1] if len(sys.argv) > 1 else str(repo / "target/seed/stage1/bin/kizu")
@@ -734,6 +895,7 @@ def main() -> int:
         test_pure_core_cases(kizu, lib_dir, tmp)
         test_impure_soundness_cases(kizu, lib_dir, tmp)
         test_r1_soundness_regressions(kizu, lib_dir, tmp)
+        test_virtual_io_mixed_cache(kizu, lib_dir, tmp)
         run_synthetic_benchmark(kizu, lib_dir, tmp)
     print("check_test_selective_cache: ALL CASES PASSED", flush=True)
     return 0

@@ -1,0 +1,232 @@
+import std::crypto;
+import std::fmt;
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+import std::time;
+
+error ReplayError = fs::Error or io::Error or testing::VirtualIoError or mem::Error;
+
+struct ReplayTask {
+    delay_ms: i64,
+    observed_ms: i64,
+}
+
+fn run_replay_task(handle: Io, _allocator: Allocator, var task: ReplayTask) -> void {
+    time::sleep(handle, time::millis(task.delay_ms));
+    task.observed_ms = time::monotonic_millis(handle);
+}
+
+fn error_tag(err: fs::Error) -> []u8 {
+    return match err {
+        fs::Error::InvalidPath => "InvalidPath",
+        fs::Error::NotFound => "NotFound",
+        fs::Error::PermissionDenied => "PermissionDenied",
+        fs::Error::IsDirectory => "IsDirectory",
+        fs::Error::NotDirectory => "NotDirectory",
+        fs::Error::AlreadyExists => "AlreadyExists",
+        fs::Error::DirectoryNotEmpty => "DirectoryNotEmpty",
+        fs::Error::NoSpaceLeft => "NoSpaceLeft",
+        fs::Error::TooManyOpenFiles => "TooManyOpenFiles",
+        fs::Error::ReadFailed => "ReadFailed",
+        fs::Error::WriteFailed => "WriteFailed",
+        fs::Error::OutOfMemory => "OutOfMemory",
+        fs::Error::OperationFailed => "OperationFailed",
+        fs::Error::IoFailing => "IoFailing",
+        fs::Error::LimitExceeded => "LimitExceeded",
+        fs::Error::IoMismatch => "IoMismatch",
+    };
+}
+
+fn append_clock(handle: Io, allocator: Allocator, var log: string::String) -> mem::Error!void {
+    try log.append_bytes_alloc(allocator, "t=");
+    try fmt::append_i64_alloc(allocator, var log, time::monotonic_nanos(handle));
+    try log.append_byte_alloc(allocator, ',');
+    try fmt::append_i64_alloc(allocator, var log, time::unix_millis(handle));
+    try log.append_byte_alloc(allocator, '\n');
+    return;
+}
+
+fn append_meta(handle: Io, allocator: Allocator, path: []u8, var log: string::String) -> ReplayError!void {
+    try log.append_bytes_alloc(allocator, "meta:");
+    try log.append_bytes_alloc(allocator, path);
+    try log.append_byte_alloc(allocator, '=');
+    if fs::file_metadata(handle, path) |info| {
+        try fmt::append_u64_alloc(allocator, var log, info.id.device);
+        try log.append_byte_alloc(allocator, ':');
+        try fmt::append_u64_alloc(allocator, var log, info.id.inode);
+        try log.append_byte_alloc(allocator, ':');
+        try fmt::append_u64_alloc(allocator, var log, info.size);
+        try log.append_byte_alloc(allocator, ':');
+        if info.times.created |created| {
+            try fmt::append_i64_alloc(allocator, var log, created.as_millis());
+        }
+        try log.append_byte_alloc(allocator, ':');
+        if info.times.modified |modified| {
+            try fmt::append_i64_alloc(allocator, var log, modified.as_millis());
+        }
+    } else |err| {
+        try log.append_bytes_alloc(allocator, error_tag(err));
+    }
+    try log.append_byte_alloc(allocator, '\n');
+    return;
+}
+
+fn run_replay_script(allocator: Allocator) -> ReplayError!string::String {
+    var log = string::new_alloc(allocator);
+    errdefer log.deinit(allocator);
+
+    var state = try testing::virtual_io_new(allocator, time::instant(1000), time::unix(1700000000000));
+    defer state.deinit(allocator);
+    let handle = testing::virtual_io(var state);
+
+    try append_clock(handle, allocator, var log);
+    try fs::create_dir_all(handle, "/app/data");
+    try fs::write_file(handle, "/app/data/state", "seed-v0");
+    try append_meta(handle, allocator, "/app/data/state", var log);
+
+    try testing::advance(handle, time::millis(250));
+    try testing::inject_fs(handle, 0, testing::FsFault::DenyOpen);
+    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(3));
+    try testing::inject_fs(handle, 0, testing::FsFault::WriteFailed);
+    try testing::inject_fs(handle, 0, testing::FsFault::NoSpaceLeft);
+    try testing::inject_fs(handle, 0, testing::FsFault::SyncFailed);
+    try testing::inject_fs(handle, 0, testing::FsFault::CloseFailed);
+    try testing::inject_fs(handle, 0, testing::FsFault::RenameDenied);
+    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(4));
+    try testing::inject_fs(handle, 0, testing::FsFault::ReadFailed);
+
+    for 0..7 |step| {
+        try log.append_bytes_alloc(allocator, "atomic[");
+        try fmt::append_i64_alloc(allocator, var log, step);
+        try log.append_bytes_alloc(allocator, "]=");
+        if fs::write_file_atomic_alloc(handle, allocator, "/app/data/state", "seed-v1-final") {
+            try log.append_bytes_alloc(allocator, "ok\n");
+        } else |err| {
+            try log.append_bytes_alloc(allocator, error_tag(err));
+            try log.append_byte_alloc(allocator, '\n');
+        }
+        time::sleep(handle, time::millis(10));
+    }
+
+    try append_clock(handle, allocator, var log);
+    try append_meta(handle, allocator, "/app/data/state", var log);
+
+    try log.append_bytes_alloc(allocator, "read1=");
+    if fs::read_file_alloc(handle, allocator, "/app/data/state", mem::Limit::Unlimited) |data| {
+        defer data.deinit(allocator);
+        try log.append_bytes_alloc(allocator, data.as_bytes());
+    } else |err| {
+        try log.append_bytes_alloc(allocator, error_tag(err));
+    }
+    try log.append_byte_alloc(allocator, '\n');
+
+    try log.append_bytes_alloc(allocator, "read2=");
+    let final_bytes = try fs::read_file_alloc(handle, allocator, "/app/data/state", mem::Limit::Unlimited);
+    defer final_bytes.deinit(allocator);
+    try log.append_bytes_alloc(allocator, final_bytes.as_bytes());
+    try log.append_byte_alloc(allocator, '\n');
+
+    try testing::set_wall(handle, time::unix(1700000099999));
+    var writer = try fs::open_append(handle, "/app/data/journal");
+    errdefer writer.deinit();
+    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(2));
+    try testing::inject_fs(handle, 0, testing::FsFault::ZeroWrite);
+    let w1 = try writer.write(handle, "entry");
+    let w2 = try writer.write(handle, "try");
+    try writer.write_all(handle, "try!");
+    try writer.sync_all(handle);
+    try writer.close(handle);
+
+    try log.append_bytes_alloc(allocator, "journal=");
+    try fmt::append_i64_alloc(allocator, var log, w1);
+    try log.append_byte_alloc(allocator, ',');
+    try fmt::append_i64_alloc(allocator, var log, w2);
+    try log.append_byte_alloc(allocator, ',');
+    let journal = try fs::read_file_alloc(handle, allocator, "/app/data/journal", mem::Limit::Unlimited);
+    defer journal.deinit(allocator);
+    try log.append_bytes_alloc(allocator, journal.as_bytes());
+    try log.append_byte_alloc(allocator, '\n');
+
+    let entries = try fs::read_dir_alloc(handle, allocator, "/app/data");
+    defer entries.deinit(allocator);
+    var idx = 0;
+    while entries.at(idx) |entry| {
+        try log.append_bytes_alloc(allocator, "dir:");
+        try log.append_bytes_alloc(allocator, entry.name.as_bytes());
+        try log.append_byte_alloc(allocator, '=');
+        try log.append_bytes_alloc(allocator, entry.path.as_bytes());
+        try log.append_byte_alloc(allocator, '\n');
+        idx = idx + 1;
+    }
+
+    var stream = try fs::open_dir(handle, "/app/data");
+    defer stream.close(handle);
+    var item = string::new_alloc(allocator);
+    defer item.deinit(allocator);
+    while try stream.next(handle, allocator, var item) |_| {
+        try log.append_bytes_alloc(allocator, "stream:");
+        try log.append_bytes_alloc(allocator, item.as_bytes());
+        try log.append_byte_alloc(allocator, '\n');
+    }
+
+    try append_meta(handle, allocator, "/app/data/journal", var log);
+    var task = ReplayTask { delay_ms: 15, observed_ms: 0 };
+    var future = try io::async<ReplayTask>(handle, allocator, run_replay_task, var task);
+    future.await();
+    future.deinit(allocator);
+    try log.append_bytes_alloc(allocator, "async=");
+    try fmt::append_i64_alloc(allocator, var log, task.observed_ms);
+    try log.append_byte_alloc(allocator, '\n');
+    try append_clock(handle, allocator, var log);
+    return move log;
+}
+
+test "virtual io repeated fault and clock replays match bit-for-bit" {
+    let allocator = mem::page_allocator();
+    let first = try run_replay_script(allocator);
+    defer first.deinit(allocator);
+    let second = try run_replay_script(allocator);
+    defer second.deinit(allocator);
+    let third = try run_replay_script(allocator);
+    defer third.deinit(allocator);
+
+    testing::expect_equal<[]u8>(first.as_bytes(), second.as_bytes());
+    testing::expect_equal<[]u8>(first.as_bytes(), third.as_bytes());
+
+    var hash_a = [32]u8{};
+    var hash_b = [32]u8{};
+    let view_a = hash_a.as_mut_bytes();
+    let view_b = hash_b.as_mut_bytes();
+    crypto::blake3(first.as_bytes(), var view_a);
+    crypto::blake3(second.as_bytes(), var view_b);
+    testing::expect_equal<[]u8>(view_a, view_b);
+
+    let expected_full =
+        \\t=1000000000,1700000000000
+        \\meta:/app/data/state=1:5:7:1700000000000:1700000000000
+        \\atomic[0]=PermissionDenied
+        \\atomic[1]=WriteFailed
+        \\atomic[2]=NoSpaceLeft
+        \\atomic[3]=OperationFailed
+        \\atomic[4]=OperationFailed
+        \\atomic[5]=PermissionDenied
+        \\atomic[6]=ok
+        \\t=1320000000,1700000000320
+        \\meta:/app/data/state=1:11:13:1700000000310:1700000000310
+        \\read1=ReadFailed
+        \\read2=seed-v1-final
+        \\journal=2,0,entry!
+        \\dir:journal=/app/data/journal
+        \\dir:state=/app/data/state
+        \\stream:state
+        \\stream:journal
+        \\meta:/app/data/journal=1:12:6:1700000099999:1700000099999
+        \\async=1335
+        \\t=1335000000,1700000100014
+        \\
+    ;
+    testing::expect_equal<[]u8>(expected_full, first.as_bytes());
+}

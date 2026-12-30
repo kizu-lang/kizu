@@ -1,0 +1,200 @@
+import std::fs;
+import std::mem;
+import std::testing;
+import std::time;
+
+error AtomicTestError = fs::Error or testing::VirtualIoError;
+
+fn expect_preserved(handle: Io, allocator: Allocator, path: []u8, expected: []u8, inode: u64, mtime_ms: i64) -> fs::Error!void {
+    let contents = try fs::read_file_alloc(handle, allocator, path, mem::Limit::Unlimited);
+    defer contents.deinit(allocator);
+    testing::expect_equal<[]u8>(expected, contents.as_bytes());
+    let info = try fs::file_metadata(handle, path);
+    testing::expect_equal<u64>(inode, info.id.inode);
+    if info.times.modified |modified| {
+        testing::expect_equal<i64>(mtime_ms, modified.as_millis());
+    } else {
+        testing::fail("missing mtime");
+    }
+    let entries = try fs::read_dir_alloc(handle, allocator, "/");
+    defer entries.deinit(allocator);
+    testing::expect_equal<i64>(2, entries.len());
+    return;
+}
+
+fn run_atomic_fault_matrix(var slab: mem::Slab) -> AtomicTestError!void {
+    let allocator = mem::slab_try_allocator(var slab);
+    var state = try testing::virtual_io_new(allocator, time::instant(0), time::unix(100));
+    defer state.deinit(allocator);
+    let handle = testing::virtual_io(var state);
+
+    try fs::write_file(handle, "/config", "version-1");
+    let baseline = try fs::file_metadata(handle, "/config");
+    let base_inode = baseline.id.inode;
+    try testing::set_wall(handle, time::unix(200));
+
+    try testing::inject_fs(handle, 0, testing::FsFault::DenyOpen);
+    if fs::write_file_atomic_alloc(handle, allocator, "/config", "denied") {
+        testing::fail("atomic write survived DenyOpen");
+    } else |err| {
+        testing::expect(err == fs::Error::PermissionDenied);
+    }
+    try expect_preserved(handle, allocator, "/config", "version-1", base_inode, 100);
+
+    try testing::inject_fs(handle, 0, testing::FsFault::ZeroWrite);
+    if fs::write_file_atomic_alloc(handle, allocator, "/config", "zeroed") {
+        testing::fail("atomic write survived ZeroWrite");
+    } else |err| {
+        testing::expect(err == fs::Error::WriteFailed);
+    }
+    try expect_preserved(handle, allocator, "/config", "version-1", base_inode, 100);
+
+    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(2));
+    try testing::inject_fs(handle, 0, testing::FsFault::WriteFailed);
+    if fs::write_file_atomic_alloc(handle, allocator, "/config", "partial-fail") {
+        testing::fail("atomic write survived ShortWrite + WriteFailed");
+    } else |err| {
+        testing::expect(err == fs::Error::WriteFailed);
+    }
+    try expect_preserved(handle, allocator, "/config", "version-1", base_inode, 100);
+
+    try testing::inject_fs(handle, 0, testing::FsFault::NoSpaceLeft);
+    if fs::write_file_atomic_alloc(handle, allocator, "/config", "no-space") {
+        testing::fail("atomic write survived NoSpaceLeft");
+    } else |err| {
+        testing::expect(err == fs::Error::NoSpaceLeft);
+    }
+    try expect_preserved(handle, allocator, "/config", "version-1", base_inode, 100);
+
+    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(3));
+    try testing::inject_fs(handle, 0, testing::FsFault::NoSpaceLeft);
+    if fs::write_file_atomic_alloc(handle, allocator, "/config", "partial-nospace") {
+        testing::fail("atomic write survived ShortWrite + NoSpaceLeft");
+    } else |err| {
+        testing::expect(err == fs::Error::NoSpaceLeft);
+    }
+    try expect_preserved(handle, allocator, "/config", "version-1", base_inode, 100);
+
+    try testing::inject_fs(handle, 0, testing::FsFault::SyncFailed);
+    if fs::write_file_atomic_alloc(handle, allocator, "/config", "sync-fail") {
+        testing::fail("atomic write survived SyncFailed");
+    } else |err| {
+        testing::expect(err == fs::Error::OperationFailed);
+    }
+    try expect_preserved(handle, allocator, "/config", "version-1", base_inode, 100);
+
+    try testing::inject_fs(handle, 0, testing::FsFault::CloseFailed);
+    if fs::write_file_atomic_alloc(handle, allocator, "/config", "close-fail") {
+        testing::fail("atomic write survived CloseFailed");
+    } else |err| {
+        testing::expect(err == fs::Error::OperationFailed);
+    }
+    try expect_preserved(handle, allocator, "/config", "version-1", base_inode, 100);
+
+    try testing::inject_fs(handle, 0, testing::FsFault::RenameDenied);
+    if fs::write_file_atomic_alloc(handle, allocator, "/config", "rename-fail") {
+        testing::fail("atomic write survived RenameDenied");
+    } else |err| {
+        testing::expect(err == fs::Error::PermissionDenied);
+    }
+    try expect_preserved(handle, allocator, "/config", "version-1", base_inode, 100);
+
+    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(2));
+    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(3));
+    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(1));
+    try fs::write_file_atomic_alloc(handle, allocator, "/config", "version-2-ok");
+    let updated = try fs::file_metadata(handle, "/config");
+    testing::expect(updated.id.inode > base_inode);
+    try expect_preserved(handle, allocator, "/config", "version-2-ok", updated.id.inode, 200);
+
+    try testing::set_wall(handle, time::unix(300));
+    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(4));
+    region r(mem::page_backing()) {
+        try fs::write_file_atomic(handle, var r, "/config", "version-3-region");
+    }
+    let final_meta = try fs::file_metadata(handle, "/config");
+    testing::expect(final_meta.id.inode > updated.id.inode);
+    try expect_preserved(handle, allocator, "/config", "version-3-region", final_meta.id.inode, 300);
+    return;
+}
+
+test "virtual io atomic replacement survives every injected fault without leaving temp files or leaks" {
+    var slab = mem::slab(mem::page_backing());
+    defer slab.deinit();
+    try run_atomic_fault_matrix(var slab);
+    testing::expect_equal<i64>(0, slab.bytes_live());
+}
+
+test "virtual io atomic replacement preserves original file on caller and state OOM" {
+    var state_storage = [4096]u8{};
+    let state_view = state_storage.as_mut_bytes();
+    let state_alloc = mem::fixed_buffer(var state_view);
+    var state = try testing::virtual_io_new(state_alloc, time::instant(0), time::unix(10));
+    defer state.deinit(state_alloc);
+    let handle = testing::virtual_io(var state);
+
+    let page = mem::page_allocator();
+    try fs::write_file(handle, "/state", "intact");
+    let before = try fs::file_metadata(handle, "/state");
+
+    var tiny_storage = [8]u8{};
+    let tiny_view = tiny_storage.as_mut_bytes();
+    let tiny_alloc = mem::fixed_buffer(var tiny_view);
+    if fs::write_file_atomic_alloc(handle, tiny_alloc, "/state", "next") {
+        testing::fail("caller OOM succeeded");
+    } else |err| {
+        testing::expect(err == fs::Error::OutOfMemory);
+    }
+    try expect_preserved(handle, page, "/state", "intact", before.id.inode, 10);
+
+    var oversized = [6000]u8{};
+    let payload = oversized.as_mut_bytes();
+    for 0..mem::len(payload) |i| {
+        payload[i] = 'a';
+    }
+    if fs::write_file_atomic_alloc(handle, page, "/state", payload) {
+        testing::fail("state OOM succeeded");
+    } else |err| {
+        testing::expect(err == fs::Error::OutOfMemory);
+    }
+    try expect_preserved(handle, page, "/state", "intact", before.id.inode, 10);
+}
+
+test "virtual io atomic replacement handles sibling collisions alongside injected faults" {
+    let allocator = mem::page_allocator();
+    var state = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));
+    defer state.deinit(allocator);
+    let handle = testing::virtual_io(var state);
+
+    try fs::write_file(handle, "target", "steady");
+    let digits = "0123456789abcdef";
+    var name = [28]u8{};
+    let bytes = name.as_mut_bytes();
+    let prefix = ".target.tmp-000000000000000";
+    for 0..mem::len(prefix) |i| {
+        bytes[i] = prefix[i];
+    }
+    for 0..16 |i| {
+        bytes[27] = digits[i];
+        try fs::write_file(handle, bytes, "taken");
+    }
+
+    try testing::inject_fs(handle, 0, testing::FsFault::DenyOpen);
+    if fs::write_file_atomic_alloc(handle, allocator, "target", "blocked") {
+        testing::fail("colliding atomic write succeeded");
+    } else |err| {
+        testing::expect(err == fs::Error::AlreadyExists);
+    }
+    if fs::write_file_atomic_alloc(handle, allocator, "target", "denied-next") {
+        testing::fail("queued DenyOpen should not be consumed by AlreadyExists");
+    } else |err| {
+        testing::expect(err == fs::Error::PermissionDenied);
+    }
+    let still_steady = try fs::read_file_alloc(handle, allocator, "target", mem::Limit::Unlimited);
+    defer still_steady.deinit(allocator);
+    testing::expect_equal<[]u8>("steady", still_steady.as_bytes());
+    try fs::write_file_atomic_alloc(handle, allocator, "target", "replaced");
+    let updated = try fs::read_file_alloc(handle, allocator, "target", mem::Limit::Unlimited);
+    defer updated.deinit(allocator);
+    testing::expect_equal<[]u8>("replaced", updated.as_bytes());
+}
