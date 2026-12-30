@@ -372,17 +372,184 @@ def exercise_virtual_io(invoke, root):
             str(wasm),
         ], check=True, timeout=5)
 
+    replay = root / "virtual-replay.kizu"
+    replay.write_text(
+        'import std::crypto;\n'
+        'import std::fmt;\n'
+        'import std::fs;\n'
+        'import std::mem;\n'
+        'import std::string;\n'
+        'import std::testing;\n'
+        'import std::time;\n'
+        'error ReplayFailure = testing::VirtualIoError or fs::Error or mem::Error;\n'
+        'fn tag(err: fs::Error) -> []u8 {\n'
+        '    return match err {\n'
+        '        fs::Error::PermissionDenied => "PermissionDenied",\n'
+        '        fs::Error::ReadFailed => "ReadFailed",\n'
+        '        fs::Error::WriteFailed => "WriteFailed",\n'
+        '        fs::Error::NoSpaceLeft => "NoSpaceLeft",\n'
+        '        _ => "Other",\n'
+        '    };\n'
+        '}\n'
+        'fn script(allocator: Allocator) -> ReplayFailure!string::String {\n'
+        '    var out = string::new_alloc(allocator);\n'
+        '    errdefer out.deinit(allocator);\n'
+        '    var state = try testing::virtual_io_new(allocator, time::instant(10), time::unix(500));\n'
+        '    defer state.deinit(allocator);\n'
+        '    let handle = testing::virtual_io(var state);\n'
+        '    try fs::create_dir_all(handle, "/work/sub");\n'
+        '    try fs::write_file(handle, "/work/sub/a", "alpha");\n'
+        '    try testing::advance(handle, time::millis(15));\n'
+        '    try testing::inject_fs(handle, 1, testing::FsFault::WriteFailed);\n'
+        '    try testing::inject_fs(handle, 0, testing::FsFault::ShortWrite(2));\n'
+        '    try testing::inject_fs(handle, 0, testing::FsFault::NoSpaceLeft);\n'
+        '    try testing::inject_fs(handle, 0, testing::FsFault::ReadFailed);\n'
+        '    try testing::inject_fs(handle, 0, testing::FsFault::RenameDenied);\n'
+        '    try fs::write_file(handle, "/work/sub/b", "beta");\n'
+        '    if fs::write_file(handle, "/work/sub/b", "fail") {} else |err| {\n'
+        '        try out.append_bytes_alloc(allocator, tag(err));\n'
+        '        try out.append_byte_alloc(allocator, \'\\n\');\n'
+        '    }\n'
+        '    if fs::write_file(handle, "/work/sub/b", "short") {} else |err| {\n'
+        '        try out.append_bytes_alloc(allocator, tag(err));\n'
+        '        try out.append_byte_alloc(allocator, \'\\n\');\n'
+        '    }\n'
+        '    if fs::write_file(handle, "/work/sub/b", "full") {} else |err| {\n'
+        '        try out.append_bytes_alloc(allocator, tag(err));\n'
+        '        try out.append_byte_alloc(allocator, \'\\n\');\n'
+        '    }\n'
+        '    try fs::write_file(handle, "/work/sub/b", "restored");\n'
+        '    if fs::read_file_alloc(handle, allocator, "/work/sub/b", mem::Limit::Unlimited) |d| {\n'
+        '        d.deinit(allocator);\n'
+        '    } else |err| {\n'
+        '        try out.append_bytes_alloc(allocator, tag(err));\n'
+        '        try out.append_byte_alloc(allocator, \'\\n\');\n'
+        '    }\n'
+        '    if fs::rename(handle, "/work/sub/b", "/work/sub/c") {} else |err| {\n'
+        '        try out.append_bytes_alloc(allocator, tag(err));\n'
+        '        try out.append_byte_alloc(allocator, \'\\n\');\n'
+        '    }\n'
+        '    try fs::rename(handle, "/work/sub/b", "/work/sub/c");\n'
+        '    time::sleep(handle, time::millis(7));\n'
+        '    let entries = try fs::read_dir_alloc(handle, allocator, "/work/sub");\n'
+        '    defer entries.deinit(allocator);\n'
+        '    var i = 0;\n'
+        '    while entries.at(i) |entry| {\n'
+        '        try out.append_bytes_alloc(allocator, entry.name.as_bytes());\n'
+        '        try out.append_byte_alloc(allocator, \'=\');\n'
+        '        let body = try fs::read_file_alloc(handle, allocator, entry.path.as_bytes(), mem::Limit::Unlimited);\n'
+        '        defer body.deinit(allocator);\n'
+        '        try out.append_bytes_alloc(allocator, body.as_bytes());\n'
+        '        try out.append_byte_alloc(allocator, \'\\n\');\n'
+        '        i = i + 1;\n'
+        '    }\n'
+        '    try fmt::append_i64_alloc(allocator, var out, time::monotonic_nanos(handle));\n'
+        '    try out.append_byte_alloc(allocator, \',\');\n'
+        '    try fmt::append_i64_alloc(allocator, var out, time::unix_millis(handle));\n'
+        '    return move out;\n'
+        '}\n'
+        'fn main() -> ReplayFailure!void {\n'
+        '    let allocator = mem::page_allocator();\n'
+        '    let a = try script(allocator);\n'
+        '    defer a.deinit(allocator);\n'
+        '    let b = try script(allocator);\n'
+        '    defer b.deinit(allocator);\n'
+        '    testing::expect(mem::equal_bytes(a.as_bytes(), b.as_bytes()));\n'
+        '    var digest = [32]u8{};\n'
+        '    let view = digest.as_mut_bytes();\n'
+        '    crypto::blake3(a.as_bytes(), var view);\n'
+        '    let hex = "0123456789abcdef";\n'
+        '    var encoded = string::new_alloc(allocator);\n'
+        '    defer encoded.deinit(allocator);\n'
+        '    for 0..32 |index| {\n'
+        '        let byte = view[index];\n'
+        '        try encoded.append_byte_alloc(allocator, hex[cast<i64>(byte >> 4)]);\n'
+        '        try encoded.append_byte_alloc(allocator, hex[cast<i64>(byte & 15)]);\n'
+        '    }\n'
+        '    print(a.as_bytes());\n'
+        '    print(encoded.as_bytes());\n'
+        '    return;\n'
+        '}\n', encoding="utf-8",
+    )
+    replay_native = root / ("virtual-replay.exe" if os.name == "nt" else "virtual-replay")
+    invoke("build", "--target", "native", "-o", replay_native, replay)
+    native_run = subprocess.run([replay_native], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    assert native_run.returncode == 0 and native_run.stderr == b"", native_run
+    assert native_run.stdout, "empty replay transcript"
+    replay_wasm = root / "virtual-replay.wasm"
+    for flags in ((), ("--opt",), ("--opt=size",)):
+        invoke("build", "--target", "wasm32-wasi", "--emit", "wasm", *flags, "-o", replay_wasm, replay)
+        wasi_run = subprocess.run([
+            "node", "-e",
+            "const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));"
+            "let mem = null;"
+            "const chunks = [];"
+            "const imports = WebAssembly.Module.imports(mod).map(({name}) => name);"
+            "const host = Object.fromEntries(imports.map((name) => {"
+            "  if (name === 'fd_write') {"
+            "    return [name, (fd, iovs, count, nwritten) => {"
+            "      if (fd !== 1) throw Error('unexpected fd_write fd: ' + fd);"
+            "      const dv = new DataView(mem.buffer);"
+            "      let total = 0;"
+            "      for (let i = 0; i < count; i++) {"
+            "        const ptr = dv.getUint32(iovs + i * 8, true);"
+            "        const len = dv.getUint32(iovs + i * 8 + 4, true);"
+            "        chunks.push(Buffer.from(new Uint8Array(mem.buffer, ptr, len)));"
+            "        total += len;"
+            "      }"
+            "      dv.setUint32(nwritten, total, true);"
+            "      return 0;"
+            "    }];"
+            "  }"
+            "  return [name, () => { throw Error('unexpected WASI call: ' + name); }];"
+            "}));"
+            "const inst = new WebAssembly.Instance(mod, {wasi_snapshot_preview1: host});"
+            "mem = inst.exports.memory;"
+            "inst.exports._start();"
+            "process.stdout.write(Buffer.concat(chunks));",
+            str(replay_wasm),
+        ], capture_output=True, timeout=5)
+        assert wasi_run.returncode == 0 and wasi_run.stderr == b"", (flags, wasi_run)
+        assert wasi_run.stdout == native_run.stdout, (flags, wasi_run.stdout, native_run.stdout)
+
+    browser_pure = root / "virtual-browser-pure.kizu"
+    browser_pure.write_text(
+        'import std::mem;\n'
+        'import std::testing;\n'
+        'import std::time;\n'
+        'fn main() -> testing::VirtualIoError!void {\n'
+        '    let allocator = mem::page_allocator();\n'
+        '    var state = try testing::virtual_io_new(allocator, time::instant(0), time::unix(0));\n'
+        '    defer state.deinit(allocator);\n'
+        '    let handle = testing::virtual_io(var state);\n'
+        '    try testing::inject_fs(handle, 0, testing::FsFault::DenyOpen);\n'
+        '    try testing::advance(handle, time::millis(5));\n'
+        '    return;\n'
+        '}\n', encoding="utf-8",
+    )
+    browser_wasm = root / "virtual-browser-pure.wasm"
+    invoke("build", "--target", "wasm32-browser", "--emit", "wasm", "-o", browser_wasm, browser_pure)
+    subprocess.run([
+        "node", "-e",
+        "const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));"
+        "const inst = new WebAssembly.Instance(mod, {kizu: {write() { throw Error('unexpected output'); }}});"
+        "if (inst.exports.kizu_start() !== 0) throw Error('non-zero exit');",
+        str(browser_wasm),
+    ], check=True, timeout=5)
+
     program = root / "virtual-owner.kizu"
     setup = (
         '    let allocator = std::mem::page_allocator();\n'
         '    var state = try std::testing::virtual_io_new(allocator, std::time::instant(0), std::time::unix(0));\n'
     )
     for target, operation, capability in (
-        ("wasm32-browser", 'try std::fs::write_file(handle, "out", "data");', "std::fs"),
-        ("wasm32-wasi", 'let file = try std::fs::create(handle, "out"); file.deinit();', "std::fs::File"),
+        ("wasm32-browser", 'try std::testing::inject_fs(handle, 0, std::testing::FsFault::DenyOpen); try std::fs::write_file(handle, "out", "data");', "std::fs"),
+        ("wasm32-wasi", 'try std::testing::inject_fs(handle, 0, std::testing::FsFault::DenyOpen); let file = try std::fs::create(handle, "out"); file.deinit();', "std::fs::File"),
         ("wasm32-wasi", 'let dir = try std::fs::open_dir(handle, "."); dir.deinit();', "std::fs::ReadDir"),
         ("wasm32-wasi", 'let _ = try std::fs::file_metadata(handle, ".");', "std::fs::FileMetadata"),
         ("wasm32-wasi", 'try std::fs::write_file_atomic_alloc(handle, allocator, "out", "data");', "std::fs::File"),
+        ("wasm32-wasi", 'try std::fs::set_permissions(handle, ".", 0o755);', "std::fs::set_permissions"),
+        ("wasm32-wasi", 'let tmp = try std::fs::temp_dir_alloc(handle, allocator); tmp.deinit(allocator);', "std::fs::temp_dir"),
     ):
         program.write_text(
             'import std;\n'
