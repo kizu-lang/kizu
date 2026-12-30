@@ -1255,6 +1255,193 @@ fn missing_marker() -> i32 {
     invoke("check", generated, error="which C cannot receive")
 
 
+def parse_cache_status(output):
+    summary = {"kinds": {}}
+    for line in output.splitlines():
+        if line.startswith("cache dir: "):
+            summary["dir"] = line[len("cache dir: "):]
+        elif line.startswith("entries: "):
+            summary["entries"] = int(line[len("entries: "):])
+        elif line.startswith("size bytes: "):
+            summary["size_bytes"] = int(line[len("size bytes: "):])
+        elif line.startswith("max bytes: "):
+            summary["max_bytes"] = int(line[len("max bytes: "):])
+        elif ": " in line and " entries, " in line and line.endswith(" bytes"):
+            kind, rest = line.split(": ", 1)
+            count_part, size_part = rest.split(" entries, ", 1)
+            summary["kinds"][kind] = (int(count_part), int(size_part[:-len(" bytes")]))
+    return summary
+
+
+def exercise_cache_accounting_and_prune(kizu, root):
+    pkg = root / "cache_pkg"
+    (pkg / "src" / "util").mkdir(parents=True)
+    (pkg / "kizu.toml").write_text('[package]\nname = "cache_pkg"\n', encoding="utf-8")
+    def util_source(multiplier, bonus):
+        helpers = [f"fn step_{i}(x: i64) -> i64 {{ return x + {i + 1}; }}" for i in range(34)]
+        calls = " + ".join(f"step_{i}(x)" for i in range(34))
+        return "\n".join(helpers) + f"\npub fn compute(x: i64) -> i64 {{ return x * {multiplier} + {bonus} + ({calls}) % 7; }}\n"
+
+    (pkg / "src" / "util" / "util.kizu").write_text(util_source(3, 7), encoding="utf-8")
+    (pkg / "src" / "main.kizu").write_text(
+        "import cache_pkg::util;\n"
+        "pub fn main() { print(util::compute(5)); }\n",
+        encoding="utf-8",
+    )
+    (pkg / "src" / "main_test.kizu").write_text(
+        "import cache_pkg::util;\n"
+        "import std::testing;\n"
+        'test "compute works" { testing::expect(util::compute(5) > 0); }\n',
+        encoding="utf-8",
+    )
+
+    cache_dir = root / "isolated_cache"
+    foreign_file = cache_dir / "other-tool" / "keep.bin"
+    foreign_file.parent.mkdir(parents=True)
+    foreign_file.write_bytes(b"keep-foreign-tool-bytes")
+    pkg_marker = cache_dir / "packages" / "0123456789abcdef" / ".kizu-verified"
+    pkg_marker.parent.mkdir(parents=True)
+    pkg_marker.write_text("0123456789abcdef", encoding="utf-8")
+    foreign_lock = cache_dir / "foreign.lock"
+    foreign_lock.write_text("locked", encoding="utf-8")
+    orphan_dwarf = cache_dir / "orphan.out.dwarf"
+    orphan_dwarf.write_bytes(b"orphan-dwarf-payload")
+
+    def run_cached(*args, extra_env=None):
+        env = {**os.environ, "KIZU_CACHE_DIR": str(cache_dir)}
+        if extra_env:
+            env.update(extra_env)
+        result = subprocess.run(
+            [str(kizu), *map(str, args)], cwd=root, env=env, text=True,
+            capture_output=True, timeout=60,
+        )
+        assert result.returncode == 0, f"{args!r}\nstdout: {result.stdout}\nstderr: {result.stderr}"
+        return result
+
+    suffix = ".exe" if os.name == "nt" else ""
+    run_cached("build", "--target", "native", "--opt", "-o", root / f"cache_opt{suffix}", pkg)
+    run_cached("build", "--target", "native", "-o", root / f"cache_dev{suffix}", pkg)
+    run_cached("test", pkg)
+
+    for layer in ("mod-v1", "cg-v1", "opt-v1", "test-v1"):
+        layer_path = cache_dir / layer
+        assert layer_path.is_dir(), f"missing layer dir {layer}"
+        assert any(p.is_file() and p.name.endswith(".v1") for p in layer_path.rglob("*")), layer
+
+    status = parse_cache_status(run_cached("cache", "status").stdout)
+    for layer in ("mod-v1", "cg-v1", "opt-v1", "test-v1", "native-orphan"):
+        assert layer in status["kinds"], (layer, status)
+        assert status["kinds"][layer][0] >= 1 and status["kinds"][layer][1] > 0, (layer, status)
+
+    actual_layer_bytes = 0
+    actual_layer_entries = 0
+    for layer in ("mod-v1", "cg-v1", "opt-v1", "test-v1"):
+        for p in (cache_dir / layer).rglob("*.v1"):
+            if p.is_file() and not p.name.startswith("."):
+                actual_layer_entries += 1
+                actual_layer_bytes += p.stat().st_size
+    reported_layer_entries = sum(status["kinds"][layer][0] for layer in ("mod-v1", "cg-v1", "opt-v1", "test-v1"))
+    reported_layer_bytes = sum(status["kinds"][layer][1] for layer in ("mod-v1", "cg-v1", "opt-v1", "test-v1"))
+    assert reported_layer_entries == actual_layer_entries, (reported_layer_entries, actual_layer_entries)
+    assert reported_layer_bytes == actual_layer_bytes, (reported_layer_bytes, actual_layer_bytes)
+    assert status["size_bytes"] >= actual_layer_bytes + len(b"orphan-dwarf-payload")
+
+    override_status = parse_cache_status(
+        run_cached("cache", "status", extra_env={"KIZU_CACHE_MAX_BYTES": "12345678"}).stdout
+    )
+    assert override_status["max_bytes"] == 12345678, override_status
+    for bad in ("0", "-5", "not-a-number"):
+        fallback = parse_cache_status(
+            run_cached("cache", "status", extra_env={"KIZU_CACHE_MAX_BYTES": bad}).stdout
+        )
+        assert fallback["max_bytes"] == status["max_bytes"], (bad, fallback)
+
+    before_prune = parse_cache_status(run_cached("cache", "status").stdout)
+    assert before_prune["entries"] > 0 and before_prune["size_bytes"] > 0, before_prune
+    prune_out = run_cached("cache", "prune").stdout.strip()
+    want_prune = f"cache pruned: removed {before_prune['entries']} entries, freed {before_prune['size_bytes']} bytes"
+    assert prune_out == want_prune, (prune_out, want_prune)
+
+    after_prune = parse_cache_status(run_cached("cache", "status").stdout)
+    assert after_prune["entries"] == 0 and after_prune["size_bytes"] == 0 and not after_prune["kinds"], after_prune
+    for layer in ("mod-v1", "cg-v1", "opt-v1", "test-v1"):
+        assert not (cache_dir / layer).exists(), layer
+    assert not orphan_dwarf.exists()
+    assert not (cache_dir / "size-ledger.v1").exists()
+    assert foreign_file.read_bytes() == b"keep-foreign-tool-bytes"
+    assert pkg_marker.read_text(encoding="utf-8") == "0123456789abcdef"
+    assert foreign_lock.read_text(encoding="utf-8") == "locked"
+
+    run_cached("build", "--target", "native", "--opt", "-o", root / f"cache_opt2{suffix}", pkg)
+    run_cached("build", "--target", "native", "-o", root / f"cache_dev2{suffix}", pkg)
+    before_evict = parse_cache_status(run_cached("cache", "status").stdout)
+    tight_limit = max(1, before_evict["size_bytes"] // 2)
+    (pkg / "src" / "util" / "util.kizu").write_text(util_source(4, 9), encoding="utf-8")
+    run_cached(
+        "build", "--target", "native", "-o", root / f"cache_tight{suffix}", pkg,
+        extra_env={"KIZU_CACHE_MAX_BYTES": str(tight_limit)},
+    )
+    after_evict = parse_cache_status(
+        run_cached("cache", "status", extra_env={"KIZU_CACHE_MAX_BYTES": str(tight_limit)}).stdout
+    )
+    assert after_evict["size_bytes"] <= tight_limit, (after_evict, tight_limit)
+    assert after_evict["size_bytes"] < before_evict["size_bytes"], (after_evict, before_evict)
+    pkg_alt = root / "cache_pkg_alt"
+    (pkg_alt / "src" / "util").mkdir(parents=True)
+    (pkg_alt / "kizu.toml").write_text(
+        '[package]\nname = "cache_pkg_alt"\nversion = "0.1.0"\n\n[modules]\npaths = ["src"]\n',
+        encoding="utf-8",
+    )
+    (pkg_alt / "src" / "util" / "util.kizu").write_text(util_source(5, 11), encoding="utf-8")
+    (pkg_alt / "src" / "main.kizu").write_text(
+        'import cache_pkg_alt::util;\npub fn main() { print(util::compute(2)); }\n',
+        encoding="utf-8",
+    )
+    cold_pair = []
+    for idx, target_pkg in enumerate((pkg, pkg_alt)):
+        cold_bin = root / f"cache_cold_out_{idx}" / f"app{suffix}"
+        cold_env = dict(os.environ, KIZU_CACHE_DIR=str(root / f"cache_cold_dir_{idx}"), KIZU_NO_EMBED_CACHE="1")
+        cold_res = subprocess.run(
+            [str(kizu), "build", "--target", "native", "--opt", "-o", str(cold_bin), str(target_pkg)],
+            cwd=root, env=cold_env, text=True, capture_output=True, timeout=120,
+        )
+        assert cold_res.returncode == 0, cold_res.stderr
+        cold_pair.append((target_pkg, cold_bin.read_bytes()))
+    parallel_env = dict(os.environ, KIZU_CACHE_DIR=str(cache_dir), KIZU_CACHE_MAX_BYTES="65536", KIZU_JOBS="1")
+    for round_idx in range(2):
+        procs = []
+        items = []
+        for slot, (target_pkg, want_bytes) in enumerate(cold_pair):
+            out_bin = root / f"cache_par_out_{round_idx}_{slot}" / f"app{suffix}"
+            items.append((out_bin, want_bytes))
+            procs.append(subprocess.Popen(
+                [str(kizu), "build", "--target", "native", "--opt", "-o", str(out_bin), str(target_pkg)],
+                cwd=root, env=parallel_env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+        for proc, (out_bin, want_bytes) in zip(procs, items):
+            stdout, stderr = proc.communicate(timeout=120)
+            assert proc.returncode == 0, (round_idx, stdout, stderr)
+            assert out_bin.read_bytes() == want_bytes, (round_idx, out_bin)
+    after_par = parse_cache_status(
+        run_cached("cache", "status", extra_env={"KIZU_CACHE_MAX_BYTES": "65536"}).stdout
+    )
+    assert after_par["size_bytes"] <= 65536 * 2, after_par
+    tight_run = run_cached("run", pkg, extra_env={"KIZU_CACHE_MAX_BYTES": "65536"})
+    assert tight_run.stdout.strip() == "31", tight_run.stdout
+    tight_test = run_cached("test", pkg, extra_env={"KIZU_CACHE_MAX_BYTES": "65536"})
+    assert "test: ok" in tight_test.stdout, tight_test.stdout
+    assert not list(cache_dir.glob("artifact-*")), list(cache_dir.glob("artifact-*"))
+    after_tight_exec = parse_cache_status(
+        run_cached("cache", "status", extra_env={"KIZU_CACHE_MAX_BYTES": "65536"}).stdout
+    )
+    assert after_tight_exec["size_bytes"] <= 65536, after_tight_exec
+    assert foreign_file.read_bytes() == b"keep-foreign-tool-bytes"
+    assert pkg_marker.read_text(encoding="utf-8") == "0123456789abcdef"
+    assert foreign_lock.read_text(encoding="utf-8") == "locked"
+    run_cached("cache", "prune")
+    assert parse_cache_status(run_cached("cache", "status").stdout)["entries"] == 0
+
+
 def exercise(kizu, root):
     def invoke(*args, expected=None, error=None):
         result = subprocess.run(
@@ -1424,6 +1611,7 @@ def exercise(kizu, root):
     exercise_mir_dump(invoke, root)
     exercise_opt_levels(invoke, root)
     exercise_target_cpu_multiversion(invoke, root)
+    exercise_cache_accounting_and_prune(kizu, root)
 
     invoke("fmt", src, "--write")
     invoke("fmt", "--check", src)

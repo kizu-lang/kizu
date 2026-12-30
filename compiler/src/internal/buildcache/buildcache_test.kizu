@@ -5,6 +5,7 @@ import std::io;
 import std::mem;
 import std::string;
 import std::testing;
+import std::time;
 
 fn test_cache(io: Io, var r: mem::Region) -> Error!Cache {
     let dir = try fsutil::create_temp_dir(io, var r, "kizu-buildcache-test");
@@ -266,5 +267,425 @@ test "size ledger skips directory scans until the limit or rescan interval needs
     region r(mem::page_backing()) {
         let stdio = io::blocking();
         try ledger_tracks_size_and_rescans(stdio, var r);
+    }
+}
+
+fn plant_entry_with_target(
+    io: Io,
+    var r: mem::Region,
+    cache: Cache,
+    key: []u8,
+    target: []u8,
+    stamp: []u8,
+    used: []u8,
+    content: []u8,
+    debug_content: []u8
+) -> Error!void {
+    var stored_spelling = string::new(var r);
+    stored_spelling.append_bytes(var r, key);
+    stored_spelling.append_bytes(var r, ".out");
+    var total_size = mem::len(content);
+    if mem::len(debug_content) > 0 {
+        total_size = total_size + mem::len(debug_content);
+    }
+    var meta = string::new(var r);
+    meta.append_byte(var r, '{');
+    append_planted_field(var r, var meta, "key", key);
+    append_planted_field(var r, var meta, "target", target);
+    append_planted_field(var r, var meta, "source_hash", "x");
+    append_planted_field(var r, var meta, "version", "native-v1");
+    let stored_spelling_bytes = stored_spelling.as_bytes();
+    append_planted_field(var r, var meta, "output", stored_spelling_bytes);
+    meta.append_byte(var r, '"');
+    meta.append_bytes(var r, "size_bytes");
+    meta.append_byte(var r, '"');
+    meta.append_byte(var r, ':');
+    stdfmt::append_i64(var r, var meta, total_size);
+    meta.append_byte(var r, ',');
+    if mem::len(used) > 0 {
+        append_planted_field(var r, var meta, "used_at", used);
+    }
+    meta.append_byte(var r, '"');
+    meta.append_bytes(var r, "created_at");
+    meta.append_byte(var r, '"');
+    meta.append_byte(var r, ':');
+    meta.append_byte(var r, '"');
+    meta.append_bytes(var r, stamp);
+    meta.append_byte(var r, '"');
+    meta.append_byte(var r, '}');
+    let meta_path = cache.meta_path(var r, key);
+    try fs::write_file(io, meta_path.as_bytes(), meta.as_bytes());
+    let stored = cache.output_path(var r, stored_spelling_bytes);
+    let stored_bytes = stored.as_bytes();
+    try fs::write_file(io, stored_bytes, content);
+    if mem::len(debug_content) > 0 {
+        let target_str = string::from_bytes(var r, target);
+        if debug_sidecar(target_str) |suffix| {
+            let sidecar = sidecar_path(var r, stored_bytes, suffix);
+            try fs::write_file(io, sidecar.as_bytes(), debug_content);
+        }
+    }
+    return;
+}
+
+fn write_cache_rel(io: Io, var r: mem::Region, base: []u8, rel: []u8, content: []u8) -> Error!string::String {
+    let full = fsutil::path_join(var r, base, rel);
+    with full.as_bytes() |full_bytes| {
+        var cut = mem::len(full_bytes);
+        while cut > 0 and full_bytes[cut - 1] != '/' {
+            cut = cut - 1;
+        }
+        if cut > 1 {
+            try fs::create_dir_all(io, full_bytes[0..cut - 1]);
+        }
+        try fs::write_file(io, full_bytes, content);
+    }
+    return move full;
+}
+
+fn expect_kind_status(status: Status, want_kind: []u8, want_entries: i64, want_bytes: i64) -> void {
+    var idx = 0;
+    while status.kinds.at(idx) |share| {
+        idx = idx + 1;
+        if mem::equal_bytes(share.kind.as_bytes(), want_kind) {
+            testing::expect_equal<i64>(want_entries, share.entries);
+            testing::expect_equal<i64>(want_bytes, share.size_bytes);
+            return;
+        }
+    }
+    testing::fail("missing expected cache kind");
+    return;
+}
+
+fn wait_for_newer_mtime(io: Io, var r: mem::Region, dir: []u8, baseline_ms: i64) -> Error!void {
+    let probe = fsutil::path_join(var r, dir, ".mtime-probe.tmp");
+    let probe_bytes = probe.as_bytes();
+    let deadline = time::unix_millis(io) + 3000;
+    while time::unix_millis(io) < deadline {
+        time::sleep(io, time::millis(15));
+        try fs::write_file(io, probe_bytes, "p");
+        if try symlink_regular_info(io, probe_bytes) |info| {
+            if metadata_used_ms(info) > baseline_ms {
+                let _ = try remove_file_tolerant(io, probe_bytes);
+                return;
+            }
+        }
+    }
+    let _ = try remove_file_tolerant(io, probe_bytes);
+    return;
+}
+
+fn cleanup_tree(io: Io, var r: mem::Region, dir: []u8) -> void {
+    if fs::remove_dir_all(io, var r, dir) {} else |_| {}
+    return;
+}
+
+fn status_and_prune_all_layers_preserve_foreign(io: Io, var r: mem::Region) -> Error!void {
+    let cache = try test_cache(io, var r);
+    let base = cache.dir.as_bytes();
+
+    try plant_entry_with_target(
+        io,
+        var r,
+        cache,
+        "dbgkey",
+        "native-exe/-g/dwarf/host",
+        "2024-01-01T00:00:00Z",
+        "2024-01-01T00:00:00Z",
+        "0123456789a",
+        "dwarf01"
+    );
+    let orphan_dwarf = try write_cache_rel(io, var r, base, "orphan.out.dwarf", "orphan-dwarf!");
+    let orphan_pdb = try write_cache_rel(io, var r, base, "orphan.out.pdb", "orphanpdb");
+    let side_comp = try write_cache_rel(io, var r, base, "compiler-digest-0123456789abcdef.v1", "123456789012345");
+    let side_sdk = try write_cache_rel(io, var r, base, "darwin-sdk-0123456789abcdef.v1", "12345678901234567");
+    let side_err = try write_cache_rel(io, var r, base, "std-error-codes-0123456789abcdef.v1", "1234567890123456789");
+    let mod_a = try write_cache_rel(io, var r, base, "mod-v1/check-a.v1", "01234567890123456789");
+    let mod_b = try write_cache_rel(io, var r, base, "mod-v1/modir-b.v1", "012345678901234567890123456789");
+    let cg_a = try write_cache_rel(io, var r, base, "cg-v1/target-a/shard1.v1", "0123456789012345678901234567890123456789");
+    let cg_b = try write_cache_rel(io, var r, base, "cg-v1/target-b/shard2.v1", "012345678901234567890123456789012345678901234567890123456789");
+    let opt_a = try write_cache_rel(io, var r, base, "opt-v1/target-a/sub/opt1.v1", "0123456789012345678901234567890123456789012345678901234567890123456789");
+    let test_a = try write_cache_rel(io, var r, base, "test-v1/test-cache-a.v1", "01234567890123456789012345678901234567890123456789012345678901234567890123456789");
+
+    let ledger_file = try write_cache_rel(io, var r, base, "size-ledger.v1", "kizu-cache-size-v1 391 1\n");
+    let meta_tmp = try write_cache_rel(io, var r, base, ".meta-dbgkey-1.tmp", "temp1");
+    let artifact_tmp = try write_cache_rel(io, var r, base, "artifact-abc-1-2-0", "inflight-art");
+    let mod_tmp = try write_cache_rel(io, var r, base, "mod-v1/.check-a-1-2.tmp", "mod-temp");
+    let cg_tmp = try write_cache_rel(io, var r, base, "cg-v1/target-a/.cg-a-1-2.tmp", "cg-temp!");
+
+    let foreign_dir_file = try write_cache_rel(io, var r, base, "other-tool/keep.bin", "external-tool-bytes");
+    let foreign_v1 = try write_cache_rel(io, var r, base, "other-tool/data.v1", "external-v1");
+    let pkg_file = try write_cache_rel(io, var r, base, "packages/0123456789abcdef/kizu.toml", "[package]\nname = \"dep\"\n");
+    let foreign_lock = try write_cache_rel(io, var r, base, "foreign.lock", "lock");
+    let foreign_json = try write_cache_rel(io, var r, base, "foreign.json", "{\"hello\":\"world\"}");
+
+    let st = try cache.status(io, var r);
+    testing::expect_equal<i64>(12, st.entries);
+    testing::expect_equal<i64>(391, st.size_bytes);
+    testing::expect_equal<i64>(7, st.kinds.len());
+    expect_kind_status(st, "native-exe", 1, 18);
+    expect_kind_status(st, "native-orphan", 2, 22);
+    expect_kind_status(st, "sidecar", 3, 51);
+    expect_kind_status(st, "mod-v1", 2, 50);
+    expect_kind_status(st, "cg-v1", 2, 100);
+    expect_kind_status(st, "opt-v1", 1, 70);
+    expect_kind_status(st, "test-v1", 1, 80);
+
+    let pruned = try cache.prune(io, var r);
+    testing::expect_equal<i64>(12, pruned.entries);
+    testing::expect_equal<i64>(391, pruned.bytes);
+
+    let after = try cache.status(io, var r);
+    testing::expect_equal<i64>(0, after.entries);
+    testing::expect_equal<i64>(0, after.size_bytes);
+    testing::expect_equal<i64>(0, after.kinds.len());
+
+    testing::expect(!try fs::exists(io, orphan_dwarf.as_bytes()));
+    testing::expect(!try fs::exists(io, orphan_pdb.as_bytes()));
+    testing::expect(!try fs::exists(io, side_comp.as_bytes()));
+    testing::expect(!try fs::exists(io, side_sdk.as_bytes()));
+    testing::expect(!try fs::exists(io, side_err.as_bytes()));
+    testing::expect(!try fs::exists(io, mod_a.as_bytes()));
+    testing::expect(!try fs::exists(io, mod_b.as_bytes()));
+    testing::expect(!try fs::exists(io, cg_a.as_bytes()));
+    testing::expect(!try fs::exists(io, cg_b.as_bytes()));
+    testing::expect(!try fs::exists(io, opt_a.as_bytes()));
+    testing::expect(!try fs::exists(io, test_a.as_bytes()));
+    testing::expect(!try fs::exists(io, ledger_file.as_bytes()));
+    testing::expect(!try fs::exists(io, meta_tmp.as_bytes()));
+    testing::expect(!try fs::exists(io, mod_tmp.as_bytes()));
+    testing::expect(!try fs::exists(io, cg_tmp.as_bytes()));
+    let mod_dir = fsutil::path_join(var r, base, "mod-v1");
+    let cg_dir = fsutil::path_join(var r, base, "cg-v1");
+    let opt_dir = fsutil::path_join(var r, base, "opt-v1");
+    let test_dir = fsutil::path_join(var r, base, "test-v1");
+    testing::expect(!try fs::exists(io, mod_dir.as_bytes()));
+    testing::expect(!try fs::exists(io, cg_dir.as_bytes()));
+    testing::expect(!try fs::exists(io, opt_dir.as_bytes()));
+    testing::expect(!try fs::exists(io, test_dir.as_bytes()));
+
+    testing::expect(try fs::exists(io, artifact_tmp.as_bytes()));
+    testing::expect(try fs::exists(io, foreign_dir_file.as_bytes()));
+    testing::expect(try fs::exists(io, foreign_v1.as_bytes()));
+    testing::expect(try fs::exists(io, pkg_file.as_bytes()));
+    testing::expect(try fs::exists(io, foreign_lock.as_bytes()));
+    testing::expect(try fs::exists(io, foreign_json.as_bytes()));
+    cleanup_tree(io, var r, base);
+    return;
+}
+
+test "status and prune account for all Kizu layers while preserving foreign entries" {
+    region r(mem::page_backing()) {
+        let stdio = io::blocking();
+        try status_and_prune_all_layers_preserve_foreign(stdio, var r);
+    }
+}
+
+fn lru_evicts_oldest_across_layers_and_protects_inflight(io: Io, var r: mem::Region) -> Error!void {
+    var cache = try test_cache(io, var r);
+    let base = cache.dir.as_bytes();
+
+    let payload30 = "012345678901234567890123456789";
+    try plant_entry(io, var r, cache, "old-native", "2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z", payload30);
+    let old_cg = try write_cache_rel(io, var r, base, "cg-v1/old-shard/s1.v1", payload30);
+    let old_opt = try write_cache_rel(io, var r, base, "opt-v1/old-target/sub/o1.v1", payload30);
+    let old_mod = try write_cache_rel(io, var r, base, "mod-v1/check-old.v1", payload30);
+    let old_test = try write_cache_rel(io, var r, base, "test-v1/test-cache-old.v1", payload30);
+
+    var baseline_ms: i64 = 0;
+    if try symlink_regular_info(io, old_test.as_bytes()) |info| {
+        baseline_ms = metadata_used_ms(info);
+    }
+    try wait_for_newer_mtime(io, var r, base, baseline_ms);
+
+    let new_cg = try write_cache_rel(io, var r, base, "cg-v1/new-shard/s2.v1", payload30);
+    let new_mod = try write_cache_rel(io, var r, base, "mod-v1/check-new.v1", payload30);
+
+    let inflight_cg = try write_cache_rel(io, var r, base, "cg-v1/active-shard/.cg-in-1-2.tmp", "inflight-cg");
+    let inflight_mod = try write_cache_rel(io, var r, base, "mod-v1/.check-in-1-2.tmp", "inflight-mod");
+    let inflight_art = try write_cache_rel(io, var r, base, "artifact-live-1-2-0", "inflight-artifact");
+    let inflight_link = try write_cache_rel(io, var r, base, "kizu-native-1-2-0/unit.o", "inflight-obj");
+    let foreign_keep = try write_cache_rel(io, var r, base, "other-tool/keep.bin", "keep-foreign-data");
+
+    cache.max_bytes = 65;
+    try cache.enforce_limit_after(io, var r, 30);
+
+    let st = try cache.status(io, var r);
+    testing::expect(st.size_bytes <= 65);
+    testing::expect_equal<i64>(2, st.entries);
+    testing::expect_equal<i64>(60, st.size_bytes);
+
+    testing::expect(!try entry_files_exist(io, var r, cache, "old-native"));
+    testing::expect(!try fs::exists(io, old_cg.as_bytes()));
+    testing::expect(!try fs::exists(io, old_opt.as_bytes()));
+    testing::expect(!try fs::exists(io, old_mod.as_bytes()));
+    testing::expect(!try fs::exists(io, old_test.as_bytes()));
+    let old_cg_dir = fsutil::path_join(var r, base, "cg-v1/old-shard");
+    let old_opt_sub = fsutil::path_join(var r, base, "opt-v1/old-target/sub");
+    let old_opt_dir = fsutil::path_join(var r, base, "opt-v1/old-target");
+    testing::expect(!try fs::exists(io, old_cg_dir.as_bytes()));
+    testing::expect(!try fs::exists(io, old_opt_sub.as_bytes()));
+    testing::expect(!try fs::exists(io, old_opt_dir.as_bytes()));
+
+    testing::expect(try fs::exists(io, new_cg.as_bytes()));
+    testing::expect(try fs::exists(io, new_mod.as_bytes()));
+    testing::expect(try fs::exists(io, inflight_cg.as_bytes()));
+    testing::expect(try fs::exists(io, inflight_mod.as_bytes()));
+    testing::expect(try fs::exists(io, inflight_art.as_bytes()));
+    testing::expect(try fs::exists(io, inflight_link.as_bytes()));
+    testing::expect(try fs::exists(io, foreign_keep.as_bytes()));
+    cleanup_tree(io, var r, base);
+    return;
+}
+
+test "enforce_limit evicts oldest items across all layers, removes empty shard dirs, and protects inflight and foreign files" {
+    region r(mem::page_backing()) {
+        let stdio = io::blocking();
+        try lru_evicts_oldest_across_layers_and_protects_inflight(stdio, var r);
+    }
+}
+
+fn many_files_lru_eviction(io: Io, var r: mem::Region) -> Error!void {
+    var cache = try test_cache(io, var r);
+    let base = cache.dir.as_bytes();
+
+    let payload16 = "0123456789abcdef";
+    var last_old = string::new(var r);
+    for 0..300 |i| {
+        region one(r) {
+            var rel = string::new(var one);
+            let bucket = i % 4;
+            if bucket == 0 {
+                rel.append_bytes(var one, "mod-v1/modir-old-");
+            } else if bucket == 1 {
+                rel.append_bytes(var one, "cg-v1/old-");
+                stdfmt::append_i64(var one, var rel, i / 10);
+                rel.append_bytes(var one, "/s-");
+            } else if bucket == 2 {
+                rel.append_bytes(var one, "opt-v1/old-");
+                stdfmt::append_i64(var one, var rel, i / 10);
+                rel.append_bytes(var one, "/o-");
+            } else {
+                rel.append_bytes(var one, "test-v1/test-cache-old-");
+            }
+            stdfmt::append_i64(var one, var rel, i);
+            rel.append_bytes(var one, ".v1");
+            let written = try write_cache_rel(io, var one, base, rel.as_bytes(), payload16);
+            if i == 299 {
+                last_old.append_string(var r, written);
+            }
+        }
+    }
+
+    var baseline_ms: i64 = 0;
+    if try symlink_regular_info(io, last_old.as_bytes()) |info| {
+        baseline_ms = metadata_used_ms(info);
+    }
+    try wait_for_newer_mtime(io, var r, base, baseline_ms);
+
+    for 0..300 |i| {
+        region one(r) {
+            var rel = string::new(var one);
+            let bucket = i % 4;
+            if bucket == 0 {
+                rel.append_bytes(var one, "mod-v1/modir-new-");
+            } else if bucket == 1 {
+                rel.append_bytes(var one, "cg-v1/new-");
+                stdfmt::append_i64(var one, var rel, i / 10);
+                rel.append_bytes(var one, "/s-");
+            } else if bucket == 2 {
+                rel.append_bytes(var one, "opt-v1/new-");
+                stdfmt::append_i64(var one, var rel, i / 10);
+                rel.append_bytes(var one, "/o-");
+            } else {
+                rel.append_bytes(var one, "test-v1/test-cache-new-");
+            }
+            stdfmt::append_i64(var one, var rel, i);
+            rel.append_bytes(var one, ".v1");
+            let _ = try write_cache_rel(io, var one, base, rel.as_bytes(), payload16);
+        }
+    }
+
+    cache.max_bytes = 4800;
+    try cache.enforce_limit(io, var r);
+
+    let st = try cache.status(io, var r);
+    testing::expect_equal<i64>(300, st.entries);
+    testing::expect_equal<i64>(4800, st.size_bytes);
+    let old_cg0 = fsutil::path_join(var r, base, "cg-v1/old-0");
+    let old_opt0 = fsutil::path_join(var r, base, "opt-v1/old-0");
+    let new_cg0 = fsutil::path_join(var r, base, "cg-v1/new-0/s-1.v1");
+    let new_mod0 = fsutil::path_join(var r, base, "mod-v1/modir-new-0.v1");
+    testing::expect(!try fs::exists(io, old_cg0.as_bytes()));
+    testing::expect(!try fs::exists(io, old_opt0.as_bytes()));
+    testing::expect(try fs::exists(io, new_cg0.as_bytes()));
+    testing::expect(try fs::exists(io, new_mod0.as_bytes()));
+    cleanup_tree(io, var r, base);
+    return;
+}
+
+test "enforce_limit handles hundreds of layered files in O(N log N) and evicts the older half" {
+    region r(mem::page_backing()) {
+        let stdio = io::blocking();
+        try many_files_lru_eviction(stdio, var r);
+    }
+}
+
+test "parse_max_bytes_value accepts positive integers and rejects invalid values" {
+    if parse_max_bytes_value("1") |v| {
+        testing::expect_equal<i64>(1, v);
+    } else {
+        testing::fail("expected 1 to parse");
+    }
+    if parse_max_bytes_value("1073741824") |v| {
+        testing::expect_equal<i64>(1073741824, v);
+    } else {
+        testing::fail("expected 1073741824 to parse");
+    }
+    if parse_max_bytes_value("9223372036854775807") |v| {
+        testing::expect_equal<i64>(9223372036854775807, v);
+    } else {
+        testing::fail("expected i64 max to parse");
+    }
+    if parse_max_bytes_value("") |_| {
+        testing::fail("empty must be rejected");
+    }
+    if parse_max_bytes_value("0") |_| {
+        testing::fail("zero must be rejected");
+    }
+    if parse_max_bytes_value("-10") |_| {
+        testing::fail("negative must be rejected");
+    }
+    if parse_max_bytes_value("100MB") |_| {
+        testing::fail("suffix must be rejected");
+    }
+    if parse_max_bytes_value("9223372036854775808") |_| {
+        testing::fail("overflow must be rejected");
+    }
+}
+
+fn protect_key_and_pending_limit(io: Io, var r: mem::Region) -> Error!void {
+    var cache = try test_cache(io, var r);
+    cache.max_bytes = 12;
+    try plant_entry(io, var r, cache, "aaa-protected", "2022-01-01T00:00:00Z", "2022-01-01T00:00:00Z", "1234567890");
+    try plant_entry(io, var r, cache, "zzz-other", "2022-01-01T00:00:00Z", "2022-01-01T00:00:00Z", "abcdefghij");
+    try cache.enforce_limit_all_except(io, var r, "aaa-protected");
+    testing::expect(try entry_files_exist(io, var r, cache, "aaa-protected"));
+    testing::expect(!try entry_files_exist(io, var r, cache, "zzz-other"));
+    let oversized = try cache.replace_artifact(io, var r, "oversized", "native/host", "over");
+    try fs::write_file(io, oversized.scratch.as_bytes(), "0123456789abcdef");
+    testing::expect(try cache.pending_exceeds_limit(io, var r, oversized));
+    try cache.discard_artifact(io, var r, oversized);
+    let fits = try cache.replace_artifact(io, var r, "fits", "native/host", "fits");
+    try fs::write_file(io, fits.scratch.as_bytes(), "0123456789");
+    testing::expect(!try cache.pending_exceeds_limit(io, var r, fits));
+    try cache.discard_artifact(io, var r, fits);
+    return drop_test_cache(io, var r, cache);
+}
+
+test "enforce_limit protects newly installed key on timestamp ties and detects oversized pending artifacts" {
+    region r(mem::page_backing()) {
+        let stdio = io::blocking();
+        try protect_key_and_pending_limit(stdio, var r);
     }
 }
