@@ -4,6 +4,7 @@ import compiler::internal::buildplan;
 import compiler::internal::diagnostic;
 import compiler::internal::direct;
 import compiler::internal::embedded;
+import compiler::internal::facts;
 import compiler::internal::fmt;
 import compiler::internal::fsutil;
 import compiler::internal::ir;
@@ -606,7 +607,7 @@ fn ir_command(
         return 1;
     }
     let output = if mir { Output::Mir } else { Output::Ir };
-    return lower_target(io, var r, libraries, source, opt, false, output, "", "", target, resolved);
+    return lower_target(io, var r, libraries, source, opt, false, output, "", "", target, resolved, "");
 }
 
 fn resolve_lower_cpu(
@@ -1197,6 +1198,10 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
             index = index + 1;
             continue;
         }
+        if is_facts_flag(argument) {
+            try io::write_stderr_line(io, "error: --facts is only supported for native and wasm32 build targets");
+            return 1;
+        }
         if mem::equal_bytes(argument, "-o") and index < args.len() and mem::len(output_file) == 0 {
             output_file = args.get_or_panic(index);
             index = index + 1;
@@ -1230,13 +1235,15 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
         try io::write_stderr_line(io, "error: --target spirv writes a binary module; name it with -o");
         return 1;
     }
-    return lower_target(io, var r, libraries, source, opt, gpu_unchecked, output, output_file, gpu_arch, output_target(output), stdtarget::Cpu::Baseline);
+    return lower_target(io, var r, libraries, source, opt, gpu_unchecked, output, output_file, gpu_arch, output_target(output), stdtarget::Cpu::Baseline, "");
 }
 
 struct WasmBuildOptions {
     path: string::String,
     output: string::String,
     cpu: string::String,
+    facts: string::String,
+    facts_seen: bool,
     issue_detail: string::String,
     opt: ir::OptLevel,
     binary: bool,
@@ -1248,6 +1255,8 @@ fn wasm_build_options_new(var r: mem::Region) -> WasmBuildOptions {
         path: string::new(var r),
         output: string::new(var r),
         cpu: string::new(var r),
+        facts: string::new(var r),
+        facts_seen: false,
         issue_detail: string::new(var r),
         opt: ir::OptLevel::None,
         binary: false,
@@ -1262,6 +1271,7 @@ enum WasmBuildParseIssue {
     InvalidOutput,
     InvalidArguments,
     MissingSource,
+    FactsIssue,
 }
 
 fn wasm_build_command(
@@ -1299,6 +1309,7 @@ fn wasm_build_command(
     }
     let path = options.path.as_bytes();
     let output_file = options.output.as_bytes();
+    let facts_path = options.facts.as_bytes();
     var output = Output::Wasm;
     if browser and options.esm {
         output = Output::WasmBrowserEsm;
@@ -1315,6 +1326,12 @@ fn wasm_build_command(
             }
         }
     }
+    if mem::len(facts_path) > 0 {
+        let empty_links = array::new<string::String>(var r);
+        if !try validate_facts_path_pre(io, var r, facts_path, path, output_file, output == Output::WasmBrowserEsm, empty_links) {
+            return 1;
+        }
+    }
     return lower_target(
         io,
         var r,
@@ -1326,7 +1343,8 @@ fn wasm_build_command(
         output_file,
         "",
         output_target(output),
-        stdtarget::Cpu::Baseline
+        stdtarget::Cpu::Baseline,
+        facts_path
     );
 }
 
@@ -1392,6 +1410,32 @@ fn parse_wasm_build_options(
             out.issue_detail.append_bytes(var r, format);
             return WasmBuildParseIssue::InvalidEmit;
         }
+        if is_facts_flag(argument) {
+            if mem::equal_bytes(argument, "--facts") {
+                out.issue_detail.append_bytes(var r, "error: --facts requires =<path>");
+                return WasmBuildParseIssue::FactsIssue;
+            }
+            if out.facts_seen {
+                out.issue_detail.append_bytes(var r, "error: duplicate --facts");
+                return WasmBuildParseIssue::FactsIssue;
+            }
+            let val = argument[8..mem::len(argument)];
+            if mem::len(val) == 0 {
+                out.issue_detail.append_bytes(var r, "error: --facts path must not be empty");
+                return WasmBuildParseIssue::FactsIssue;
+            }
+            if mem::equal_bytes(val, "-") {
+                out.issue_detail.append_bytes(var r, "error: --facts does not support stdout (-)");
+                return WasmBuildParseIssue::FactsIssue;
+            }
+            if facts_contains_nul(val) {
+                out.issue_detail.append_bytes(var r, "error: invalid --facts path");
+                return WasmBuildParseIssue::FactsIssue;
+            }
+            out.facts_seen = true;
+            out.facts.append_bytes(var r, val);
+            continue;
+        }
         if mem::equal_bytes(argument, "-o") or mem::equal_bytes(argument, "--output") {
             if out.output.len() > 0 or index >= args.len() {
                 return WasmBuildParseIssue::InvalidOutput;
@@ -1439,6 +1483,10 @@ fn report_wasm_build_parse_issue(
         InvalidOutput => try io::write_stderr_line(io, "error: invalid wasm output path"),
         InvalidArguments => try io::write_stderr_line(io, "error: invalid wasm build arguments"),
         MissingSource => try io::write_stderr_line(io, "error: wasm build needs one source or package path"),
+        FactsIssue => {
+            let bytes = detail.as_bytes();
+            try io::write_stderr_line(io, bytes);
+        },
     }
     return;
 }
@@ -1469,14 +1517,14 @@ fn usage(io: Io) -> CliError!void {
     try io::write_stderr_line(io, "usage: kizu fmt [--write|--check] <file|dir|package>...");
     try io::write_stderr_line(io, "usage: kizu lint [--fix|--comments-only] <file|dir|package>...");
     try io::write_stderr_line(io, "usage: kizu ir [--mir] [--opt[=speed|size]] [--triple T] [--cpu baseline|x86-64-v3|x86-64-v4|x86-64-v4-vnni|aarch64-dotprod|native] <file>");
-    try io::write_stderr_line(io, "usage: kizu build --target native [-g] [--opt[=speed|size]] [--triple T] [--cpu baseline|x86-64-v3|x86-64-v4|x86-64-v4-vnni|aarch64-dotprod|native] [--emit exe|obj|unit-obj] [-o file] <file|package>");
+    try io::write_stderr_line(io, "usage: kizu build --target native [-g] [--opt[=speed|size]] [--triple T] [--cpu baseline|x86-64-v3|x86-64-v4|x86-64-v4-vnni|aarch64-dotprod|native] [--emit exe|obj|unit-obj] [--facts=file] [-o file] <file|package>");
     try io::write_stderr_line(io, "       -g emits source lines and function names (DWARF on Linux and macOS, CodeView and PDB on Windows)");
     try io::write_stderr_line(io, "       Windows targets also take [--subsystem console|windows] [--stack-size bytes] [--link-obj file.obj|file.res]...");
-    try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi [--emit wat] [--opt[=speed|size]] [-o file] <file|package>");
-    try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi --emit wasm -o file [--opt[=speed|size]] <file|package>");
-    try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser [--emit wat] [--opt[=speed|size]] [-o file] <file|package>");
-    try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit wasm -o file [--opt[=speed|size]] <file|package>");
-    try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit esm -o directory [--opt[=speed|size]] <file|package>");
+    try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi [--emit wat] [--opt[=speed|size]] [--facts=file] [-o file] <file|package>");
+    try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi --emit wasm -o file [--opt[=speed|size]] [--facts=file] <file|package>");
+    try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser [--emit wat] [--opt[=speed|size]] [--facts=file] [-o file] <file|package>");
+    try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit wasm -o file [--opt[=speed|size]] [--facts=file] <file|package>");
+    try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit esm -o directory [--opt[=speed|size]] [--facts=file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target metal|spirv|ptx [--opt[=speed|size]] [--gpu-arch sm_75|sm_80|sm_89|sm_90|sm_120] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target aarch64-freestanding [--opt[=speed|size]] [--load-addr hex] [--entry fn] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu cache <status|prune>");
@@ -2754,7 +2802,8 @@ fn lower_target(
     output_file: []u8,
     gpu_arch: []u8,
     build_target: stdtarget::Target,
-    cpu: stdtarget::Cpu
+    cpu: stdtarget::Cpu,
+    facts_path: []u8
 ) -> CliError!i64 {
     var pool = parallel::new_pool(io);
     defer pool.deinit();
@@ -2770,6 +2819,18 @@ fn lower_target(
             let is_wasm_out = output == Output::Wasm or output == Output::WasmBinary or
                 output == Output::WasmBrowser or output == Output::WasmBrowserBinary or
                 output == Output::WasmBrowserEsm;
+            let collect_facts = is_wasm_out and mem::len(facts_path) > 0;
+            if collect_facts {
+                let empty_inputs = buildplan::new_disabled_log(var r);
+                if !try validate_facts_path_inputs(io, var r, facts_path, sources, empty_inputs) {
+                    return 1;
+                }
+            }
+            var facts_pre_holder = array::new<ir::Module>(var r);
+            if collect_facts {
+                let cloned_pre = module.clone_hydrated_into(var r);
+                facts_pre_holder.push(var r, move cloned_pre);
+            }
             var wasm_export_abi = "";
             if output == Output::WasmBrowser or
                 output == Output::WasmBrowserBinary or
@@ -2789,7 +2850,8 @@ fn lower_target(
                     var has_prune = false;
                     var prune_abi = "";
                     if is_wasm_out {
-                        collect_pre_opt_program_roots(var opt_io_r, module, package_name.as_bytes(), var prune_roots);
+                        let pkg_bytes = package_name.as_bytes();
+                        collect_pre_opt_program_roots(var opt_io_r, module, pkg_bytes, var prune_roots);
                         prune_abi = wasm_export_abi;
                         has_prune = true;
                         ir::keep_target_reachable_functions_in_region(var r, var module, prune_roots, prune_abi);
@@ -2833,10 +2895,7 @@ fn lower_target(
                 try io::write_stdout_line(io, "check: ok");
                 return 0;
             }
-            if output == Output::Wasm or output == Output::WasmBinary or
-                output == Output::WasmBrowser or
-                output == Output::WasmBrowserBinary or
-                output == Output::WasmBrowserEsm {
+            if is_wasm_out {
                 var export_abi = "";
                 if output == Output::WasmBrowser or
                     output == Output::WasmBrowserBinary or
@@ -2846,6 +2905,17 @@ fn lower_target(
                 keep_target_program(
                     var r, var module, export_abi
                 );
+                var canonical_ir_digest = string::new(var r);
+                if collect_facts {
+                    if module.lazy_store.active {
+                        region dig_r(r) {
+                            let hyd = module.clone_hydrated_into(var dig_r);
+                            ir::module_ir_verification_digest(var r, hyd, var canonical_ir_digest);
+                        }
+                    } else {
+                        ir::module_ir_verification_digest(var r, module, var canonical_ir_digest);
+                    }
+                }
                 var text = string::new(var r);
                 if output == Output::WasmBrowserBinary or
                     output == Output::WasmBrowserEsm {
@@ -2890,17 +2960,133 @@ fn lower_target(
                     }
                 }
                 let text_bytes = text.as_bytes();
+                var facts_json = string::new(var r);
+                if collect_facts {
+                    region facts_r(mem::page_backing()) {
+                        let triple_bytes = if build_target == stdtarget::Target::WasmBrowser {
+                            "wasm32-browser"
+                        } else {
+                            "wasm32-wasi"
+                        };
+                        let emit_bytes = if output == Output::WasmBrowserEsm {
+                            "esm"
+                        } else if output == Output::WasmBinary or output == Output::WasmBrowserBinary {
+                            "wasm"
+                        } else {
+                            "wat"
+                        };
+                        var facts_out = facts::new_build_facts(
+                            var facts_r, triple_bytes, stdtarget::cpu_name(cpu), opt_level_key(opt),
+                            false, emit_bytes, false, true
+                        );
+                        let pre_held = facts_pre_holder.pop_or_panic();
+                        var facts_module = pre_held.clone_into(var facts_r);
+                        ir::register_module_functions(
+                            var facts_r, facts_module, cpu, false, false,
+                            facts::FunctionState::Emitted, var facts_out
+                        );
+                        if opt != ir::OptLevel::None {
+                            region facts_opt_r(mem::page_backing()) {
+                                var f_roots = array::new<string::String>(var facts_opt_r);
+                                let pkg_bytes = package_name.as_bytes();
+                                collect_pre_opt_program_roots(var facts_opt_r, facts_module, pkg_bytes, var f_roots);
+                                ir::keep_target_reachable_functions_in_region(var facts_r, var facts_module, f_roots, wasm_export_abi);
+                                var f_cache = ir::opt_cache_disabled(var facts_opt_r);
+                                f_cache.set_reachable_roots(var facts_opt_r, f_roots, wasm_export_abi);
+                                if ir::optimize_with_optcache_facts(
+                                    io, var facts_opt_r, var facts_r, var facts_module, build_target, opt, false,
+                                    var pool, var f_cache, var facts_out
+                                ) |failed| {
+                                    try report(io, var facts_r, sources, failed);
+                                    return 1;
+                                }
+                            }
+                        }
+                        if package_name.len() > 0 {
+                            var entry = string::new(var facts_r);
+                            entry.append_string(var facts_r, package_name);
+                            entry.append_bytes(var facts_r, "::main");
+                            let entry_bytes = entry.as_bytes();
+                            if add_package_main(var facts_r, var facts_module, entry_bytes) |failed| {
+                                try report(io, var facts_r, sources, failed);
+                                return 1;
+                            }
+                        }
+                        keep_target_program(var facts_r, var facts_module, export_abi);
+                        ir::mark_pruned_functions_removed(facts_module, var facts_out);
+                        ir::register_module_functions(
+                            var facts_r, facts_module, cpu, false, false,
+                            facts::FunctionState::Emitted, var facts_out
+                        );
+                        var facts_ir_digest = string::new(var facts_r);
+                        ir::module_ir_verification_digest(var facts_r, facts_module, var facts_ir_digest);
+                        let can_dig_bytes = canonical_ir_digest.as_bytes();
+                        let fac_dig_bytes = facts_ir_digest.as_bytes();
+                        if !mem::equal_bytes(can_dig_bytes, fac_dig_bytes) {
+                            try io::write_stderr_line(io, "error: --facts verification failed: isolated IR diverged from canonical build");
+                            return 1;
+                        }
+                        ir::analyze_effects(var facts_r, facts_module, var facts_out);
+                        var facts_text = string::new(var facts_r);
+                        if output == Output::WasmBrowserBinary or output == Output::WasmBrowserEsm {
+                            if wasm::emit_browser_binary_with_facts(var facts_r, facts_module, var facts_text, var facts_out) |failed| {
+                                try report(io, var facts_r, sources, failed);
+                                return 1;
+                            }
+                        } else if output == Output::WasmBrowser {
+                            if wasm::emit_browser_with_facts(var facts_r, facts_module, var facts_text, var facts_out) |failed| {
+                                try report(io, var facts_r, sources, failed);
+                                return 1;
+                            }
+                        } else if output == Output::WasmBinary {
+                            if wasm::emit_binary_with_facts(var facts_r, facts_module, var facts_text, var facts_out) |failed| {
+                                try report(io, var facts_r, sources, failed);
+                                return 1;
+                            }
+                        } else {
+                            if wasm::emit_with_facts(var facts_r, facts_module, var facts_text, var facts_out) |failed| {
+                                try report(io, var facts_r, sources, failed);
+                                return 1;
+                            }
+                        }
+                        let facts_text_bytes = facts_text.as_bytes();
+                        if !mem::equal_bytes(text_bytes, facts_text_bytes) {
+                            try io::write_stderr_line(io, "error: --facts verification failed: isolated wasm output diverged from canonical build");
+                            return 1;
+                        }
+                        facts_out.finalize(var facts_r);
+                        facts::encode_json(var r, facts_out, var facts_json);
+                    }
+                }
                 if output == Output::WasmBrowserEsm {
-                    if try write_browser_esm(
+                    if !try write_browser_esm(
                         io, var r, libraries.dir, output_file, text_bytes
                     ) {
-                        return 0;
+                        return 1;
                     }
-                    return 1;
+                    if collect_facts {
+                        let facts_bytes = facts_json.as_bytes();
+                        if !try write_facts_output(io, var r, facts_path, facts_bytes) {
+                            return 1;
+                        }
+                    }
+                    return 0;
                 }
                 if mem::len(output_file) > 0 {
                     try fs::write_file(io, output_file, text_bytes);
+                    if collect_facts {
+                        let facts_bytes = facts_json.as_bytes();
+                        if !try write_facts_output(io, var r, facts_path, facts_bytes) {
+                            return 1;
+                        }
+                    }
                     return 0;
+                }
+                if collect_facts {
+                    let facts_bytes = facts_json.as_bytes();
+                    if !try write_facts_output(io, var r, facts_path, facts_bytes) {
+                        return 1;
+                    }
                 }
                 try io::write_stdout_line(io, text_bytes);
                 return 0;
@@ -3485,7 +3671,7 @@ fn test_command(io: Io, var r: mem::Region, libraries: project::Libraries, next:
         return 1;
     }
     if options.output.len() > 0 {
-        return planned_native_build(io, var r, libraries, path, NativeCommand::Test, var options, seed);
+        return planned_native_build(io, var r, libraries, path, NativeCommand::Test, var options, seed, "");
     }
     return planned_native_exec(io, var r, libraries, path, NativeCommand::Test, var options, seed, child_start, child_count);
 }
@@ -3519,12 +3705,14 @@ fn parse_seed(text: []u8) -> ?i64 {
 fn build_native_command(io: Io, var r: mem::Region, libraries: project::Libraries, first: i64, args: array::Array<[]u8>) -> CliError!i64 {
     var options = default_native_options(var r);
     var target_path = string::new(var r);
-    let parsed = try parse_native_build_args(io, var r, first, args, var options, var target_path);
+    var facts_path = string::new(var r);
+    let parsed = try parse_native_build_args(io, var r, first, args, var options, var target_path, var facts_path);
     if parsed != 0 {
         return parsed;
     }
     let target_bytes = target_path.as_bytes();
-    return planned_native_build(io, var r, libraries, target_bytes, NativeCommand::Build, var options, null);
+    let facts_bytes = facts_path.as_bytes();
+    return planned_native_build(io, var r, libraries, target_bytes, NativeCommand::Build, var options, null, facts_bytes);
 }
 
 fn parse_hex_u64(text: []u8) -> ?i64 {
@@ -3686,6 +3874,10 @@ fn build_freestanding_command(
             entry_seen = true;
             continue;
         }
+        if is_facts_flag(arg) {
+            try io::write_stderr_line(io, "error: --facts is only supported for native and wasm32 build targets");
+            return 1;
+        }
         if target_path.len() > 0 or starts_with_dash(arg) {
             try usage(io);
             try io::write_stderr_line(io, "error: invalid command arguments");
@@ -3811,24 +4003,32 @@ fn planned_native_build(
     target: []u8,
     command: NativeCommand,
     var options: native::Options,
-    seed: ?i64
+    seed: ?i64,
+    facts_path: []u8
 ) -> CliError!i64 {
-    var inputs = buildplan::new_log(io, var r, false);
+    let want_facts = mem::len(facts_path) > 0;
+    if want_facts {
+        let out_bytes = options.output.as_bytes();
+        if !try validate_facts_path_pre(io, var r, facts_path, target, out_bytes, false, options.link_objects) {
+            return 1;
+        }
+    }
+    var inputs = buildplan::new_log(io, var r, want_facts);
     var request = string::new(var r);
     if !try native_build_request(io, var r, libraries, target, command, var options, seed, var request) {
-        return native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, 0, 0, "");
+        return native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, 0, 0, "", facts_path);
     }
     var cache = try buildcache::new(io, var r);
     let request_bytes = request.as_bytes();
     var output = string::new(var r);
     output.append_string(var r, options.output);
     let output_bytes = output.as_bytes();
-    if try buildplan::restore_with_log(io, var r, var cache, request_bytes, output_bytes, var inputs) {
+    if !want_facts and try buildplan::restore_with_log(io, var r, var cache, request_bytes, output_bytes, var inputs) {
         try io::write_stdout_line(io, output_bytes);
         return 0;
     }
     inputs.enabled = true;
-    let code = try native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, 0, 0, "");
+    let code = try native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, 0, 0, "", facts_path);
     if code == 0 and native::links_only_system(options) {
         try buildplan::store(io, var r, var cache, request_bytes, inputs, output_bytes);
     }
@@ -3848,11 +4048,11 @@ fn planned_native_exec(
 ) -> CliError!i64 {
     var inputs = buildplan::new_log(io, var r, command == NativeCommand::Test);
     if command == NativeCommand::Test {
-        return native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, child_start, child_count, "");
+        return native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, child_start, child_count, "", "");
     }
     var request = string::new(var r);
     if !try native_exec_request(io, var r, libraries, target, command, var options, seed, var request) {
-        return native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, child_start, child_count, "");
+        return native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, child_start, child_count, "", "");
     }
     var cache = try buildcache::new(io, var r);
     let request_bytes = request.as_bytes();
@@ -3869,7 +4069,7 @@ fn planned_native_exec(
         return 0;
     }
     inputs.enabled = true;
-    return native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, child_start, child_count, request_bytes);
+    return native_target_with(io, var r, libraries, var inputs, target, command, var options, seed, child_start, child_count, request_bytes, "");
 }
 
 fn append_command_and_seed(
@@ -4018,12 +4218,21 @@ fn parse_native_build_args(
     first: i64,
     args: array::Array<[]u8>,
     var options: native::Options,
-    var path: string::String
+    var path: string::String,
+    var facts_path: string::String
 ) -> CliError!i64 {
     var index = first;
+    var facts_seen = false;
     while index < args.len() {
         let arg = args.get_or_panic(index);
         index = index + 1;
+        let facts_res = try parse_facts_flag(io, var r, arg, var facts_seen, var facts_path);
+        if facts_res < 0 {
+            return 1;
+        }
+        if facts_res > 0 {
+            continue;
+        }
         if opt_flag_level(arg) |level| {
             if options.opt != ir::OptLevel::None {
                 try io::write_stderr_line(io, "error: duplicate --opt");
@@ -4646,7 +4855,8 @@ fn native_target_with(
     seed: ?i64,
     child_start: i64,
     child_count: i64,
-    exec_plan_request: []u8
+    exec_plan_request: []u8,
+    facts_path: []u8
 ) -> CliError!i64 {
     let empty_sources = source::new(var r);
     var build_target = stdtarget::host();
@@ -4715,10 +4925,15 @@ fn native_target_with(
     var test_impure_count = 0;
     var test_total_count = 0;
     var test_salt_ok = true;
+    let collect_facts = mem::len(facts_path) > 0;
+    var facts_json = string::new(var r);
     var pool = parallel::new_pool(io);
     defer pool.deinit();
     region module_r(r) {
         var final_module = ir::new_module(var module_r);
+        var facts_pre_holder = array::new<ir::Module>(var module_r);
+        var facts_pre_roots = array::new<string::String>(var module_r);
+        var facts_has_pre_roots = false;
         if options.opt == ir::OptLevel::None {
             let lowering = try lower_native(io, var r, var module_r, var pool, libraries, var inputs, target, command, var options, build_target, var std_errors_holder, var meta_holder);
             match lowering {
@@ -4726,6 +4941,15 @@ fn native_target_with(
                 Ready(ready) => {
                     final_module = move ready;
                     ir::borrow_call_inputs(var module_r, var final_module);
+                    if collect_facts {
+                        if meta_holder.at(0) |meta_ref| {
+                            if !try validate_facts_path_inputs(io, var r, facts_path, meta_ref.sources, inputs) {
+                                return 1;
+                            }
+                        }
+                        let cloned_pre = final_module.clone_hydrated_into(var module_r);
+                        facts_pre_holder.push(var module_r, move cloned_pre);
+                    }
                 },
             }
             if selective_test {
@@ -4809,6 +5033,23 @@ fn native_target_with(
                                         has_pre_roots = collect_pre_opt_test_roots(var pre_opt_r, pre_module, meta_ref.filtered_tests, options.test_filter_set, var pre_roots);
                                     }
                                 }
+                                if collect_facts {
+                                    if meta_holder.at(0) |meta_ref| {
+                                        if !try validate_facts_path_inputs(io, var r, facts_path, meta_ref.sources, inputs) {
+                                            return 1;
+                                        }
+                                    }
+                                    let cloned_pre = pre_module.clone_hydrated_into(var module_r);
+                                    facts_pre_holder.push(var module_r, move cloned_pre);
+                                    facts_has_pre_roots = has_pre_roots;
+                                    for 0..pre_roots.len() |ri| {
+                                        if pre_roots.at(ri) |pr| {
+                                            let pr_bytes = pr.as_bytes();
+                                            let copy = string::from_bytes(var module_r, pr_bytes);
+                                            facts_pre_roots.push(var module_r, move copy);
+                                        }
+                                    }
+                                }
                                 if has_pre_roots {
                                     ir::keep_target_reachable_functions_in_region(var pre_opt_r, var pre_module, pre_roots, "c");
                                 }
@@ -4877,6 +5118,17 @@ fn native_target_with(
         if options.opt == ir::OptLevel::None and !options.debug_info {
             let _ = ir::compute_pre_opt_icf_in_region(var module_r, var final_module);
         }
+        var canonical_ir_digest = string::new(var module_r);
+        if collect_facts {
+            if final_module.lazy_store.active {
+                region dig_r(module_r) {
+                    let hyd = final_module.clone_hydrated_into(var dig_r);
+                    ir::module_ir_verification_digest(var module_r, hyd, var canonical_ir_digest);
+                }
+            } else {
+                ir::module_ir_verification_digest(var module_r, final_module, var canonical_ir_digest);
+            }
+        }
         if try set_link_inputs(io, var r, final_module, target, var options) |failed| {
             try report(io, var r, empty_sources, failed);
             return 1;
@@ -4896,6 +5148,89 @@ fn native_target_with(
             try report(io, var r, empty_sources, failed);
             return 1;
         }
+        if collect_facts {
+            region facts_r(mem::page_backing()) {
+                let explicit_triple = options.triple.as_bytes();
+                let triple_bytes = native_facts_triple(explicit_triple, arch, format);
+                let emit_bytes = options.emit.as_bytes();
+                var facts_out = facts::new_build_facts(
+                    var facts_r, triple_bytes, stdtarget::cpu_name(options.resolved_cpu),
+                    opt_level_key(options.opt), options.debug_info, emit_bytes, true, false
+                );
+                let pre_held = facts_pre_holder.pop_or_panic();
+                var facts_module = pre_held.clone_into(var facts_r);
+                ir::register_module_functions(
+                    var facts_r, facts_module, options.resolved_cpu, x86_64, arm64,
+                    facts::FunctionState::Emitted, var facts_out
+                );
+                if options.opt != ir::OptLevel::None {
+                    if facts_has_pre_roots {
+                        ir::keep_target_reachable_functions_in_region(var facts_r, var facts_module, facts_pre_roots, "c");
+                    }
+                    region facts_opt_r(mem::page_backing()) {
+                        var f_cache = ir::opt_cache_disabled(var facts_opt_r);
+                        if facts_has_pre_roots {
+                            f_cache.set_reachable_roots(var facts_opt_r, facts_pre_roots, "c");
+                        }
+                        if ir::optimize_with_optcache_facts(
+                            io, var facts_opt_r, var facts_r, var facts_module, build_target, options.opt, arm64,
+                            var pool, var f_cache, var facts_out
+                        ) |failed| {
+                            try report(io, var facts_r, empty_sources, failed);
+                            return 1;
+                        }
+                    }
+                }
+                if command != NativeCommand::Test and meta.package_name.len() > 0 {
+                    var entry = string::new(var facts_r);
+                    entry.append_string(var facts_r, meta.package_name);
+                    entry.append_bytes(var facts_r, "::main");
+                    let entry_bytes = entry.as_bytes();
+                    if add_package_main(var facts_r, var facts_module, entry_bytes) |failed| {
+                        try report(io, var facts_r, empty_sources, failed);
+                        return 1;
+                    }
+                }
+                if keep_native_roots(var facts_r, var facts_module, emit_bytes) |failed| {
+                    try report(io, var facts_r, empty_sources, failed);
+                    return 1;
+                }
+                if options.opt == ir::OptLevel::None and !options.debug_info {
+                    let _ = ir::compute_pre_opt_icf_in_region(var facts_r, var facts_module);
+                }
+                ir::mark_pruned_functions_removed(facts_module, var facts_out);
+                ir::register_module_functions(
+                    var facts_r, facts_module, options.resolved_cpu, x86_64, arm64,
+                    facts::FunctionState::Emitted, var facts_out
+                );
+                var facts_ir_digest = string::new(var facts_r);
+                ir::module_ir_verification_digest(var facts_r, facts_module, var facts_ir_digest);
+                let can_dig_bytes = canonical_ir_digest.as_bytes();
+                let fac_dig_bytes = facts_ir_digest.as_bytes();
+                if !mem::equal_bytes(can_dig_bytes, fac_dig_bytes) {
+                    try io::write_stderr_line(io, "error: --facts verification failed: isolated IR diverged from canonical build");
+                    return 1;
+                }
+                ir::analyze_effects(var facts_r, facts_module, var facts_out);
+                var facts_object = string::new(var facts_r);
+                let comp_dir = if options.debug_info { process::env("PWD") orelse "" } else { "" };
+                if direct::emit_object_with_facts(
+                    io, var facts_r, var pool, facts_module, meta.sources, comp_dir, arch, format,
+                    options.resolved_cpu, var facts_object, var facts_out
+                ) |failed| {
+                    try report(io, var facts_r, empty_sources, failed);
+                    return 1;
+                }
+                let can_obj_bytes = object.as_bytes();
+                let fac_obj_bytes = facts_object.as_bytes();
+                if !mem::equal_bytes(can_obj_bytes, fac_obj_bytes) {
+                    try io::write_stderr_line(io, "error: --facts verification failed: isolated object diverged from canonical build");
+                    return 1;
+                }
+                facts_out.finalize(var facts_r);
+                facts::encode_json(var r, facts_out, var facts_json);
+            }
+        }
     }
     let std_errors = std_errors_holder.pop_or_panic();
     if options.compiler.len() == 0 {
@@ -4907,6 +5242,12 @@ fn native_target_with(
         if try native::build(io, var r, var pool, options, machine, host, object, std_errors.sets) |failed| {
             try report(io, var r, empty_sources, failed);
             return 1;
+        }
+        if collect_facts {
+            let facts_bytes = facts_json.as_bytes();
+            if !try write_facts_output(io, var r, facts_path, facts_bytes) {
+                return 1;
+            }
         }
         let output = options.output.as_bytes();
         try io::write_stdout_line(io, output);
@@ -5248,7 +5589,7 @@ fn load_opt_cache_shards(
     var shard_dir: string::String in cache_r,
     var cache: ir::OptCache in cache_r
 ) -> void {
-    if mem::len(comp_digest) == 0 or opt == ir::OptLevel::None {
+    if mem::len(comp_digest) == 0 or opt == ir::OptLevel::None or module.debug_info {
         return;
     }
     region load_r(cache_r) {
@@ -5709,4 +6050,344 @@ fn execute_built(io: Io, var r: mem::Region, exe: []u8, arg_start: i64, arg_coun
     var child = try command.spawn(io);
     defer child.deinit();
     return child.wait(io);
+}
+
+fn is_facts_flag(arg: []u8) -> bool {
+    return mem::equal_bytes(arg, "--facts") or mem::starts_with(arg, "--facts=");
+}
+
+fn facts_contains_nul(bytes: []u8) -> bool {
+    for 0..mem::len(bytes) |i| {
+        if bytes[i] == 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn parse_facts_flag(
+    io: Io,
+    var r: mem::Region,
+    arg: []u8,
+    var seen: bool,
+    var out: string::String
+) -> CliError!i64 {
+    if !is_facts_flag(arg) {
+        return 0;
+    }
+    if mem::equal_bytes(arg, "--facts") {
+        try io::write_stderr_line(io, "error: --facts requires =<path>");
+        return -1;
+    }
+    if seen {
+        try io::write_stderr_line(io, "error: duplicate --facts");
+        return -1;
+    }
+    let val = arg[8..mem::len(arg)];
+    if mem::len(val) == 0 {
+        try io::write_stderr_line(io, "error: --facts path must not be empty");
+        return -1;
+    }
+    if mem::equal_bytes(val, "-") {
+        try io::write_stderr_line(io, "error: --facts does not support stdout (-)");
+        return -1;
+    }
+    if facts_contains_nul(val) {
+        try io::write_stderr_line(io, "error: invalid --facts path");
+        return -1;
+    }
+    seen = true;
+    out.append_bytes(var r, val);
+    return 1;
+}
+
+fn strip_trailing_slashes(bytes: []u8) -> []u8 {
+    var end = mem::len(bytes);
+    while end > 1 and bytes[end - 1] == '/' {
+        end = end - 1;
+    }
+    return bytes[0..end];
+}
+
+fn canonical_compare_path(io: Io, var r: mem::Region, raw: []u8, var out: string::String) -> void {
+    region scratch(r) {
+        if fsutil::real_path(io, var scratch, raw) |resolved| {
+            let rb = resolved.as_bytes();
+            out.append_bytes(var r, strip_trailing_slashes(rb));
+            return;
+        } else |_| {}
+        var abs = string::new(var scratch);
+        if fsutil::absolute(io, var scratch, raw) |a| {
+            abs = move a;
+        } else |_| {
+            abs = fsutil::path_clean(var scratch, raw);
+        }
+        let abs_raw = abs.as_bytes();
+        let cleaned = fsutil::path_clean(var scratch, abs_raw);
+        let cleaned_raw = cleaned.as_bytes();
+        let cleaned_bytes = strip_trailing_slashes(cleaned_raw);
+        var tails = array::new<string::String>(var scratch);
+        var cur = string::from_bytes(var scratch, cleaned_bytes);
+        var steps = 0;
+        while steps < 64 {
+            steps = steps + 1;
+            var next_parent = string::new(var scratch);
+            var done = false;
+            with cur.as_bytes() |cur_bytes| {
+                let base = path::basename(cur_bytes);
+                let parent = path::dirname(cur_bytes);
+                if mem::len(parent) == 0 or mem::equal_bytes(parent, cur_bytes) {
+                    done = true;
+                } else {
+                    let seg = string::from_bytes(var scratch, base);
+                    tails.push(var scratch, move seg);
+                    next_parent.append_bytes(var scratch, parent);
+                }
+            }
+            if done {
+                break;
+            }
+            var resolved_found = false;
+            with next_parent.as_bytes() |parent_bytes| {
+                if fsutil::real_path(io, var scratch, parent_bytes) |res_parent| {
+                    var built = move res_parent;
+                    var ti = tails.len();
+                    while ti > 0 {
+                        ti = ti - 1;
+                        if tails.at(ti) |tseg| {
+                            var joined = string::new(var scratch);
+                            with built.as_bytes() |b_bytes| {
+                                let t_bytes = tseg.as_bytes();
+                                joined = fsutil::path_join(var scratch, b_bytes, t_bytes);
+                            }
+                            built = move joined;
+                        }
+                    }
+                    let bb = built.as_bytes();
+                    let final_clean = fsutil::path_clean(var scratch, bb);
+                    let fb = final_clean.as_bytes();
+                    out.append_bytes(var r, strip_trailing_slashes(fb));
+                    resolved_found = true;
+                } else |_| {}
+            }
+            if resolved_found {
+                return;
+            }
+            cur = move next_parent;
+        }
+        out.append_bytes(var r, cleaned_bytes);
+    }
+    return;
+}
+
+fn path_same_or_inside(candidate: []u8, root: []u8) -> bool {
+    let clen = mem::len(candidate);
+    let rlen = mem::len(root);
+    if clen == 0 or rlen == 0 {
+        return false;
+    }
+    if mem::equal_bytes(candidate, root) {
+        return true;
+    }
+    if clen > rlen and mem::starts_with(candidate, root) {
+        if mem::equal_bytes(root, "/") or candidate[rlen] == '/' {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn validate_facts_path_pre(
+    io: Io,
+    var r: mem::Region,
+    facts_path: []u8,
+    target: []u8,
+    output_path: []u8,
+    is_esm: bool,
+    link_objects: array::Array<string::String>
+) -> CliError!bool {
+    if mem::len(facts_path) == 0 {
+        try io::write_stderr_line(io, "error: --facts path must not be empty");
+        return false;
+    }
+    if mem::equal_bytes(facts_path, "-") {
+        try io::write_stderr_line(io, "error: --facts does not support stdout (-)");
+        return false;
+    }
+    if facts_contains_nul(facts_path) {
+        try io::write_stderr_line(io, "error: invalid --facts path");
+        return false;
+    }
+    if fs::exists(io, facts_path) |exists| {
+        if exists {
+            if fs::metadata(io, facts_path) |info| {
+                if info.is_dir {
+                    try io::write_stderr_line(io, "error: --facts path must not be a directory");
+                    return false;
+                }
+            } else |_| {}
+        }
+    } else |_| {}
+    region scratch(r) {
+        var facts_canon = string::new(var scratch);
+        canonical_compare_path(io, var scratch, facts_path, var facts_canon);
+        let fc = facts_canon.as_bytes();
+        if mem::len(target) > 0 {
+            var target_canon = string::new(var scratch);
+            canonical_compare_path(io, var scratch, target, var target_canon);
+            let tc = target_canon.as_bytes();
+            if mem::equal_bytes(fc, tc) {
+                try io::write_stderr_line(io, "error: --facts path collides with input path");
+                return false;
+            }
+            if fs::exists(io, target) |texists| {
+                if texists {
+                    if fs::metadata(io, target) |tinfo| {
+                        if tinfo.is_dir {
+                            let toml_p = fsutil::path_join(var scratch, tc, "kizu.toml");
+                            let toml_b = toml_p.as_bytes();
+                            let lock_p = fsutil::path_join(var scratch, tc, "kizu.lock");
+                            let lock_b = lock_p.as_bytes();
+                            if mem::equal_bytes(fc, toml_b) or mem::equal_bytes(fc, lock_b) {
+                                try io::write_stderr_line(io, "error: --facts path collides with package manifest");
+                                return false;
+                            }
+                        }
+                    } else |_| {}
+                }
+            } else |_| {}
+        }
+        if mem::len(output_path) > 0 {
+            var out_canon = string::new(var scratch);
+            canonical_compare_path(io, var scratch, output_path, var out_canon);
+            let oc = out_canon.as_bytes();
+            if is_esm {
+                if path_same_or_inside(fc, oc) {
+                    try io::write_stderr_line(io, "error: --facts path collides with output directory");
+                    return false;
+                }
+            } else {
+                if mem::equal_bytes(fc, oc) {
+                    try io::write_stderr_line(io, "error: --facts path collides with output path");
+                    return false;
+                }
+                let dwarf = buildcache::sidecar_path(var scratch, oc, ".dwarf");
+                let dwarf_b = dwarf.as_bytes();
+                let pdb = buildcache::sidecar_path(var scratch, oc, ".pdb");
+                let pdb_b = pdb.as_bytes();
+                let dsym = buildcache::sidecar_path(var scratch, oc, ".dSYM");
+                let dsym_b = dsym.as_bytes();
+                if mem::equal_bytes(fc, dwarf_b) or mem::equal_bytes(fc, pdb_b) or path_same_or_inside(fc, dsym_b) {
+                    try io::write_stderr_line(io, "error: --facts path collides with debug output path");
+                    return false;
+                }
+            }
+        }
+        for 0..link_objects.len() |li| {
+            if link_objects.at(li) |lobj| {
+                let lb = lobj.as_bytes();
+                var lcanon = string::new(var scratch);
+                canonical_compare_path(io, var scratch, lb, var lcanon);
+                let lc = lcanon.as_bytes();
+                if mem::equal_bytes(fc, lc) {
+                    try io::write_stderr_line(io, "error: --facts path collides with link object");
+                    return false;
+                }
+            }
+        }
+        var cache_dir = string::new(var scratch);
+        buildcache::append_cache_dir_best_effort(io, var scratch, var cache_dir);
+        if cache_dir.len() > 0 {
+            let cd = cache_dir.as_bytes();
+            var cache_canon = string::new(var scratch);
+            canonical_compare_path(io, var scratch, cd, var cache_canon);
+            let cc = cache_canon.as_bytes();
+            if path_same_or_inside(fc, cc) {
+                try io::write_stderr_line(io, "error: --facts path collides with cache directory");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn validate_facts_path_inputs(
+    io: Io,
+    var r: mem::Region,
+    facts_path: []u8,
+    sources: source::SourceMap,
+    inputs: buildplan::InputLog
+) -> CliError!bool {
+    region scratch(r) {
+        var facts_canon = string::new(var scratch);
+        canonical_compare_path(io, var scratch, facts_path, var facts_canon);
+        let fc = facts_canon.as_bytes();
+        for 0..sources.len() |si| {
+            if sources.at(source::SourceId { index: si }) |file| {
+                let pb = file.path.as_bytes();
+                if mem::len(pb) == 0 {
+                    continue;
+                }
+                var src_canon = string::new(var scratch);
+                canonical_compare_path(io, var scratch, pb, var src_canon);
+                let sc = src_canon.as_bytes();
+                if mem::equal_bytes(fc, sc) {
+                    try io::write_stderr_line(io, "error: --facts path collides with input file");
+                    return false;
+                }
+            }
+        }
+        var ii = 0;
+        while inputs.file_key_at(ii) |key| {
+            ii = ii + 1;
+            var in_canon = string::new(var scratch);
+            canonical_compare_path(io, var scratch, key, var in_canon);
+            let ic = in_canon.as_bytes();
+            if mem::equal_bytes(fc, ic) {
+                try io::write_stderr_line(io, "error: --facts path collides with input file");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn native_facts_triple(explicit: []u8, arch: direct::Arch, format: direct::Format) -> []u8 {
+    if mem::len(explicit) > 0 {
+        return explicit;
+    }
+    if arch == direct::Arch::Arm64 {
+        if format == direct::Format::MachO {
+            return "aarch64-apple-darwin";
+        }
+        if format == direct::Format::Coff {
+            return "aarch64-pc-windows-gnu";
+        }
+        return "aarch64-unknown-linux-gnu";
+    }
+    if format == direct::Format::MachO {
+        return "x86_64-apple-darwin";
+    }
+    if format == direct::Format::Elf {
+        return "x86_64-unknown-linux-gnu";
+    }
+    return "x86_64-pc-windows-gnu";
+}
+
+fn write_facts_output(
+    io: Io,
+    var r: mem::Region,
+    facts_path: []u8,
+    payload: []u8
+) -> CliError!bool {
+    if facts::write_atomic(io, var r, facts_path, payload) {
+        return true;
+    } else |_| {
+        var msg = string::from_bytes(var r, "error: failed to write --facts file `");
+        msg.append_bytes(var r, facts_path);
+        msg.append_byte(var r, '`');
+        let msg_bytes = msg.as_bytes();
+        try io::write_stderr_line(io, msg_bytes);
+        return false;
+    }
 }

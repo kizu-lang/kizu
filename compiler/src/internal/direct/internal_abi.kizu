@@ -1,3 +1,4 @@
+import compiler::internal::facts;
 import compiler::internal::hostabi;
 import compiler::internal::ir;
 import std::array;
@@ -135,13 +136,18 @@ fn internal_abi_target(arch: Arch, format: Format) -> bool {
 }
 
 fn (var self: Selector) prepare_functions(var r: mem::Region, module: ir::Module, format: Format, runtime: bool) -> void {
+    prepare_functions_core<false>(var self, var r, module, format, runtime);
+    return;
+}
+
+fn prepare_functions_core<collect: bool>(var self: Selector, var r: mem::Region, module: ir::Module, format: Format, runtime: bool) -> void {
     self.stacks_variadics = format == Format::MachO and !is_x86(self.arch);
     self.words_variadics = format == Format::Coff and !is_x86(self.arch);
     self.shapes.cover(var r, module);
     self.collect_functions(var r, module);
     let enable = module.optimized and module.optimize_for_speed and !module.debug_info and
         !runtime and !self.freestanding and internal_abi_target(self.arch, format);
-    self.plan_internal_abi(var r, module, enable);
+    plan_internal_abi_core<collect>(var self, var r, module, enable);
     return;
 }
 
@@ -194,10 +200,18 @@ fn abi_matches_cleanup(module: ir::Module, cleanup: ir::Cleanup, callee: ir::Fun
     return true;
 }
 
-fn block_abi(module: ir::Module, var blocked: array::Array<bool>, name: ir::Name) -> void {
+fn block_abi_core<collect: bool>(
+    module: ir::Module, var blocked: array::Array<bool> in _, var reasons: array::Array<facts::Reason> in _,
+    name: ir::Name, reason: facts::Reason
+) -> void {
     let id = ir::name_id(module.icf_canonical(name));
     if id > 0 and id < blocked.len() {
         blocked[id] = true;
+        comptime if collect {
+            if id < reasons.len() and reasons.get_or_panic(id) == facts::Reason::None {
+                reasons[id] = reason;
+            }
+        }
     }
     return;
 }
@@ -260,43 +274,51 @@ fn (self: Selector) alias_abi_matches(var r: mem::Region, module: ir::Module, al
     return true;
 }
 
-fn (self: Selector) abi_exclusions(var r: mem::Region, module: ir::Module) -> array::Array<bool> {
+fn abi_exclusions_core<collect: bool>(
+    self: Selector, var r: mem::Region, module: ir::Module, var reasons: array::Array<facts::Reason> in _
+) -> array::Array<bool> in r {
     var blocked = array::with_capacity<bool>(var r, self.callees.len());
     for 0..self.callees.len() |_i| {
         blocked.push(var r, false);
     }
     for 0..module.test_entries.len() |i| {
-        block_abi(module, var blocked, module.test_entries.get_or_panic(i).symbol);
+        block_abi_core<collect>(module, var blocked, var reasons, module.test_entries.get_or_panic(i).symbol, facts::Reason::EntryPoint);
     }
     for 0..module.functions.len() |i| {
         let function = module.functions.get_or_panic(i);
         let fn_node = module.function_nodes.at(function.node);
         let name = fn_node.name;
-        if !ir::is_empty(fn_node.export_abi) or !ir::is_empty(fn_node.export_name) or module.is_extern_symbol(name) or
-            self.is_address_taken(name) or module.names.is(name, "main") or module.names.starts_with(name, "test.") or
-            fn_node.workgroup_x != 0 or fn_node.workgroup_y != 0 or fn_node.workgroup_z != 0 or
-            module.unsafe_functions.contains(ir::name_id(name)) or hostabi::is_builtin(module, name) {
-            block_abi(module, var blocked, name);
+        if !ir::is_empty(fn_node.export_abi) or !ir::is_empty(fn_node.export_name) or module.is_extern_symbol(name) {
+            block_abi_core<collect>(module, var blocked, var reasons, name, facts::Reason::Exported);
+        } else if self.is_address_taken(name) {
+            block_abi_core<collect>(module, var blocked, var reasons, name, facts::Reason::AddressTaken);
+        } else if module.names.is(name, "main") or module.names.starts_with(name, "test.") or
+            fn_node.workgroup_x != 0 or fn_node.workgroup_y != 0 or fn_node.workgroup_z != 0 {
+            block_abi_core<collect>(module, var blocked, var reasons, name, facts::Reason::EntryPoint);
+        } else if module.unsafe_functions.contains(ir::name_id(name)) {
+            block_abi_core<collect>(module, var blocked, var reasons, name, facts::Reason::UnsafeAccess);
+        } else if hostabi::is_builtin(module, name) {
+            block_abi_core<collect>(module, var blocked, var reasons, name, facts::Reason::Builtin);
         }
         if module.is_icf_alias(name) {
             if !self.alias_abi_matches(var r, module, fn_node) {
-                block_abi(module, var blocked, name);
+                block_abi_core<collect>(module, var blocked, var reasons, name, facts::Reason::IcfMismatch);
             }
             continue;
         }
         if fn_node.blocks.len() == 0 {
-            block_abi(module, var blocked, name);
+            block_abi_core<collect>(module, var blocked, var reasons, name, facts::Reason::MissingBody);
         }
         if module.lazy_info_of(name) |info| {
-            block_abi(module, var blocked, name);
+            block_abi_core<collect>(module, var blocked, var reasons, name, facts::Reason::MissingBody);
             for 0..info.call_len |j| {
-                block_abi(module, var blocked, module.lazy_store.names.get_or_panic(info.call_start + j));
+                block_abi_core<collect>(module, var blocked, var reasons, module.lazy_store.names.get_or_panic(info.call_start + j), facts::Reason::MissingBody);
             }
             for 0..info.addr_len |j| {
-                block_abi(module, var blocked, module.lazy_store.names.get_or_panic(info.addr_start + j));
+                block_abi_core<collect>(module, var blocked, var reasons, module.lazy_store.names.get_or_panic(info.addr_start + j), facts::Reason::AddressTaken);
             }
             for 0..info.ext_len |j| {
-                block_abi(module, var blocked, module.lazy_store.names.get_or_panic(info.ext_start + j));
+                block_abi_core<collect>(module, var blocked, var reasons, module.lazy_store.names.get_or_panic(info.ext_start + j), facts::Reason::Exported);
             }
             continue;
         }
@@ -305,22 +327,24 @@ fn (self: Selector) abi_exclusions(var r: mem::Region, module: ir::Module) -> ar
             for 0..block.instrs.len() |ii| {
                 let inst = module.instrs.at(block.instrs.get_or_panic(ii).node);
                 if inst.op == ir::Op::FuncAddr or inst.op == ir::Op::FloatFma {
-                    block_abi(module, var blocked, inst.operand);
+                    block_abi_core<collect>(module, var blocked, var reasons, inst.operand, facts::Reason::AddressTaken);
                 } else if inst.op == ir::Op::Call {
                     if self.callee(module, inst.operand) |target| {
                         if !abi_matches_call(module, inst, module.function_nodes.at(target.node)) {
-                            block_abi(module, var blocked, inst.operand);
+                            block_abi_core<collect>(module, var blocked, var reasons, inst.operand, facts::Reason::CallMismatch);
                         }
                     }
                 } else if inst.op == ir::Op::VolatileLoad or inst.op == ir::Op::VolatileStore or
-                    inst.op == ir::Op::BufferAsBytes or inst.op == ir::Op::CtSecret {
-                    block_abi(module, var blocked, name);
+                    inst.op == ir::Op::BufferAsBytes {
+                    block_abi_core<collect>(module, var blocked, var reasons, name, facts::Reason::UnsafeAccess);
+                } else if inst.op == ir::Op::CtSecret {
+                    block_abi_core<collect>(module, var blocked, var reasons, name, facts::Reason::CtSecrets);
                 }
                 for 0..inst.cleanups.len() |ci| {
                     let cleanup = inst.cleanups.get_or_panic(ci);
                     if self.callee(module, cleanup.operand) |target| {
                         if !abi_matches_cleanup(module, cleanup, module.function_nodes.at(target.node)) {
-                            block_abi(module, var blocked, cleanup.operand);
+                            block_abi_core<collect>(module, var blocked, var reasons, cleanup.operand, facts::Reason::CallMismatch);
                         }
                     }
                 }
@@ -445,15 +469,26 @@ fn (var self: Selector) plan_function(var r: mem::Region, module: ir::Module, no
     };
 }
 
-fn (var self: Selector) plan_internal_abi(var r: mem::Region, module: ir::Module, enable: bool) -> void {
+fn plan_internal_abi_core<collect: bool>(var self: Selector, var r: mem::Region, module: ir::Module, enable: bool) -> void {
     self.abi = new_internal_abi(var r);
     self.abi.by_name.reserve(var r, self.callees.len());
     for 0..self.callees.len() |_i| {
         self.abi.by_name.push(var r, 0);
     }
+    var reasons = array::new<facts::Reason>(var r);
+    comptime if collect {
+        reasons.reserve(var r, self.callees.len());
+        for 0..self.callees.len() |_i| {
+            reasons.push(var r, facts::Reason::None);
+        }
+    }
     self.abi.plans.reserve(var r, module.functions.len());
     region scratch(r) {
-        let blocked = if enable { self.abi_exclusions(var scratch, module) } else { array::new<bool>(var scratch) };
+        let blocked = if enable {
+            abi_exclusions_core<collect>(self, var scratch, module, var reasons)
+        } else {
+            array::new<bool>(var scratch)
+        };
         for 0..module.functions.len() |i| {
             let node = module.function_nodes.at(module.functions.get_or_panic(i).node);
             let id = ir::name_id(node.name);
@@ -469,6 +504,163 @@ fn (var self: Selector) plan_internal_abi(var r: mem::Region, module: ir::Module
             let canonical = module.icf_aliases.get(alias) orelse continue;
             if alias < self.abi.by_name.len() {
                 self.abi.by_name[alias] = self.abi.by_name.get(ir::name_id(canonical)) orelse 0;
+            }
+        }
+    }
+    comptime if collect {
+        self.abi_exclude_reasons = move reasons;
+    }
+    return;
+}
+
+fn record_abi_facts(
+    var r: mem::Region,
+    module: ir::Module,
+    selector: Selector,
+    format: Format,
+    runtime: bool,
+    var out: facts::BuildFacts
+) -> void {
+    let target_ok = !runtime and !selector.freestanding and internal_abi_target(selector.arch, format);
+    let enable = module.optimized and module.optimize_for_speed and !module.debug_info and target_ok;
+    let disable_status = if !target_ok {
+        facts::PassStatus::NotApplicable
+    } else {
+        facts::PassStatus::Disabled
+    };
+    let disable_reason = if !target_ok {
+        facts::Reason::TargetUnsupported
+    } else if module.debug_info {
+        facts::Reason::DebugInfo
+    } else {
+        facts::Reason::OptLevel
+    };
+    for 0..module.functions.len() |i| {
+        let f = module.functions.get_or_panic(i);
+        let node = module.function_nodes.at(f.node);
+        let id = ir::name_id(node.name);
+        if module.is_icf_alias(node.name) or node.blocks.len() == 0 {
+            continue;
+        }
+        let slot = selector.abi.by_name.get(id) orelse 0;
+        if slot <= 0 {
+            continue;
+        }
+        let plan = selector.abi.plans.get_or_panic(slot - 1);
+        let fn_text = ir::name_text(module.names, node.name);
+        let fn_bytes = fn_text.as_bytes();
+        var params_fact = array::with_capacity<facts::AbiPartFact>(var r, plan.param_count);
+        for 0..plan.param_count |pi| {
+            let part = selector.abi.param(plan, pi);
+            params_fact.push(var r, facts::AbiPartFact {
+                index: pi,
+                kind_code: abi_kind_code(part.kind),
+                size: part.size,
+                align: part.align,
+                words: part.count
+            });
+        }
+        let abi_fact = facts::AbiPlanFact {
+            eligible: plan.eligible,
+            result: facts::AbiPartFact {
+                index: -1,
+                kind_code: abi_kind_code(plan.result.kind),
+                size: plan.result.size,
+                align: plan.result.align,
+                words: plan.result.count
+            },
+            params: move params_fact,
+            gp_limit: plan.gp_limit,
+            gp_used: plan.gp_used,
+            fp_used: plan.fp_used,
+            stack_words: plan.stack_words
+        };
+        out.set_abi(fn_bytes, move abi_fact);
+        if !enable {
+            out.mark_pass(fn_bytes, facts::PassId::DirectInternalAbi, disable_status, disable_reason);
+            continue;
+        }
+        out.mark_pass(fn_bytes, facts::PassId::DirectInternalAbi, facts::PassStatus::Ran, facts::Reason::None);
+        if !plan.eligible {
+            let raw_reason = selector.abi_exclude_reasons.get(id) orelse facts::Reason::CallMismatch;
+            let rej = if raw_reason != facts::Reason::None { raw_reason } else { facts::Reason::CallMismatch };
+            let ev = facts::raw_event(
+                facts::PassId::DirectInternalAbi,
+                facts::make_site(0, -1, 0),
+                facts::Outcome::Rejected,
+                rej,
+                facts::DetailKind::None
+            );
+            out.add_event(var r, fn_bytes, ev, "");
+            continue;
+        }
+        if plan.result.kind == AbiKind::WordTuple or plan.result.kind == AbiKind::HomogeneousFloat {
+            var ev = facts::raw_event(
+                facts::PassId::DirectInternalAbi,
+                facts::make_site(0, -1, 0),
+                facts::Outcome::Applied,
+                facts::Reason::None,
+                facts::DetailKind::AbiPart
+            );
+            ev.aux0 = 1;
+            ev.aux1 = -1;
+            ev.aux2 = abi_kind_code(plan.result.kind);
+            ev.aux3 = plan.result.size;
+            ev.aux4 = plan.result.count;
+            out.add_event(var r, fn_bytes, ev, "");
+        } else if plan.result.kind == AbiKind::HiddenResult {
+            let rej = if plan.result.size > 32 { facts::Reason::SizeBudget } else { facts::Reason::UnsupportedElementType };
+            var ev = facts::raw_event(
+                facts::PassId::DirectInternalAbi,
+                facts::make_site(0, -1, 0),
+                facts::Outcome::Rejected,
+                rej,
+                facts::DetailKind::AbiPart
+            );
+            ev.aux0 = 1;
+            ev.aux1 = -1;
+            ev.aux2 = abi_kind_code(plan.result.kind);
+            ev.aux3 = plan.result.size;
+            ev.aux4 = plan.result.count;
+            out.add_event(var r, fn_bytes, ev, "");
+        }
+        for 0..plan.param_count |pi| {
+            let part = selector.abi.param(plan, pi);
+            if part.kind == AbiKind::WordTuple or part.kind == AbiKind::HomogeneousFloat {
+                var ev = facts::raw_event(
+                    facts::PassId::DirectInternalAbi,
+                    facts::make_site(0, pi, 0),
+                    facts::Outcome::Applied,
+                    facts::Reason::None,
+                    facts::DetailKind::AbiPart
+                );
+                ev.aux0 = 0;
+                ev.aux1 = pi;
+                ev.aux2 = abi_kind_code(part.kind);
+                ev.aux3 = part.size;
+                ev.aux4 = part.count;
+                out.add_event(var r, fn_bytes, ev, "");
+            } else if part.kind == AbiKind::IndirectAggregate {
+                let rej = if part.size > 32 {
+                    facts::Reason::SizeBudget
+                } else if plan.gp_used + (part.size + 7) / 8 - 1 > plan.gp_limit {
+                    facts::Reason::ExtendedArguments
+                } else {
+                    facts::Reason::UnsupportedElementType
+                };
+                var ev = facts::raw_event(
+                    facts::PassId::DirectInternalAbi,
+                    facts::make_site(0, pi, 0),
+                    facts::Outcome::Rejected,
+                    rej,
+                    facts::DetailKind::AbiPart
+                );
+                ev.aux0 = 0;
+                ev.aux1 = pi;
+                ev.aux2 = abi_kind_code(part.kind);
+                ev.aux3 = part.size;
+                ev.aux4 = part.count;
+                out.add_event(var r, fn_bytes, ev, "");
             }
         }
     }

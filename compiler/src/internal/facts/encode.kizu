@@ -1,0 +1,627 @@
+import compiler::internal::fsutil;
+import compiler::internal::stdfmt;
+import std::fs;
+import std::mem;
+import std::path;
+import std::string;
+import std::time;
+
+pub error AtomicWriteError {
+    EmptyPath,
+    InvalidPath,
+    IsDirectory,
+}
+
+pub error WriteError = fs::Error or AtomicWriteError;
+
+fn hex_digit(value: u8) -> u8 {
+    if value < 10 {
+        return cast<u8>(48 + value);
+    }
+    return cast<u8>(97 + (value - 10));
+}
+
+pub fn append_json_string(var r: mem::Region, text: []u8, var out: string::String) -> void {
+    out.append_byte(var r, '"');
+    let length = mem::len(text);
+    for 0..length |i| {
+        let ch = text[i];
+        if ch == '"' {
+            out.append_bytes(var r, "\\\"");
+        } else if ch == '\\' {
+            out.append_bytes(var r, "\\\\");
+        } else if ch == 8 {
+            out.append_bytes(var r, "\\b");
+        } else if ch == 12 {
+            out.append_bytes(var r, "\\f");
+        } else if ch == '\n' {
+            out.append_bytes(var r, "\\n");
+        } else if ch == '\r' {
+            out.append_bytes(var r, "\\r");
+        } else if ch == '\t' {
+            out.append_bytes(var r, "\\t");
+        } else if ch < 32 {
+            out.append_bytes(var r, "\\u00");
+            out.append_byte(var r, hex_digit((ch >> 4) & 15));
+            out.append_byte(var r, hex_digit(ch & 15));
+        } else {
+            out.append_byte(var r, ch);
+        }
+    }
+    out.append_byte(var r, '"');
+    return;
+}
+
+fn append_indent(var r: mem::Region, level: i64, var out: string::String) -> void {
+    for 0..level |_i| {
+        out.append_bytes(var r, "  ");
+    }
+    return;
+}
+
+fn append_key(var r: mem::Region, level: i64, key: []u8, var out: string::String) -> void {
+    append_indent(var r, level, var out);
+    append_json_string(var r, key, var out);
+    out.append_bytes(var r, ": ");
+    return;
+}
+
+fn append_bool(var r: mem::Region, value: bool, var out: string::String) -> void {
+    if value {
+        out.append_bytes(var r, "true");
+    } else {
+        out.append_bytes(var r, "false");
+    }
+    return;
+}
+
+fn append_opt_string(var r: mem::Region, value: ?[]u8, var out: string::String) -> void {
+    if value |text| {
+        append_json_string(var r, text, var out);
+    } else {
+        out.append_bytes(var r, "null");
+    }
+    return;
+}
+
+fn append_effect_set(var r: mem::Region, level: i64, set: EffectSet, var out: string::String) -> void {
+    out.append_bytes(var r, "{\n");
+    append_key(var r, level + 1, "allocation", var out);
+    append_json_string(var r, effect_value_name(set.allocation), var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "syscall", var out);
+    append_json_string(var r, effect_value_name(set.syscall), var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "unsafe", var out);
+    append_json_string(var r, effect_value_name(set.unsafe_op), var out);
+    out.append_byte(var r, '\n');
+    append_indent(var r, level, var out);
+    out.append_byte(var r, '}');
+    return;
+}
+
+fn append_abi_part(var r: mem::Region, level: i64, part: AbiPartFact, include_index: bool, var out: string::String) -> void {
+    out.append_bytes(var r, "{\n");
+    if include_index {
+        append_key(var r, level + 1, "index", var out);
+        stdfmt::append_i64(var r, var out, part.index);
+        out.append_bytes(var r, ",\n");
+    }
+    append_key(var r, level + 1, "kind", var out);
+    append_json_string(var r, abi_kind_spelling(part.kind_code), var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "size", var out);
+    stdfmt::append_i64(var r, var out, part.size);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "align", var out);
+    stdfmt::append_i64(var r, var out, part.align);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "words", var out);
+    stdfmt::append_i64(var r, var out, part.words);
+    out.append_byte(var r, '\n');
+    append_indent(var r, level, var out);
+    out.append_byte(var r, '}');
+    return;
+}
+
+fn append_abi_plan(var r: mem::Region, level: i64, plan: AbiPlanFact, var out: string::String) -> void {
+    out.append_bytes(var r, "{\n");
+    append_key(var r, level + 1, "eligible", var out);
+    append_bool(var r, plan.eligible, var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "result", var out);
+    append_abi_part(var r, level + 1, plan.result, false, var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "gp_limit", var out);
+    stdfmt::append_i64(var r, var out, plan.gp_limit);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "gp_used", var out);
+    stdfmt::append_i64(var r, var out, plan.gp_used);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "fp_used", var out);
+    stdfmt::append_i64(var r, var out, plan.fp_used);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "stack_words", var out);
+    stdfmt::append_i64(var r, var out, plan.stack_words);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "params", var out);
+    if plan.params.len() == 0 {
+        out.append_bytes(var r, "[]\n");
+    } else {
+        out.append_bytes(var r, "[\n");
+        for 0..plan.params.len() |i| {
+            append_indent(var r, level + 2, var out);
+            append_abi_part(var r, level + 2, plan.params.get_or_panic(i), true, var out);
+            if i + 1 < plan.params.len() {
+                out.append_byte(var r, ',');
+            }
+            out.append_byte(var r, '\n');
+        }
+        append_indent(var r, level + 1, var out);
+        out.append_bytes(var r, "]\n");
+    }
+    append_indent(var r, level, var out);
+    out.append_byte(var r, '}');
+    return;
+}
+
+fn append_event_details(var r: mem::Region, level: i64, ev: DecisionEvent, var out: string::String) -> void {
+    match ev.detail {
+        None => {
+            out.append_bytes(var r, "{}");
+            return;
+        },
+        Inline => {
+            out.append_bytes(var r, "{\n");
+            append_key(var r, level + 1, "callee", var out);
+            if ev.detail_text.len() > 0 {
+                append_json_string(var r, ev.detail_text.as_bytes(), var out);
+            } else {
+                out.append_bytes(var r, "null");
+            }
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "callee_size", var out);
+            if ev.aux0 >= 0 {
+                stdfmt::append_i64(var r, var out, ev.aux0);
+            } else {
+                out.append_bytes(var r, "null");
+            }
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "limit", var out);
+            if ev.aux1 >= 0 {
+                stdfmt::append_i64(var r, var out, ev.aux1);
+            } else {
+                out.append_bytes(var r, "null");
+            }
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "inlined_site", var out);
+            if ev.aux2 > 0 {
+                stdfmt::append_i64(var r, var out, ev.aux2);
+            } else {
+                out.append_bytes(var r, "null");
+            }
+            out.append_byte(var r, '\n');
+            append_indent(var r, level, var out);
+            out.append_byte(var r, '}');
+            return;
+        },
+        VecSimd => {
+            append_vec_details(var r, level, "simd", ev, var out);
+            return;
+        },
+        VecSimdReduction => {
+            append_vec_details(var r, level, "simd_reduction", ev, var out);
+            return;
+        },
+        VecPackedFloat => {
+            append_vec_details(var r, level, "packed_float", ev, var out);
+            return;
+        },
+        VecScalarUnroll => {
+            append_vec_details(var r, level, "scalar_unroll", ev, var out);
+            return;
+        },
+        VecScalarLanes => {
+            append_vec_details(var r, level, "scalar_lanes", ev, var out);
+            return;
+        },
+        SlpStore => {
+            append_slp_details(var r, level, "store", ev, var out);
+            return;
+        },
+        SlpStruct => {
+            append_slp_details(var r, level, "struct", ev, var out);
+            return;
+        },
+        SlpReduction => {
+            append_slp_details(var r, level, "reduction", ev, var out);
+            return;
+        },
+        BoundsRemoved => {
+            append_bounds_details(var r, level, "removed", ev.aux0, var out);
+            return;
+        },
+        BoundsProven => {
+            append_bounds_details(var r, level, "proven", ev.aux0, var out);
+            return;
+        },
+        BoundsRetained => {
+            append_bounds_details(var r, level, "retained", ev.aux0, var out);
+            return;
+        },
+        BoundsVersioned => {
+            out.append_bytes(var r, "{\n");
+            append_key(var r, level + 1, "kind", var out);
+            append_json_string(var r, "versioned", var out);
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "checks", var out);
+            stdfmt::append_i64(var r, var out, ev.aux0);
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "variant", var out);
+            append_json_string(var r, bounds_version_variant_name(ev.aux1), var out);
+            out.append_byte(var r, '\n');
+            append_indent(var r, level, var out);
+            out.append_byte(var r, '}');
+            return;
+        },
+        BoundsCoalesced => {
+            out.append_bytes(var r, "{\n");
+            append_key(var r, level + 1, "kind", var out);
+            append_json_string(var r, "coalesced", var out);
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "checks", var out);
+            stdfmt::append_i64(var r, var out, ev.aux0);
+            out.append_byte(var r, '\n');
+            append_indent(var r, level, var out);
+            out.append_byte(var r, '}');
+            return;
+        },
+        DivHoist => {
+            out.append_bytes(var r, "{\n");
+            append_key(var r, level + 1, "divisors_hoisted", var out);
+            stdfmt::append_i64(var r, var out, ev.aux0);
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "divisions_rewritten", var out);
+            stdfmt::append_i64(var r, var out, ev.aux1);
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "quotients_reused", var out);
+            stdfmt::append_i64(var r, var out, ev.aux2);
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "guards_emitted", var out);
+            stdfmt::append_i64(var r, var out, ev.aux3);
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "width", var out);
+            stdfmt::append_i64(var r, var out, ev.aux4);
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "signed", var out);
+            append_bool(var r, ev.aux5 != 0, var out);
+            out.append_byte(var r, '\n');
+            append_indent(var r, level, var out);
+            out.append_byte(var r, '}');
+            return;
+        },
+        AbiPart => {
+            out.append_bytes(var r, "{\n");
+            append_key(var r, level + 1, "position", var out);
+            append_json_string(var r, if ev.aux0 != 0 { "return" } else { "param" }, var out);
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "index", var out);
+            if ev.aux1 >= 0 {
+                stdfmt::append_i64(var r, var out, ev.aux1);
+            } else {
+                out.append_bytes(var r, "null");
+            }
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "kind", var out);
+            append_json_string(var r, abi_kind_spelling(ev.aux2), var out);
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "size", var out);
+            stdfmt::append_i64(var r, var out, ev.aux3);
+            out.append_bytes(var r, ",\n");
+            append_key(var r, level + 1, "words", var out);
+            stdfmt::append_i64(var r, var out, ev.aux4);
+            out.append_byte(var r, '\n');
+            append_indent(var r, level, var out);
+            out.append_byte(var r, '}');
+            return;
+        },
+    }
+}
+
+fn append_vec_details(var r: mem::Region, level: i64, kind: []u8, ev: DecisionEvent, var out: string::String) -> void {
+    out.append_bytes(var r, "{\n");
+    append_key(var r, level + 1, "kind", var out);
+    append_json_string(var r, kind, var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "lanes", var out);
+    stdfmt::append_i64(var r, var out, ev.aux0);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "guarded", var out);
+    append_bool(var r, ev.aux2 != 0, var out);
+    if ev.aux1 > 0 {
+        out.append_bytes(var r, ",\n");
+        append_key(var r, level + 1, "unroll", var out);
+        stdfmt::append_i64(var r, var out, ev.aux1);
+    }
+    out.append_byte(var r, '\n');
+    append_indent(var r, level, var out);
+    out.append_byte(var r, '}');
+    return;
+}
+
+fn append_slp_details(var r: mem::Region, level: i64, seed_kind: []u8, ev: DecisionEvent, var out: string::String) -> void {
+    out.append_bytes(var r, "{\n");
+    append_key(var r, level + 1, "seed_kind", var out);
+    append_json_string(var r, seed_kind, var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "lanes", var out);
+    stdfmt::append_i64(var r, var out, ev.aux0);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "savings", var out);
+    if ev.aux1 > -999999 {
+        stdfmt::append_i64(var r, var out, ev.aux1);
+    } else {
+        out.append_bytes(var r, "null");
+    }
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "depth", var out);
+    if ev.aux2 >= 0 {
+        stdfmt::append_i64(var r, var out, ev.aux2);
+    } else {
+        out.append_bytes(var r, "null");
+    }
+    out.append_byte(var r, '\n');
+    append_indent(var r, level, var out);
+    out.append_byte(var r, '}');
+    return;
+}
+
+fn append_bounds_details(var r: mem::Region, level: i64, kind: []u8, check_code: i64, var out: string::String) -> void {
+    out.append_bytes(var r, "{\n");
+    append_key(var r, level + 1, "kind", var out);
+    append_json_string(var r, kind, var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, level + 1, "check", var out);
+    append_json_string(var r, bounds_check_kind_name(check_code), var out);
+    out.append_byte(var r, '\n');
+    append_indent(var r, level, var out);
+    out.append_byte(var r, '}');
+    return;
+}
+
+pub fn encode_json(var r: mem::Region, facts: BuildFacts, var out: string::String) -> void {
+    out.append_bytes(var r, "{\n");
+    append_key(var r, 1, "schema", var out);
+    append_json_string(var r, "kizu.optimization-facts", var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, 1, "version", var out);
+    stdfmt::append_i64(var r, var out, 1);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, 1, "target", var out);
+    out.append_bytes(var r, "{\n");
+    append_key(var r, 2, "triple", var out);
+    append_json_string(var r, facts.target.triple.as_bytes(), var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, 2, "cpu", var out);
+    append_json_string(var r, facts.target.cpu.as_bytes(), var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, 2, "opt", var out);
+    append_json_string(var r, facts.target.opt.as_bytes(), var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, 2, "debug", var out);
+    append_bool(var r, facts.target.debug, var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, 2, "emit", var out);
+    append_json_string(var r, facts.target.emit.as_bytes(), var out);
+    out.append_byte(var r, '\n');
+    append_indent(var r, 1, var out);
+    out.append_bytes(var r, "},\n");
+    append_key(var r, 1, "scope", var out);
+    append_json_string(var r, facts.scope.as_bytes(), var out);
+    out.append_bytes(var r, ",\n");
+    append_key(var r, 1, "functions", var out);
+    if facts.functions.len() == 0 {
+        out.append_bytes(var r, "[]\n");
+    } else {
+        out.append_bytes(var r, "[\n");
+        for 0..facts.functions.len() |fi| {
+            if facts.functions.at(fi) |entry| {
+                append_indent(var r, 2, var out);
+                out.append_bytes(var r, "{\n");
+                append_key(var r, 3, "name", var out);
+                append_json_string(var r, entry.name.as_bytes(), var out);
+                out.append_bytes(var r, ",\n");
+                append_key(var r, 3, "signature", var out);
+                append_json_string(var r, entry.signature.as_bytes(), var out);
+                out.append_bytes(var r, ",\n");
+                append_key(var r, 3, "cpu", var out);
+                append_json_string(var r, entry.cpu.as_bytes(), var out);
+                out.append_bytes(var r, ",\n");
+                append_key(var r, 3, "state", var out);
+                append_json_string(var r, function_state_name(entry.state), var out);
+                out.append_bytes(var r, ",\n");
+                append_key(var r, 3, "synthetic", var out);
+                append_bool(var r, entry.synthetic, var out);
+                out.append_bytes(var r, ",\n");
+                append_key(var r, 3, "canonical", var out);
+                append_json_string(var r, entry.canonical.as_bytes(), var out);
+                out.append_bytes(var r, ",\n");
+                append_key(var r, 3, "code_bytes", var out);
+                if entry.has_code_bytes {
+                    stdfmt::append_i64(var r, var out, entry.code_bytes);
+                } else {
+                    out.append_bytes(var r, "null");
+                }
+                out.append_bytes(var r, ",\n");
+                append_key(var r, 3, "abi", var out);
+                if entry.has_abi {
+                    append_abi_plan(var r, 3, entry.abi, var out);
+                } else {
+                    out.append_bytes(var r, "null");
+                }
+                out.append_bytes(var r, ",\n");
+                append_key(var r, 3, "effects", var out);
+                out.append_bytes(var r, "{\n");
+                append_key(var r, 4, "local", var out);
+                append_effect_set(var r, 4, entry.local_effects, var out);
+                out.append_bytes(var r, ",\n");
+                append_key(var r, 4, "reachable", var out);
+                append_effect_set(var r, 4, entry.reachable_effects, var out);
+                out.append_byte(var r, '\n');
+                append_indent(var r, 3, var out);
+                out.append_bytes(var r, "},\n");
+                append_key(var r, 3, "passes", var out);
+                out.append_bytes(var r, "[\n");
+                for 0..pass_count() |pi| {
+                    let pass = pass_at(pi);
+                    let status = entry.pass_status[pi];
+                    let ran = status == PassStatus::Ran;
+                    append_indent(var r, 4, var out);
+                    out.append_bytes(var r, "{\n");
+                    append_key(var r, 5, "pass", var out);
+                    append_json_string(var r, pass_name(pass), var out);
+                    out.append_bytes(var r, ",\n");
+                    append_key(var r, 5, "status", var out);
+                    append_json_string(var r, pass_status_name(status), var out);
+                    out.append_bytes(var r, ",\n");
+                    append_key(var r, 5, "reason", var out);
+                    append_opt_string(var r, reason_name(entry.pass_reason[pi]), var out);
+                    out.append_bytes(var r, ",\n");
+                    append_key(var r, 5, "candidates", var out);
+                    if ran {
+                        stdfmt::append_i64(var r, var out, entry.pass_candidates[pi]);
+                    } else {
+                        out.append_bytes(var r, "null");
+                    }
+                    out.append_bytes(var r, ",\n");
+                    append_key(var r, 5, "applied", var out);
+                    if ran {
+                        stdfmt::append_i64(var r, var out, entry.pass_applied[pi]);
+                    } else {
+                        out.append_bytes(var r, "null");
+                    }
+                    out.append_bytes(var r, ",\n");
+                    append_key(var r, 5, "rejected", var out);
+                    if ran {
+                        stdfmt::append_i64(var r, var out, entry.pass_rejected[pi]);
+                    } else {
+                        out.append_bytes(var r, "null");
+                    }
+                    out.append_byte(var r, '\n');
+                    append_indent(var r, 4, var out);
+                    out.append_byte(var r, '}');
+                    if pi + 1 < pass_count() {
+                        out.append_byte(var r, ',');
+                    }
+                    out.append_byte(var r, '\n');
+                }
+                append_indent(var r, 3, var out);
+                out.append_bytes(var r, "],\n");
+                append_key(var r, 3, "events", var out);
+                if entry.events.len() == 0 {
+                    out.append_bytes(var r, "[]\n");
+                } else {
+                    out.append_bytes(var r, "[\n");
+                    for 0..entry.events.len() |ei| {
+                        if entry.events.at(ei) |ev| {
+                            append_indent(var r, 4, var out);
+                            out.append_bytes(var r, "{\n");
+                            append_key(var r, 5, "pass", var out);
+                            append_json_string(var r, pass_name(ev.pass), var out);
+                            out.append_bytes(var r, ",\n");
+                            append_key(var r, 5, "site", var out);
+                            out.append_bytes(var r, "{\n");
+                            append_key(var r, 6, "block", var out);
+                            stdfmt::append_i64(var r, var out, ev.site.block);
+                            out.append_bytes(var r, ",\n");
+                            append_key(var r, 6, "instruction", var out);
+                            stdfmt::append_i64(var r, var out, ev.site.instruction);
+                            out.append_bytes(var r, ",\n");
+                            append_key(var r, 6, "ordinal", var out);
+                            stdfmt::append_i64(var r, var out, ev.site.ordinal);
+                            out.append_byte(var r, '\n');
+                            append_indent(var r, 5, var out);
+                            out.append_bytes(var r, "},\n");
+                            append_key(var r, 5, "outcome", var out);
+                            append_json_string(var r, outcome_name(ev.outcome), var out);
+                            out.append_bytes(var r, ",\n");
+                            append_key(var r, 5, "reason", var out);
+                            append_opt_string(var r, reason_name(ev.reason), var out);
+                            out.append_bytes(var r, ",\n");
+                            append_key(var r, 5, "details", var out);
+                            append_event_details(var r, 5, ev, var out);
+                            out.append_byte(var r, '\n');
+                            append_indent(var r, 4, var out);
+                            out.append_byte(var r, '}');
+                            if ei + 1 < entry.events.len() {
+                                out.append_byte(var r, ',');
+                            }
+                            out.append_byte(var r, '\n');
+                        }
+                    }
+                    append_indent(var r, 3, var out);
+                    out.append_bytes(var r, "]\n");
+                }
+                append_indent(var r, 2, var out);
+                out.append_byte(var r, '}');
+                if fi + 1 < facts.functions.len() {
+                    out.append_byte(var r, ',');
+                }
+                out.append_byte(var r, '\n');
+            }
+        }
+        append_indent(var r, 1, var out);
+        out.append_bytes(var r, "]\n");
+    }
+    out.append_bytes(var r, "}\n");
+    return;
+}
+
+fn contains_nul(bytes: []u8) -> bool {
+    for 0..mem::len(bytes) |i| {
+        if bytes[i] == 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn write_atomic(io: Io, var r: mem::Region, target: []u8, payload: []u8) -> WriteError!void {
+    if mem::len(target) == 0 {
+        return AtomicWriteError::EmptyPath;
+    }
+    if contains_nul(target) or mem::equal_bytes(target, "-") {
+        return AtomicWriteError::InvalidPath;
+    }
+    let exists = try fs::exists(io, target);
+    if exists {
+        let info = try fs::metadata(io, target);
+        if info.is_dir {
+            return AtomicWriteError::IsDirectory;
+        }
+    }
+    let parent = path::dirname(target);
+    let has_parent = mem::len(parent) > 0 and !mem::equal_bytes(parent, ".");
+    if has_parent {
+        try fsutil::create_dir_all(io, parent);
+    }
+    region scratch(r) {
+        let dir = if has_parent { parent } else { "." };
+        var temp_name = string::from_bytes(var scratch, ".kizu-facts-");
+        stdfmt::append_i64(var scratch, var temp_name, fsutil::current_pid());
+        temp_name.append_byte(var scratch, '-');
+        stdfmt::append_i64(var scratch, var temp_name, time::monotonic_millis(io));
+        temp_name.append_bytes(var scratch, ".tmp");
+        let temp_path = fsutil::path_join(var scratch, dir, temp_name.as_bytes());
+        let temp_bytes = temp_path.as_bytes();
+        if fs::write_file(io, temp_bytes, payload) {} else |err| {
+            if fs::remove_file(io, temp_bytes) {} else |_| {}
+            return err;
+        }
+        if fs::rename(io, temp_bytes, target) {} else |err| {
+            if fs::remove_file(io, temp_bytes) {} else |_| {}
+            return err;
+        }
+    }
+    return;
+}

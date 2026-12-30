@@ -152,6 +152,7 @@ stage1_gates_lane() {
   "$harness" behavior "$stage1"
   "$harness" rebuild "$stage1"
   python3 compiler/tests/check_cli.py "$stage1"
+  python3 compiler/tests/check_optimization_facts.py "$stage1"
   python3 compiler/tests/check_local_packages.py "$stage1"
   python3 compiler/tests/check_competitive_examples.py "$stage1"
   python3 compiler/tests/check_direct_abi.py "$stage1"

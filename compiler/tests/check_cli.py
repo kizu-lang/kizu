@@ -5,6 +5,7 @@ import platform
 import select
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -1926,7 +1927,205 @@ def exercise(kizu, root):
     argv_tests = root / "argv_tests.kizu"
     argv_tests.write_text('import std::process;\ntest "forward arguments" {\n' + argv_body + '    return;\n}\n', encoding="utf-8")
     invoke("test", argv_tests, "--", *child_args, expected=expected_args + "\ntest: ok")
+    exercise_facts(kizu, root)
     print("CLI: ok")
+
+
+def exercise_facts(kizu, root):
+    facts_root = root / "facts_cli"
+    facts_root.mkdir()
+    cache_dir = facts_root / "cache"
+    env = dict(os.environ, KIZU_CACHE_DIR=str(cache_dir), KIZU_JOBS="2")
+
+    def run_facts(*args, expect_ok=True, expect_err=None):
+        result = subprocess.run(
+            [str(kizu), *map(str, args)],
+            cwd=facts_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        detail = f"{args!r}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        if expect_ok:
+            assert result.returncode == 0, detail
+        else:
+            assert result.returncode != 0, detail
+            if expect_err is not None:
+                assert expect_err in result.stderr, detail
+        return result
+
+    prog = facts_root / "facts_prog.kizu"
+    prog.write_text(
+        'import std::mem;\n'
+        'import std::process;\n'
+        'struct Quad { a: i64, b: i64, c: i64, d: i64, }\n'
+        'fn make_quad(x: i64, n: i64) -> Quad {\n'
+        '    if n < -1000000 { return make_quad(x + 1, n + 1); }\n'
+        '    var q = Quad { a: x + 1, b: x + 2, c: x + 3, d: x + 4 };\n'
+        '    for 0..n |i| {\n'
+        '        q.a = q.a + i;\n'
+        '        q.b = q.b + q.a;\n'
+        '        q.c = q.c + q.b;\n'
+        '        q.d = q.d + q.c;\n'
+        '    }\n'
+        '    return q;\n'
+        '}\n'
+        'fn tiny(x: i64) -> i64 { return x * 3 + 5; }\n'
+        'fn sum_i32(xs: []i32) -> i64 {\n'
+        '    var total: i64 = 0;\n'
+        '    for 0..mem::count<i32>(xs) |i| { total = total + cast<i64>(xs[i]); }\n'
+        '    return total;\n'
+        '}\n'
+        'fn div_sum(xs: []u32, d: u32) -> u32 {\n'
+        '    if d == 0 { return div_sum(xs, 1); }\n'
+        '    var acc: u32 = 0;\n'
+        '    for 0..mem::count<u32>(xs) |i| { acc = acc + xs[i] / d + (xs[i] + 1) / d; }\n'
+        '    return acc;\n'
+        '}\n'
+        'fn slp_store4(var dst: []f32, src: []f32, gain: f32, bias: f32) -> void {\n'
+        '    if mem::count<f32>(dst) < 4 or mem::count<f32>(src) < 4 { return; }\n'
+        '    let s0 = src[0];\n'
+        '    let s1 = src[1];\n'
+        '    let s2 = src[2];\n'
+        '    let s3 = src[3];\n'
+        '    let r0 = ((s0 * gain + bias) * gain + bias) * gain + bias;\n'
+        '    let r1 = ((s1 * gain + bias) * gain + bias) * gain + bias;\n'
+        '    let r2 = ((s2 * gain + bias) * gain + bias) * gain + bias;\n'
+        '    let r3 = ((s3 * gain + bias) * gain + bias) * gain + bias;\n'
+        '    dst[0] = r0;\n'
+        '    dst[1] = r1;\n'
+        '    dst[2] = r2;\n'
+        '    dst[3] = r3;\n'
+        '}\n'
+        'fn main() -> void {\n'
+        '    let n = process::arg_count() + 8;\n'
+        '    var a = [8]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };\n'
+        '    var u = [8]u32{ 11, 22, 33, 44, 55, 66, 77, 88 };\n'
+        '    var fa = [8]f32{};\n'
+        '    for 0..8 |i| { fa[i] = cast<f32>(i + n); }\n'
+        '    var fd = [8]f32{};\n'
+        '    { var fds = fd.as_mut_slice(); slp_store4(var fds, fa.as_slice(), cast<f32>(n) + 1.5, 0.25); }\n'
+        '    let q = make_quad(tiny(sum_i32(a.as_slice())), n);\n'
+        '    let d = cast<i64>(div_sum(u.as_slice(), cast<u32>(n)));\n'
+        '    if q.a + q.d + d + cast<i64>(fd[n & 3]) == -999999 { print("z"); }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+
+    for sub in ("plain", "facts", "warm", "none", "size", "dbg"):
+        (facts_root / sub).mkdir()
+    b_plain = facts_root / "plain" / "app"
+    b_facts = facts_root / "facts" / "app"
+    b_warm = facts_root / "warm" / "app"
+    f_cold = facts_root / "opt_cold.json"
+    f_warm = facts_root / "opt_warm.json"
+    f_none = facts_root / "none.json"
+    f_size = facts_root / "size.json"
+    f_dbg = facts_root / "dbg.json"
+
+    r1 = run_facts("build", "--target", "native", "--opt", "-o", b_plain, prog)
+    r2 = run_facts("build", "--target", "native", "--opt", f"--facts={f_cold}", "-o", b_facts, prog)
+    assert b_plain.read_bytes() == b_facts.read_bytes()
+    assert r1.stderr == r2.stderr == ""
+    run_facts("build", "--target", "native", "--opt", f"--facts={f_warm}", "-o", b_warm, prog)
+    assert f_cold.read_bytes() == f_warm.read_bytes()
+
+    run_facts("build", "--target", "native", f"--facts={f_none}", "-o", facts_root / "none" / "app", prog)
+    run_facts("build", "--target", "native", "--opt=size", f"--facts={f_size}", "-o", facts_root / "size" / "app", prog)
+    run_facts("build", "--target", "native", "-g", f"--facts={f_dbg}", "-o", facts_root / "dbg" / "app", prog)
+    assert f_cold.read_bytes() != f_none.read_bytes()
+
+    doc_opt = json.loads(f_cold.read_text(encoding="utf-8"))
+    doc_none = json.loads(f_none.read_text(encoding="utf-8"))
+    doc_size = json.loads(f_size.read_text(encoding="utf-8"))
+    doc_dbg = json.loads(f_dbg.read_text(encoding="utf-8"))
+    for doc, opt_name, dbg_flag, emit_name in (
+        (doc_opt, "speed", False, "exe"),
+        (doc_none, "none", False, "exe"),
+        (doc_size, "size", False, "exe"),
+        (doc_dbg, "none", True, "exe"),
+    ):
+        assert doc["schema"] == "kizu.optimization-facts"
+        assert doc["version"] == 1
+        assert doc["scope"] == "program"
+        assert doc["target"]["opt"] == opt_name
+        assert doc["target"]["debug"] is dbg_flag
+        assert doc["target"]["emit"] == emit_name
+
+    by_name = {fn["name"]: fn for fn in doc_opt["functions"]}
+    assert by_name["make_quad"]["abi"]["eligible"] is True
+    assert by_name["make_quad"]["abi"]["result"]["kind"] == "word_tuple"
+    assert by_name["make_quad"]["abi"]["result"]["words"] == 4
+    all_events = [ev for fn in doc_opt["functions"] for ev in fn["events"]]
+    assert any(ev["pass"] == "ir.inline" and ev["outcome"] == "applied" and ev["details"].get("callee") == "tiny" for ev in all_events)
+    assert any(ev["pass"] == "ir.bounds" and ev["outcome"] == "applied" and ev["details"].get("kind") == "removed" for ev in all_events)
+    assert any(ev["pass"] == "ir.slp" and ev["outcome"] == "applied" and ev["details"].get("seed_kind") == "store" for ev in all_events)
+    assert any(ev["pass"] == "direct.loop_vectorize" and ev["outcome"] == "applied" for ev in all_events)
+    assert any(ev["pass"] == "direct.div_hoist" and ev["outcome"] == "applied" for ev in all_events)
+
+    obj_src = facts_root / "obj_mod.kizu"
+    obj_src.write_text('export "c" fn add1(x: i64) -> i64 { return x + 1; }\n', encoding="utf-8")
+    if os.name != "nt":
+        obj_plain = facts_root / "obj_plain.o"
+        obj_facts = facts_root / "obj_facts.o"
+        f_obj = facts_root / "obj.json"
+        run_facts("build", "--target", "native", "--opt", "--emit", "obj", "-o", obj_plain, obj_src)
+        run_facts("build", "--target", "native", "--opt", "--emit", "obj", f"--facts={f_obj}", "-o", obj_facts, obj_src)
+        assert obj_plain.read_bytes() == obj_facts.read_bytes()
+        doc_obj = json.loads(f_obj.read_text(encoding="utf-8"))
+        assert doc_obj["target"]["emit"] == "obj"
+
+    uobj_plain = facts_root / "uobj_plain.o"
+    uobj_facts = facts_root / "uobj_facts.o"
+    f_uobj = facts_root / "uobj.json"
+    run_facts("build", "--target", "native", "--opt", "--emit", "unit-obj", "-o", uobj_plain, obj_src)
+    run_facts("build", "--target", "native", "--opt", "--emit", "unit-obj", f"--facts={f_uobj}", "-o", uobj_facts, obj_src)
+    assert uobj_plain.read_bytes() == uobj_facts.read_bytes()
+    doc_uobj = json.loads(f_uobj.read_text(encoding="utf-8"))
+    assert doc_uobj["target"]["emit"] == "unit-obj"
+
+    w_plain = facts_root / "app_plain.wasm"
+    w_facts = facts_root / "app_facts.wasm"
+    f_wasm = facts_root / "wasm.json"
+    f_wat = facts_root / "wat.json"
+    run_facts("build", "--target", "wasm32-wasi", "--opt", "--emit", "wasm", "-o", w_plain, prog)
+    run_facts("build", "--target", "wasm32-wasi", "--opt", "--emit", "wasm", f"--facts={f_wasm}", "-o", w_facts, prog)
+    assert w_plain.read_bytes() == w_facts.read_bytes()
+    doc_wasm = json.loads(f_wasm.read_text(encoding="utf-8"))
+    assert doc_wasm["target"]["triple"] == "wasm32-wasi" and doc_wasm["target"]["emit"] == "wasm"
+    assert any(fn["state"] == "emitted" and isinstance(fn["code_bytes"], int) and fn["code_bytes"] > 0 for fn in doc_wasm["functions"])
+    run_facts("build", "--target", "wasm32-wasi", "--opt", "--emit", "wat", f"--facts={f_wat}", "-o", facts_root / "app.wat", prog)
+    doc_wat = json.loads(f_wat.read_text(encoding="utf-8"))
+    assert all(fn["code_bytes"] is None for fn in doc_wat["functions"] if fn["state"] == "emitted")
+
+    bad_src = facts_root / "bad.kizu"
+    bad_src.write_text('fn main() -> void { let x: i64 = "bad"; }\n', encoding="utf-8")
+    keep = facts_root / "keep.json"
+    keep.write_bytes(b'{"untouched": true}\n')
+    run_facts("build", "--target", "native", f"--facts={keep}", "-o", facts_root / "bad_out", bad_src, expect_ok=False)
+    assert keep.read_bytes() == b'{"untouched": true}\n'
+
+    run_facts("build", "--target", "native", "--facts=", "-o", facts_root / "err1", prog, expect_ok=False, expect_err="must not be empty")
+    run_facts("build", "--target", "native", "--facts=-", "-o", facts_root / "err2", prog, expect_ok=False, expect_err="stdout")
+    run_facts("build", "--target", "native", "--facts=a.json", "--facts=b.json", "-o", facts_root / "err3", prog, expect_ok=False, expect_err="duplicate --facts")
+    run_facts("build", "--target", "native", f"--facts={facts_root / 'err4'}", "-o", facts_root / "err4", prog, expect_ok=False, expect_err="collides with output")
+    run_facts("build", "--target", "native", f"--facts={prog}", "-o", facts_root / "err5", prog, expect_ok=False, expect_err="collides with input")
+    run_facts("build", "--target", "native", f"--facts={cache_dir / 'c.json'}", "-o", facts_root / "err6", prog, expect_ok=False, expect_err="collides with cache")
+
+    blocker = facts_root / "not_a_dir"
+    blocker.write_bytes(b"file\n")
+    run_facts("build", "--target", "native", f"--facts={blocker / 'f.json'}", "-o", facts_root / "err7", prog, expect_ok=False, expect_err="failed to write --facts")
+    assert blocker.read_bytes() == b"file\n"
+
+    if os.name != "nt":
+        ro_dir = facts_root / "ro"
+        ro_dir.mkdir()
+        os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
+        try:
+            run_facts("build", "--target", "native", f"--facts={ro_dir / 'f.json'}", "-o", facts_root / "err8", prog, expect_ok=False, expect_err="failed to write --facts")
+        finally:
+            os.chmod(ro_dir, stat.S_IRWXU)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,304 @@
+import compiler::internal::facts;
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::testing;
+
+fn add_test_fn(var r: mem::Region, var module: Module, name: []u8, ret: []u8) -> Function {
+    let fname = module.names.intern(var r, name);
+    let rname = module.names.intern(var r, ret);
+    let fnode = FunctionNode {
+        name: fname,
+        params: array::new<Param>(var r),
+        return_type: rname,
+        blocks: array::new<Block>(var r),
+        export_abi: empty_name(),
+        export_name: empty_name(),
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
+        var_params: 0,
+        module: empty_name(),
+        instance: false,
+        cpu: stdtarget::Cpu::Baseline
+    };
+    let f = Function { node: module.function_nodes.add(var r, move fnode) };
+    module.functions.push(var r, f);
+    return f;
+}
+
+test "ir effects propagates direct recursive indirect cleanup and external ffi effects" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let entry = module.names.intern(var r, "entry");
+        let void_t = module.names.intern(var r, "void");
+        let i64_t = module.names.intern(var r, "i64");
+
+        let f_pure = add_test_fn(var r, var module, "m::pure", "void");
+        let b_pure = module.add_block(var r, f_pure, entry);
+        module.set_terminator(b_pure, return_terminator(empty_value()));
+
+        let f_alloc = add_test_fn(var r, var module, "m::alloc", "void");
+        let b_alloc = module.add_block(var r, f_alloc, entry);
+        let b_name = module.names.intern(var r, "%b");
+        let box_res = Value { name: b_name, type_name: i64_t };
+        let box_ins = blank_instr_in(var r, box_res, Op::BoxNew, empty_name(), empty_name());
+        let _ = module.add_instr(var r, b_alloc, move box_ins);
+        module.set_terminator(b_alloc, return_terminator(empty_value()));
+
+        let f_rec_a = add_test_fn(var r, var module, "m::rec_a", "void");
+        let b_rec_a = module.add_block(var r, f_rec_a, entry);
+        let c1_name = module.names.intern(var r, "%c1");
+        let rec_b_name = module.names.intern(var r, "m::rec_b");
+        let c1 = blank_instr_in(var r, Value { name: c1_name, type_name: void_t }, Op::Call, rec_b_name, empty_name());
+        let _ = module.add_instr(var r, b_rec_a, move c1);
+        module.set_terminator(b_rec_a, return_terminator(empty_value()));
+
+        let f_rec_b = add_test_fn(var r, var module, "m::rec_b", "void");
+        let b_rec_b = module.add_block(var r, f_rec_b, entry);
+        let c2_name = module.names.intern(var r, "%c2");
+        let rec_a_name = module.names.intern(var r, "m::rec_a");
+        let c2 = blank_instr_in(var r, Value { name: c2_name, type_name: void_t }, Op::Call, rec_a_name, empty_name());
+        let _ = module.add_instr(var r, b_rec_b, move c2);
+        let c3_name = module.names.intern(var r, "%c3");
+        let alloc_name = module.names.intern(var r, "m::alloc");
+        let c3 = blank_instr_in(var r, Value { name: c3_name, type_name: void_t }, Op::Call, alloc_name, empty_name());
+        let _ = module.add_instr(var r, b_rec_b, move c3);
+        module.set_terminator(b_rec_b, return_terminator(empty_value()));
+
+        let f_ffi = add_test_fn(var r, var module, "m::ffi", "void");
+        let b_ffi = module.add_block(var r, f_ffi, entry);
+        let f_name = module.names.intern(var r, "%f");
+        let ext_name = module.names.intern(var r, "ext_fn");
+        var ffi_call = blank_instr_in(var r, Value { name: f_name, type_name: void_t }, Op::Call, ext_name, empty_name());
+        ffi_call.extern_abi = module.names.intern(var r, "c");
+        let _ = module.add_instr(var r, b_ffi, move ffi_call);
+        module.set_terminator(b_ffi, return_terminator(empty_value()));
+
+        let f_addr_only = add_test_fn(var r, var module, "m::addr_only", "void");
+        let b_addr = module.add_block(var r, f_addr_only, entry);
+        let p_name = module.names.intern(var r, "%p");
+        let fa = blank_instr_in(var r, Value { name: p_name, type_name: i64_t }, Op::FuncAddr, alloc_name, empty_name());
+        let _ = module.add_instr(var r, b_addr, move fa);
+        module.set_terminator(b_addr, return_terminator(empty_value()));
+
+        let f_ind = add_test_fn(var r, var module, "m::indirect_known", "void");
+        let b_ind = module.add_block(var r, f_ind, entry);
+        let ip_name = module.names.intern(var r, "%ip");
+        let pval = Value { name: ip_name, type_name: i64_t };
+        let fa2 = blank_instr_in(var r, pval, Op::FuncAddr, alloc_name, empty_name());
+        let _ = module.add_instr(var r, b_ind, move fa2);
+        let ir_name = module.names.intern(var r, "%ir");
+        var icall = blank_instr_in(var r, Value { name: ir_name, type_name: void_t }, Op::CallIndirect, empty_name(), empty_name());
+        icall.args.push(var r, pval);
+        let _ = module.add_instr(var r, b_ind, move icall);
+        module.set_terminator(b_ind, return_terminator(empty_value()));
+
+        var out = facts::new_build_facts(var r, "aarch64-apple-darwin", "baseline", "speed", false, "exe", true, false);
+        register_module_functions(var r, module, stdtarget::Cpu::Baseline, false, true, facts::FunctionState::Emitted, var out);
+        analyze_effects(var r, module, var out);
+        out.finalize(var r);
+
+        if out.lookup_function("m::pure") |idx| {
+            if out.functions.at(idx) |entry_fn| {
+                testing::expect(entry_fn.reachable_effects.allocation == facts::EffectValue::No);
+                testing::expect(entry_fn.reachable_effects.syscall == facts::EffectValue::No);
+                testing::expect(entry_fn.reachable_effects.unsafe_op == facts::EffectValue::No);
+            }
+        } else {
+            testing::expect(false);
+        }
+        if out.lookup_function("m::rec_a") |idx| {
+            if out.functions.at(idx) |entry_fn| {
+                testing::expect(entry_fn.local_effects.allocation == facts::EffectValue::No);
+                testing::expect(entry_fn.reachable_effects.allocation == facts::EffectValue::Yes);
+            }
+        } else {
+            testing::expect(false);
+        }
+        if out.lookup_function("m::ffi") |idx| {
+            if out.functions.at(idx) |entry_fn| {
+                testing::expect(entry_fn.reachable_effects.allocation == facts::EffectValue::Unknown);
+                testing::expect(entry_fn.reachable_effects.syscall == facts::EffectValue::Unknown);
+                testing::expect(entry_fn.reachable_effects.unsafe_op == facts::EffectValue::Unknown);
+            }
+        } else {
+            testing::expect(false);
+        }
+        if out.lookup_function("m::addr_only") |idx| {
+            if out.functions.at(idx) |entry_fn| {
+                testing::expect(entry_fn.reachable_effects.allocation == facts::EffectValue::No);
+            }
+        } else {
+            testing::expect(false);
+        }
+        if out.lookup_function("m::indirect_known") |idx| {
+            if out.functions.at(idx) |entry_fn| {
+                testing::expect(entry_fn.reachable_effects.allocation == facts::EffectValue::Yes);
+            }
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+fn effects_test_cleanup(op: Op, operand: Name) -> Cleanup {
+    return Cleanup {
+        op: op,
+        operand: operand,
+        args_start: 0,
+        args_len: 0,
+        loads: 0,
+        extern_abi: empty_name(),
+        extern_name: empty_name(),
+        params_start: 0,
+        params_len: 0,
+        variadic_fixed: 0,
+        on_error: false,
+        receiver: null
+    };
+}
+
+fn effects_test_add_cleanup_fn(var r: mem::Region, var module: Module, fn_name: []u8, cl: Cleanup) -> void {
+    let entry = module.names.intern(var r, "entry");
+    let void_t = module.names.intern(var r, "void");
+    let f = add_test_fn(var r, var module, fn_name, "void");
+    let b = module.add_block(var r, f, entry);
+    let rname = module.names.intern(var r, "%v");
+    var ins = blank_instr_in(var r, Value { name: rname, type_name: void_t }, Op::Const, empty_name(), empty_name());
+    ins.cleanups.push(var r, cl);
+    let _ = module.add_instr(var r, b, move ins);
+    module.set_terminator(b, return_terminator(empty_value()));
+    return;
+}
+
+fn effects_test_add_builtin_fn(var r: mem::Region, var module: Module, fn_name: []u8, builtin: []u8) -> void {
+    let entry = module.names.intern(var r, "entry");
+    let void_t = module.names.intern(var r, "void");
+    let f = add_test_fn(var r, var module, fn_name, "void");
+    let b = module.add_block(var r, f, entry);
+    let rname = module.names.intern(var r, "%c");
+    let target = module.names.intern(var r, builtin);
+    let ins = blank_instr_in(var r, Value { name: rname, type_name: void_t }, Op::Call, target, empty_name());
+    let _ = module.add_instr(var r, b, move ins);
+    module.set_terminator(b, return_terminator(empty_value()));
+    return;
+}
+
+fn effects_test_add_op_fn(var r: mem::Region, var module: Module, fn_name: []u8, op: Op) -> void {
+    let entry = module.names.intern(var r, "entry");
+    let void_t = module.names.intern(var r, "void");
+    let f = add_test_fn(var r, var module, fn_name, "void");
+    let b = module.add_block(var r, f, entry);
+    let rname = module.names.intern(var r, "%v");
+    let ins = blank_instr_in(var r, Value { name: rname, type_name: void_t }, op, empty_name(), empty_name());
+    let _ = module.add_instr(var r, b, move ins);
+    module.set_terminator(b, return_terminator(empty_value()));
+    return;
+}
+
+fn effects_test_expect_fn(
+    out: facts::BuildFacts,
+    fn_name: []u8,
+    alloc_exp: facts::EffectValue,
+    sys_exp: facts::EffectValue,
+    unsafe_exp: facts::EffectValue
+) -> void {
+    if out.lookup_function(fn_name) |idx| {
+        if out.functions.at(idx) |entry_fn| {
+            testing::expect(entry_fn.reachable_effects.allocation == alloc_exp);
+            testing::expect(entry_fn.reachable_effects.syscall == sys_exp);
+            testing::expect(entry_fn.reachable_effects.unsafe_op == unsafe_exp);
+            return;
+        }
+    }
+    testing::expect(false);
+    return;
+}
+
+test "ir effects tracks cleanup ops and coroutine task thread pool builtins soundly" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let entry = module.names.intern(var r, "entry");
+        let i64_t = module.names.intern(var r, "i64");
+
+        let f_alloc = add_test_fn(var r, var module, "m::alloc_helper", "void");
+        let b_alloc = module.add_block(var r, f_alloc, entry);
+        let bname = module.names.intern(var r, "%b");
+        let bins = blank_instr_in(var r, Value { name: bname, type_name: i64_t }, Op::BoxNew, empty_name(), empty_name());
+        let _ = module.add_instr(var r, b_alloc, move bins);
+        module.set_terminator(b_alloc, return_terminator(empty_value()));
+
+        let alloc_name = module.names.intern(var r, "m::alloc_helper");
+        effects_test_add_cleanup_fn(var r, var module, "m::cl_call", effects_test_cleanup(Op::Call, alloc_name));
+        effects_test_add_cleanup_fn(var r, var module, "m::cl_array_deinit", effects_test_cleanup(Op::ArrayDeinit, empty_name()));
+        effects_test_add_cleanup_fn(var r, var module, "m::cl_box_deinit", effects_test_cleanup(Op::BoxDeinit, empty_name()));
+        effects_test_add_cleanup_fn(var r, var module, "m::cl_call_indirect", effects_test_cleanup(Op::CallIndirect, empty_name()));
+
+        effects_test_add_builtin_fn(var r, var module, "m::coro_resume", "std::internal::builtin::coro_resume");
+        effects_test_add_builtin_fn(var r, var module, "m::coro_suspend", "std::internal::builtin::coro_suspend");
+        effects_test_add_builtin_fn(var r, var module, "m::coro_close", "std::internal::builtin::coro_close");
+        effects_test_add_builtin_fn(var r, var module, "m::task_await", "std::internal::builtin::task_await");
+        effects_test_add_builtin_fn(var r, var module, "m::task_cancel", "std::internal::builtin::task_cancel");
+        effects_test_add_builtin_fn(var r, var module, "m::task_close", "std::internal::builtin::task_close");
+        effects_test_add_builtin_fn(var r, var module, "m::task_set_wait_one", "std::internal::builtin::task_set_wait_one");
+        effects_test_add_builtin_fn(var r, var module, "m::task_set_close", "std::internal::builtin::task_set_close");
+        effects_test_add_builtin_fn(var r, var module, "m::io_loop_close", "std::internal::builtin::io_loop_close");
+        effects_test_add_builtin_fn(var r, var module, "m::task_new", "std::internal::builtin::task_new");
+        effects_test_add_builtin_fn(var r, var module, "m::task_set_spawn", "std::internal::builtin::task_set_spawn");
+        effects_test_add_builtin_fn(var r, var module, "m::tp_each", "std::internal::builtin::thread_pool_each");
+        effects_test_add_builtin_fn(var r, var module, "m::tp_each_lane", "std::internal::builtin::thread_pool_each_lane");
+        effects_test_add_builtin_fn(var r, var module, "m::tp_each_shared", "std::internal::builtin::thread_pool_each_shared");
+        effects_test_add_builtin_fn(var r, var module, "m::tp_each_lane_shared", "std::internal::builtin::thread_pool_each_lane_shared");
+        effects_test_add_builtin_fn(var r, var module, "m::thread_spawn_start", "std::internal::builtin::thread_spawn_start");
+        effects_test_add_builtin_fn(var r, var module, "m::thread_scope_start", "std::internal::builtin::thread_scope_start");
+        effects_test_add_builtin_fn(var r, var module, "m::crypto_random_into", "std::internal::builtin::crypto_random_into");
+        effects_test_add_builtin_fn(var r, var module, "m::fs_real_path_into", "std::internal::builtin::fs_real_path_into");
+        effects_test_add_builtin_fn(var r, var module, "m::net_read", "std::internal::builtin::net_read");
+        effects_test_add_builtin_fn(var r, var module, "m::process_pipe_read", "std::internal::builtin::process_pipe_read");
+        effects_test_add_builtin_fn(var r, var module, "m::box_take_bi", "std::internal::builtin::box_take");
+        effects_test_add_builtin_fn(var r, var module, "m::map_remove_bi", "std::internal::builtin::map_remove");
+        effects_test_add_builtin_fn(var r, var module, "m::test_seed", "std::internal::builtin::test_seed");
+        effects_test_add_op_fn(var r, var module, "m::op_box_take", Op::BoxTake);
+        effects_test_add_op_fn(var r, var module, "m::op_map_remove", Op::MapRemove);
+
+        var out = facts::new_build_facts(var r, "aarch64-apple-darwin", "baseline", "speed", false, "exe", true, false);
+        register_module_functions(var r, module, stdtarget::Cpu::Baseline, false, true, facts::FunctionState::Emitted, var out);
+        analyze_effects(var r, module, var out);
+        out.finalize(var r);
+
+        effects_test_expect_fn(out, "m::cl_call", facts::EffectValue::Yes, facts::EffectValue::Unknown, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::cl_array_deinit", facts::EffectValue::No, facts::EffectValue::Unknown, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::cl_box_deinit", facts::EffectValue::No, facts::EffectValue::Unknown, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::cl_call_indirect", facts::EffectValue::Unknown, facts::EffectValue::Unknown, facts::EffectValue::Unknown);
+
+        effects_test_expect_fn(out, "m::coro_resume", facts::EffectValue::Unknown, facts::EffectValue::Unknown, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::coro_suspend", facts::EffectValue::Unknown, facts::EffectValue::Unknown, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::coro_close", facts::EffectValue::No, facts::EffectValue::Unknown, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::task_await", facts::EffectValue::Unknown, facts::EffectValue::Unknown, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::task_cancel", facts::EffectValue::Unknown, facts::EffectValue::Unknown, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::task_close", facts::EffectValue::No, facts::EffectValue::Unknown, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::task_set_wait_one", facts::EffectValue::Unknown, facts::EffectValue::Unknown, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::task_set_close", facts::EffectValue::Unknown, facts::EffectValue::Unknown, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::io_loop_close", facts::EffectValue::Unknown, facts::EffectValue::Unknown, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::task_new", facts::EffectValue::Yes, facts::EffectValue::Unknown, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::task_set_spawn", facts::EffectValue::Yes, facts::EffectValue::Unknown, facts::EffectValue::Unknown);
+
+        effects_test_expect_fn(out, "m::tp_each", facts::EffectValue::Unknown, facts::EffectValue::Yes, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::tp_each_lane", facts::EffectValue::Unknown, facts::EffectValue::Yes, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::tp_each_shared", facts::EffectValue::Unknown, facts::EffectValue::Yes, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::tp_each_lane_shared", facts::EffectValue::Unknown, facts::EffectValue::Yes, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::thread_spawn_start", facts::EffectValue::Yes, facts::EffectValue::Yes, facts::EffectValue::Unknown);
+        effects_test_expect_fn(out, "m::thread_scope_start", facts::EffectValue::Yes, facts::EffectValue::Yes, facts::EffectValue::Unknown);
+
+        effects_test_expect_fn(out, "m::crypto_random_into", facts::EffectValue::Yes, facts::EffectValue::Yes, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::fs_real_path_into", facts::EffectValue::Yes, facts::EffectValue::Yes, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::net_read", facts::EffectValue::Yes, facts::EffectValue::Yes, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::process_pipe_read", facts::EffectValue::Yes, facts::EffectValue::Yes, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::box_take_bi", facts::EffectValue::No, facts::EffectValue::Unknown, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::map_remove_bi", facts::EffectValue::No, facts::EffectValue::Unknown, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::test_seed", facts::EffectValue::No, facts::EffectValue::Unknown, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::op_box_take", facts::EffectValue::No, facts::EffectValue::Unknown, facts::EffectValue::No);
+        effects_test_expect_fn(out, "m::op_map_remove", facts::EffectValue::No, facts::EffectValue::Unknown, facts::EffectValue::No);
+    }
+}

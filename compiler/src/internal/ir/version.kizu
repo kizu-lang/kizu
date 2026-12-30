@@ -1,3 +1,4 @@
+import compiler::internal::facts;
 import std::array;
 import std::map;
 import std::mem;
@@ -8,10 +9,25 @@ fn version_limit() -> i64 {
 }
 
 fn version_loops_for_bounds_in_region(var r: mem::Region, var module: Module, candidates: array::Array<Function>, compare_bytes: bool) -> void {
+    var flog = facts::empty_fact_log();
+    defer flog.free_page();
+    version_loops_for_bounds_in_region_core<false>(var r, var module, candidates, compare_bytes, var flog);
+    return;
+}
+
+fn version_loops_for_bounds_in_region_core<collect: bool>(
+    var r: mem::Region, var module: Module, candidates: array::Array<Function>, compare_bytes: bool,
+    var flog: facts::FactLog in _
+) -> void {
     var index = 0;
     while candidates.get(index) |function| {
         index = index + 1;
-        version_loops_in(var r, var module, function, compare_bytes);
+        var fn_log = empty_ir_fn_log();
+        defer fn_log.free_page();
+        version_loops_in_core<collect>(var r, var module, function, compare_bytes, var fn_log);
+        comptime if collect {
+            flush_ir_fn_log_to_fact_log(module, module.function_name(function), fn_log, var flog);
+        }
     }
     return;
 }
@@ -40,7 +56,160 @@ fn next_version_site(module: Module, function: Function) -> i64 {
     return next;
 }
 
+fn loop_header_has_bounds_checks(
+    var r: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree,
+    header_pos: i64
+) -> bool {
+    if header_pos <= 0 or !has_phi(module, blocks.block_at(header_pos)) {
+        return false;
+    }
+    var backedges = array::new<i64>(var r);
+    if preds.at(header_pos) |into| {
+        var pi = 0;
+        while into.get(pi) |pred| {
+            pi = pi + 1;
+            if tree.dominates(header_pos, pred) {
+                backedges.push(var r, pred);
+            }
+        }
+    }
+    if backedges.len() == 0 {
+        return false;
+    }
+    var inside = map::new<i64, bool>(var r);
+    let _ = inside.put(var r, header_pos, true);
+    var work = array::new<i64>(var r);
+    for 0..backedges.len() |bi| {
+        work.push(var r, backedges.get_or_panic(bi));
+    }
+    while work.pop() |cur| {
+        if inside.contains(cur) {
+            continue;
+        }
+        let _ = inside.put(var r, cur, true);
+        if preds.at(cur) |into| {
+            var pi = 0;
+            while into.get(pi) |p| {
+                pi = pi + 1;
+                if !inside.contains(p) and tree.dominates(header_pos, p) {
+                    work.push(var r, p);
+                }
+            }
+        }
+    }
+    var pos = 0;
+    while pos < blocks.len() {
+        if inside.contains(pos) {
+            let block = blocks.block_at(pos);
+            var ii = 0;
+            while block_instr_at(module, block, ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                if is_bounds_cond_fail(module, node) or node.op == Op::ArrayGetOrPanic or
+                    node.op == Op::ArraySet or node.op == Op::ArrayAt or node.op == Op::ArrayAtMut {
+                    return true;
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+    return false;
+}
+
+fn diagnose_version_rejection(
+    var r: mem::Region,
+    module: Module,
+    raw: RawAccess,
+    function: Function,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree,
+    position: i64
+) -> facts::Reason {
+    let header = blocks.block_at(position);
+    let term = module.block_terminator(header);
+    if term.op != TermOp::Branch or same_name(term.target, term.else_target) {
+        return facts::Reason::UnsupportedLoopShape;
+    }
+    var entries = 0;
+    if preds.at(position) |into| {
+        entries = into.len();
+    }
+    if entries != 2 {
+        return facts::Reason::UnsupportedLoopShape;
+    }
+    var loop = VersionedLoop {
+        function: function,
+        header: position,
+        pre: -1,
+        latch: -1,
+        exit: term.else_target,
+        exit_src: position,
+        side_exits: false,
+        has_inner_loop: false,
+        inside: map::new<i64, bool>(var r),
+        defined: map::new<i64, bool>(var r),
+        defs: map::new<i64, Instr>(var r),
+        counter: empty_name(),
+        alt_counter: empty_name(),
+        non_affine_counter: false,
+        inclusive_limit: false,
+        start: empty_value(),
+        limit: empty_value(),
+        limit_constant: null,
+        step: 1,
+        equality_stop: false,
+        checks: array::new<BoundedCheck>(var r),
+        answered: map::new<i64, bool>(var r),
+        overflow_guards: array::new<OverflowGuard>(var r)
+    };
+    var arms = term;
+    let test = block_last_definition(module, header, term.cond.name) orelse return facts::Reason::UnsupportedLoopShape;
+    let op = module.instr_op(test);
+    let operand = module.instrs.at(test.node).operand;
+    if op == Op::Binary and module.names.is(operand, "==") {
+        arms.target = term.else_target;
+        arms.else_target = term.target;
+    }
+    loop.exit = arms.else_target;
+    let body = loop.split_entries(module, blocks, preds, tree, arms) orelse return facts::Reason::UnsupportedLoopShape;
+    if !loop.collect_blocks(var r, module, blocks, tree, body) {
+        return facts::Reason::AnalysisLimit;
+    }
+    if !loop.check_edges(module, blocks, preds, tree) {
+        return facts::Reason::UnsupportedLoopShape;
+    }
+    if !loop.read_definitions(var r, module, raw, blocks) {
+        return facts::Reason::MutationOrAlias;
+    }
+    if !loop.find_counter(module, blocks) and !loop.find_narrowing_counter(module, blocks) and !loop.find_halving_counter(module, blocks) {
+        return facts::Reason::InductionUnproven;
+    }
+    loop.find_checks(var r, module, blocks);
+    if loop.answered.len() == 0 {
+        return facts::Reason::RangeUnknown;
+    }
+    return facts::Reason::MissingDominance;
+}
+
 fn version_loops_in(var r: mem::Region, var module: Module, function: Function, compare_bytes: bool) -> void {
+    var dummy = empty_ir_fn_log();
+    defer dummy.free_page();
+    version_loops_in_core<false>(var r, var module, function, compare_bytes, var dummy);
+    return;
+}
+
+fn version_loops_in_core<collect: bool>(
+    var r: mem::Region, var module: Module, function: Function, compare_bytes: bool,
+    var fn_log: IrFnLog in _
+) -> void {
+    comptime if collect {
+        fn_log.push_mark(facts::PassId::IrBoundsVersion, facts::PassStatus::Ran, facts::Reason::None);
+    }
     if function_block_count(module, function) < 4 or !has_bounds_work(module, function) {
         return;
     }
@@ -75,6 +244,18 @@ fn version_loops_in(var r: mem::Region, var module: Module, function: Function, 
                         let copy_header = module.names.joined(var r, prefix, "", name);
                         let _ = seen.put(var fn_r, name_id(copy_header), true);
                         loop.version(var r, var module, blocks, prefix, copy_header, compare_bytes);
+                        comptime if collect {
+                            var ev = facts::raw_event(
+                                facts::PassId::IrBoundsVersion,
+                                facts::make_site(at, -1, 0),
+                                facts::Outcome::Applied,
+                                facts::Reason::None,
+                                facts::DetailKind::BoundsVersioned
+                            );
+                            ev.aux0 = loop.answered.len();
+                            ev.aux1 = 0;
+                            fn_log.push_event(ev);
+                        }
                         if loop.has_inner_loop {
                             var inner_pos = 0;
                             while inner_pos < blocks.len() {
@@ -101,6 +282,18 @@ fn version_loops_in(var r: mem::Region, var module: Module, function: Function, 
                         let copy_header = module.names.joined(var r, prefix, "", name);
                         let _ = seen.put(var fn_r, name_id(copy_header), true);
                         loop.version(var r, var module, blocks, prefix, copy_header, false);
+                        comptime if collect {
+                            var ev = facts::raw_event(
+                                facts::PassId::IrBoundsVersion,
+                                facts::make_site(at, -1, 0),
+                                facts::Outcome::Applied,
+                                facts::Reason::None,
+                                facts::DetailKind::BoundsVersioned
+                            );
+                            ev.aux0 = loop.answered.len();
+                            ev.aux1 = 1;
+                            fn_log.push_event(ev);
+                        }
                         version_budget = version_budget - 1;
                         versioned = true;
                         break;
@@ -114,6 +307,18 @@ fn version_loops_in(var r: mem::Region, var module: Module, function: Function, 
                         let copy_header = module.names.joined(var r, prefix, "", name);
                         let _ = seen.put(var fn_r, name_id(copy_header), true);
                         loop.version(var r, var module, blocks, prefix, copy_header, false);
+                        comptime if collect {
+                            var ev = facts::raw_event(
+                                facts::PassId::IrBoundsVersion,
+                                facts::make_site(at, -1, 0),
+                                facts::Outcome::Applied,
+                                facts::Reason::None,
+                                facts::DetailKind::BoundsVersioned
+                            );
+                            ev.aux0 = loop.overflow_guards.len();
+                            ev.aux1 = 2;
+                            fn_log.push_event(ev);
+                        }
                         versioned = true;
                         rerun_bce = true;
                         break;
@@ -123,13 +328,54 @@ fn version_loops_in(var r: mem::Region, var module: Module, function: Function, 
                         let term = module.block_terminator(block);
                         if at > 0 and term.op == TermOp::Branch and has_phi(module, block) and
                             guard_loop_initial_return(var r, var module, blocks, preds, tree, at, term) {
+                            comptime if collect {
+                                var ev = facts::raw_event(
+                                    facts::PassId::IrBoundsVersion,
+                                    facts::make_site(at, -1, 0),
+                                    facts::Outcome::Applied,
+                                    facts::Reason::None,
+                                    facts::DetailKind::BoundsVersioned
+                                );
+                                ev.aux0 = 1;
+                                ev.aux1 = 3;
+                                fn_log.push_event(ev);
+                            }
                             versioned = true;
                             break;
                         }
                     }
                     if compare_bytes and maybe_unroll_checked_scan(var r, var round_r, var module, function, blocks, preds, tree, at) {
+                        comptime if collect {
+                            var ev = facts::raw_event(
+                                facts::PassId::IrBoundsVersion,
+                                facts::make_site(at, -1, 0),
+                                facts::Outcome::Applied,
+                                facts::Reason::None,
+                                facts::DetailKind::BoundsVersioned
+                            );
+                            ev.aux0 = 1;
+                            ev.aux1 = 4;
+                            fn_log.push_event(ev);
+                        }
                         versioned = true;
                         break;
+                    }
+                    comptime if collect {
+                        region diag_r(round_r) {
+                            if loop_header_has_bounds_checks(var diag_r, module, blocks, preds, tree, at) {
+                                let rej = diagnose_version_rejection(var diag_r, module, raw, function, blocks, preds, tree, at);
+                                var ev = facts::raw_event(
+                                    facts::PassId::IrBoundsVersion,
+                                    facts::make_site(at, -1, 0),
+                                    facts::Outcome::Rejected,
+                                    rej,
+                                    facts::DetailKind::BoundsVersioned
+                                );
+                                ev.aux0 = 0;
+                                ev.aux1 = 0;
+                                fn_log.push_event(ev);
+                            }
+                        }
                     }
                 }
             }
@@ -137,6 +383,36 @@ fn version_loops_in(var r: mem::Region, var module: Module, function: Function, 
                 break;
             }
             site = site + 1;
+        }
+        comptime if collect {
+            if version_budget == 0 and function_block_count(module, function) > 0 {
+                region tail_r(fn_r) {
+                    let blocks = block_index(var tail_r, module, function);
+                    let preds = block_predecessors(var tail_r, module, function, blocks);
+                    let tree = build_dominator_tree(var tail_r, module, function, blocks, preds);
+                    var pos = 0;
+                    while pos < blocks.len() {
+                        let name = blocks.name_at(pos);
+                        if !seen.contains(name_id(name)) {
+                            region chk_r(tail_r) {
+                                if loop_header_has_bounds_checks(var chk_r, module, blocks, preds, tree, pos) {
+                                    var ev = facts::raw_event(
+                                        facts::PassId::IrBoundsVersion,
+                                        facts::make_site(pos, -1, 0),
+                                        facts::Outcome::Rejected,
+                                        facts::Reason::AnalysisLimit,
+                                        facts::DetailKind::BoundsVersioned
+                                    );
+                                    ev.aux0 = 0;
+                                    ev.aux1 = 0;
+                                    fn_log.push_event(ev);
+                                }
+                            }
+                        }
+                        pos = pos + 1;
+                    }
+                }
+            }
         }
     }
     if rerun_bce {

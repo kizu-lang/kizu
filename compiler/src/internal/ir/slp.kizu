@@ -1,3 +1,4 @@
+import compiler::internal::facts;
 import compiler::internal::stdtarget;
 import std::array;
 import std::map;
@@ -41,6 +42,7 @@ struct SlpPlan {
     has_load: bool,
     has_pack: bool,
     depth: i64,
+    reject_reason: facts::Reason,
 }
 
 struct SlpSlot {
@@ -339,11 +341,14 @@ fn slp_match_select(module: Module, plan: SlpPlan, var item: SlpNode) -> void {
     return;
 }
 
-fn slp_build(
+fn slp_build_core<collect: bool>(
     var scratch: mem::Region, module: Module, work: SlpBlock, defs: map::Map<i64, Instr>,
     var plan: SlpPlan in scratch, lanes: [4]Value, sink: i64, depth: i64
 ) -> ?i64 {
     if depth > 12 or plan.nodes.len() >= 64 {
+        comptime if collect {
+            plan.reject_reason = facts::Reason::TransformationLimit;
+        }
         return null;
     }
     let count = plan.count;
@@ -351,6 +356,9 @@ fn slp_build(
     var uniform = true;
     for 1..count |i| {
         if !same_name(scalar, lanes[i].type_name) {
+            comptime if collect {
+                plan.reject_reason = facts::Reason::UnsupportedOperation;
+            }
             return null;
         }
         if !vec_same_value_or_const(module, defs, lanes[0], lanes[i]) {
@@ -395,11 +403,21 @@ fn slp_build(
                 matched = false;
                 break;
             }
-            if pos >= sink { return null; }
+            if pos >= sink {
+                comptime if collect {
+                    plan.reject_reason = facts::Reason::MemoryClobber;
+                }
+                return null;
+            }
             if pos < lo { lo = pos; }
             if pos > hi { hi = pos; }
             if work.slots.at(pos) |slot| {
-                if slot.claimed { return null; }
+                if slot.claimed {
+                    comptime if collect {
+                        plan.reject_reason = facts::Reason::OverlappingPack;
+                    }
+                    return null;
+                }
             }
             let def = defs.get(id) orelse return null;
             let node = module.instrs.at(def.node);
@@ -418,14 +436,32 @@ fn slp_build(
         }
         if matched and (first_op == Op::SliceIndex or first_op == Op::RefLoad) {
             let def = defs.get(name_id(lanes[0].name)) orelse return null;
-            let first = slp_access(module, defs, module.instrs.at(def.node), scalar) orelse return null;
-            if !slp_clear_window(module, work.block, lo, hi) { return null; }
+            let first_opt = slp_access(module, defs, module.instrs.at(def.node), scalar);
+            if first_opt == null {
+                comptime if collect {
+                    plan.reject_reason = facts::Reason::NonAdjacentAccess;
+                }
+                return null;
+            }
+            let first = first_opt orelse return null;
+            if !slp_clear_window(module, work.block, lo, hi) {
+                comptime if collect {
+                    plan.reject_reason = facts::Reason::MemoryClobber;
+                }
+                return null;
+            }
             if slp_contiguous_load(module, defs, lanes, count, first) {
                 item.op = Op::VectorLoad;
                 item.access = first;
                 item.pos = hi;
                 plan.has_load = true;
                 plan.savings = plan.savings + count - 1;
+            } else {
+                comptime if collect {
+                    if plan.reject_reason == facts::Reason::None {
+                        plan.reject_reason = facts::Reason::NonAdjacentAccess;
+                    }
+                }
             }
         } else if matched and (first_op == Op::Binary or first_op == Op::Unary or first_op == Op::FloatSqrt or first_op == Op::FloatFma) {
             let def = defs.get(name_id(lanes[0].name)) orelse return null;
@@ -434,14 +470,27 @@ fn slp_build(
                 item.arity = 1;
                 plan.savings = plan.savings - 1;
             } else {
-                if !slp_supported(module, module.instrs.at(def.node), work.allow_fma) or arity > 3 {
+                let dnode = module.instrs.at(def.node);
+                if !slp_supported(module, dnode, work.allow_fma) or arity > 3 {
+                    comptime if collect {
+                        if dnode.op == Op::FloatFma and !work.allow_fma and module.names.is_float_type(dnode.result.type_name) {
+                            plan.reject_reason = facts::Reason::FmaUnavailable;
+                        } else {
+                            plan.reject_reason = facts::Reason::UnsupportedOperation;
+                        }
+                    }
                     return null;
                 }
                 item.op = first_op;
                 item.operand = operand;
                 item.arity = arity;
             }
-            if !slp_clear_window(module, work.block, lo, hi) { return null; }
+            if !slp_clear_window(module, work.block, lo, hi) {
+                comptime if collect {
+                    plan.reject_reason = facts::Reason::MemoryClobber;
+                }
+                return null;
+            }
             item.pos = hi;
             for 0..item.arity |arg| {
                 var group = empty_bases();
@@ -449,10 +498,15 @@ fn slp_build(
                     let src = defs.get(name_id(lanes[lane].name)) orelse return null;
                     let input_node = module.instrs.at(src.node);
                     let input = input_node.args.get_or_panic(arg);
-                    if !same_name(input.type_name, scalar) { return null; }
+                    if !same_name(input.type_name, scalar) {
+                        comptime if collect {
+                            plan.reject_reason = facts::Reason::UnsupportedOperation;
+                        }
+                        return null;
+                    }
                     group[lane] = input;
                 }
-                let child = slp_build(var scratch, module, work, defs, var plan, group, hi, depth + 1) orelse return null;
+                let child = slp_build_core<collect>(var scratch, module, work, defs, var plan, group, hi, depth + 1) orelse return null;
                 item.args[arg] = child;
             }
             slp_match_select(module, plan, var item);
@@ -470,8 +524,17 @@ fn slp_build(
     return id;
 }
 
-fn slp_profitable(plan: SlpPlan, uses: map::Map<i64, i64>) -> bool {
-    if plan.savings < 3 or (plan.has_pack and !plan.has_load and plan.depth < 2) {
+fn slp_profitable_core<collect: bool>(var plan: SlpPlan, uses: map::Map<i64, i64>) -> bool {
+    if plan.savings < 3 {
+        comptime if collect {
+            plan.reject_reason = facts::Reason::InsufficientSavings;
+        }
+        return false;
+    }
+    if plan.has_pack and !plan.has_load and plan.depth < 2 {
+        comptime if collect {
+            plan.reject_reason = facts::Reason::PackDepth;
+        }
         return false;
     }
     for 0..plan.nodes.len() |index| {
@@ -479,12 +542,25 @@ fn slp_profitable(plan: SlpPlan, uses: map::Map<i64, i64>) -> bool {
         if item.op != Op::VectorNew {
             for 0..plan.count |lane| {
                 if (uses.get(name_id(item.lanes[lane].name)) orelse 0) != item.users {
+                    comptime if collect {
+                        plan.reject_reason = facts::Reason::ExtraUse;
+                    }
                     return false;
                 }
             }
         }
     }
     return true;
+}
+
+fn slp_seed_detail(seed: SlpSeed) -> facts::DetailKind {
+    if seed.op == Op::StructNew {
+        return facts::DetailKind::SlpStruct;
+    }
+    if seed.op == Op::Binary {
+        return facts::DetailKind::SlpReduction;
+    }
+    return facts::DetailKind::SlpStore;
 }
 
 fn slp_seed(
@@ -509,9 +585,49 @@ fn slp_seed(
     return null;
 }
 
-fn vectorize_slp_block(
-    var r: mem::Region, var scratch: mem::Region, var module: Module in r, block: Block, defs: map::Map<i64, Instr>,
-    uses: map::Map<i64, i64>, allow_fma: bool, var emitter: VecEmitter
+fn slp_store_reject_reason(module: Module, defs: map::Map<i64, Instr>, work: SlpBlock, start: i64) -> ?facts::Reason {
+    let held = module.blocks.at(work.block.node);
+    let node = module.instrs.at(held.instrs.get_or_panic(start).node);
+    if node.op != Op::SliceStore and node.op != Op::RefStore {
+        return null;
+    }
+    if node.cleanups.len() != 0 {
+        return null;
+    }
+    let value = node.args.get_or_panic(node.args.len() - 1);
+    let count = slp_width(module, value.type_name);
+    if count == 0 or start + count > held.instrs.len() {
+        return null;
+    }
+    let first = slp_access(module, defs, node, value.type_name) orelse return null;
+    var lane = 1;
+    var pos = start + 1;
+    while held.instrs.get(pos) |instr| {
+        let next = module.instrs.at(instr.node);
+        if next.op == node.op {
+            let access = slp_access(module, defs, next, value.type_name) orelse return facts::Reason::NonAdjacentAccess;
+            if !slp_consecutive(module, defs, first, access, lane) {
+                return facts::Reason::NonAdjacentAccess;
+            }
+            lane = lane + 1;
+            if lane == count {
+                return null;
+            }
+        } else if !slp_pure(module, next) or op_traits(next.op).mem != MemEffect::None {
+            if lane > 0 {
+                return facts::Reason::MemoryClobber;
+            }
+            return null;
+        }
+        pos = pos + 1;
+    }
+    return null;
+}
+
+fn vectorize_slp_block_core<collect: bool>(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, block_idx: i64, block: Block,
+    defs: map::Map<i64, Instr>, uses: map::Map<i64, i64>, allow_fma: bool, var emitter: VecEmitter,
+    var log: IrFnLog in _
 ) -> bool {
     let n = block_instr_count(module, block);
     var work = SlpBlock {
@@ -530,22 +646,108 @@ fn vectorize_slp_block(
         work.slots.push(var scratch, move slot);
     }
     var changed = false;
+    var _pending_applied = array::new_alloc<facts::RawEvent>(mem::page_allocator());
+    defer _pending_applied.deinit(mem::page_allocator());
     var plan = SlpPlan {
-        nodes: array::new<SlpNode>(var scratch), count: 0, savings: 0, has_load: false, has_pack: false, depth: 0
+        nodes: array::new<SlpNode>(var scratch), count: 0, savings: 0, has_load: false, has_pack: false, depth: 0,
+        reject_reason: facts::Reason::None
     };
     for 0..2 |pass| {
         for 0..n |i| {
             let pos = if pass == 0 { i } else { n - 1 - i };
-            let seed = slp_seed(module, work, defs, uses, pos, pass != 0) orelse continue;
+            let seed_opt = slp_seed(module, work, defs, uses, pos, pass != 0);
+            if seed_opt == null {
+                comptime if collect {
+                    if pass == 0 {
+                        if work.slots.at(pos) |slot| {
+                            if !slot.skip and !slot.claimed {
+                                if slp_store_reject_reason(module, defs, work, pos) |rej| {
+                                    let instr = slp_instr(module, block, pos);
+                                    let node = module.instrs.at(instr.node);
+                                    let value = node.args.get_or_panic(node.args.len() - 1);
+                                    var ev = facts::raw_event(
+                                        facts::PassId::IrSlp,
+                                        facts::make_site(block_idx, pos, pass),
+                                        facts::Outcome::Rejected,
+                                        rej,
+                                        facts::DetailKind::SlpStore
+                                    );
+                                    ev.aux0 = slp_width(module, value.type_name);
+                                    ev.aux1 = -999999;
+                                    ev.aux2 = -1;
+                                    log.push_event(ev);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let seed = seed_opt orelse continue;
             while plan.nodes.pop() |_| {}
             plan.count = seed.count;
             plan.has_load = false;
             plan.has_pack = false;
             plan.depth = 0;
+            plan.reject_reason = facts::Reason::None;
             plan.savings = if seed.op == Op::StructNew { 0 - seed.count } else if seed.op == Op::Binary { seed.count - 2 } else { seed.count - 1 };
-            let _ = slp_build(var scratch, module, work, defs, var plan, seed.lanes, seed.sink, 0) orelse continue;
-            if !slp_profitable(plan, uses) { continue; }
+            let built = slp_build_core<collect>(var scratch, module, work, defs, var plan, seed.lanes, seed.sink, 0);
+            if built == null {
+                comptime if collect {
+                    let reason = if plan.reject_reason != facts::Reason::None {
+                        plan.reject_reason
+                    } else {
+                        facts::Reason::UnsupportedOperation
+                    };
+                    var ev = facts::raw_event(
+                        facts::PassId::IrSlp,
+                        facts::make_site(block_idx, pos, pass),
+                        facts::Outcome::Rejected,
+                        reason,
+                        slp_seed_detail(seed)
+                    );
+                    ev.aux0 = seed.count;
+                    ev.aux1 = -999999;
+                    ev.aux2 = -1;
+                    log.push_event(ev);
+                }
+                continue;
+            }
+            if !slp_profitable_core<collect>(var plan, uses) {
+                comptime if collect {
+                    let reason = if plan.reject_reason != facts::Reason::None {
+                        plan.reject_reason
+                    } else {
+                        facts::Reason::InsufficientSavings
+                    };
+                    var ev = facts::raw_event(
+                        facts::PassId::IrSlp,
+                        facts::make_site(block_idx, pos, pass),
+                        facts::Outcome::Rejected,
+                        reason,
+                        slp_seed_detail(seed)
+                    );
+                    ev.aux0 = seed.count;
+                    ev.aux1 = plan.savings;
+                    ev.aux2 = plan.depth;
+                    log.push_event(ev);
+                }
+                continue;
+            }
             slp_emit_plan(var r, var scratch, var module, var work, var emitter, var plan, seed);
+            comptime if collect {
+                var ev = facts::raw_event(
+                    facts::PassId::IrSlp,
+                    facts::make_site(block_idx, pos, pass),
+                    facts::Outcome::Applied,
+                    facts::Reason::None,
+                    slp_seed_detail(seed)
+                );
+                ev.aux0 = seed.count;
+                ev.aux1 = plan.savings;
+                ev.aux2 = plan.depth;
+                if _pending_applied.push_alloc(mem::page_allocator(), ev) {} else |_| {}
+            }
             changed = true;
         }
     }
@@ -562,6 +764,11 @@ fn vectorize_slp_block(
             }
         }
         set_block_instrs(var r, var module, block, instrs);
+        comptime if collect {
+            for 0.._pending_applied.len() |pi| {
+                log.push_event(_pending_applied.get_or_panic(pi));
+            }
+        }
     }
     return changed;
 }
@@ -569,10 +776,52 @@ fn vectorize_slp_block(
 fn vectorize_slp_in(
     var r: mem::Region, var module: Module, function: Function, allow_fma: bool
 ) -> bool {
-    if !module.optimize_for_speed or module.has_ct_secrets {
+    var dummy = empty_ir_fn_log();
+    defer dummy.free_page();
+    return vectorize_slp_in_core<false>(var r, var module, function, allow_fma, var dummy);
+}
+
+fn vectorize_slp_in_core<collect: bool>(
+    var r: mem::Region, var module: Module, function: Function, allow_fma: bool,
+    var log: IrFnLog in _
+) -> bool {
+    if !module.optimize_for_speed {
+        comptime if collect {
+            log.push_mark(facts::PassId::IrSlp, facts::PassStatus::Disabled, facts::Reason::OptLevel);
+        }
+        return false;
+    }
+    if module.has_ct_secrets {
+        comptime if collect {
+            log.push_mark(facts::PassId::IrSlp, facts::PassStatus::Disabled, facts::Reason::CtSecrets);
+        }
         return false;
     }
     let n = function_block_count(module, function);
+    comptime if collect {
+        region chk_r(r) {
+            let raw_chk = raw_access(var chk_r, module, function);
+            if raw_chk.has_unsafe {
+                log.push_mark(facts::PassId::IrSlp, facts::PassStatus::Disabled, facts::Reason::UnsafeAccess);
+                return false;
+            }
+        }
+        log.push_mark(facts::PassId::IrSlp, facts::PassStatus::Ran, facts::Reason::None);
+        for 0..n |bi| {
+            if function_block_at(module, function, bi) |block| {
+                if block_instr_count(module, block) > 512 {
+                    var ev = facts::raw_event(
+                        facts::PassId::IrSlp,
+                        facts::make_site(bi, 0, 0),
+                        facts::Outcome::Rejected,
+                        facts::Reason::BlockSize,
+                        facts::DetailKind::None
+                    );
+                    log.push_event(ev);
+                }
+            }
+        }
+    }
     var first = 0;
     while first < n {
         let block = function_block_at(module, function, first) orelse return false;
@@ -592,7 +841,7 @@ fn vectorize_slp_in(
             let block = function_block_at(module, function, bi) orelse continue;
             if bi != first and !slp_candidate(module, block) { continue; }
             region block_r(scratch) {
-                if vectorize_slp_block(var r, var block_r, var module, block, defs, uses, allow_fma, var emitter) {
+                if vectorize_slp_block_core<collect>(var r, var block_r, var module, bi, block, defs, uses, allow_fma, var emitter, var log) {
                     changed = true;
                 }
             }
@@ -608,12 +857,21 @@ fn vectorize_slp_in(
 fn vectorize_native_slp(
     var r: mem::Region, var module: Module, function: Function, target: stdtarget::Target, arm64: bool
 ) -> bool {
+    var dummy = empty_ir_fn_log();
+    defer dummy.free_page();
+    return vectorize_native_slp_core<false>(var r, var module, function, target, arm64, var dummy);
+}
+
+fn vectorize_native_slp_core<collect: bool>(
+    var r: mem::Region, var module: Module, function: Function, target: stdtarget::Target, arm64: bool,
+    var log: IrFnLog in _
+) -> bool {
     if !stdtarget::is_native(target) and target != stdtarget::Target::FreestandingArm64 {
         return false;
     }
     let cpu = module.function_nodes.at(function.node).cpu;
     let fma = arm64 or stdtarget::is_arm64(target) or stdtarget::is_x86_64_v3(cpu);
-    return vectorize_slp_in(var r, var module, function, fma);
+    return vectorize_slp_in_core<collect>(var r, var module, function, fma, var log);
 }
 
 fn slp_insert(

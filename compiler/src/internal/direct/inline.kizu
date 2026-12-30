@@ -1,3 +1,4 @@
+import compiler::internal::facts;
 import compiler::internal::ir;
 import compiler::internal::stdtarget;
 import std::array;
@@ -93,10 +94,25 @@ fn has_cycle(var mem_r: mem::Region, func: MFunction) -> bool {
 }
 
 fn classify_inlinable(var mem_r: mem::Region, func: MFunction, symbol: Sym) -> i64 {
-    if func.is_main or func.extended_args {
+    var reason = facts::Reason::None;
+    var size = 0;
+    return classify_inlinable_core<false>(var mem_r, func, symbol, var reason, var size);
+}
+
+fn classify_inlinable_core<collect: bool>(
+    var mem_r: mem::Region, func: MFunction, symbol: Sym,
+    var reject_reason: facts::Reason, var out_size: i64
+) -> i64 {
+    if func.is_main {
+        comptime if collect { reject_reason = facts::Reason::EntryPoint; }
+        return 0;
+    }
+    if func.extended_args {
+        comptime if collect { reject_reason = facts::Reason::ExtendedArguments; }
         return 0;
     }
     if mir_stack_bytes(func) > inline_callee_stack_limit() {
+        comptime if collect { reject_reason = facts::Reason::CalleeStackLimit; }
         return 0;
     }
     let own = sym_id(symbol);
@@ -134,6 +150,10 @@ fn classify_inlinable(var mem_r: mem::Region, func: MFunction, symbol: Sym) -> i
                 has_vector = true;
             }
             if inst.op == MOp::Atomic or inst.op == MOp::Aarch64Call {
+                comptime if collect {
+                    reject_reason = facts::Reason::UnsupportedControlFlow;
+                    out_size = size;
+                }
                 return 0;
             }
             if inst.op == MOp::CallReg {
@@ -154,26 +174,43 @@ fn classify_inlinable(var mem_r: mem::Region, func: MFunction, symbol: Sym) -> i
             }
         }
     }
+    comptime if collect {
+        out_size = size;
+    }
     if hot_calls == 0 and cold_calls == 0 and !has_call_reg and !has_vector {
         if reads_stack_args and touches_out_words {
+            comptime if collect { reject_reason = facts::Reason::UnsupportedControlFlow; }
             return 0;
         }
         if size <= inline_size() and hot_blocks <= inline_blocks() and func.blocks.len() <= inline_cfg_limit() {
             return 1;
         }
+        comptime if collect { reject_reason = facts::Reason::SizeBudget; }
         return 0;
     }
-    if has_call_reg or self_recursive or has_vector or has_wide or reads_stack_args {
+    if has_call_reg {
+        comptime if collect { reject_reason = facts::Reason::Indirect; }
+        return 0;
+    }
+    if self_recursive {
+        comptime if collect { reject_reason = facts::Reason::Recursive; }
+        return 0;
+    }
+    if has_vector or has_wide or reads_stack_args {
+        comptime if collect { reject_reason = facts::Reason::UnsupportedControlFlow; }
         return 0;
     }
     if hot_calls > 1 or cold_calls > 2 {
+        comptime if collect { reject_reason = facts::Reason::SizeBudget; }
         return 0;
     }
     if hot_size > wrapper_hot_size() or size > wrapper_total_size() or func.blocks.len() > wrapper_blocks() {
+        comptime if collect { reject_reason = facts::Reason::SizeBudget; }
         return 0;
     }
     region scratch(mem_r) {
         if has_cycle(var scratch, func) {
+            comptime if collect { reject_reason = facts::Reason::UnsupportedControlFlow; }
             return 0;
         }
     }
@@ -261,6 +298,8 @@ pub struct Inliner {
     stack_bytes: array::Array<i64>,
     cpus: array::Array<stdtarget::Cpu>,
     recursive_syms: array::Array<bool>,
+    reject_reasons: array::Array<facts::Reason>,
+    reject_sizes: array::Array<i64>,
 }
 
 pub fn new_inliner(var mem_r: mem::Region) -> Inliner {
@@ -272,7 +311,9 @@ pub fn new_inliner(var mem_r: mem::Region) -> Inliner {
         sizes: array::new<i64>(var mem_r),
         stack_bytes: array::new<i64>(var mem_r),
         cpus: array::new<stdtarget::Cpu>(var mem_r),
-        recursive_syms: array::new<bool>(var mem_r)
+        recursive_syms: array::new<bool>(var mem_r),
+        reject_reasons: array::new<facts::Reason>(var mem_r),
+        reject_sizes: array::new<i64>(var mem_r)
     };
 }
 
@@ -331,6 +372,29 @@ fn allow_mir_inline(
     var caller_cycle: i64,
     inlined_stack: i64
 ) -> bool {
+    var reason = facts::Reason::None;
+    var limit = -1;
+    return allow_mir_inline_core<false>(
+        var mem_r, inliner, func, target, sid, is_wrapper, allow_wrapper, block_cold,
+        caller_recursive, var caller_cycle, inlined_stack, var reason, var limit
+    );
+}
+
+fn allow_mir_inline_core<collect: bool>(
+    var mem_r: mem::Region,
+    inliner: Inliner,
+    func: MFunction,
+    target: i64,
+    sid: i64,
+    is_wrapper: bool,
+    allow_wrapper: bool,
+    block_cold: bool,
+    caller_recursive: bool,
+    var caller_cycle: i64,
+    inlined_stack: i64,
+    var reject_reason: facts::Reason,
+    var out_limit: i64
+) -> bool {
     let callee_stack = inliner.stack_bytes.get_or_panic(target);
     let callee_limit = if caller_recursive {
         recursive_inline_callee_stack_limit()
@@ -343,21 +407,59 @@ fn allow_mir_inline(
         inline_caller_stack_budget()
     };
     if callee_stack > callee_limit {
+        comptime if collect {
+            reject_reason = facts::Reason::CalleeStackLimit;
+            out_limit = callee_limit;
+        }
         return false;
     }
     if callee_stack > 0 and inlined_stack + callee_stack > caller_budget {
+        comptime if collect {
+            reject_reason = facts::Reason::CallerStackBudget;
+            out_limit = caller_budget;
+        }
         return false;
     }
     if caller_recursive {
-        if is_wrapper or inliner.has_loops.get_or_panic(target) or inliner.sizes.get_or_panic(target) > recursive_inline_size() {
+        if is_wrapper or inliner.has_loops.get_or_panic(target) {
+            comptime if collect {
+                reject_reason = facts::Reason::Recursive;
+                out_limit = recursive_inline_size();
+            }
             return false;
         }
+        if inliner.sizes.get_or_panic(target) > recursive_inline_size() {
+            comptime if collect {
+                reject_reason = facts::Reason::SizeBudget;
+                out_limit = recursive_inline_size();
+            }
+            return false;
+        }
+        comptime if collect { out_limit = recursive_inline_size(); }
         return true;
     }
     if is_wrapper {
-        return allow_wrapper and !block_cold;
+        if block_cold {
+            comptime if collect {
+                reject_reason = facts::Reason::ColdCall;
+                out_limit = wrapper_total_size();
+            }
+            return false;
+        }
+        if !allow_wrapper {
+            comptime if collect {
+                reject_reason = facts::Reason::SizeBudget;
+                out_limit = wrapper_caller_max_blocks();
+            }
+            return false;
+        }
+        comptime if collect { out_limit = wrapper_total_size(); }
+        return true;
     }
     if !inliner.has_loops.get_or_panic(target) or inliner.sizes.get_or_panic(target) <= loop_inline_size() {
+        comptime if collect {
+            out_limit = if inliner.has_loops.get_or_panic(target) { loop_inline_size() } else { inline_size() };
+        }
         return true;
     }
     if caller_cycle < 0 {
@@ -366,9 +468,21 @@ fn allow_mir_inline(
         }
     }
     if caller_cycle != 0 {
+        comptime if collect {
+            reject_reason = facts::Reason::UnsupportedControlFlow;
+            out_limit = loop_inline_size();
+        }
         return false;
     }
-    return count_calls_to_sym(func, sid) <= 1;
+    if count_calls_to_sym(func, sid) <= 1 {
+        comptime if collect { out_limit = inline_size(); }
+        return true;
+    }
+    comptime if collect {
+        reject_reason = facts::Reason::SizeBudget;
+        out_limit = loop_inline_size();
+    }
+    return false;
 }
 
 pub fn (var self: Inliner) remember(var mem_r: mem::Region, func: MFunction, symbol: Sym, cpu: stdtarget::Cpu) -> void {
@@ -377,8 +491,23 @@ pub fn (var self: Inliner) remember(var mem_r: mem::Region, func: MFunction, sym
 }
 
 pub fn (var self: Inliner) remember_kind(var mem_r: mem::Region, func: MFunction, symbol: Sym, cpu: stdtarget::Cpu) -> i64 {
-    let kind = classify_inlinable(var mem_r, func, symbol);
+    return remember_kind_core<false>(var self, var mem_r, func, symbol, cpu);
+}
+
+fn remember_kind_core<collect: bool>(var self: Inliner, var mem_r: mem::Region, func: MFunction, symbol: Sym, cpu: stdtarget::Cpu) -> i64 {
+    var rej = facts::Reason::None;
+    var size = -1;
+    let kind = classify_inlinable_core<collect>(var mem_r, func, symbol, var rej, var size);
     if kind == 0 {
+        comptime if collect {
+            let sid = sym_id(symbol);
+            while self.reject_reasons.len() <= sid {
+                self.reject_reasons.push(var mem_r, facts::Reason::None);
+                self.reject_sizes.push(var mem_r, -1);
+            }
+            self.reject_reasons[sid] = rej;
+            self.reject_sizes[sid] = size;
+        }
         return 0;
     }
     var body = clone_function(var mem_r, func);
@@ -554,9 +683,43 @@ fn add_edge(var mem_r: mem::Region, var edges: array::Array<i64>, target: i64) -
     return;
 }
 
+fn sym_text_slices(all: []u8, starts: []i64, lens: []i64, sym: Sym) -> []u8 {
+    if sym.id <= 0 or sym.id >= mem::count<i64>(starts) {
+        return "";
+    }
+    let start = starts[sym.id];
+    let length = lens[sym.id];
+    return all[start..start + length];
+}
+
 pub fn (self: Inliner) inline_into(var mem_r: mem::Region, var func: MFunction, symbol: Sym, caller_cpu: stdtarget::Cpu) -> void {
-    if self.bodies.len() == 0 {
-        return;
+    var flog = facts::empty_fact_log();
+    defer flog.free_page();
+    var empty_arr = array::new_alloc<i64>(mem::page_allocator());
+    defer empty_arr.deinit(mem::page_allocator());
+    let empty_s = empty_arr.as_slice();
+    inline_into_core<false>(self, var mem_r, var func, symbol, caller_cpu, "", empty_s, empty_s, "", var flog);
+    return;
+}
+
+fn inline_into_with_facts(
+    self: Inliner, var mem_r: mem::Region, var func: MFunction, symbol: Sym, caller_cpu: stdtarget::Cpu,
+    syms: SymTable, fn_name_bytes: []u8, var flog: facts::FactLog in _
+) -> void {
+    let syms_bytes = syms.bytes.as_bytes();
+    inline_into_core<true>(
+        self, var mem_r, var func, symbol, caller_cpu,
+        syms_bytes, syms.starts.as_slice(), syms.lens.as_slice(), fn_name_bytes, var flog
+    );
+    return;
+}
+
+fn inline_into_core<collect: bool>(
+    self: Inliner, var mem_r: mem::Region, var func: MFunction, symbol: Sym, caller_cpu: stdtarget::Cpu,
+    syms_bytes: []u8, syms_starts: []i64, syms_lens: []i64, fn_name_bytes: []u8, var flog: facts::FactLog in _
+) -> void {
+    comptime if collect {
+        flog.push_mark(fn_name_bytes, facts::PassId::DirectInline, facts::PassStatus::Ran, facts::Reason::None);
     }
     let own = sym_id(symbol);
     let caller_recursive = self.is_recursive(symbol);
@@ -566,60 +729,175 @@ pub fn (self: Inliner) inline_into(var mem_r: mem::Region, var func: MFunction, 
     var inlined_stack = 0;
     var inlined = false;
     var start_block = 0;
-    while budget > 0 {
-        var found_block = 0 - 1;
-        var found_inst = 0 - 1;
-        var callee = 0 - 1;
-        var callee_is_wrapper = false;
-        let allow_wrapper = wrapper_budget > 0 and func.blocks.len() <= wrapper_caller_max_blocks();
-        var block_id = start_block;
-        while func.blocks.at(block_id) |block| {
-            var inst_index = 0;
-            while block.insts.at(inst_index) |inst| {
-                if inst.op == MOp::Call {
-                    let sid = sym_id(inst.sym);
-                    if sid != own {
-                        if self.by_symbol.get(sid) |slot| {
-                            if slot > 0 {
-                                let target = slot - 1;
-                                let callee_cpu = self.cpus.get_or_panic(target);
-                                if stdtarget::cpu_allows(caller_cpu, callee_cpu) {
-                                    let is_wrapper = self.has_calls.get_or_panic(target);
-                                    if allow_mir_inline(var mem_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, caller_recursive, var caller_cycle, inlined_stack) {
-                                        found_block = block_id;
-                                        found_inst = inst_index;
-                                        callee = target;
-                                        callee_is_wrapper = is_wrapper;
-                                        break;
+    var _derived = 0;
+    comptime if !collect {
+        let _ = _derived;
+    }
+    if self.bodies.len() > 0 {
+        while budget > 0 {
+            var found_block = 0 - 1;
+            var found_inst = 0 - 1;
+            var callee = 0 - 1;
+            var callee_is_wrapper = false;
+            var _callee_sym = empty_sym();
+            var _applied_limit = -1;
+            comptime if !collect {
+                let _ = _callee_sym;
+                let _ = _applied_limit;
+            }
+            let allow_wrapper = wrapper_budget > 0 and func.blocks.len() <= wrapper_caller_max_blocks();
+            var block_id = start_block;
+            while func.blocks.at(block_id) |block| {
+                var inst_index = 0;
+                while block.insts.at(inst_index) |inst| {
+                    if inst.op == MOp::Call {
+                        let sid = sym_id(inst.sym);
+                        if sid != own {
+                            if self.by_symbol.get(sid) |slot| {
+                                if slot > 0 {
+                                    let target = slot - 1;
+                                    let callee_cpu = self.cpus.get_or_panic(target);
+                                    if stdtarget::cpu_allows(caller_cpu, callee_cpu) {
+                                        let is_wrapper = self.has_calls.get_or_panic(target);
+                                        var _rej = facts::Reason::None;
+                                        var _lim = -1;
+                                        comptime if !collect {
+                                            let _ = _rej;
+                                            let _ = _lim;
+                                        }
+                                        if allow_mir_inline_core<collect>(var mem_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, caller_recursive, var caller_cycle, inlined_stack, var _rej, var _lim) {
+                                            found_block = block_id;
+                                            found_inst = inst_index;
+                                            callee = target;
+                                            callee_is_wrapper = is_wrapper;
+                                            comptime if collect {
+                                                _callee_sym = inst.sym;
+                                                _applied_limit = _lim;
+                                            }
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    inst_index = inst_index + 1;
                 }
-                inst_index = inst_index + 1;
+                if found_block >= 0 {
+                    break;
+                }
+                block_id = block_id + 1;
             }
-            if found_block >= 0 {
+            if callee < 0 {
                 break;
             }
-            block_id = block_id + 1;
+            start_block = found_block;
+            budget = budget - 1;
+            if callee_is_wrapper {
+                wrapper_budget = wrapper_budget - 1;
+            }
+            inlined_stack = inlined_stack + self.stack_bytes.get_or_panic(callee);
+            if self.has_loops.get_or_panic(callee) {
+                caller_cycle = 1;
+            }
+            if self.bodies.at(callee) |source| {
+                let body = clone_function(var mem_r, source);
+                splice(var mem_r, var func, found_block, found_inst, body, callee_is_wrapper);
+                inlined = true;
+                comptime if collect {
+                    _derived = _derived + 1;
+                    var ev = facts::raw_event(
+                        facts::PassId::DirectInline,
+                        facts::make_site(found_block, found_inst, _derived),
+                        facts::Outcome::Applied,
+                        facts::Reason::None,
+                        facts::DetailKind::Inline
+                    );
+                    ev.aux0 = self.sizes.get_or_panic(callee);
+                    ev.aux1 = _applied_limit;
+                    ev.aux2 = _derived;
+                    flog.push_event(fn_name_bytes, ev, sym_text_slices(syms_bytes, syms_starts, syms_lens, _callee_sym));
+                }
+            }
         }
-        if callee < 0 {
-            break;
-        }
-        start_block = found_block;
-        budget = budget - 1;
-        if callee_is_wrapper {
-            wrapper_budget = wrapper_budget - 1;
-        }
-        inlined_stack = inlined_stack + self.stack_bytes.get_or_panic(callee);
-        if self.has_loops.get_or_panic(callee) {
-            caller_cycle = 1;
-        }
-        if self.bodies.at(callee) |source| {
-            let body = clone_function(var mem_r, source);
-            splice(var mem_r, var func, found_block, found_inst, body, callee_is_wrapper);
-            inlined = true;
+    }
+    comptime if collect {
+        let allow_wrapper = wrapper_budget > 0 and func.blocks.len() <= wrapper_caller_max_blocks();
+        var bi = 0;
+        while func.blocks.at(bi) |block| {
+            var ii = 0;
+            while block.insts.at(ii) |inst| {
+                if inst.op == MOp::CallReg {
+                    var ev = facts::raw_event(
+                        facts::PassId::DirectInline,
+                        facts::make_site(bi, ii, 0),
+                        facts::Outcome::Rejected,
+                        facts::Reason::Indirect,
+                        facts::DetailKind::Inline
+                    );
+                    ev.aux0 = -1;
+                    ev.aux1 = -1;
+                    ev.aux2 = 0;
+                    flog.push_event(fn_name_bytes, ev, "");
+                } else if inst.op == MOp::Call {
+                    let sid = sym_id(inst.sym);
+                    var reason = facts::Reason::External;
+                    var csize = -1;
+                    var lim = -1;
+                    if budget == 0 {
+                        reason = facts::Reason::SizeBudget;
+                        lim = inline_sites();
+                    } else if sid == own {
+                        reason = facts::Reason::Recursive;
+                    } else {
+                        let slot = self.by_symbol.get(sid) orelse 0;
+                        if slot <= 0 {
+                            if self.is_recursive(inst.sym) {
+                                reason = facts::Reason::Recursive;
+                                csize = self.reject_sizes.get(sid) orelse -1;
+                            } else {
+                                let known_rej = self.reject_reasons.get(sid) orelse facts::Reason::None;
+                                if known_rej != facts::Reason::None {
+                                    reason = known_rej;
+                                    csize = self.reject_sizes.get(sid) orelse -1;
+                                } else {
+                                    reason = facts::Reason::External;
+                                }
+                            }
+                        } else {
+                            let target = slot - 1;
+                            csize = self.sizes.get_or_panic(target);
+                            let callee_cpu = self.cpus.get_or_panic(target);
+                            if !stdtarget::cpu_allows(caller_cpu, callee_cpu) {
+                                reason = facts::Reason::CpuMismatch;
+                            } else {
+                                let is_wrapper = self.has_calls.get_or_panic(target);
+                                var tmp_cycle = caller_cycle;
+                                let _ = allow_mir_inline_core<true>(
+                                    var mem_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold,
+                                    caller_recursive, var tmp_cycle, inlined_stack, var reason, var lim
+                                );
+                                if reason == facts::Reason::None {
+                                    reason = facts::Reason::SizeBudget;
+                                }
+                            }
+                        }
+                    }
+                    var ev = facts::raw_event(
+                        facts::PassId::DirectInline,
+                        facts::make_site(bi, ii, 0),
+                        facts::Outcome::Rejected,
+                        reason,
+                        facts::DetailKind::Inline
+                    );
+                    ev.aux0 = csize;
+                    ev.aux1 = lim;
+                    ev.aux2 = 0;
+                    flog.push_event(fn_name_bytes, ev, sym_text_slices(syms_bytes, syms_starts, syms_lens, inst.sym));
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
         }
     }
     if inlined {
