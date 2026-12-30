@@ -565,6 +565,21 @@ class Block:
 
 class X86Lifter:
     arch = "x86_64"
+    sret_register = "rax"
+
+    def gp_argument(self, index):
+        places = WIN64_INT if self.windows else SYSV_INT + ["r10", "r11", "rax"]
+        if index >= len(places):
+            raise Unsupported("unsupported_abi", "too many GP arguments")
+        return places[index]
+
+    def stack_arguments(self, top):
+        return top + (32 if self.windows else 0)
+
+    def return_registers(self, c_return):
+        if c_return:
+            return ("rax", "rdx")
+        return WIN64_INT if self.windows else SYSV_INT[:4]
     opaque = None
 
     def __init__(self, obj, windows, vector_bits=128):

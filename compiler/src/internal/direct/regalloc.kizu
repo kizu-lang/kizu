@@ -4259,6 +4259,23 @@ fn sink_conditional_loads(var mem_r: mem::Region, var func: MFunction) -> void {
     return;
 }
 
+fn prefer_tuple_return(func: MFunction, first: i64, other: i64) -> bool {
+    if func.ret_kind != AbiKind::WordTuple or func.ret_words != 4 or !func.calls {
+        return false;
+    }
+    if func.blocks.at(other) |block| {
+        if block.term != Term::Return or block.cold or frame_returning_call(block) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if func.blocks.at(first) |block| {
+        return frame_returning_call(block);
+    }
+    return false;
+}
+
 fn layout(var mem_r: mem::Region, func: MFunction, cold: array::Array<bool>, var order: array::Array<i64>, var allocation_depth: array::Array<i64>) -> void {
     let count = func.blocks.len();
     var next_edge = array::with_capacity<i64>(var mem_r, count);
@@ -4282,8 +4299,12 @@ fn layout(var mem_r: mem::Region, func: MFunction, cold: array::Array<bool>, var
             var side = 1 - position;
             let s0 = func.successor(top, 0);
             let s1 = func.successor(top, 1);
-            if s0 >= 0 and s1 >= 0 and depth.get_or_panic(s1) > depth.get_or_panic(s0) {
-                side = position;
+            if s0 >= 0 and s1 >= 0 {
+                let left = depth.get_or_panic(s0);
+                let right = depth.get_or_panic(s1);
+                if right > left or (right == left and prefer_tuple_return(func, s0, s1)) {
+                    side = position;
+                }
             }
             var succ = func.successor(top, side);
             if succ >= 0 and next_edge.get_or_panic(succ) < 0 {
@@ -8868,11 +8889,16 @@ fn note_exposed_use(var mem_r: mem::Region, vreg: i64, block: i64, def_block: ar
 }
 
 fn capture_extended_arguments(var func: MFunction) -> void {
+    let extra = func.entry_gp - arg_regs(Arch::Amd64);
     if func.blocks.at_mut(0) |entry| {
         var first = 0;
         var index = 0;
         while entry.insts.get(index) |inst| {
-            if inst.op == MOp::Mov and (inst.rn == scratch0() or inst.rn == scratch1() or inst.rn == 8) {
+            if first == extra or inst.op == MOp::Call or inst.op == MOp::CallReg {
+                break;
+            }
+            if inst.op == MOp::Mov and is_vreg(inst.rd) and
+                (inst.rn == scratch0() or inst.rn == scratch1() or (inst.rn == 8 and extra == 3)) {
                 var shift = index;
                 while shift > first {
                     entry.insts[shift] = entry.insts.get_or_panic(shift - 1);
@@ -10559,10 +10585,7 @@ fn mark_live_physical_args(
         live_arg = live_arg | (1 << block.treg);
     }
     if block.term == Term::Return {
-        let rw = min(func.ret_words, n_args);
-        for 0..rw |r| {
-            live_arg = live_arg | (1 << r);
-        }
+        live_arg = live_arg | (func.gp_return_mask() & arg_mask);
     }
     var fret_live = false;
     var i = block.insts.len() - 1;
@@ -10618,12 +10641,14 @@ fn mark_live_physical_args(
             for 0..inst.imm |ci| {
                 let copy = func.copies.get_or_panic(inst.slot + ci);
                 if copy.dst >= 0 and copy.dst < n_args {
+                    bits = bits | (2 << (2 * (1 + copy.dst)));
                     live_arg = live_arg & ~(1 << copy.dst);
                 }
             }
             for 0..inst.imm |ci| {
                 let copy = func.copies.get_or_panic(inst.slot + ci);
                 if !copy.src_imm and copy.src >= 0 and copy.src < n_args {
+                    bits = bits | (1 << (2 * (1 + copy.src)));
                     live_arg = live_arg | (1 << copy.src);
                 }
             }
@@ -11169,7 +11194,9 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, arch: Arch, order: array
                 let p = position;
                 position = position + 1;
                 if inst.op == MOp::ParCopy {
-                    lower_copies(var mem_r, func.copies, func.wide_regs, inst, locations, var out);
+                    let result = block.term == Term::Return and inst_index == block.insts.len() and
+                        func.ret_kind == AbiKind::WordTuple and inst.imm == func.ret_words and is_x86(arch);
+                    lower_copies(var mem_r, func.copies, func.wide_regs, inst, locations, result, var out);
                     continue;
                 }
                 if writes_rd(inst.op) and is_vreg(inst.rd) and
@@ -11967,11 +11994,31 @@ fn emit_move(var mem_r: mem::Region, item: Move, arch: Arch, var out: array::Arr
     return out.push(var mem_r, inst);
 }
 
-fn lower_copies(var mem_r: mem::Region, copies: array::Array<Copy>, wide_regs: array::Array<i64>, inst: MInst, locations: AssignedLocations, var out: array::Array<MInst>) -> void {
+fn retarget_tuple_cycle(var out: array::Array<MInst>, dst: i64, count: i64, limit: i64) -> i64 {
+    if out.len() == 0 or dst < 0 or dst >= count {
+        return reg_none();
+    }
+    let index = out.len() - 1;
+    var last = out.get_or_panic(index);
+    if last.rd != dst or !is_two_address_commutative(last.op) or (last.rn != dst and last.rm != dst) {
+        return reg_none();
+    }
+    let other = if last.rn == dst { last.rm } else { last.rn };
+    if other < count or other >= limit {
+        return reg_none();
+    }
+    last.rd = other;
+    out[index] = last;
+    return other;
+}
+
+fn lower_copies(var mem_r: mem::Region, copies: array::Array<Copy>, wide_regs: array::Array<i64>, inst: MInst, locations: AssignedLocations, result: bool, var out: array::Array<MInst>) -> void {
     var pending = array::new<Move>(var mem_r);
+    var returns = result;
     var index = 0;
     while index < inst.imm {
         let copy = copies.get_or_panic(inst.slot + index);
+        returns = returns and copy.dst == index;
         index = index + 1;
         let dst = locations.at(copy.dst);
         if dst.reg < 0 and dst.slot < 0 {
@@ -12020,8 +12067,13 @@ fn lower_copies(var mem_r: mem::Region, copies: array::Array<Copy>, wide_regs: a
                 wtag = item.wide;
             }
         }
-        let temp = reg_loc(if wtag != 0 { vector_scratch(locations.arch, 1) } else { scratch1() });
-        emit_move(var mem_r, Move { wide: wtag, dst: temp, src: first.dst, imm: 0, src_imm: false }, locations.arch, var out);
+        var temp = reg_loc(if wtag != 0 { vector_scratch(locations.arch, 1) } else { scratch1() });
+        let free = if returns and wtag == 0 { retarget_tuple_cycle(var out, first.dst.reg, inst.imm, arg_regs(locations.arch)) } else { reg_none() };
+        if free != reg_none() {
+            temp = reg_loc(free);
+        } else {
+            emit_move(var mem_r, Move { wide: wtag, dst: temp, src: first.dst, imm: 0, src_imm: false }, locations.arch, var out);
+        }
         var fix = 0;
         while pending.at_mut(fix) |item| {
             fix = fix + 1;

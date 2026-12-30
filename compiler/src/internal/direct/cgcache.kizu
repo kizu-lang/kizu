@@ -96,6 +96,7 @@ struct CgOutRef {
 struct CgPreRelaxedCapture {
     is_main: bool,
     text_align: i64,
+    symbol_size: i64,
     text_bytes: string::String,
     fp_literals: array::Array<DeferredFpLiteral>,
     jt_counts: array::Array<i64>,
@@ -179,7 +180,7 @@ pub fn (var self: CgCache) install_raw_shard(var r: mem::Region, bytes: []u8) ->
 }
 
 fn cg_shard_header() -> []u8 {
-    return "kizu-cg-shard-v4";
+    return "kizu-cg-shard-v5";
 }
 
 fn cg_is_hex_64(bytes: []u8) -> bool {
@@ -223,8 +224,11 @@ fn cg_compute_context_digest(
     var out: string::String
 ) -> void {
     region scratch(r) {
-        var buf = string::from_bytes(var scratch, if seed { "kizu-cg-std-v1\n" } else { "kizu-cg-ctx-v2\n" });
+        var buf = string::from_bytes(var scratch, if seed { "kizu-cg-std-v2\n" } else { "kizu-cg-ctx-v3\n" });
         cg_put_bytes(var scratch, var buf, salt);
+        cg_put_int(var scratch, var buf, internal_abi_epoch());
+        cg_put_int(var scratch, var buf, if module.optimize_for_speed { 1 } else { 0 });
+        cg_put_int(var scratch, var buf, if module.debug_info { 1 } else { 0 });
         cg_put_int(var scratch, var buf, arch_code(arch));
         cg_put_int(var scratch, var buf, format_code(format));
         cg_put_int(var scratch, var buf, cg_cpu_to_code(base_cpu));
@@ -441,6 +445,25 @@ fn (var self: CgCache) index_shard(var r: mem::Region, move shard: LoadedCgShard
     return;
 }
 
+fn cg_append_abi_part(var r: mem::Region, abi: InternalAbi, part: AbiPart, var out: string::String) -> void {
+    cg_put_int(var r, var out, abi_kind_code(part.kind));
+    cg_put_int(var r, var out, part.size);
+    cg_put_int(var r, var out, part.align);
+    cg_put_int(var r, var out, part.first);
+    cg_put_int(var r, var out, part.count);
+    cg_put_int(var r, var out, part.mask);
+    cg_put_int(var r, var out, part.guard_count);
+    for 0..part.guard_count |i| {
+        let guard = abi.guards.get_or_panic(part.guards + i);
+        cg_put_int(var r, var out, guard.parent);
+        cg_put_int(var r, var out, guard.offset);
+        cg_put_int(var r, var out, guard.width);
+        cg_put_int(var r, var out, guard.tag);
+        cg_put_int(var r, var out, guard.mask);
+    }
+    return;
+}
+
 fn cg_append_fn_sig(
     var r: mem::Region,
     module: ir::Module,
@@ -461,6 +484,13 @@ fn cg_append_fn_sig(
         let cname_bytes = cname_text.as_bytes();
         cg_put_bytes(var r, var out, cname_bytes);
     }
+    let plan = selector.abi.plan(fnode.name);
+    cg_put_int(var r, var out, if plan.eligible { 1 } else { 0 });
+    cg_put_int(var r, var out, plan.gp_limit);
+    cg_put_int(var r, var out, plan.gp_used);
+    cg_put_int(var r, var out, plan.fp_used);
+    cg_put_int(var r, var out, plan.stack_words);
+    cg_append_abi_part(var r, selector.abi, plan.result, var out);
     cg_put_int(var r, var out, fnode.params.len());
     for 0..fnode.params.len() |pi| {
         let p = fnode.params.get_or_panic(pi);
@@ -473,6 +503,7 @@ fn cg_append_fn_sig(
             CallerStorage => 2,
         };
         cg_put_int(var r, var out, pcode);
+        cg_append_abi_part(var r, selector.abi, selector.abi.param(plan, pi), var out);
     }
     let rt = ir::name_text(module.names, fnode.return_type);
     let rb = rt.as_bytes();
@@ -498,6 +529,19 @@ fn cg_append_fn_sig(
     return;
 }
 
+fn cg_append_lazy_signatures(var r: mem::Region, module: ir::Module, selector: Selector, name: ir::Name, var out: string::String) -> void {
+    let info = module.lazy_info_of(name) orelse return;
+    for 0..info.call_len + info.addr_len |i| {
+        let index = if i < info.call_len { info.call_start + i } else { info.addr_start + i - info.call_len };
+        let dependency = module.lazy_store.names.get_or_panic(index);
+        let slot = selector.callees.get(ir::name_id(dependency)) orelse 0;
+        if slot > 0 {
+            cg_append_fn_sig(var r, module, selector, slot - 1, var out);
+        }
+    }
+    return;
+}
+
 fn cg_fn_input_digest_fast(
     var r: mem::Region,
     cg_context: []u8,
@@ -513,7 +557,7 @@ fn cg_fn_input_digest_fast(
     let fnode = module.function_nodes.at(function.node);
     let fn_id = ir::name_id(fnode.name);
     sc.buf.clear();
-    sc.buf.append_bytes(var r, "kizu-cg-fn-in-v2\n");
+    sc.buf.append_bytes(var r, "kizu-cg-fn-in-v3\n");
     cg_put_bytes(var r, var sc.buf, cg_context);
     var used_cached = false;
     if module.cached_ir_digests.at(fn_id) |dig| {
@@ -529,16 +573,9 @@ fn cg_fn_input_digest_fast(
         let comp_bytes = sc.computed_dig.as_bytes();
         cg_put_bytes(var r, var sc.buf, comp_bytes);
     }
-    var own_flags = 0;
-    if selector.address_taken.get(fn_id) orelse false { own_flags = own_flags | 1; }
-    if selector.internal_calls.get(fn_id) orelse false { own_flags = own_flags | 2; }
-    if selector.terminal_struct.get(fn_id) orelse false { own_flags = own_flags | 4; }
-    if selector.projects_agg.get(fn_id) orelse false { own_flags = own_flags | 8; }
-    if is_recursive { own_flags = own_flags | 16; }
-    if selector.scalar_only_sret.get(fn_id) orelse false { own_flags = own_flags | 32; }
-    if selector.closed_callee.get(fn_id) orelse false { own_flags = own_flags | 64; }
-    if module.unsafe_functions.contains(fn_id) { own_flags = own_flags | 128; }
-    cg_put_int(var r, var sc.buf, own_flags);
+    cg_append_fn_sig(var r, module, selector, fn_index, var sc.buf);
+    cg_put_int(var r, var sc.buf, if is_recursive { 1 } else { 0 });
+    cg_append_lazy_signatures(var r, module, selector, fnode.name, var sc.buf);
     sc.gen = sc.gen + 1;
     let gen = sc.gen;
     for 0..fnode.blocks.len() |bi| {
@@ -644,7 +681,7 @@ fn cg_fn_input_digest(
         let function = module.functions.get_or_panic(fn_index);
         let fnode = module.function_nodes.at(function.node);
         let fn_id = ir::name_id(fnode.name);
-        var buf = string::from_bytes(var scratch, "kizu-cg-fn-in-v2\n");
+        var buf = string::from_bytes(var scratch, "kizu-cg-fn-in-v3\n");
         cg_put_bytes(var scratch, var buf, cg_context);
         var used_cached = false;
         if module.cached_ir_digests.at(fn_id) |dig| {
@@ -660,16 +697,9 @@ fn cg_fn_input_digest(
             let comp_bytes = computed.as_bytes();
             cg_put_bytes(var scratch, var buf, comp_bytes);
         }
-        var own_flags = 0;
-        if selector.address_taken.get(fn_id) orelse false { own_flags = own_flags | 1; }
-        if selector.internal_calls.get(fn_id) orelse false { own_flags = own_flags | 2; }
-        if selector.terminal_struct.get(fn_id) orelse false { own_flags = own_flags | 4; }
-        if selector.projects_agg.get(fn_id) orelse false { own_flags = own_flags | 8; }
-        if is_recursive { own_flags = own_flags | 16; }
-        if selector.scalar_only_sret.get(fn_id) orelse false { own_flags = own_flags | 32; }
-        if selector.closed_callee.get(fn_id) orelse false { own_flags = own_flags | 64; }
-        if module.unsafe_functions.contains(fn_id) { own_flags = own_flags | 128; }
-        cg_put_int(var scratch, var buf, own_flags);
+        cg_append_fn_sig(var scratch, module, selector, fn_index, var buf);
+        cg_put_int(var scratch, var buf, if is_recursive { 1 } else { 0 });
+        cg_append_lazy_signatures(var scratch, module, selector, fnode.name, var buf);
         var seen = map::new<i64, bool>(var scratch);
         for 0..fnode.blocks.len() |bi| {
             let blk = fnode.blocks.get_or_panic(bi);
@@ -911,8 +941,9 @@ fn cg_stitch_pre_relaxed_fast(
     let total = mem::len(raw);
     let is_main = cg_take_int(raw, var at, var ok) != 0;
     let text_align = cg_take_int(raw, var at, var ok);
+    let symbol_size = cg_take_int(raw, var at, var ok);
     let text_len = cg_take_int(raw, var at, var ok);
-    if !ok or text_len < 0 or at + text_len > total {
+    if !ok or symbol_size < 0 or symbol_size > text_len or text_len > total - at {
         ok = false;
         return;
     }
@@ -923,7 +954,8 @@ fn cg_stitch_pre_relaxed_fast(
         out.obj.align(var mem_r, 4);
         out.obj.define(var mem_r, syms, exported);
         if out.obj.format == Format::Elf {
-            out.obj.function_alias = out.obj.symbol_of(var mem_r, syms, exported);
+            let alias = out.obj.symbol_of(var mem_r, syms, exported);
+            out.obj.set_symbol_size(alias, symbol_size);
         }
     }
     if is_main {
@@ -932,7 +964,8 @@ fn cg_stitch_pre_relaxed_fast(
     out.obj.align(var mem_r, 4);
     out.obj.define(var mem_r, syms, symbol);
     if out.obj.format == Format::Elf {
-        out.obj.function_symbol = out.obj.symbol_of(var mem_r, syms, symbol);
+        let index = out.obj.symbol_of(var mem_r, syms, symbol);
+        out.obj.set_symbol_size(index, symbol_size);
     }
     let start = out.obj.here();
     if text_len > 0 {
@@ -1088,7 +1121,6 @@ fn cg_stitch_pre_relaxed_fast(
             }
         }
     }
-    out.obj.finish_function_symbols();
     return;
 }
 
@@ -1104,8 +1136,9 @@ fn cg_validate_pre_relaxed_fast(
     let total = mem::len(raw);
     let _ = cg_take_int(raw, var at, var ok);
     let _ = cg_take_int(raw, var at, var ok);
+    let symbol_size = cg_take_int(raw, var at, var ok);
     let text_len = cg_take_int(raw, var at, var ok);
-    if !ok or text_len < 0 or at + text_len > total {
+    if !ok or symbol_size < 0 or symbol_size > text_len or text_len > total - at {
         ok = false;
         return;
     }
@@ -1490,6 +1523,7 @@ fn cg_capture_pre_relaxed(
     var r: mem::Region,
     is_main: bool,
     text_align: i64,
+    symbol_size: i64,
     start: i64,
     reloc_start: i64,
     fp_syms: array::Array<Sym>,
@@ -1619,6 +1653,7 @@ fn cg_capture_pre_relaxed(
     return CgPreRelaxedCapture {
         is_main: is_main,
         text_align: text_align,
+        symbol_size: symbol_size,
         text_bytes: move text_bytes,
         fp_literals: move fp_literals,
         jt_counts: move jt_counts,
@@ -1637,6 +1672,7 @@ fn cg_capture_pre_relaxed(
 fn cg_encode_pre_relaxed(var r: mem::Region, cap: CgPreRelaxedCapture, var out: string::String) -> void {
     cg_put_int(var r, var out, if cap.is_main { 1 } else { 0 });
     cg_put_int(var r, var out, cap.text_align);
+    cg_put_int(var r, var out, cap.symbol_size);
     let tbytes = cap.text_bytes.as_bytes();
     cg_put_bytes(var r, var out, tbytes);
     cg_put_int(var r, var out, cap.fp_literals.len());

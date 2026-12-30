@@ -1,4 +1,5 @@
 import compiler::internal::ir;
+import compiler::internal::stdprim;
 import compiler::internal::typ;
 import std::array;
 import std::mem;
@@ -393,4 +394,131 @@ pub fn container_elem(name: []u8) -> []u8 {
 
 pub fn is_word(shape: Shape) -> bool {
     return shape.class == Class::Scalar or shape.class == Class::Float;
+}
+
+struct AbiGuard {
+    parent: i64,
+    offset: i64,
+    width: i64,
+    tag: i64,
+    mask: i64,
+}
+
+fn byte_mask(offset: i64, size: i64) -> i64 {
+    return ((1 << size) - 1) << offset;
+}
+
+fn (var self: InternalAbi) guarded_bytes(
+    var r: mem::Region, module: ir::Module, name: []u8, shape: Shape, base: i64,
+    offset: i64, width: i64, tag: i64, start: i64, parent: i64, depth: i64
+) -> bool {
+    if module.has_ct_secrets {
+        return false;
+    }
+    let pos = self.guards.len();
+    self.guards.push(var r, AbiGuard { parent: parent, offset: offset, width: width, tag: tag, mask: 0 });
+    let mask = self.valid_bytes(var r, module, name, shape, base, start, pos - start, depth + 1) orelse return false;
+    self.guards[pos] = AbiGuard { parent: parent, offset: offset, width: width, tag: tag, mask: mask };
+    return true;
+}
+
+fn (var self: InternalAbi) valid_bytes(
+    var r: mem::Region, module: ir::Module, name: []u8, shape: Shape,
+    base: i64, start: i64, parent: i64, depth: i64
+) -> ?i64 {
+    if depth > 64 or shape.class == Class::Unsupported or base + shape.size > 32 or stdprim::is_atomic_cell(name) {
+        return null;
+    }
+    if shape.size == 0 {
+        return 0;
+    }
+    if is_word(shape) or mem::starts_with(name, "[]") or typ::is_vector(name) or
+        has_prefix_generic(name, "std::array::Array<") or has_prefix_generic(name, "std::arena::Arena<") {
+        return byte_mask(base, shape.size);
+    }
+    if typ::error_union_success(name) |success| {
+        let inner = shape_of_bytes(module, success, depth + 1);
+        if inner.size > 0 and !self.guarded_bytes(var r, module, success, inner, base + error_payload_offset(inner),
+            base, 8, 0, start, parent, depth) {
+            return null;
+        }
+        return byte_mask(base, 8);
+    }
+    if typ::optional_elem(name) |elem| {
+        let layout = optional_layout_bytes(module, name) orelse return null;
+        if layout.niche {
+            return null;
+        }
+        let inner = shape_of_bytes(module, elem, depth + 1);
+        if !self.guarded_bytes(var r, module, elem, inner, base + layout.offset, base, 1, 1, start, parent, depth) {
+            return null;
+        }
+        return byte_mask(base, 1);
+    }
+    if module.structs.at(name) |declared| {
+        var offset = 0;
+        var mask = 0;
+        for 0..declared.fields.len() |i| {
+            let field = declared.fields.get_or_panic(i);
+            let text = ir::name_text(module.names, field.type_name);
+            let bytes = text.as_bytes();
+            let inner = shape_of_bytes(module, bytes, depth + 1);
+            offset = round_up(offset, inner.align);
+            let field_mask = self.valid_bytes(var r, module, bytes, inner, base + offset, start, parent, depth + 1) orelse return null;
+            mask = mask | field_mask;
+            offset = offset + inner.size;
+        }
+        return mask;
+    }
+    if buffer_count(name) |count| {
+        let elem = buffer_elem(name);
+        let inner = shape_of_bytes(module, elem, depth + 1);
+        if inner.size == 0 or count > 32 {
+            return null;
+        }
+        if is_word(inner) and !stdprim::is_atomic_cell(elem) {
+            return byte_mask(base, shape.size);
+        }
+        var mask = 0;
+        for 0..count |i| {
+            let item = self.valid_bytes(var r, module, elem, inner, base + i * inner.size, start, parent, depth + 1) orelse return null;
+            mask = mask | item;
+        }
+        return mask;
+    }
+    if module.unions.at(name) |declared| {
+        var i = 0;
+        while declared.variants.key_at(i) |key| {
+            i = i + 1;
+            let variant = declared.variants.get(key) orelse return null;
+            if !ir::is_empty(variant.payload) {
+                let text = ir::name_text(module.names, variant.payload);
+                let bytes = text.as_bytes();
+                let inner = shape_of_bytes(module, bytes, depth + 1);
+                if !self.guarded_bytes(var r, module, bytes, inner, base + 8, base, 8, variant.index, start, parent, depth) {
+                    return null;
+                }
+            }
+        }
+        return byte_mask(base, 8);
+    }
+    return null;
+}
+
+fn (var self: InternalAbi) tuple_part(var r: mem::Region, module: ir::Module, ty: ir::Name, shape: Shape) -> ?AbiPart {
+    if shape.class != Class::Aggregate or shape.size < 1 or shape.size > 32 or shape.align > 16 or is_vector_type(module, ty) {
+        return null;
+    }
+    let text = ir::name_text(module.names, ty);
+    let bytes = text.as_bytes();
+    let start = self.guards.len();
+    if self.valid_bytes(var r, module, bytes, shape, 0, start, -1, 0) |mask| {
+        var part = abi_part(AbiKind::WordTuple, shape, (shape.size + 7) / 8);
+        part.mask = mask;
+        part.guards = start;
+        part.guard_count = self.guards.len() - start;
+        return part;
+    }
+    if self.guards.truncate(mem::page_allocator(), start) {} else |_| {}
+    return null;
 }

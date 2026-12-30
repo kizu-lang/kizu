@@ -1,0 +1,306 @@
+import std::float;
+import std::mem;
+import std::string;
+import std::testing;
+
+struct Mixed {
+    value: f32,
+    count: u32,
+    extra: f64,
+}
+
+struct Packet {
+    tag: u8,
+    fields: Mixed,
+    end: u16,
+}
+
+struct Four {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+struct Three {
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+union Reply {
+    Absent,
+    Small(u8),
+    Large(Three),
+}
+
+error Fault {
+    Negative,
+}
+
+fn transmit(p: Packet, depth: i64) -> Packet {
+    if depth == 0 {
+        return p;
+    }
+    let next = transmit(p, depth - 1);
+    let f = next.fields;
+    return Packet {
+        tag: next.tag,
+        fields: Mixed { value: f.value, count: f.count + 1, extra: f.extra },
+        end: next.end
+    };
+}
+
+fn permute(p: Four, n: i64) -> Four {
+    if n <= 0 {
+        return p;
+    }
+    let q = permute(p, n - 1);
+    return Four { a: q.d, b: q.a, c: q.b, d: q.c };
+}
+
+fn rotate(p: Four) -> Four {
+    return Four { a: p.b, b: p.c, c: p.d, d: p.a };
+}
+
+fn through(callback: fn(Four) -> Four, q: Four) -> Four {
+    return callback(q);
+}
+
+fn merge(left: Four, right: Four, pick: bool) -> Four {
+    let q = if pick { permute(left, 1) } else { permute(right, 2) };
+    return Four { a: q.d, b: right.a, c: left.b, d: q.a };
+}
+
+fn verify_bits(low: u32, high: u64) -> void {
+    let p = Packet {
+        tag: 3,
+        fields: Mixed { value: float::from_bits_f32(low), count: 41, extra: float::from_bits(high) },
+        end: 45001
+    };
+    let q = transmit(p, 3);
+    testing::expect(q.tag == 3 and q.end == 45001 and q.fields.count == 44);
+    testing::expect(float::bits_f32(q.fields.value) == low);
+    testing::expect(float::bits(q.fields.extra) == high);
+}
+
+test "aggregate ABI preserves float bits and nested padding" {
+    verify_bits(0x7FC12345, 0x7FF8000000000005);
+    verify_bits(0x80000000, 0);
+    verify_bits(0, 0x8000000000000000);
+    verify_bits(0xFF800000, 0x7FF0000000000000);
+}
+
+test "aggregate ABI keeps aliased inputs alive through recursion and indirect calls" {
+    var p = Four { a: 1, b: 2, c: 3, d: 4 };
+    p = merge(p, p, true);
+    testing::expect(p.a == 3 and p.b == 1 and p.c == 2 and p.d == 4);
+    p = merge(p, p, false);
+    testing::expect(p.a == 1 and p.b == 3 and p.c == 1 and p.d == 2);
+    let worker: fn(Four) -> Four = rotate;
+    let a = through(worker, p);
+    let b = rotate(p);
+    testing::expect(a.a == 3 and a.b == 1 and a.c == 2 and a.d == 1);
+    testing::expect(a.a == b.a and a.b == b.b and a.c == b.c and a.d == b.d);
+}
+
+fn record(var total: i64, p: Three) -> void {
+    total = total * 10 + p.a + p.b + p.c;
+}
+
+fn validate(p: Three, n: i64) -> Fault!Three {
+    if n < 0 {
+        return Fault::Negative;
+    }
+    if n == 0 {
+        return p;
+    }
+    let q = try validate(p, n - 1);
+    return Three { a: q.c, b: q.a, c: q.b };
+}
+
+fn checked(var total: i64, p: Three, n: i64) -> Fault!Three {
+    defer record(var total, p);
+    errdefer record(var total, Three { a: 1, b: 0, c: 0 });
+    let q = try validate(p, n);
+    return q;
+}
+
+fn optional(p: Three, n: i64) -> ?Three {
+    if n == 0 {
+        return null;
+    }
+    return validate(p, n) catch return null;
+}
+
+fn reply(p: Three, n: i64) -> Reply {
+    if n == 0 {
+        return Reply::Small(255);
+    }
+    if optional(p, n) |value| {
+        return Reply::Large(value);
+    }
+    return Reply::Absent;
+}
+
+fn reply_value(value: Reply) -> i64 {
+    return match value {
+        Absent => 0,
+        Small(n) => cast<i64>(n),
+        Large(p) => p.a + 10 * p.b + 100 * p.c,
+    };
+}
+
+test "aggregate ABI preserves tags and deferred calls across error propagation" {
+    let p = Three { a: 1, b: 2, c: 3 };
+    var total = 0;
+    let q = try checked(var total, p, 1);
+    testing::expect(q.a == 3 and q.b == 1 and q.c == 2 and total == 6);
+    if checked(var total, p, 0 - 1) |_| {
+        testing::fail("missing error");
+    } else |failed| {
+        testing::expect(failed == Fault::Negative and total == 616);
+    }
+    testing::expect(reply_value(reply(p, 0 - 1)) == 0);
+    testing::expect(reply_value(reply(p, 0)) == 255);
+    testing::expect(reply_value(reply(p, 2)) == 132);
+    testing::expect(optional(p, 0) == null);
+}
+
+fn owned(move text: string::String, n: i64) -> string::String {
+    if n == 0 {
+        return move text;
+    }
+    return owned(move text, n - 1);
+}
+
+fn borrow(text: string::String) -> bool {
+    let bytes = text.as_bytes();
+    return mem::equal_bytes(tail(bytes, 2), "cdef");
+}
+
+fn tail(bytes: []u8, n: i64) -> []u8 {
+    if n == 0 {
+        return bytes;
+    }
+    return tail(bytes[1..mem::len(bytes)], n - 1);
+}
+
+test "aggregate ABI keeps ownership and slice boundaries" {
+    let allocator = mem::page_allocator();
+    var input = string::new_alloc(allocator);
+    errdefer input.deinit(allocator);
+    try input.append_bytes_alloc(allocator, "abcdef");
+    var output = owned(move input, 3);
+    defer output.deinit(allocator);
+    testing::expect(borrow(output));
+    testing::expect(output.len() == 6);
+}
+
+struct Tail3 {
+    a: u8,
+    b: u8,
+    c: u8,
+}
+
+struct Nine9 {
+    a: Tail3,
+    b: Tail3,
+    c: Tail3,
+}
+
+union TailChoice {
+    Empty,
+    Short(Tail3),
+    Long(Nine9),
+}
+
+fn ok_tail(value: Tail3) -> Fault!Tail3 {
+    return value;
+}
+
+fn err_tail() -> Fault!Tail3 {
+    return Fault::Negative;
+}
+
+fn ok_nine(value: Nine9) -> Fault!Nine9 {
+    return value;
+}
+
+fn some_bytes7(value: [7]u8) -> ?[7]u8{
+    return value;
+}
+
+fn unwrap_fault_tail(value: Fault!Tail3) -> Tail3 {
+    if value |ok| {
+        return ok;
+    } else |_| {
+        return Tail3 { a: 0, b: 0, c: 0 };
+    }
+}
+
+fn unwrap_fault_nine(value: Fault!Nine9) -> Nine9 {
+    if value |ok| {
+        return ok;
+    } else |_| {
+        let zero = Tail3 { a: 0, b: 0, c: 0 };
+        return Nine9 { a: zero, b: zero, c: zero };
+    }
+}
+
+fn relay_fault_tail(value: Fault!Tail3, n: i64) -> Fault!Tail3 {
+    let t = try value;
+    if n <= 0 {
+        return t;
+    }
+    return relay_fault_tail(ok_tail(Tail3 { a: t.b, b: t.c, c: t.a }), n - 1);
+}
+
+fn relay_fault_nine(value: Fault!Nine9, n: i64) -> Fault!Nine9 {
+    let p = try value;
+    if n <= 0 {
+        return p;
+    }
+    return relay_fault_nine(ok_nine(Nine9 { a: p.b, b: p.c, c: p.a }), n - 1);
+}
+
+fn unwrap_opt_bytes7(value: ?[7]u8) -> [7]u8 {
+    return value orelse [7]u8{};
+}
+
+fn unwrap_tail_choice(value: TailChoice) -> Tail3 {
+    return match value {
+        Empty => Tail3 { a: 0, b: 0, c: 0 },
+        Short(t) => t,
+        Long(n) => n.c,
+    };
+}
+
+test "aggregate ABI masks non-word-aligned payloads extracted from tagged containers" {
+    let t = Tail3 { a: 17, b: 34, c: 51 };
+    let n = Nine9 {
+        a: Tail3 { a: 1, b: 2, c: 3 },
+        b: Tail3 { a: 4, b: 5, c: 6 },
+        c: Tail3 { a: 7, b: 8, c: 9 },
+    };
+    let t_ok = unwrap_fault_tail(ok_tail(t));
+    testing::expect(t_ok.a == 17 and t_ok.b == 34 and t_ok.c == 51);
+    let t_err = unwrap_fault_tail(err_tail());
+    testing::expect(t_err.a == 0 and t_err.b == 0 and t_err.c == 0);
+    let n_ok = unwrap_fault_nine(ok_nine(n));
+    testing::expect(n_ok.a.a == 1 and n_ok.b.b == 5 and n_ok.c.c == 9);
+    let t_rel = try relay_fault_tail(ok_tail(t), 2);
+    testing::expect(t_rel.a == 51 and t_rel.b == 17 and t_rel.c == 34);
+    let n_rel = try relay_fault_nine(ok_nine(n), 1);
+    testing::expect(n_rel.a.a == 4 and n_rel.b.a == 7 and n_rel.c.a == 1);
+    var b7 = [7]u8{};
+    for 0..7 |i| {
+        b7[i] = cast<u8>(i + 10);
+    }
+    let b7_ok = unwrap_opt_bytes7(some_bytes7(b7));
+    testing::expect(b7_ok[0] == 10 and b7_ok[6] == 16);
+    let u_short = unwrap_tail_choice(TailChoice::Short(t));
+    testing::expect(u_short.a == 17 and u_short.c == 51);
+    let u_long = unwrap_tail_choice(TailChoice::Long(n));
+    testing::expect(u_long.a == 7 and u_long.c == 9);
+}

@@ -140,7 +140,6 @@ class MirLifter:
         self.target = target
         self.x86 = target != "arm64"
         self.programs = {}
-        self.depth_of = {}
         self.simd = MirSimd(self)
 
     def sort(self, name):
@@ -260,14 +259,13 @@ class MirLifter:
 
     def address(self, machine, state, program, inst, base_name, offset):
         ctx = machine.ctx
-        depth = self.depth_of.get(id(program), 0)
+        depth = machine.depth
         if base_name == "frame":
             slot = self.number(inst, "slot")
             return bits(FRAME_BASE + depth * DEPTH_STRIDE + slot * FRAME_STRIDE + offset, 64)
         if base_name == "inarg":
-            if depth:
-                raise Unsupported("unsupported_abi", "a callee reads stack arguments")
-            return bits(INARG_BASE + offset, 64)
+            base = state.extra.get("inarg", bits(INARG_BASE, 64))
+            return ctx.add(base, bits(offset, 64))
         return ctx.add(self.reg(state, base_name), bits(offset, 64))
 
     def load(self, machine, state, path, at, size):
@@ -318,28 +316,35 @@ class MirLifter:
                 machine.trap(path, "true")
                 return []
             return self.external(machine, program, state, path, block, name)
-        if callee.function.header.get("ext_args") == "1":
-            raise Unsupported("unsupported_abi", "a callee takes extended register arguments")
-        self.depth_of[id(callee)] = self.depth_of.get(id(program), 0) + 1
         if block.term == "TailCall":
             return [("tail", path.alive, callee, state)]
         if block.term != "Call":
             raise Unsupported("malformed_mir", f"call to {name} does not end its block")
-        state.extra["call"] = (callee.function, dict(state.regs))
-        return [("call", path.alive, callee, block.tfields["to"], state, len(machine.returns_to))]
+        stack_words = int(callee.function.header.get("stack_words", "0"))
+        if stack_words > int(program.function.header.get("out_words", "0")):
+            raise Unsupported("malformed_mir", f"insufficient outgoing argument space for {name}")
+        entry = state.copy()
+        entry.extra["call"] = (callee.function, dict(state.regs), dict(state.extra))
+        entry.extra["inarg"] = state.regs["sp"]
+        entry.regs["sp"] = machine.ctx.add(state.regs["sp"], bits(-FRAME_STRIDE, 64))
+        return [("call", path.alive, callee, block.tfields["to"], entry, len(machine.returns_to))]
 
     def after_call(self, machine, state, edge):
-        callee, before = edge[4].extra["call"]
+        callee, before, extra = edge[4].extra["call"]
         result = state.copy()
-        result.extra.pop("call", None)
+        result.extra = extra
         words = int(callee.header.get("ret_words", "1"))
-        self.clobber(machine, result, before, {f"r{i}" for i in range(max(words, 1))})
+        floats = int(callee.header.get("ret_fp", "0"))
+        returned = {f"r{i}" for i in range(words)} | {f"fa{i}" for i in range(floats)}
+        self.clobber(machine, result, before, returned)
         return result
 
     def clobber(self, machine, result, before, returned):
-        keep = set(CALLEE_SAVED[self.target]) | {"sp", WORLD}
+        keep = set(CALLEE_SAVED[self.target]) | {"sp"}
         floats, low = FLOAT_CALLEE_SAVED[self.target]
         for name in list(result.regs):
+            if name == WORLD:
+                continue
             if name in keep or name[0] == "v":
                 result.regs[name] = before[name]
             elif name in floats and name in before:
@@ -641,14 +646,14 @@ class MirLifter:
             return
         if op == "CopyToFrame":
             source = self.address(machine, state, program, inst, rn, imm)
-            depth = self.depth_of.get(id(program), 0)
+            depth = machine.depth
             slot = self.number(inst, "slot")
             target = bits(FRAME_BASE + depth * DEPTH_STRIDE + slot * FRAME_STRIDE + self.number(inst, "disp"), 64)
             value = self.load(machine, state, path, source, 16)
             self.store(machine, state, path, target, value, 16)
             return
         if op == "FrameAddr":
-            depth = self.depth_of.get(id(program), 0)
+            depth = machine.depth
             slot = self.number(inst, "slot")
             self.put(machine, state, rd, bits(FRAME_BASE + depth * DEPTH_STRIDE + slot * FRAME_STRIDE + imm, 64))
             return

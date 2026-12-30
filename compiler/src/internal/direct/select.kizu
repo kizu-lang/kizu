@@ -14,6 +14,7 @@ pub enum ValKind {
     Const,
     Pair,
     Triple,
+    WordTuple,
     FloatTuple,
     Agg,
     Flags,
@@ -140,7 +141,7 @@ fn float_tuple_val(count: i64, width: i64, r0: i64, r1: i64, r2: i64, r3: i64) -
     return val;
 }
 
-fn float_tuple_reg(held: Val, index: i64) -> i64 {
+fn tuple_reg(held: Val, index: i64) -> i64 {
     if index == 0 {
         return held.reg;
     }
@@ -268,6 +269,7 @@ pub struct Selector {
     pub words_variadics: bool,
     fn_name: ir::Name,
     deferred_alloc_name: ir::Name,
+    abi: InternalAbi,
     callees: array::Array<i64>,
     address_taken: array::Array<bool>,
     internal_calls: array::Array<bool>,
@@ -350,6 +352,7 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         words_variadics: false,
         fn_name: ir::empty_name(),
         deferred_alloc_name: ir::empty_name(),
+        abi: new_internal_abi(var mem_r),
         callees: array::new<i64>(var mem_r),
         address_taken: array::new<bool>(var mem_r),
         internal_calls: array::new<bool>(var mem_r),
@@ -371,7 +374,7 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
     };
 }
 
-pub fn (var self: Selector) index_functions(var mem_r: mem::Region, module: ir::Module) -> void {
+fn (var self: Selector) collect_functions(var mem_r: mem::Region, module: ir::Module) -> void {
     self.callees.clear(mem::page_allocator());
     self.address_taken.clear(mem::page_allocator());
     self.internal_calls.clear(mem::page_allocator());
@@ -398,17 +401,15 @@ pub fn (var self: Selector) index_functions(var mem_r: mem::Region, module: ir::
             self.terminal_struct[id] = terminal_struct_result(module, function);
             self.projects_agg[id] = projects_aggregate_param(module, fn_node);
         }
-        if !module.optimized {
-            if module.lazy_info_of(fn_node.name) |info| {
-                for 0..info.addr_len |ai| {
-                    let target_id = ir::name_id(module.lazy_store.names.get_or_panic(info.addr_start + ai));
-                    while self.address_taken.len() <= target_id {
-                        self.address_taken.push(var mem_r, false);
-                    }
-                    self.address_taken[target_id] = true;
+        if module.lazy_info_of(fn_node.name) |info| {
+            for 0..info.addr_len |ai| {
+                let target_id = ir::name_id(module.lazy_store.names.get_or_panic(info.addr_start + ai));
+                while self.address_taken.len() <= target_id {
+                    self.address_taken.push(var mem_r, false);
                 }
-                continue;
+                self.address_taken[target_id] = true;
             }
+            continue;
         }
         var block_index = 0;
         while fn_node.blocks.get(block_index) |block| {
@@ -914,6 +915,7 @@ fn (var self: Selector) reg(var mem_r: mem::Region, module: ir::Module, value: i
             return reg;
         },
         Agg => return held.reg,
+        WordTuple => return self.addr(var mem_r, module, value),
         _ => {
             if held.kind == ValKind::PackedConst {
                 return held.reg;
@@ -991,6 +993,10 @@ fn (var self: Selector) addr(var mem_r: mem::Region, module: ir::Module, value: 
     if held.kind == ValKind::Agg {
         return held.reg;
     }
+    if held.kind == ValKind::WordTuple {
+        let shape = self.shapes.of(module, value.type_name);
+        return self.tuple_address(var mem_r, value.name, held, shape);
+    }
     if held.kind == ValKind::Pair {
         let slot = self.func.add_slot(var mem_r, 16, 8);
         let reg = self.frame_addr(var mem_r, slot, 0);
@@ -1025,7 +1031,7 @@ fn (var self: Selector) float_tuple_slot(var mem_r: mem::Region, held: Val) -> i
     let slot = self.func.add_slot(var mem_r, count * width, width);
     let reg = self.frame_addr(var mem_r, slot, 0);
     for 0..count |i| {
-        self.store(var mem_r, float_tuple_reg(held, i), reg, i * width, width);
+        self.store(var mem_r, tuple_reg(held, i), reg, i * width, width);
     }
     return reg;
 }
@@ -1190,6 +1196,10 @@ fn (var self: Selector) store_value(var mem_r: mem::Region, module: ir::Module, 
         self.store(var mem_r, reg, base, offset, shape.size);
         return true;
     }
+    if held.kind == ValKind::WordTuple {
+        self.store_tuple(var mem_r, held, shape.size, base, offset);
+        return true;
+    }
     if held.kind == ValKind::Pair {
         self.store(var mem_r, held.reg, base, offset, 8);
         self.store(var mem_r, held.reg2, base, offset + 8, 8);
@@ -1205,7 +1215,7 @@ fn (var self: Selector) store_value(var mem_r: mem::Region, module: ir::Module, 
         let width = held.float;
         let count = held.imm;
         for 0..count |i| {
-            self.store(var mem_r, float_tuple_reg(held, i), base, offset + i * width, width);
+            self.store(var mem_r, tuple_reg(held, i), base, offset + i * width, width);
         }
         return true;
     }
@@ -1310,6 +1320,9 @@ fn (var self: Selector) normalize(var mem_r: mem::Region, reg: i64, shape: Shape
 }
 
 pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::Module, function: ir::Function) -> ?diagnostic::Diagnostic {
+    if self.abi.by_name.len() == 0 {
+        self.index_functions(var mem_r, module);
+    }
     self.gen = self.gen + 1;
     self.func.reset(var mem_r);
     if module.debug_info {
@@ -1356,23 +1369,21 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         }
         self.exports_c = true;
     }
-    self.fp_ret = self.fp_struct_return_info(module, node);
+    let plan = self.abi.plan(node.name);
+    self.fp_ret = plan.result.fp_info();
+    self.func.ret_kind = plan.result.kind;
+    self.func.ret_fp = self.fp_ret.count;
+    self.func.ret_words = plan.result.gp_count();
+    self.func.entry_gp = plan.gp_used;
     let direct_c = (self.exports_c and !self.export_has_thunk(module, node)) or self.is_address_taken(node.name);
     if self.is_main {
+        self.func.ret_kind = AbiKind::Scalar;
         self.func.ret_words = 1;
         self.func.c_return = true;
-    } else if self.ret.class == Class::Void {
-        self.func.ret_words = 0;
-        self.func.c_return = direct_c;
-    } else if is_slice(module, self.ret_type) {
-        self.func.ret_words = 2;
+    } else if plan.result.kind == AbiKind::SlicePair {
         self.func.c_return = self.is_address_taken(node.name);
-    } else if self.ret.class == Class::Aggregate {
-        self.func.ret_words = if self.fp_ret.count > 0 { 0 } else { aggregate_result_words(module, self.ret_type, self.ret) };
-        self.func.c_return = false;
     } else {
-        self.func.ret_words = 1;
-        self.func.c_return = direct_c;
+        self.func.c_return = self.ret.class != Class::Aggregate and direct_c;
     }
     var block_index = 0;
     while node.blocks.get(block_index) |block| {
@@ -1737,52 +1748,6 @@ fn (var self: Selector) bind_phi(var mem_r: mem::Region, module: ir::Module, nod
     }
 }
 
-fn (var self: Selector) internal_arg_regs(module: ir::Module, node: ir::FunctionNode) -> i64 {
-    let standard = arg_regs(self.arch);
-    if self.arch != Arch::Amd64 or node.params.len() < 4 or !module.optimized or
-        !ir::is_empty(node.export_abi) or self.is_address_taken(node.name) or module.names.is(node.name, "main") {
-        return standard;
-    }
-    let reg_params = self.uses_register_params(module, node);
-    let fp_ok = self.allows_internal_fp_abi(module, node);
-    let max_fp = fp_arg_regs(self.arch);
-    var fp_used = 0;
-    var words = 0;
-    var index = 0;
-    while node.params.get(index) |param| {
-        index = index + 1;
-        let shape = self.shapes.of(module, param.type_name);
-        if shape.class != Class::Void {
-            if fp_ok {
-                let fp_info = self.fp_struct_param_info(module, param, shape, fp_used, max_fp);
-                if fp_info.count > 0 {
-                    fp_used = fp_used + fp_info.count;
-                    continue;
-                }
-            }
-            if is_slice(module, param.type_name) {
-                words = words + 2;
-            } else {
-                let agg_words = if reg_params { aggregate_param_words(module, param, shape) } else { 0 };
-                words = words + if agg_words > 0 { agg_words } else { 1 };
-            }
-        }
-        if words > 9 {
-            return standard;
-        }
-    }
-    if words <= standard {
-        return standard;
-    }
-    let result = self.shapes.of(module, node.return_type);
-    if result.class == Class::Aggregate and !is_slice(module, node.return_type) and
-        self.fp_struct_return_info(module, node).count == 0 and
-        aggregate_result_words(module, node.return_type, result) == 0 {
-        return standard;
-    }
-    return if words == 9 { 9 } else { 8 };
-}
-
 fn aggregate_param_words(module: ir::Module, param: ir::Param, shape: Shape) -> i64 {
     if param.passing != ir::Passing::Value or shape.class != Class::Aggregate or
         (shape.size != 8 and shape.size != 16) {
@@ -1923,91 +1888,54 @@ fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module
         }
         return null;
     }
-    if self.ret.class == Class::Aggregate and self.func.ret_words == 0 and self.fp_ret.count == 0 {
+    if self.func.ret_kind == AbiKind::HiddenResult {
         self.sret = self.func.new_vreg();
         let sret_arg_1 = self.sret;
         self.mov(var mem_r, sret_arg_1, 8);
     }
-    let count = self.internal_arg_regs(module, node);
-    self.func.extended_args = self.arch == Arch::Amd64 and count > arg_regs(self.arch);
-    let reg_params = self.uses_register_params(module, node);
-    let fp_ok = self.allows_internal_fp_abi(module, node);
-    let max_fp = fp_arg_regs(self.arch);
-    var fp_used = 0;
-    var word = 0;
-    var index = 0;
-    while node.params.get(index) |param| {
-        index = index + 1;
+    let plan = self.abi.plan(node.name);
+    self.func.extended_args = self.arch == Arch::Amd64 and plan.gp_limit > arg_regs(self.arch);
+    for 0..node.params.len() |index| {
+        let param = node.params.get_or_panic(index);
         let shape = self.shapes.of(module, param.type_name);
-        match shape.class {
-            Void => {
-                continue;
-            },
-            Unsupported => return self.fail(var mem_r, module, "parameter type", param.type_name),
-            _ => {},
+        let part = self.abi.param(plan, index);
+        if part.kind == AbiKind::Void {
+            continue;
         }
-        if fp_ok {
-            let fp_info = self.fp_struct_param_info(module, param, shape, fp_used, max_fp);
-            if fp_info.count > 0 {
-                var r0 = reg_none();
-                var r1 = reg_none();
-                var r2 = reg_none();
-                var r3 = reg_none();
-                for 0..fp_info.count |fi| {
-                    let freg = self.func.new_vreg();
-                    var fret = blank(MOp::FRet);
-                    fret.rd = freg;
-                    fret.imm = fp_used + fi;
-                    fret.width = fp_info.width;
-                    self.inst(var mem_r, fret);
-                    if fi == 0 {
-                        r0 = freg;
-                    } else if fi == 1 {
-                        r1 = freg;
-                    } else if fi == 2 {
-                        r2 = freg;
-                    } else {
-                        r3 = freg;
-                    }
-                }
-                fp_used = fp_used + fp_info.count;
-                self.set_val(var mem_r, param.name, float_tuple_val(fp_info.count, fp_info.width, r0, r1, r2, r3));
-                continue;
+        if shape.class == Class::Unsupported {
+            return self.fail(var mem_r, module, "parameter type", param.type_name);
+        }
+        if part.kind == AbiKind::HomogeneousFloat {
+            var held = word_tuple(part.count);
+            held.kind = ValKind::FloatTuple;
+            held.float = part.size / part.count;
+            for 0..part.count |fi| {
+                var fret = blank(MOp::FRet);
+                fret.rd = self.func.new_vreg();
+                fret.imm = part.first + fi;
+                fret.width = held.float;
+                self.inst(var mem_r, fret);
+                held.set_word(fi, fret.rd);
             }
+            self.set_val(var mem_r, param.name, held);
+            continue;
         }
-        if is_slice(module, param.type_name) {
-            let ptr = self.param_word_at(var mem_r, word, count);
-            let len = self.param_word_at(var mem_r, word + 1, count);
-            word = word + 2;
+        if part.kind == AbiKind::SlicePair {
+            let ptr = self.param_word_at(var mem_r, part.first, plan.gp_limit);
+            let len = self.param_word_at(var mem_r, part.first + 1, plan.gp_limit);
             self.set_val(var mem_r, param.name, pair_val(ptr, len));
             continue;
         }
-        if reg_params {
-            let agg_words = aggregate_param_words(module, param, shape);
-            if agg_words > 0 {
-                if agg_words == 2 {
-                    let param_text = ir::name_text(module.names, param.type_name);
-                    let param_bytes = param_text.as_bytes();
-                    if two_word_int_payload(module, param_bytes) {
-                        let w0 = self.param_word_at(var mem_r, word, count);
-                        let w1 = self.param_word_at(var mem_r, word + 1, count);
-                        word = word + 2;
-                        self.set_val(var mem_r, param.name, pair_val(w0, w1));
-                        continue;
-                    }
-                }
-                let slot = self.new_slot(var mem_r, shape);
-                for 0..agg_words |w| {
-                    let reg = self.param_word_at(var mem_r, word + w, count);
-                    self.store(var mem_r, reg, slot, w * 8, 8);
-                }
-                word = word + agg_words;
-                self.set_val(var mem_r, param.name, fresh_val(slot));
-                continue;
+        if part.kind == AbiKind::WordTuple {
+            var held = word_tuple(part.count);
+            for 0..part.count |i| {
+                let reg = self.param_word_at(var mem_r, part.first + i, plan.gp_limit);
+                held.set_word(i, reg);
             }
+            self.set_val(var mem_r, param.name, held);
+            continue;
         }
-        var reg = self.param_word_at(var mem_r, word, count);
-        word = word + 1;
+        var reg = self.param_word_at(var mem_r, part.first, plan.gp_limit);
         if self.exports_c {
             reg = self.normalize(var mem_r, reg, shape);
         }
@@ -2064,12 +1992,14 @@ fn (var self: Selector) call_sym(var mem_r: mem::Region, sym: Sym, count: i64, s
     return self.inst(var mem_r, inst);
 }
 
-fn (var self: Selector) place_internal_words(var mem_r: mem::Region, module: ir::Module, callee: ir::FunctionNode, words: array::Array<i64>) -> i64 {
-    var count = arg_regs(self.arch);
-    if self.arch == Arch::Amd64 and words.len() > count and words.len() <= 9 {
-        count = self.internal_arg_regs(module, callee);
-    }
-    return self.place_words_at(var mem_r, words, count);
+fn (var self: Selector) call_internal(var r: mem::Region, sym: Sym, count: i64, sret: i64, plan: InternalAbiPlan) -> void {
+    var inst = blank(MOp::Call);
+    inst.sym = sym;
+    inst.imm = count;
+    inst.ra = sret;
+    inst.disp = abi_return_code(plan.result.kind, plan.result.count);
+    self.func.calls = true;
+    return self.inst(var r, inst);
 }
 
 fn (var self: Selector) place_words(var mem_r: mem::Region, words: array::Array<i64>) -> i64 {
@@ -2136,6 +2066,11 @@ fn (var self: Selector) push_val_words(var mem_r: mem::Region, module: ir::Modul
         return true;
     }
     if shape.class == Class::Aggregate {
+        if held.kind == ValKind::WordTuple {
+            let reg = self.tuple_slot(var mem_r, held, shape);
+            words.push(var mem_r, reg);
+            return true;
+        }
         if held.kind == ValKind::Pair {
             let slot = self.func.add_slot(var mem_r, 16, 8);
             let reg = self.frame_addr(var mem_r, slot, 0);
@@ -2351,45 +2286,52 @@ fn (var self: Selector) select_internal_call(var mem_r: mem::Region, module: ir:
     return self.select_internal_call_to(var mem_r, module, node, callee, reg_none());
 }
 
-fn (var self: Selector) push_agg_param_words(var mem_r: mem::Region, module: ir::Module, held: Val, arg_type: ir::Name, agg_words: i64, var words: array::Array<i64>) -> bool {
-    if held.kind == ValKind::Pair and agg_words == 2 {
-        words.push(var mem_r, held.reg);
-        words.push(var mem_r, held.reg2);
-        return true;
-    }
-    if held.kind == ValKind::Triple and agg_words == 3 {
-        words.push(var mem_r, held.reg);
-        words.push(var mem_r, held.reg2);
-        words.push(var mem_r, held.reg3);
-        return true;
-    }
-    if held.kind == ValKind::FloatTuple {
-        let address = self.float_tuple_slot(var mem_r, held);
-        for 0..agg_words |w| {
-            let reg = self.func.new_vreg();
-            self.load(var mem_r, reg, address, w * 8, 8, false);
-            words.push(var mem_r, reg);
+fn (var self: Selector) push_abi_argument(
+    var r: mem::Region, module: ir::Module, part: AbiPart, arg: ir::Value, held: Val, takes_address: bool,
+    var words: array::Array<i64>, var fp_regs: array::Array<i64>, var fp_widths: array::Array<i64>
+) -> bool {
+    if part.kind == AbiKind::WordTuple {
+        let tuple = self.as_tuple(var r, held, part) orelse return false;
+        for 0..part.count |i| {
+            words.push(var r, tuple_reg(tuple, i));
         }
         return true;
     }
-    if held.kind == ValKind::Vector or held.kind == ValKind::VectorPair or held.kind == ValKind::VectorQuad {
-        let address = self.vector_slot(var mem_r, held);
-        for 0..agg_words |w| {
-            let reg = self.func.new_vreg();
-            self.load(var mem_r, reg, address, w * 8, 8, false);
-            words.push(var mem_r, reg);
+    if part.kind == AbiKind::HomogeneousFloat {
+        let info = part.fp_info();
+        if self.push_fp_struct_val(var r, held, info, var fp_regs, var fp_widths) {
+            return true;
         }
-        return true;
-    }
-    if held.kind != ValKind::Agg and !(held.kind == ValKind::Reg and module.names.starts_with(arg_type, "&")) {
+        if held.kind == ValKind::WordTuple {
+            let addr = self.tuple_address(var r, arg.name, held, aggregate(part.size, part.align));
+            return self.push_fp_struct_val(var r, agg_val(addr), info, var fp_regs, var fp_widths);
+        }
         return false;
     }
-    for 0..agg_words |w| {
-        let reg = self.func.new_vreg();
-        self.load(var mem_r, reg, held.reg, w * 8, 8, false);
-        words.push(var mem_r, reg);
+    if held.kind == ValKind::WordTuple and (part.kind == AbiKind::IndirectAggregate or part.kind == AbiKind::Address) {
+        let shape = self.shapes.of(module, arg.type_name);
+        let address = self.tuple_address(var r, arg.name, held, shape);
+        words.push(var r, address);
+        return true;
     }
-    return true;
+    if takes_address {
+        let shape = self.shapes.of(module, arg.type_name);
+        if shape.class == Class::Aggregate and !is_slice(module, arg.type_name) {
+            return self.push_val_words(var r, module, held, arg.type_name, var words);
+        }
+        let address = self.new_slot(var r, shape);
+        if held.kind == ValKind::Pair {
+            self.store(var r, held.reg, address, 0, 8);
+            self.store(var r, held.reg2, address, 8, 8);
+        } else if held.kind == ValKind::Reg {
+            self.store(var r, held.reg, address, 0, shape.size);
+        } else if !self.store_value(var r, module, arg, shape, address, 0) {
+            return false;
+        }
+        words.push(var r, address);
+        return true;
+    }
+    return self.push_val_words(var r, module, held, arg.type_name, var words);
 }
 
 fn (var self: Selector) push_fp_struct_val(
@@ -2401,7 +2343,7 @@ fn (var self: Selector) push_fp_struct_val(
 ) -> bool {
     if held.kind == ValKind::FloatTuple and held.imm == info.count and held.float == info.width {
         for 0..info.count |i| {
-            fp_regs.push(var mem_r, float_tuple_reg(held, i));
+            fp_regs.push(var mem_r, tuple_reg(held, i));
             fp_widths.push(var mem_r, info.width);
         }
         return true;
@@ -2412,28 +2354,6 @@ fn (var self: Selector) push_fp_struct_val(
     for 0..info.count |i| {
         let reg = self.func.new_vreg();
         self.load(var mem_r, reg, held.reg, i * info.width, info.width, false);
-        fp_regs.push(var mem_r, reg);
-        fp_widths.push(var mem_r, info.width);
-    }
-    return true;
-}
-
-fn (var self: Selector) push_fp_struct_arg(
-    var mem_r: mem::Region,
-    module: ir::Module,
-    arg: ir::Value,
-    info: FpStructInfo,
-    var fp_regs: array::Array<i64>,
-    var fp_widths: array::Array<i64>
-) -> bool {
-    let held = self.val(arg.name);
-    if self.push_fp_struct_val(var mem_r, held, info, var fp_regs, var fp_widths) {
-        return true;
-    }
-    let base = self.addr(var mem_r, module, arg) orelse return false;
-    for 0..info.count |i| {
-        let reg = self.func.new_vreg();
-        self.load(var mem_r, reg, base, i * info.width, info.width, false);
         fp_regs.push(var mem_r, reg);
         fp_widths.push(var mem_r, info.width);
     }
@@ -2488,54 +2408,14 @@ fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: 
     var fp_regs = array::new<i64>(var mem_r);
     var fp_widths = array::new<i64>(var mem_r);
     let callee_node = module.function_nodes.at(callee.node);
-    let reg_params = self.uses_register_params(module, callee_node);
-    let fp_ok = self.allows_internal_fp_abi(module, callee_node);
-    let max_fp = fp_arg_regs(self.arch);
-    var index = 0;
-    while node.args.get(index) |arg| {
-        var takes_address = false;
-        var agg_words = 0;
-        var fp_info = no_fp_struct();
-        if callee_node.params.get(index) |param| {
-            takes_address = takes_address_of(module, param, arg.type_name);
-            if !takes_address {
-                let param_shape = self.shapes.of(module, param.type_name);
-                if fp_ok {
-                    fp_info = self.fp_struct_param_info(module, param, param_shape, fp_regs.len(), max_fp);
-                }
-                if fp_info.count == 0 and reg_params {
-                    agg_words = aggregate_param_words(module, param, param_shape);
-                }
-            }
-        }
-        index = index + 1;
-        if takes_address {
-            let shape = self.shapes.of(module, arg.type_name);
-            if shape.class == Class::Aggregate and !is_slice(module, arg.type_name) {
-                let address = self.addr(var mem_r, module, arg) orelse return self.fail_op(var mem_r, module, node);
-                words.push(var mem_r, address);
-                continue;
-            }
-            let address = self.new_slot(var mem_r, shape);
-            if !self.store_value(var mem_r, module, arg, shape, address, 0) {
-                return self.fail_op(var mem_r, module, node);
-            }
-            words.push(var mem_r, address);
-            continue;
-        }
-        if fp_info.count > 0 {
-            if !self.push_fp_struct_arg(var mem_r, module, arg, fp_info, var fp_regs, var fp_widths) {
-                return self.fail(var mem_r, module, "argument type", arg.type_name);
-            }
-            continue;
-        }
-        if agg_words > 0 {
-            if !self.push_agg_param_words(var mem_r, module, self.val(arg.name), arg.type_name, agg_words, var words) {
-                return self.fail(var mem_r, module, "argument type", arg.type_name);
-            }
-            continue;
-        }
-        if !self.push_words(var mem_r, module, arg, var words) {
+    let plan = self.abi.plan(callee_node.name);
+    for 0..node.args.len() |index| {
+        let arg = node.args.get_or_panic(index);
+        let param = callee_node.params.get(index) orelse return self.fail_op(var mem_r, module, node);
+        let part = self.abi.param(plan, index);
+        let held = self.val(arg.name);
+        if !self.push_abi_argument(var mem_r, module, part, arg, held, takes_address_of(module, param, arg.type_name),
+            var words, var fp_regs, var fp_widths) {
             return self.fail(var mem_r, module, "argument type", arg.type_name);
         }
     }
@@ -2543,25 +2423,23 @@ fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: 
     if shape.class == Class::Unsupported {
         return self.fail(var mem_r, module, "result type", node.result.type_name);
     }
-    let fp_ret = self.fp_struct_return_info(module, callee_node);
-    let result_words = if fp_ret.count > 0 { 0 } else { aggregate_result_words(module, node.result.type_name, shape) };
-    var slot = dest;
-    if slot == reg_none() and shape.class == Class::Aggregate and !is_slice(module, node.result.type_name) and
-        result_words != 2 and result_words != 3 and fp_ret.count == 0 {
-        slot = self.new_slot(var mem_r, shape);
+    var sret = reg_none();
+    if plan.result.kind == AbiKind::HiddenResult {
+        sret = if dest != reg_none() { dest } else { self.new_slot(var mem_r, shape) };
     }
-    let sret = if result_words == 0 and fp_ret.count == 0 { slot } else { reg_none() };
-    let count = self.place_internal_words(var mem_r, module, callee_node, words);
+    let count = self.place_words_at(var mem_r, words, plan.gp_limit);
     if sret != reg_none() {
         self.mov(var mem_r, 8, sret);
     }
     self.emit_fp_args(var mem_r, fp_regs, fp_widths);
     let symbol = self.function_symbol(var mem_r, module, node.operand);
-    self.call_sym(var mem_r, symbol, count, sret);
-    if fp_ret.count > 0 {
-        self.bind_fp_struct_result(var mem_r, node.result, slot, fp_ret);
+    self.call_internal(var mem_r, symbol, count, sret, plan);
+    if plan.result.kind == AbiKind::HomogeneousFloat {
+        self.bind_fp_struct_result(var mem_r, node.result, dest, plan.result.fp_info());
+    } else if plan.result.kind == AbiKind::WordTuple {
+        self.bind_tuple_result(var mem_r, node.result, dest, plan.result);
     } else {
-        self.bind_internal_result(var mem_r, module, node.result, slot, result_words);
+        self.bind_result(var mem_r, module, node.result, sret, false);
     }
     return null;
 }

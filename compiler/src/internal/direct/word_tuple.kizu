@@ -1,0 +1,359 @@
+import compiler::internal::ir;
+import std::array;
+import std::mem;
+
+fn word_tuple(count: i64) -> Val {
+    var val = no_val();
+    val.kind = ValKind::WordTuple;
+    val.imm = count;
+    return val;
+}
+
+fn (var self: Val) set_word(index: i64, reg: i64) -> void {
+    if index == 0 {
+        self.reg = reg;
+    } else if index == 1 {
+        self.reg2 = reg;
+    } else if index == 2 {
+        self.reg3 = reg;
+    } else {
+        self.reg4 = reg;
+    }
+    return;
+}
+
+fn (var self: Selector) tuple_field(var r: mem::Region, held: Val, offset: i64, shape: Shape) -> ?Val {
+    if held.kind != ValKind::WordTuple or !is_word(shape) or (offset % 8) + shape.size > 8 {
+        return null;
+    }
+    var reg = tuple_reg(held, offset / 8);
+    if offset % 8 != 0 {
+        let shifted = self.func.new_vreg();
+        self.op_imm(var r, MOp::LsrImm, shifted, reg, (offset % 8) * 8);
+        reg = shifted;
+    }
+    return reg_val(self.normalize(var r, reg, shape));
+}
+
+fn (var self: Selector) store_tuple(var r: mem::Region, held: Val, size: i64, base: i64, offset: i64) -> void {
+    for 0..held.imm |i| {
+        let value = tuple_reg(held, i);
+        var at = i * 8;
+        var width = 8;
+        while width > 0 {
+            if at + width <= size {
+                var piece = value;
+                if at % 8 != 0 {
+                    piece = self.func.new_vreg();
+                    self.op_imm(var r, MOp::LsrImm, piece, value, (at % 8) * 8);
+                }
+                self.store(var r, piece, base, offset + at, width);
+                at = at + width;
+                if at % 8 == 0 {
+                    break;
+                }
+            }
+            width = width / 2;
+        }
+    }
+    return;
+}
+
+fn (var self: Selector) tuple_slot(var r: mem::Region, held: Val, shape: Shape) -> i64 {
+    let addr = self.new_slot(var r, shape);
+    self.store_tuple(var r, held, shape.size, addr, 0);
+    return addr;
+}
+
+fn (var self: Selector) tuple_address(var r: mem::Region, name: ir::Name, held: Val, shape: Shape) -> i64 {
+    if held.slot >= 0 and held.mask == self.current + 1 {
+        return held.masked;
+    }
+    var saved = held;
+    if saved.slot < 0 {
+        saved.slot = self.func.add_slot(var r, shape.size, shape.align);
+    }
+    saved.masked = self.frame_addr(var r, saved.slot, 0);
+    saved.mask = self.current + 1;
+    self.store_tuple(var r, held, shape.size, saved.masked, 0);
+    self.set_val(var r, name, saved);
+    return saved.masked;
+}
+
+fn (var self: Selector) merge_piece(var r: mem::Region, var tuple: Val, at: i64, value: i64) -> void {
+    let word = at / 8;
+    let prev = tuple_reg(tuple, word);
+    var piece = value;
+    if at % 8 != 0 {
+        piece = self.func.new_vreg();
+        self.op_imm(var r, MOp::LslImm, piece, value, (at % 8) * 8);
+    }
+    if prev != reg_none() {
+        let merged = self.func.new_vreg();
+        self.op3(var r, MOp::Orr, merged, prev, piece);
+        piece = merged;
+    }
+    tuple.set_word(word, piece);
+    return;
+}
+
+fn (var self: Selector) load_pieces(var r: mem::Region, var tuple: Val, base: i64, mask: i64) -> void {
+    var at = 0;
+    var remaining = mask;
+    while remaining != 0 {
+        if (remaining & 1) == 0 {
+            at = at + 1;
+            remaining = remaining >> 1;
+            continue;
+        }
+        var width = 8;
+        while width > 1 and (at % 8 + width > 8 or (remaining & ((1 << width) - 1)) != (1 << width) - 1) {
+            width = width / 2;
+        }
+        let piece = self.func.new_vreg();
+        self.load(var r, piece, base, at, width, false);
+        self.merge_piece(var r, var tuple, at, piece);
+        at = at + width;
+        remaining = remaining >> width;
+    }
+    return;
+}
+
+fn (var self: Selector) load_tuple(var r: mem::Region, base: i64, part: AbiPart) -> Val {
+    var tuple = word_tuple(part.count);
+    self.load_pieces(var r, var tuple, base, part.mask);
+    if part.guard_count > 0 {
+        let zero = self.new_slot(var r, aggregate(part.size, part.align));
+        self.zero_bytes(var r, zero, part.size);
+        var bases = array::with_capacity<i64>(var r, part.guard_count);
+        for 0..part.guard_count |i| {
+            let guard = self.abi.guards.get_or_panic(part.guards + i);
+            let parent = if guard.parent < 0 { base } else { bases.get_or_panic(guard.parent) };
+            let tag = self.func.new_vreg();
+            self.load(var r, tag, parent, guard.offset, guard.width, false);
+            self.cmp_imm_or_reg(var r, tag, guard.tag);
+            var pick = blank(MOp::CSel);
+            pick.rd = self.func.new_vreg();
+            pick.rn = parent;
+            pick.rm = zero;
+            pick.cond = Cond::Eq;
+            self.inst(var r, pick);
+            bases.push(var r, pick.rd);
+            self.load_pieces(var r, var tuple, pick.rd, guard.mask);
+        }
+    }
+    for 0..part.count |i| {
+        if tuple_reg(tuple, i) == reg_none() {
+            let zero = self.imm_reg_nz(var r, 0);
+            tuple.set_word(i, zero);
+        }
+    }
+    return tuple;
+}
+
+fn (var self: Selector) as_tuple(var r: mem::Region, held: Val, part: AbiPart) -> ?Val {
+    if held.kind == ValKind::WordTuple and held.imm == part.count {
+        return held;
+    }
+    if (held.kind == ValKind::Pair and part.size == 16) or (held.kind == ValKind::Triple and part.size == 24) {
+        var tuple = word_tuple(part.count);
+        tuple.reg = held.reg;
+        tuple.reg2 = held.reg2;
+        tuple.reg3 = held.reg3;
+        return tuple;
+    }
+    if (held.kind == ValKind::Reg or held.kind == ValKind::Const) and part.size == 8 {
+        var tuple = word_tuple(1);
+        tuple.reg = if held.kind == ValKind::Reg { held.reg } else { self.imm_reg_nz(var r, held.imm) };
+        return tuple;
+    }
+    var base = held.reg;
+    if held.kind == ValKind::FloatTuple {
+        base = self.float_tuple_slot(var r, held);
+    } else if held.kind != ValKind::Agg {
+        return null;
+    }
+    return self.load_tuple(var r, base, part);
+}
+
+fn (var self: Selector) bind_tuple_result(var r: mem::Region, result: ir::Value, dest: i64, part: AbiPart) -> void {
+    var held = word_tuple(part.count);
+    for 0..part.count |i| {
+        let tmp = self.func.new_vreg();
+        self.mov(var r, tmp, i);
+        held.set_word(i, tmp);
+    }
+    if dest == reg_none() {
+        return self.set_val(var r, result.name, held);
+    }
+    self.store_tuple(var r, held, part.size, dest, 0);
+    return self.set_val(var r, result.name, fresh_val(dest));
+}
+
+fn (var self: Selector) return_tuple(var r: mem::Region, held: Val) -> void {
+    var copy = blank(MOp::ParCopy);
+    copy.slot = self.func.copies.len();
+    copy.imm = held.imm;
+    for 0..held.imm |i| {
+        self.func.copies.push(var r, Copy { dst: i, src: tuple_reg(held, i), imm: 0, src_imm: false });
+    }
+    self.inst(var r, copy);
+    return;
+}
+
+fn (self: Selector) tagged_return(ty: ir::Name) -> bool {
+    if self.func.ret_kind != AbiKind::WordTuple or !ir::same_name(self.ret_type, ty) {
+        return false;
+    }
+    return self.abi.plan(self.fn_name).result.guard_count > 0;
+}
+
+fn (self: Selector) tuple_child(held: Build) -> bool {
+    if held.into_offset != 8 or ir::is_empty(held.into) {
+        return false;
+    }
+    let parent = self.build(held.into) orelse return false;
+    return self.tagged_return(parent.type_name);
+}
+
+fn (var self: Selector) tagged_tuple(
+    var r: mem::Region, module: ir::Module, node: ir::InstrNode, tag: i64, offset: i64, payload: ?ir::Value
+) -> bool {
+    if !self.tagged_return(node.result.type_name) or self.built_in_place(node.result.name) {
+        return false;
+    }
+    var tuple = word_tuple(self.func.ret_words);
+    tuple.reg = tag;
+    if payload |value| {
+        if self.built_in_place(value.name) {
+            return false;
+        }
+        let shape = self.shapes.of(module, value.type_name);
+        let held = self.val(value.name);
+        if is_word(shape) and offset % 8 + shape.size <= 8 {
+            let reg = self.reg_nz(var r, module, value) orelse return false;
+            let raw = self.normalize(var r, reg, scalar(shape.size, false));
+            self.merge_piece(var r, var tuple, offset, raw);
+        } else if offset % 8 == 0 and (held.kind == ValKind::WordTuple or held.kind == ValKind::Pair or held.kind == ValKind::Triple) {
+            let count = (shape.size + 7) / 8;
+            if offset / 8 + count > tuple.imm {
+                return false;
+            }
+            for 0..count |i| {
+                tuple.set_word(offset / 8 + i, tuple_reg(held, i));
+            }
+        } else {
+            return false;
+        }
+    }
+    for 1..tuple.imm |i| {
+        if tuple_reg(tuple, i) == reg_none() {
+            let zero = self.imm_reg_nz(var r, 0);
+            tuple.set_word(i, zero);
+        }
+    }
+    self.set_val(var r, node.result.name, tuple);
+    return true;
+}
+
+fn (var self: Selector) mask_word_bytes(var r: mem::Region, reg: i64, size: i64) -> i64 {
+    let rem = size % 8;
+    if rem == 0 {
+        return reg;
+    }
+    if rem == 1 or rem == 2 or rem == 4 {
+        return self.normalize(var r, reg, scalar(rem, false));
+    }
+    let shift = (8 - rem) * 8;
+    let high = self.func.new_vreg();
+    self.op_imm(var r, MOp::LslImm, high, reg, shift);
+    let masked = self.func.new_vreg();
+    self.op_imm(var r, MOp::LsrImm, masked, high, shift);
+    return masked;
+}
+
+fn can_tuple_payload(module: ir::Module, held: Val, ty: ir::Name, shape: Shape, offset: i64) -> bool {
+    if held.kind != ValKind::WordTuple {
+        return false;
+    }
+    if is_word(shape) and (offset % 8) + shape.size <= 8 {
+        return true;
+    }
+    if shape.class != Class::Aggregate or shape.size <= 0 or offset % 8 != 0 or is_vector_type(module, ty) {
+        return false;
+    }
+    return offset / 8 + (shape.size + 7) / 8 <= held.imm;
+}
+
+fn (var self: Selector) tuple_payload(
+    var r: mem::Region, module: ir::Module, held: Val, ty: ir::Name, shape: Shape, offset: i64
+) -> ?Val {
+    if held.kind != ValKind::WordTuple {
+        return null;
+    }
+    if self.tuple_field(var r, held, offset, shape) |value| {
+        return value;
+    }
+    if shape.class != Class::Aggregate or shape.size <= 0 or offset % 8 != 0 or is_vector_type(module, ty) {
+        return null;
+    }
+    let start = offset / 8;
+    let count = (shape.size + 7) / 8;
+    if start + count > held.imm {
+        return null;
+    }
+    if is_slice(module, ty) {
+        return pair_val(tuple_reg(held, start), tuple_reg(held, start + 1));
+    }
+    var tuple = word_tuple(count);
+    for 0..count |i| {
+        var word = tuple_reg(held, start + i);
+        if i + 1 == count {
+            word = self.mask_word_bytes(var r, word, shape.size);
+        }
+        tuple.set_word(i, word);
+    }
+    return tuple;
+}
+
+fn (var self: Selector) struct_tuple(var r: mem::Region, module: ir::Module, node: ir::InstrNode, bytes: []u8, shape: Shape) -> ?Val {
+    if self.func.ret_kind != AbiKind::WordTuple or shape.size < 1 or shape.size > 32 {
+        return null;
+    }
+    let plan = self.abi.plan(self.fn_name);
+    if !plan.eligible {
+        return null;
+    }
+    let child = !ir::same_name(node.result.type_name, self.ret_type);
+    if child {
+        let build = self.build(node.result.name) orelse return null;
+        if !self.tuple_child(build) {
+            return null;
+        }
+    }
+    var held = word_tuple((shape.size + 7) / 8);
+    var filled = 0;
+    for 0..node.fields.len() |i| {
+        let field = node.fields.get_or_panic(i);
+        let place = self.shapes.field_offset(module, bytes, field.name) orelse return null;
+        if !is_word(place.shape) or place.shape.size > 8 or self.built_in_place(field.value.name) {
+            return null;
+        }
+        let value = self.reg(var r, module, field.value) orelse return null;
+        var raw = value;
+        if place.shape.size < 8 and (place.offset % 8) + place.shape.size < 8 {
+            raw = self.normalize(var r, value, scalar(place.shape.size, false));
+        }
+        self.merge_piece(var r, var held, place.offset, raw);
+        filled = filled | byte_mask(place.offset, place.shape.size);
+    }
+    if !child and filled != plan.result.mask {
+        return null;
+    }
+    for 0..held.imm |i| {
+        if tuple_reg(held, i) == reg_none() {
+            return null;
+        }
+    }
+    return held;
+}
