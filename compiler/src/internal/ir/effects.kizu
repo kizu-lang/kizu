@@ -1,0 +1,848 @@
+import compiler::internal::facts;
+import compiler::internal::sha256;
+import compiler::internal::stdtarget;
+import std::array;
+import std::map;
+import std::mem;
+import std::sort;
+import std::string;
+
+pub struct IrFnLog {
+    pub marks: array::Array<facts::PassMark>,
+    pub events: array::Array<facts::RawEvent>,
+}
+
+pub fn empty_ir_fn_log() -> IrFnLog {
+    let page = mem::page_allocator();
+    return IrFnLog {
+        marks: array::new_alloc<facts::PassMark>(page),
+        events: array::new_alloc<facts::RawEvent>(page)
+    };
+}
+
+pub fn (var self: IrFnLog) push_mark(pass: facts::PassId, status: facts::PassStatus, reason: facts::Reason) -> void {
+    let page = mem::page_allocator();
+    if self.marks.push_alloc(page, facts::PassMark { pass: pass, status: status, reason: reason }) {} else |_| {}
+    return;
+}
+
+pub fn (var self: IrFnLog) push_event(ev: facts::RawEvent) -> void {
+    let page = mem::page_allocator();
+    if self.events.push_alloc(page, ev) {} else |_| {}
+    return;
+}
+
+pub fn flush_ir_fn_log_to_fact_log(
+    module: Module,
+    fn_name: Name,
+    log: IrFnLog,
+    var out: facts::FactLog in _
+) -> void {
+    let fn_text = name_text(module.names, fn_name);
+    let fn_bytes = fn_text.as_bytes();
+    for 0..log.marks.len() |i| {
+        let mark = log.marks.get_or_panic(i);
+        out.push_mark(fn_bytes, mark.pass, mark.status, mark.reason);
+    }
+    for 0..log.events.len() |i| {
+        let ev = log.events.get_or_panic(i);
+        if ev.name_id > 0 {
+            let text = name_text(module.names, Name { id: ev.name_id });
+            out.push_event(fn_bytes, ev, text.as_bytes());
+        } else {
+            out.push_event(fn_bytes, ev, "");
+        }
+    }
+    return;
+}
+
+pub fn (var self: IrFnLog) clear_page() -> void {
+    let page = mem::page_allocator();
+    self.marks.clear(page);
+    self.events.clear(page);
+    return;
+}
+
+pub fn (move self: IrFnLog) free_page() -> void {
+    let page = mem::page_allocator();
+    self.marks.deinit(page);
+    self.events.deinit(page);
+    return;
+}
+
+pub fn append_function_signature(
+    var r: mem::Region,
+    module: Module,
+    fnode: FunctionNode,
+    var out: string::String
+) -> void {
+    out.append_bytes(var r, "fn(");
+    for 0..fnode.params.len() |i| {
+        if i > 0 {
+            out.append_byte(var r, ',');
+        }
+        let param = fnode.params.get_or_panic(i);
+        let ty_text = name_text(module.names, param.type_name);
+        out.append_bytes(var r, ty_text.as_bytes());
+    }
+    out.append_bytes(var r, ")->");
+    let ret_text = name_text(module.names, fnode.return_type);
+    out.append_bytes(var r, ret_text.as_bytes());
+    return;
+}
+
+pub fn register_module_functions(
+    var r: mem::Region,
+    module: Module,
+    base_cpu: stdtarget::Cpu,
+    x86_arch: bool,
+    arm64_arch: bool,
+    default_state: facts::FunctionState,
+    var out: facts::BuildFacts
+) -> void {
+    region scratch(r) {
+        var sig = string::new(var scratch);
+        for 0..module.functions.len() |i| {
+            let function = module.functions.get_or_panic(i);
+            let fnode = module.function_nodes.at(function.node);
+            let fn_name = name_text(module.names, fnode.name);
+            let fn_bytes = fn_name.as_bytes();
+            sig.clear();
+            append_function_signature(var scratch, module, fnode, var sig);
+            let eff_cpu = stdtarget::merge_cpu(x86_arch, arm64_arch, base_cpu, fnode.cpu);
+            let cpu_bytes = stdtarget::cpu_name(eff_cpu);
+            var state = default_state;
+            if module.is_icf_alias(fnode.name) {
+                state = facts::FunctionState::IcfAlias;
+            } else if fnode.blocks.len() == 0 and module.lazy_info_of(fnode.name) == null {
+                state = facts::FunctionState::External;
+            }
+            let _ = out.ensure_function(var r, fn_bytes, sig.as_bytes(), cpu_bytes, state, false);
+            out.set_function_identity(var r, fn_bytes, sig.as_bytes(), cpu_bytes);
+            out.set_state(fn_bytes, state);
+            if state == facts::FunctionState::IcfAlias {
+                let canon = module.icf_canonical(fnode.name);
+                let canon_text = name_text(module.names, canon);
+                out.set_canonical(var r, fn_bytes, canon_text.as_bytes());
+            } else {
+                out.set_canonical(var r, fn_bytes, fn_bytes);
+            }
+        }
+    }
+    return;
+}
+
+pub fn mark_pruned_functions_removed(
+    module: Module,
+    var out: facts::BuildFacts
+) -> void {
+    for 0..out.functions.len() |i| {
+        if out.functions.at_mut(i) |entry| {
+            if entry.synthetic or entry.state == facts::FunctionState::External {
+                continue;
+            }
+            let name_bytes = entry.name.as_bytes();
+            if module.function_named(name_bytes) |_| {
+                continue;
+            }
+            entry.state = facts::FunctionState::Removed;
+            entry.has_code_bytes = false;
+            entry.code_bytes = 0;
+        }
+    }
+    return;
+}
+
+pub fn module_ir_verification_digest(
+    var r: mem::Region,
+    module: Module,
+    var out: string::String
+) -> void {
+    region scratch(r) {
+        var names = array::with_capacity<string::String>(var scratch, module.functions.len());
+        var by_name = map::new<[]u8, i64>(var scratch);
+        for 0..module.functions.len() |i| {
+            let f = module.functions.get_or_panic(i);
+            let text = name_text(module.names, module.function_name(f));
+            let copy = string::from_bytes(var scratch, text.as_bytes());
+            names.push(var scratch, move copy);
+            if names.at(i) |stored| {
+                let _ = by_name.put(var scratch, stored.as_bytes(), i);
+            }
+        }
+        if sort::strings(var names) {} else |_| {}
+        var buf = string::from_bytes(var scratch, "kizu-facts-ir-verify-v1\n");
+        var sc = new_fn_digest_scratch(var scratch, module.names.id_limit());
+        var fn_dig = string::new(var scratch);
+        for 0..names.len() |i| {
+            if names.at(i) |nstr| {
+                let nb = nstr.as_bytes();
+                let fi = by_name.get(nb) orelse continue;
+                let f = module.functions.get_or_panic(fi);
+                let fname = module.function_name(f);
+                buf.append_bytes(var scratch, nb);
+                buf.append_byte(var scratch, ':');
+                if module.is_icf_alias(fname) {
+                    buf.append_bytes(var scratch, "alias->");
+                    let canon = name_text(module.names, module.icf_canonical(fname));
+                    buf.append_bytes(var scratch, canon.as_bytes());
+                } else {
+                    fn_dig.clear();
+                    function_ir_digest_fast(var scratch, module, f, var sc, var fn_dig);
+                    buf.append_bytes(var scratch, fn_dig.as_bytes());
+                }
+                buf.append_byte(var scratch, '\n');
+            }
+        }
+        sha256::append_blake3_hex_digest_in(var r, buf.as_bytes(), var out);
+    }
+    return;
+}
+
+fn builtin_effects(name: []u8) -> facts::EffectSet {
+    if !mem::starts_with(name, "std::internal::builtin::") {
+        return facts::effect_set_unknown();
+    }
+    let tail = name[24..mem::len(name)];
+    if mem::starts_with(tail, "simd_") or
+        mem::starts_with(tail, "f32_") or
+        mem::starts_with(tail, "f64_") or
+        mem::starts_with(tail, "i32_") or
+        mem::starts_with(tail, "i64_") or
+        mem::starts_with(tail, "u32_") or
+        mem::starts_with(tail, "u64_") {
+        return facts::effect_set_no();
+    }
+    if mem::equal_bytes(tail, "mem_size_of") or
+        mem::equal_bytes(tail, "mem_len") or
+        mem::equal_bytes(tail, "mem_compare") or
+        mem::equal_bytes(tail, "mem_page_allocator") or
+        mem::equal_bytes(tail, "mem_fixed_buffer") or
+        mem::equal_bytes(tail, "mem_allocator_from") or
+        mem::equal_bytes(tail, "scalar_has_where") or
+        mem::equal_bytes(tail, "sync_address") or
+        mem::equal_bytes(tail, "sync_borrow") or
+        mem::equal_bytes(tail, "sync_borrow_mut") or
+        mem::equal_bytes(tail, "gpu_type_desc") or
+        mem::equal_bytes(tail, "array") or
+        mem::equal_bytes(tail, "array_len") or
+        mem::equal_bytes(tail, "array_capacity") or
+        mem::equal_bytes(tail, "array_clear") or
+        mem::equal_bytes(tail, "array_truncate") or
+        mem::equal_bytes(tail, "array_as_bytes") or
+        mem::equal_bytes(tail, "array_as_mut_bytes") or
+        mem::equal_bytes(tail, "array_get") or
+        mem::equal_bytes(tail, "array_pop") or
+        mem::equal_bytes(tail, "array_swap") or
+        mem::equal_bytes(tail, "array_at") or
+        mem::equal_bytes(tail, "array_at_mut") or
+        mem::equal_bytes(tail, "map") or
+        mem::equal_bytes(tail, "map_len") or
+        mem::equal_bytes(tail, "map_contains") or
+        mem::equal_bytes(tail, "map_get") or
+        mem::equal_bytes(tail, "map_at") or
+        mem::equal_bytes(tail, "map_at_mut") or
+        mem::equal_bytes(tail, "map_key_at") or
+        mem::equal_bytes(tail, "map_remove") or
+        mem::equal_bytes(tail, "arena") or
+        mem::equal_bytes(tail, "arena_len") or
+        mem::equal_bytes(tail, "box_borrow") or
+        mem::equal_bytes(tail, "box_borrow_mut") or
+        mem::equal_bytes(tail, "box_take") or
+        mem::equal_bytes(tail, "coro_finished") or
+        mem::equal_bytes(tail, "coro_suspend") or
+        mem::equal_bytes(tail, "coro_resume") or
+        mem::equal_bytes(tail, "coro_close") or
+        mem::equal_bytes(tail, "task_finished") or
+        mem::equal_bytes(tail, "task_cancel") or
+        mem::equal_bytes(tail, "task_close") or
+        mem::equal_bytes(tail, "task_await") or
+        mem::equal_bytes(tail, "task_set_close") or
+        mem::equal_bytes(tail, "task_set_running") or
+        mem::equal_bytes(tail, "task_set_wait_one") or
+        mem::equal_bytes(tail, "thread_scope_count") or
+        mem::equal_bytes(tail, "test_seed") or
+        mem::equal_bytes(tail, "test_seed_set") or
+        mem::equal_bytes(tail, "io_blocking") or
+        mem::equal_bytes(tail, "io_evented") or
+        mem::equal_bytes(tail, "io_failing") or
+        mem::equal_bytes(tail, "io_virtual") or
+        mem::equal_bytes(tail, "io_virtual_address") {
+        return facts::effect_set_no();
+    }
+    if mem::equal_bytes(tail, "array_deinit") or
+        mem::equal_bytes(tail, "map_deinit") or
+        mem::equal_bytes(tail, "arena_deinit") or
+        mem::equal_bytes(tail, "box_deinit") {
+        return facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        };
+    }
+    if mem::equal_bytes(tail, "array_get_or_panic") or
+        mem::equal_bytes(tail, "array_set") or
+        mem::equal_bytes(tail, "array_pop_or_panic") or
+        mem::equal_bytes(tail, "array_replace") or
+        mem::equal_bytes(tail, "arena_at") or
+        mem::equal_bytes(tail, "arena_at_mut") or
+        mem::equal_bytes(tail, "arena_pop_or_panic") or
+        mem::equal_bytes(tail, "map_take_value_at") or
+        mem::equal_bytes(tail, "panic") or
+        mem::equal_bytes(tail, "print_line") or
+        mem::equal_bytes(tail, "test_fail") or
+        mem::equal_bytes(tail, "test_fail_equal") or
+        mem::equal_bytes(tail, "time_sleep_millis") or
+        mem::equal_bytes(tail, "crypto_random_into") or
+        mem::equal_bytes(tail, "target_runtime_cpu_features") {
+        return facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        };
+    }
+    if mem::equal_bytes(tail, "box") or
+        mem::equal_bytes(tail, "array_append") or
+        mem::equal_bytes(tail, "array_append_bytes") or
+        mem::equal_bytes(tail, "array_reserve") or
+        mem::equal_bytes(tail, "map_insert") or
+        mem::equal_bytes(tail, "map_replace") or
+        mem::equal_bytes(tail, "coro_new") or
+        mem::equal_bytes(tail, "task_new") or
+        mem::equal_bytes(tail, "task_set_new") or
+        mem::equal_bytes(tail, "task_set_spawn") {
+        return facts::EffectSet {
+            allocation: facts::EffectValue::Yes,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        };
+    }
+    if mem::equal_bytes(tail, "arena_add") {
+        return facts::EffectSet {
+            allocation: facts::EffectValue::Yes,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        };
+    }
+    if mem::equal_bytes(tail, "fs_read_dir") or
+        mem::equal_bytes(tail, "fs_read_file_into") or
+        mem::equal_bytes(tail, "net_resolve_addrs") or
+        mem::equal_bytes(tail, "net_udp_resolve") or
+        mem::equal_bytes(tail, "net_child_spawn") or
+        mem::equal_bytes(tail, "net_poller_new") or
+        mem::equal_bytes(tail, "process_run") or
+        mem::equal_bytes(tail, "io_loop_new") or
+        mem::equal_bytes(tail, "thread_pool_new") or
+        mem::equal_bytes(tail, "thread_scope_new") or
+        mem::equal_bytes(tail, "thread_spawn_start") or
+        mem::equal_bytes(tail, "thread_scope_start") {
+        return facts::EffectSet {
+            allocation: facts::EffectValue::Yes,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        };
+    }
+    if mem::starts_with(tail, "fs_") or
+        mem::starts_with(tail, "net_") or
+        mem::starts_with(tail, "process_") or
+        mem::starts_with(tail, "io_") or
+        mem::starts_with(tail, "thread_") {
+        return facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        };
+    }
+    if mem::starts_with(tail, "aarch64_") {
+        return facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::Yes
+        };
+    }
+    return facts::effect_set_unknown();
+}
+
+fn local_op_effects(op: Op) -> facts::EffectSet {
+    return match op {
+        BoxNew => facts::EffectSet {
+            allocation: facts::EffectValue::Yes,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArrayAppend => facts::EffectSet {
+            allocation: facts::EffectValue::Yes,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArrayAppendBytes => facts::EffectSet {
+            allocation: facts::EffectValue::Yes,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArrayReserve => facts::EffectSet {
+            allocation: facts::EffectValue::Yes,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        },
+        MapInsert => facts::EffectSet {
+            allocation: facts::EffectValue::Yes,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        },
+        MapReplace => facts::EffectSet {
+            allocation: facts::EffectValue::Yes,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArenaAdd => facts::EffectSet {
+            allocation: facts::EffectValue::Yes,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArrayDeinit => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        },
+        MapDeinit => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArenaDeinit => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        },
+        BoxDeinit => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::No
+        },
+        CondFail => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        PanicFail => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        PrintLine => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        TestFail => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        TestExpectEqual => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArrayGetOrPanic => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArraySet => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArrayPopOrPanic => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArrayReplace => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArenaAt => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArenaAtMut => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        ArenaPopOrPanic => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        MapTakeValueAt => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Yes,
+            unsafe_op: facts::EffectValue::No
+        },
+        SlicePtr => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::No,
+            unsafe_op: facts::EffectValue::Yes
+        },
+        SliceFromPtr => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::No,
+            unsafe_op: facts::EffectValue::Yes
+        },
+        PtrOffset => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::No,
+            unsafe_op: facts::EffectValue::Yes
+        },
+        PtrHas => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::No,
+            unsafe_op: facts::EffectValue::Yes
+        },
+        PtrValue => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::No,
+            unsafe_op: facts::EffectValue::Yes
+        },
+        VolatileLoad => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::No,
+            unsafe_op: facts::EffectValue::Yes
+        },
+        VolatileStore => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::No,
+            unsafe_op: facts::EffectValue::Yes
+        },
+        Aarch64Sys => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::Yes
+        },
+        Aarch64Mrs => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::Yes
+        },
+        Aarch64Msr => facts::EffectSet {
+            allocation: facts::EffectValue::No,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::Yes
+        },
+        Aarch64Call => facts::EffectSet {
+            allocation: facts::EffectValue::Unknown,
+            syscall: facts::EffectValue::Unknown,
+            unsafe_op: facts::EffectValue::Yes
+        },
+        _ => facts::effect_set_no(),
+    };
+}
+
+fn resolve_local_indirect_targets(
+    var r: mem::Region,
+    module: Module,
+    defs: map::Map<i64, Instr>,
+    start_val: Value,
+    var out_targets: array::Array<Name>
+) -> bool {
+    region scratch(r) {
+        var visited = map::new<i64, bool>(var scratch);
+        var stack = array::new<Name>(var scratch);
+        stack.push(var scratch, start_val.name);
+        while stack.pop() |cur| {
+            let cid = name_id(cur);
+            if cid == 0 {
+                return false;
+            }
+            if visited.contains(cid) {
+                continue;
+            }
+            let _ = visited.put(var scratch, cid, true);
+            let def = defs.get(cid) orelse return false;
+            let inode = module.instrs.at(def.node);
+            if inode.op == Op::FuncAddr {
+                if !is_empty(inode.operand) {
+                    out_targets.push(var r, inode.operand);
+                } else {
+                    return false;
+                }
+            } else if inode.op == Op::Id {
+                let src = inode.args.get(0) orelse return false;
+                stack.push(var scratch, src.name);
+            } else if inode.op == Op::Phi {
+                if inode.incoming.len() == 0 {
+                    return false;
+                }
+                for 0..inode.incoming.len() |ii| {
+                    let inc = inode.incoming.get_or_panic(ii);
+                    stack.push(var scratch, inc.value.name);
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    return out_targets.len() > 0;
+}
+
+fn reachable_block_flags(
+    var r: mem::Region,
+    module: Module,
+    fnode: FunctionNode
+) -> array::Array<bool> {
+    let nb = fnode.blocks.len();
+    var seen = array::with_capacity<bool>(var r, nb);
+    for 0..nb |_i| {
+        seen.push(var r, false);
+    }
+    if nb == 0 {
+        return move seen;
+    }
+    region scratch(r) {
+        var by_name = map::new<i64, i64>(var scratch);
+        for 0..nb |bi| {
+            let b = fnode.blocks.get_or_panic(bi);
+            let bn = module.blocks.at(b.node);
+            let _ = by_name.put(var scratch, name_id(bn.name), bi);
+        }
+        var queue = array::with_capacity<i64>(var scratch, nb);
+        seen[0] = true;
+        queue.push(var scratch, 0);
+        var head = 0;
+        while head < queue.len() {
+            let bi = queue.get_or_panic(head);
+            head = head + 1;
+            let b = fnode.blocks.get_or_panic(bi);
+            let term = module.blocks.at(b.node).terminator;
+            var si = 0;
+            while term.successor(si) |succ_name| {
+                si = si + 1;
+                if by_name.get(name_id(succ_name)) |next_bi| {
+                    if !seen.get_or_panic(next_bi) {
+                        seen[next_bi] = true;
+                        queue.push(var scratch, next_bi);
+                    }
+                }
+            }
+        }
+    }
+    return move seen;
+}
+
+pub fn analyze_effects(
+    var r: mem::Region,
+    module: Module,
+    var out: facts::BuildFacts
+) -> void {
+    let count = module.functions.len();
+    if count == 0 {
+        return;
+    }
+    region scratch(r) {
+        var fn_by_id = map::new<i64, i64>(var scratch);
+        for 0..count |fi| {
+            let f = module.functions.get_or_panic(fi);
+            let fid = name_id(module.function_name(f));
+            let _ = fn_by_id.put(var scratch, fid, fi);
+        }
+        var local_eff = array::with_capacity<facts::EffectSet>(var scratch, count);
+        var edge_starts = array::with_capacity<i64>(var scratch, count + 1);
+        var edges = array::new<i64>(var scratch);
+        for 0..count |fi| {
+            edge_starts.push(var scratch, edges.len());
+            let f = module.functions.get_or_panic(fi);
+            let fnode = module.function_nodes.at(f.node);
+            let fid = name_id(fnode.name);
+            if module.is_icf_alias(fnode.name) {
+                local_eff.push(var scratch, facts::effect_set_no());
+                let canon_id = name_id(module.icf_canonical(fnode.name));
+                if fn_by_id.get(canon_id) |ci| {
+                    edges.push(var scratch, ci);
+                }
+                continue;
+            }
+            if fnode.blocks.len() == 0 {
+                local_eff.push(var scratch, facts::effect_set_unknown());
+                continue;
+            }
+            var eff = facts::effect_set_no();
+            if module.unsafe_functions.contains(fid) {
+                eff.unsafe_op = facts::EffectValue::Yes;
+            }
+            region fn_r(scratch) {
+                let reach = reachable_block_flags(var fn_r, module, fnode);
+                let defs = instr_definitions(var fn_r, module, f);
+                for 0..fnode.blocks.len() |bi| {
+                    if !reach.get_or_panic(bi) {
+                        continue;
+                    }
+                    let b = fnode.blocks.get_or_panic(bi);
+                    let bnode = module.blocks.at(b.node);
+                    for 0..bnode.instrs.len() |ii| {
+                        let instr = bnode.instrs.get_or_panic(ii);
+                        let inode = module.instrs.at(instr.node);
+                        eff = facts::effect_set_join(eff, local_op_effects(inode.op));
+                        if inode.op == Op::Call {
+                            if !is_empty(inode.extern_abi) {
+                                eff = facts::effect_set_join(eff, facts::EffectSet {
+                                    allocation: facts::EffectValue::Unknown,
+                                    syscall: facts::EffectValue::Unknown,
+                                    unsafe_op: facts::EffectValue::Unknown
+                                });
+                            } else {
+                                let target = module.icf_canonical(inode.operand);
+                                if fn_by_id.get(name_id(target)) |ci| {
+                                    edges.push(var scratch, ci);
+                                } else {
+                                    let cname = name_text(module.names, target);
+                                    eff = facts::effect_set_join(eff, builtin_effects(cname.as_bytes()));
+                                }
+                            }
+                        } else if inode.op == Op::CallIndirect {
+                            if inode.args.get(0) |callee_val| {
+                                var targets = array::new<Name>(var fn_r);
+                                if resolve_local_indirect_targets(var fn_r, module, defs, callee_val, var targets) {
+                                    for 0..targets.len() |ti| {
+                                        let tname = module.icf_canonical(targets.get_or_panic(ti));
+                                        if fn_by_id.get(name_id(tname)) |ci| {
+                                            edges.push(var scratch, ci);
+                                        } else {
+                                            eff = facts::effect_set_join(eff, facts::effect_set_unknown());
+                                        }
+                                    }
+                                } else {
+                                    eff = facts::effect_set_join(eff, facts::effect_set_unknown());
+                                }
+                            } else {
+                                eff = facts::effect_set_join(eff, facts::effect_set_unknown());
+                            }
+                        }
+                        for 0..inode.cleanups.len() |cli| {
+                            let cl = inode.cleanups.get_or_panic(cli);
+                            if cl.op == Op::Call {
+                                if !is_empty(cl.extern_abi) {
+                                    eff = facts::effect_set_join(eff, facts::effect_set_unknown());
+                                } else {
+                                    let target = module.icf_canonical(cl.operand);
+                                    if fn_by_id.get(name_id(target)) |ci| {
+                                        edges.push(var scratch, ci);
+                                    } else {
+                                        let cname = name_text(module.names, target);
+                                        eff = facts::effect_set_join(eff, builtin_effects(cname.as_bytes()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            local_eff.push(var scratch, eff);
+        }
+        edge_starts.push(var scratch, edges.len());
+
+        var disc = array::with_capacity<i64>(var scratch, count);
+        var low = array::with_capacity<i64>(var scratch, count);
+        var on_stack = array::with_capacity<bool>(var scratch, count);
+        var comp_of = array::with_capacity<i64>(var scratch, count);
+        var reach_eff = array::with_capacity<facts::EffectSet>(var scratch, count);
+        for 0..count |fi| {
+            disc.push(var scratch, -1);
+            low.push(var scratch, 0);
+            on_stack.push(var scratch, false);
+            comp_of.push(var scratch, -1);
+            reach_eff.push(var scratch, local_eff.get_or_panic(fi));
+        }
+        var dfs_v = array::new<i64>(var scratch);
+        var dfs_e = array::new<i64>(var scratch);
+        var tarjan = array::new<i64>(var scratch);
+        var scc_members = array::new<i64>(var scratch);
+        var timer = 0;
+        var comp_count = 0;
+        for 0..count |root| {
+            if disc.get_or_panic(root) >= 0 {
+                continue;
+            }
+            disc[root] = timer;
+            low[root] = timer;
+            timer = timer + 1;
+            on_stack[root] = true;
+            tarjan.push(var scratch, root);
+            dfs_v.push(var scratch, root);
+            dfs_e.push(var scratch, edge_starts.get_or_panic(root));
+            while dfs_v.len() > 0 {
+                let top = dfs_v.len() - 1;
+                let v = dfs_v.get_or_panic(top);
+                let ei = dfs_e.get_or_panic(top);
+                if ei < edge_starts.get_or_panic(v + 1) {
+                    dfs_e[top] = ei + 1;
+                    let w = edges.get_or_panic(ei);
+                    if disc.get_or_panic(w) < 0 {
+                        disc[w] = timer;
+                        low[w] = timer;
+                        timer = timer + 1;
+                        on_stack[w] = true;
+                        tarjan.push(var scratch, w);
+                        dfs_v.push(var scratch, w);
+                        dfs_e.push(var scratch, edge_starts.get_or_panic(w));
+                    } else if on_stack.get_or_panic(w) {
+                        let dw = disc.get_or_panic(w);
+                        if dw < low.get_or_panic(v) {
+                            low[v] = dw;
+                        }
+                    }
+                    continue;
+                }
+                let _ = dfs_v.pop();
+                let _ = dfs_e.pop();
+                if dfs_v.len() > 0 {
+                    let parent = dfs_v.get_or_panic(dfs_v.len() - 1);
+                    let lv = low.get_or_panic(v);
+                    if lv < low.get_or_panic(parent) {
+                        low[parent] = lv;
+                    }
+                }
+                if low.get_or_panic(v) == disc.get_or_panic(v) {
+                    while scc_members.pop() |_| {}
+                    while tarjan.pop() |member| {
+                        on_stack[member] = false;
+                        comp_of[member] = comp_count;
+                        scc_members.push(var scratch, member);
+                        if member == v {
+                            break;
+                        }
+                    }
+                    var combined = facts::effect_set_no();
+                    for 0..scc_members.len() |mi| {
+                        let m = scc_members.get_or_panic(mi);
+                        combined = facts::effect_set_join(combined, local_eff.get_or_panic(m));
+                        for edge_starts.get_or_panic(m)..edge_starts.get_or_panic(m + 1) |edge_i| {
+                            let target = edges.get_or_panic(edge_i);
+                            if comp_of.get_or_panic(target) != comp_count {
+                                combined = facts::effect_set_join(combined, reach_eff.get_or_panic(target));
+                            }
+                        }
+                    }
+                    for 0..scc_members.len() |mi| {
+                        let m = scc_members.get_or_panic(mi);
+                        reach_eff[m] = combined;
+                    }
+                    comp_count = comp_count + 1;
+                }
+            }
+        }
+
+        for 0..count |fi| {
+            let f = module.functions.get_or_panic(fi);
+            let fnode = module.function_nodes.at(f.node);
+            let fname = name_text(module.names, fnode.name);
+            out.set_effects(fname.as_bytes(), local_eff.get_or_panic(fi), reach_eff.get_or_panic(fi));
+        }
+    }
+    return;
+}

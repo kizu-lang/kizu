@@ -1,3 +1,4 @@
+import compiler::internal::facts;
 import std::array;
 import std::map;
 import std::mem;
@@ -137,18 +138,189 @@ fn (var self: VecEmitter) fresh_block(var r: mem::Region, var module: Module, fu
     return module.add_block(var r, function, name);
 }
 
+fn is_vec_loop_header(
+    preds: array::Array<array::Array<i64>>, tree: DominatorTree, header: i64
+) -> bool {
+    if preds.at(header) |incoming| {
+        var i = 0;
+        while incoming.get(i) |p| {
+            i = i + 1;
+            if tree.dominates(header, p) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn diagnose_vec_plan_rejection(
+    var r: mem::Region, module: Module, blocks: BlockIndex, defs: map::Map<i64, Instr>, loop: VecLoop
+) -> facts::Reason {
+    var groups = array::new<AddrGroup>(var r);
+    var ops = array::new<VecOp>(var r);
+    if !vec_linearize_body(var r, module, blocks, defs, loop, var groups, var ops) {
+        return facts::Reason::UnsupportedOperation;
+    }
+    if groups.len() == 0 or ops.len() == 0 {
+        return facts::Reason::UnsupportedOperation;
+    }
+    var gi = 0;
+    while groups.get(gi) |g| {
+        gi = gi + 1;
+        if g.has_write {
+            if g.write_count > 1 or g.saw_write_before_read {
+                return facts::Reason::MemoryDependence;
+            }
+            if g.has_read and g.min_off < g.write_off {
+                return facts::Reason::MemoryDependence;
+            }
+        }
+    }
+    var has_f32 = false;
+    var has_f64 = false;
+    var has_i32 = false;
+    var has_byte = false;
+    var oi = 0;
+    while ops.get(oi) |op| {
+        oi = oi + 1;
+        let t = if op.kind == VecOpKind::Store {
+            groups.get_or_panic(op.group).elem_type
+        } else if op.kind == VecOpKind::Compare {
+            op.a.type_name
+        } else {
+            op.result.type_name
+        };
+        if module.names.is(t, "f32") { has_f32 = true; }
+        else if module.names.is(t, "f64") { has_f64 = true; }
+        else if module.names.is(t, "i32") or module.names.is(t, "u32") { has_i32 = true; }
+        else if module.names.is(t, "u8") or module.names.is(t, "i8") or module.names.is(t, "bool") { has_byte = true; }
+    }
+    var vf = 0;
+    if has_f32 or has_i32 {
+        vf = 4;
+    } else if has_f64 and !has_byte {
+        vf = 2;
+    } else if has_byte {
+        vf = 16;
+    } else {
+        return facts::Reason::UnsupportedElementType;
+    }
+    var uses_f64_split = false;
+    oi = 0;
+    while ops.get(oi) |op| {
+        oi = oi + 1;
+        if !vec_op_supported(module, defs, groups, op, vf, var uses_f64_split) {
+            return facts::Reason::UnsupportedOperation;
+        }
+        if op.kind == VecOpKind::Load {
+            let g = groups.get_or_panic(op.group);
+            if vf == 4 and (g.elem_bytes == 1 or g.elem_bytes == 2) {
+                if !vec_narrow_load_only_widens(module, ops, op.result.name) {
+                    return facts::Reason::UnsupportedElementType;
+                }
+            }
+        }
+        if op.kind == VecOpKind::Store {
+            let g = groups.get_or_panic(op.group);
+            if vf == 4 and (g.elem_bytes == 1 or g.elem_bytes == 2) {
+                if !vec_narrow_store_from_i32(module, ops, op.a.name) {
+                    return facts::Reason::UnsupportedElementType;
+                }
+            }
+        }
+        if op.kind == VecOpKind::Cast and vf == 4 {
+            let src_t = op.a.type_name;
+            let dst_t = op.result.type_name;
+            let src_32 = module.names.is(src_t, "i32") or module.names.is(src_t, "u32");
+            let dst_narrow = module.names.is(dst_t, "u8") or module.names.is(dst_t, "i8") or
+                module.names.is(dst_t, "u16") or module.names.is(dst_t, "i16");
+            if src_32 and dst_narrow {
+                if !vec_narrow_cast_only_stores(module, groups, ops, op.result.name, dst_t) {
+                    return facts::Reason::UnsupportedElementType;
+                }
+            }
+        }
+    }
+    var ri = 0;
+    while loop.reductions.get(ri) |red| {
+        ri = ri + 1;
+        if red.kind == VecRedKind::CountIf or red.kind == VecRedKind::CountIfNot {
+            if vf != 16 and vf != 4 {
+                return facts::Reason::ReductionUnsupported;
+            }
+        } else {
+            if vf != 4 or (!module.names.is(red.phi_val.type_name, "i32") and !module.names.is(red.phi_val.type_name, "u32")) {
+                return facts::Reason::ReductionUnsupported;
+            }
+        }
+    }
+    if vec_const_i64(module, defs, loop.iv_start) |sv| {
+        if vec_const_i64(module, defs, loop.iv_end) |ev| {
+            if ev - sv < vf {
+                return facts::Reason::TripCountTooSmall;
+            }
+        }
+    }
+    return facts::Reason::TransformationLimit;
+}
+
+fn diagnose_vec_loop_rejection(
+    var r: mem::Region, module: Module, blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>, tree: DominatorTree, defs: map::Map<i64, Instr>, header: i64
+) -> facts::Reason {
+    if analyze_vec_loop(var r, module, blocks, preds, tree, defs, header) |found| {
+        return diagnose_vec_plan_rejection(var r, module, blocks, defs, found);
+    }
+    let header_block = blocks.block_at(header);
+    let header_term = module.block_terminator(header_block);
+    if header_term.op != TermOp::Branch {
+        return facts::Reason::UnsupportedLoopShape;
+    }
+    if preds.at(header) |incoming| {
+        if incoming.len() != 2 {
+            return facts::Reason::UnsupportedLoopShape;
+        }
+    }
+    let cond_instr = defs.get(name_id(header_term.cond.name)) orelse return facts::Reason::UnsupportedInduction;
+    let cond_node = module.instrs.at(cond_instr.node);
+    if cond_node.op != Op::Binary or !module.names.is(cond_node.operand, "<") or cond_node.args.len() != 2 {
+        return facts::Reason::UnsupportedInduction;
+    }
+    return facts::Reason::UnsupportedLoopShape;
+}
+
 fn vectorize_loops_in_region(var r: mem::Region, var module: Module) -> void {
+    var flog = facts::empty_fact_log();
+    defer flog.free_page();
+    vectorize_loops_in_region_core<false>(var r, var module, var flog);
+    return;
+}
+
+fn vectorize_loops_in_region_core<collect: bool>(
+    var r: mem::Region, var module: Module, var flog: facts::FactLog in _
+) -> void {
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
+        var fn_log = empty_ir_fn_log();
+        defer fn_log.free_page();
         region scratch(r) {
-            vectorize_loops_in(var r, var scratch, var module, function);
+            vectorize_loops_in_core<collect>(var r, var scratch, var module, function, var fn_log);
+        }
+        comptime if collect {
+            flush_ir_fn_log_to_fact_log(module, module.function_name(function), fn_log, var flog);
         }
     }
     return;
 }
 
-fn vectorize_loops_in(var r: mem::Region, var scratch: mem::Region, var module: Module in r, function: Function) -> void {
+fn vectorize_loops_in_core<collect: bool>(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, function: Function,
+    var fn_log: IrFnLog in _
+) -> void {
+    comptime if collect {
+        fn_log.push_mark(facts::PassId::IrLoopVectorize, facts::PassStatus::Ran, facts::Reason::None);
+    }
     var vectorized = map::new<i64, bool>(var scratch);
     var round = 0;
     while round < 32 {
@@ -172,6 +344,24 @@ fn vectorize_loops_in(var r: mem::Region, var scratch: mem::Region, var module: 
                                 let _ = vectorized.put(var scratch, name_id(header_name), true);
                                 let vec_header = emit_vectorized_loop(var r, var attempt, var module, function, blocks, defs, found, plan);
                                 let _ = vectorized.put(var scratch, name_id(vec_header), true);
+                                comptime if collect {
+                                    let detail = if found.reductions.len() > 0 {
+                                        facts::DetailKind::VecSimdReduction
+                                    } else {
+                                        facts::DetailKind::VecSimd
+                                    };
+                                    var ev = facts::raw_event(
+                                        facts::PassId::IrLoopVectorize,
+                                        facts::make_site(header, -1, 0),
+                                        facts::Outcome::Applied,
+                                        facts::Reason::None,
+                                        detail
+                                    );
+                                    ev.aux0 = plan.vf;
+                                    ev.aux1 = plan.unroll;
+                                    ev.aux2 = 0;
+                                    fn_log.push_event(ev);
+                                }
                                 changed = true;
                             }
                         }
@@ -185,6 +375,34 @@ fn vectorize_loops_in(var r: mem::Region, var scratch: mem::Region, var module: 
         }
         if !changed {
             break;
+        }
+    }
+    comptime if collect {
+        region rej_r(scratch) {
+            let blocks = block_index(var rej_r, module, function);
+            if blocks.len() >= 3 {
+                let preds = block_predecessors(var rej_r, module, function, blocks);
+                let tree = build_dominator_tree(var rej_r, module, function, blocks, preds);
+                let defs = instr_definitions(var rej_r, module, function);
+                var header = 1;
+                while header < blocks.len() {
+                    let header_name = blocks.name_at(header);
+                    if !vectorized.contains(name_id(header_name)) and is_vec_loop_header(preds, tree, header) {
+                        region diag_r(rej_r) {
+                            let reason = diagnose_vec_loop_rejection(var diag_r, module, blocks, preds, tree, defs, header);
+                            let ev = facts::raw_event(
+                                facts::PassId::IrLoopVectorize,
+                                facts::make_site(header, -1, 0),
+                                facts::Outcome::Rejected,
+                                reason,
+                                facts::DetailKind::None
+                            );
+                            fn_log.push_event(ev);
+                        }
+                    }
+                    header = header + 1;
+                }
+            }
         }
     }
     return;

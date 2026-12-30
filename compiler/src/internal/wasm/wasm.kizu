@@ -1,5 +1,6 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
+import compiler::internal::facts;
 import compiler::internal::ir;
 import compiler::internal::typ;
 import std::arena;
@@ -199,12 +200,122 @@ pub fn emit_browser_binary_in_region(
     return emit_format_in_region(var r, module, var out, WasmFormat::Binary, WasmTarget::Browser);
 }
 
+pub fn emit_with_facts(
+    var r: mem::Region,
+    module: ir::Module,
+    var out: string::String,
+    var facts_out: facts::BuildFacts
+) -> ?diagnostic::Diagnostic {
+    return emit_format_with_facts(var r, module, var out, WasmFormat::Text, WasmTarget::Wasi, var facts_out);
+}
+
+pub fn emit_binary_with_facts(
+    var r: mem::Region,
+    module: ir::Module,
+    var out: string::String,
+    var facts_out: facts::BuildFacts
+) -> ?diagnostic::Diagnostic {
+    return emit_format_with_facts(var r, module, var out, WasmFormat::Binary, WasmTarget::Wasi, var facts_out);
+}
+
+pub fn emit_browser_with_facts(
+    var r: mem::Region,
+    module: ir::Module,
+    var out: string::String,
+    var facts_out: facts::BuildFacts
+) -> ?diagnostic::Diagnostic {
+    return emit_format_with_facts(var r, module, var out, WasmFormat::Text, WasmTarget::Browser, var facts_out);
+}
+
+pub fn emit_browser_binary_with_facts(
+    var r: mem::Region,
+    module: ir::Module,
+    var out: string::String,
+    var facts_out: facts::BuildFacts
+) -> ?diagnostic::Diagnostic {
+    return emit_format_with_facts(var r, module, var out, WasmFormat::Binary, WasmTarget::Browser, var facts_out);
+}
+
 fn emit_format_in_region(
     var r: mem::Region,
     module: ir::Module,
     var out: string::String,
     format: WasmFormat,
     target: WasmTarget
+) -> ?diagnostic::Diagnostic {
+    var cs = empty_wasm_code_sizes();
+    defer cs.free_page();
+    return emit_format_in_region_core<false>(var r, module, var out, format, target, var cs);
+}
+
+fn emit_format_with_facts(
+    var r: mem::Region,
+    module: ir::Module,
+    var out: string::String,
+    format: WasmFormat,
+    target: WasmTarget,
+    var facts_out: facts::BuildFacts
+) -> ?diagnostic::Diagnostic {
+    region scratch(r) {
+        var cs = empty_wasm_code_sizes();
+        defer cs.free_page();
+        if emit_format_in_region_core<true>(var r, module, var out, format, target, var cs) |failed| {
+            return move failed;
+        }
+        if format == WasmFormat::Binary {
+            var emitter_names = new_wasm_emitter(var scratch, target, stack_size());
+            var sym_to_ir = map::new<[]u8, ir::Name>(var scratch);
+            for 0..module.functions.len() |fi| {
+                let f = module.functions.get_or_panic(fi);
+                let fnode = module.function_nodes.at(f.node);
+                if fnode.blocks.len() == 0 {
+                    continue;
+                }
+                let sym = emitter_names.own(var scratch, module, fnode.name);
+                let sym_text = emitter_names.names.at(sym);
+                let sym_bytes = sym_text.as_bytes();
+                var dollar = string::from_bytes(var scratch, "$");
+                dollar.append_bytes(var scratch, sym_bytes);
+                let dollar_bytes = dollar.as_bytes();
+                let _ = sym_to_ir.put(var scratch, dollar_bytes, fnode.name);
+            }
+            let all_names = cs.name_bytes.as_slice();
+            var synth_buf = string::new(var scratch);
+            for 0..cs.sizes.len() |ci| {
+                let start = cs.name_starts.get_or_panic(ci);
+                let length = cs.name_lens.get_or_panic(ci);
+                let cbytes = all_names[start..start + length];
+                let sz = cs.sizes.get_or_panic(ci);
+                if sym_to_ir.get(cbytes) |ir_name_id| {
+                    let ir_text = ir::name_text(module.names, ir_name_id);
+                    let ir_bytes = ir_text.as_bytes();
+                    facts_out.set_code_bytes(ir_bytes, sz);
+                } else {
+                    let tail = if mem::len(cbytes) > 0 and cbytes[0] == '$' {
+                        cbytes[1..mem::len(cbytes)]
+                    } else {
+                        cbytes
+                    };
+                    synth_buf.clear();
+                    synth_buf.append_bytes(var scratch, "synthetic::wasm::");
+                    synth_buf.append_bytes(var scratch, tail);
+                    let sbytes = synth_buf.as_bytes();
+                    let _ = facts_out.ensure_function(var r, sbytes, "", "baseline", facts::FunctionState::Emitted, true);
+                    facts_out.set_code_bytes(sbytes, sz);
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn emit_format_in_region_core<collect: bool>(
+    var r: mem::Region,
+    module: ir::Module,
+    var out: string::String,
+    format: WasmFormat,
+    target: WasmTarget,
+    var code_sizes: WasmCodeSizes in _
 ) -> ?diagnostic::Diagnostic {
     let entry = module.function_named("main") orelse return diagnostic::from_text_in(
         var r, diagnostic::Severity::Error, ast::zero_span(),
@@ -224,12 +335,14 @@ fn emit_format_in_region(
             if emitter.emit_module(var work, module, main) |failed| {
                 return failed.clone(var r);
             }
-            let failure = emitter.render(var work, var r, format, var out, var capacity);
-            if mem::len(failure) != 0 {
-                return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), failure);
+            if render_wasm_core<collect>(var emitter, var work, var r, format, var out, var capacity, var code_sizes) |failed| {
+                return move failed;
             }
             if capacity == emitter.stack_capacity {
                 return null;
+            }
+            comptime if collect {
+                code_sizes.clear_page();
             }
         }
     }
@@ -290,16 +403,18 @@ fn new_wasm_emitter(var r: mem::Region, target: WasmTarget, capacity: i64) -> Em
     };
 }
 
-fn (var emitter: Emitter in scratch) render(
+fn render_wasm_core<collect: bool>(
+    var emitter: Emitter in scratch,
     var scratch: mem::Region,
     var r: mem::Region,
     format: WasmFormat,
     var out: string::String in r,
-    var capacity: i64
-) -> []u8 {
+    var capacity: i64,
+    var code_sizes: WasmCodeSizes in _
+) -> ?diagnostic::Diagnostic in r {
     let parsed = build_wasm_module(var scratch, emitter.names, emitter.out);
     match parsed {
-        Error => return "wasm error: invalid generated WAT",
+        Error => return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), "wasm error: invalid generated WAT"),
         Module(lowered) => {
             var retained = move lowered;
             var error_strings = array::new<i64>(var scratch);
@@ -317,23 +432,29 @@ fn (var emitter: Emitter in scratch) render(
             let required = required_stack_capacity(need);
             if required > emitter.stack_capacity {
                 capacity = required;
-                return "";
+                return null;
             }
             if format == WasmFormat::Text {
                 var encoded = string::new(var scratch);
                 if !render_wasm_binary(var scratch, retained, var encoded) {
-                    return "wasm error: invalid generated module";
+                    return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), "wasm error: invalid generated module");
                 }
                 render_wasm_wat(var r, retained, var out);
-                return "";
+                return null;
             }
-            if !render_wasm_binary(var r, retained, var out) {
-                return "wasm error: invalid generated module";
+            comptime if collect {
+                if !render_wasm_binary_with_sizes(var r, retained, var out, var code_sizes) {
+                    return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), "wasm error: invalid generated module");
+                }
+            } else {
+                if !render_wasm_binary(var r, retained, var out) {
+                    return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), "wasm error: invalid generated module");
+                }
             }
-            return "";
+            return null;
         },
     }
-    return "";
+    return null;
 }
 
 struct DataRef {

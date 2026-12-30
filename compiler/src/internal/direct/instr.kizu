@@ -1,4 +1,5 @@
 import compiler::internal::diagnostic;
+import compiler::internal::facts;
 import compiler::internal::hostabi;
 import compiler::internal::ir;
 import compiler::internal::stdtarget;
@@ -3354,7 +3355,105 @@ fn (var self: Selector) run_cleanups(var mem_r: mem::Region, module: ir::Module,
     return null;
 }
 
-fn (var self: Selector) select_terminator(var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> ?diagnostic::Diagnostic {
+fn note_vec_reason(var self: Selector, reason: facts::Reason) -> void {
+    if self.last_vec_reason == facts::Reason::None or
+        (self.last_vec_reason == facts::Reason::UnsupportedLoopShape and reason != facts::Reason::None) {
+        self.last_vec_reason = reason;
+    }
+    return;
+}
+
+fn is_direct_loop_header(self: Selector, module: ir::Module, from: ir::Name, target: ir::Name) -> bool {
+    let header = self.block(target);
+    if header <= 0 or (self.preds.get(header) orelse 0) != 2 or !self.has_phis(module, target) {
+        return false;
+    }
+    let ir_block = self.ir_blocks.get(header) orelse return false;
+    let node = module.blocks.at(ir_block.node);
+    let first = node.instrs.get(0) orelse return false;
+    let phi = module.instrs.at(first.node);
+    if phi.op != ir::Op::Phi or phi.incoming.len() != 2 {
+        return false;
+    }
+    var has_from = false;
+    var other = ir::empty_name();
+    for 0..2 |i| {
+        let inc = phi.incoming.get_or_panic(i);
+        if ir::same_name(inc.block, from) {
+            has_from = true;
+        } else {
+            other = inc.block;
+        }
+    }
+    if !has_from or ir::is_empty(other) {
+        return false;
+    }
+    let other_blk = self.block(other);
+    return other_blk >= header;
+}
+
+fn try_vectorize_entry_core<collect: bool>(
+    var self: Selector, var mem_r: mem::Region, module: ir::Module,
+    from: ir::Name, target: ir::Name, packed_edge: bool
+) -> bool {
+    comptime if collect {
+        self.last_vec_kind = facts::DetailKind::None;
+        self.last_vec_lanes = 0;
+        self.last_vec_guarded = 0;
+        self.last_vec_reason = facts::Reason::None;
+    }
+    let x86_target = is_x86(self.arch);
+    var ok = vectorize_int_entry_core<collect>(var self, var mem_r, module, from, target, x86_target);
+    if !ok {
+        ok = vectorize_entry_core<collect>(var self, var mem_r, module, from, target, packed_edge);
+    }
+    if !ok and !x86_target {
+        ok = vectorize_int_entry_core<collect>(var self, var mem_r, module, from, target, true);
+    }
+    comptime if collect {
+        let header = self.block(target);
+        if header >= 0 {
+            while self.vec_seen_headers.len() <= header {
+                self.vec_seen_headers.push(var mem_r, false);
+            }
+            if ok {
+                self.vec_seen_headers[header] = true;
+                let is_simd = self.last_vec_kind == facts::DetailKind::VecSimd or
+                    self.last_vec_kind == facts::DetailKind::VecSimdReduction or
+                    self.last_vec_kind == facts::DetailKind::VecPackedFloat;
+                var ev = facts::raw_event(
+                    facts::PassId::DirectLoopVectorize,
+                    facts::make_site(header, -1, 0),
+                    if is_simd { facts::Outcome::Applied } else { facts::Outcome::Rejected },
+                    if is_simd { facts::Reason::None } else { facts::Reason::CostModel },
+                    self.last_vec_kind
+                );
+                ev.aux0 = self.last_vec_lanes;
+                ev.aux1 = 0;
+                ev.aux2 = self.last_vec_guarded;
+                self.facts_events.push(var mem_r, ev);
+            } else if !self.vec_seen_headers.get_or_panic(header) and is_direct_loop_header(self, module, from, target) {
+                self.vec_seen_headers[header] = true;
+                let rej = if self.last_vec_reason != facts::Reason::None {
+                    self.last_vec_reason
+                } else {
+                    facts::Reason::UnsupportedLoopShape
+                };
+                let ev = facts::raw_event(
+                    facts::PassId::DirectLoopVectorize,
+                    facts::make_site(header, -1, 0),
+                    facts::Outcome::Rejected,
+                    rej,
+                    facts::DetailKind::None
+                );
+                self.facts_events.push(var mem_r, ev);
+            }
+        }
+    }
+    return ok;
+}
+
+fn select_terminator_core<collect: bool>(var self: Selector, var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> ?diagnostic::Diagnostic {
     if module.debug_info {
         self.func.loc_id = self.debug_location(var mem_r, term.span);
     }
@@ -3369,13 +3468,7 @@ fn (var self: Selector) select_terminator(var mem_r: mem::Region, module: ir::Mo
                 return move failed;
             }
             if self.vector_candidate {
-                if self.vectorize_int_entry(var mem_r, module, block_name, term.target, is_x86(self.arch)) {
-                    return null;
-                }
-                if self.vectorize_entry(var mem_r, module, block_name, term.target, false) {
-                    return null;
-                }
-                if !is_x86(self.arch) and self.vectorize_int_entry(var mem_r, module, block_name, term.target, true) {
+                if try_vectorize_entry_core<collect>(var self, var mem_r, module, block_name, term.target, false) {
                     return null;
                 }
             }
@@ -3383,7 +3476,7 @@ fn (var self: Selector) select_terminator(var mem_r: mem::Region, module: ir::Mo
             return null;
         },
         Branch => {
-            if self.if_convert(var mem_r, module, block_name, term) {
+            if if_convert_core<collect>(var self, var mem_r, module, block_name, term) {
                 return null;
             }
             if self.join_select(var mem_r, module, block_name, term) {
@@ -3392,8 +3485,8 @@ fn (var self: Selector) select_terminator(var mem_r: mem::Region, module: ir::Mo
             if self.return_select(var mem_r, module, block_name, term) {
                 return null;
             }
-            let taken = self.edge_block(var mem_r, module, block_name, term.target) orelse return self.fail(var mem_r, module, "branch target", term.target);
-            let other = self.edge_block(var mem_r, module, block_name, term.else_target) orelse return self.fail(var mem_r, module, "branch target", term.else_target);
+            let taken = edge_block_core<collect>(var self, var mem_r, module, block_name, term.target) orelse return self.fail(var mem_r, module, "branch target", term.target);
+            let other = edge_block_core<collect>(var self, var mem_r, module, block_name, term.else_target) orelse return self.fail(var mem_r, module, "branch target", term.else_target);
             return self.branch_on(var mem_r, module, term.cond, taken, other);
         },
         Unreachable => {
@@ -3405,7 +3498,7 @@ fn (var self: Selector) select_terminator(var mem_r: mem::Region, module: ir::Mo
     }
 }
 
-fn (var self: Selector) edge_block(var mem_r: mem::Region, module: ir::Module, from: ir::Name, target: ir::Name) -> ?i64 {
+fn edge_block_core<collect: bool>(var self: Selector, var mem_r: mem::Region, module: ir::Module, from: ir::Name, target: ir::Name) -> ?i64 {
     let block = self.block(target);
     if block < 0 {
         return null;
@@ -3422,13 +3515,7 @@ fn (var self: Selector) edge_block(var mem_r: mem::Region, module: ir::Module, f
     }
     var vectorized = false;
     if self.vector_candidate {
-        vectorized = self.vectorize_int_entry(var mem_r, module, from, target, is_x86(self.arch));
-        if !vectorized {
-            vectorized = self.vectorize_entry(var mem_r, module, from, target, true);
-        }
-        if !vectorized and !is_x86(self.arch) {
-            vectorized = self.vectorize_int_entry(var mem_r, module, from, target, true);
-        }
+        vectorized = try_vectorize_entry_core<collect>(var self, var mem_r, module, from, target, true);
     }
     if !vectorized {
         self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), block, 0 - 1);
@@ -4021,7 +4108,7 @@ fn (var self: Selector) fold_short_circuit(var mem_r: mem::Region, cond: Val, a:
     return folded.cond;
 }
 
-fn (var self: Selector) range_branch(var mem_r: mem::Region, module: ir::Module, join: i64, value: ir::Name, cond: Cond) -> bool {
+fn range_branch_core<collect: bool>(var self: Selector, var mem_r: mem::Region, module: ir::Module, join: i64, value: ir::Name, cond: Cond) -> bool {
     if self.uses(value) != 1 {
         return false;
     }
@@ -4049,8 +4136,8 @@ fn (var self: Selector) range_branch(var mem_r: mem::Region, module: ir::Module,
         }
         let next = node.terminator;
         if next.op == ir::TermOp::Branch and ir::same_name(next.cond.name, condition) {
-            let yes = self.edge_block(var mem_r, module, node.name, next.target) orelse return false;
-            let no = self.edge_block(var mem_r, module, node.name, next.else_target) orelse return false;
+            let yes = edge_block_core<collect>(var self, var mem_r, module, node.name, next.target) orelse return false;
+            let no = edge_block_core<collect>(var self, var mem_r, module, node.name, next.else_target) orelse return false;
             self.func.end(self.current, Term::Flags, flags, reg_none(), yes, no);
             var absorbed = join;
             while absorbed != current {
@@ -4071,7 +4158,7 @@ fn (var self: Selector) range_branch(var mem_r: mem::Region, module: ir::Module,
     return false;
 }
 
-fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> bool {
+fn if_convert_core<collect: bool>(var self: Selector, var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> bool {
     let taken = self.block(term.target);
     let other = self.block(term.else_target);
     if taken < 0 or other < 0 or taken == other {
@@ -4174,7 +4261,7 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
             }
             if single_phi {
                 if self.fold_short_circuit(var mem_r, cond_held, a, b, sides_from) |folded| {
-                    if self.range_branch(var mem_r, module, join, phi.result.name, folded) {
+                    if range_branch_core<collect>(var self, var mem_r, module, join, phi.result.name, folded) {
                         if side_taken >= 0 {
                             self.absorbed[side_taken] = true;
                         }

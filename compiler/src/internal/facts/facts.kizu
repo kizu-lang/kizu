@@ -1,0 +1,847 @@
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+pub enum FunctionState {
+    Emitted,
+    IcfAlias,
+    Removed,
+    External,
+}
+
+pub fn function_state_name(state: FunctionState) -> []u8 {
+    return match state {
+        Emitted => "emitted",
+        IcfAlias => "icf_alias",
+        Removed => "removed",
+        External => "external",
+    };
+}
+
+pub enum EffectValue {
+    No,
+    Unknown,
+    Yes,
+}
+
+pub fn effect_value_name(value: EffectValue) -> []u8 {
+    return match value {
+        No => "no",
+        Unknown => "unknown",
+        Yes => "yes",
+    };
+}
+
+pub fn effect_join(left: EffectValue, right: EffectValue) -> EffectValue {
+    if left == EffectValue::Yes or right == EffectValue::Yes {
+        return EffectValue::Yes;
+    }
+    if left == EffectValue::Unknown or right == EffectValue::Unknown {
+        return EffectValue::Unknown;
+    }
+    return EffectValue::No;
+}
+
+pub struct EffectSet {
+    pub allocation: EffectValue,
+    pub syscall: EffectValue,
+    pub unsafe_op: EffectValue,
+}
+
+pub fn effect_set_no() -> EffectSet {
+    return EffectSet {
+        allocation: EffectValue::No,
+        syscall: EffectValue::No,
+        unsafe_op: EffectValue::No
+    };
+}
+
+pub fn effect_set_unknown() -> EffectSet {
+    return EffectSet {
+        allocation: EffectValue::Unknown,
+        syscall: EffectValue::Unknown,
+        unsafe_op: EffectValue::Unknown
+    };
+}
+
+pub fn effect_set_join(left: EffectSet, right: EffectSet) -> EffectSet {
+    return EffectSet {
+        allocation: effect_join(left.allocation, right.allocation),
+        syscall: effect_join(left.syscall, right.syscall),
+        unsafe_op: effect_join(left.unsafe_op, right.unsafe_op)
+    };
+}
+
+pub struct AbiPartFact {
+    pub index: i64,
+    pub kind_code: i64,
+    pub size: i64,
+    pub align: i64,
+    pub words: i64,
+}
+
+pub struct AbiPlanFact {
+    pub eligible: bool,
+    pub result: AbiPartFact,
+    pub params: array::Array<AbiPartFact>,
+    pub gp_limit: i64,
+    pub gp_used: i64,
+    pub fp_used: i64,
+    pub stack_words: i64,
+}
+
+pub fn empty_abi_plan(var r: mem::Region) -> AbiPlanFact {
+    return AbiPlanFact {
+        eligible: false,
+        result: AbiPartFact { index: -1, kind_code: 0, size: 0, align: 0, words: 0 },
+        params: array::new<AbiPartFact>(var r),
+        gp_limit: 0,
+        gp_used: 0,
+        fp_used: 0,
+        stack_words: 0
+    };
+}
+
+pub struct TargetInfo {
+    pub triple: string::String,
+    pub cpu: string::String,
+    pub opt: string::String,
+    pub debug: bool,
+    pub emit: string::String,
+    pub is_native: bool,
+    pub is_wasm: bool,
+}
+
+pub struct DecisionEvent {
+    pub pass: PassId,
+    pub site: Site,
+    pub outcome: Outcome,
+    pub reason: Reason,
+    pub detail: DetailKind,
+    pub aux0: i64,
+    pub aux1: i64,
+    pub aux2: i64,
+    pub aux3: i64,
+    pub aux4: i64,
+    pub aux5: i64,
+    pub detail_text: string::String,
+}
+
+pub struct FunctionFact {
+    pub name: string::String,
+    pub signature: string::String,
+    pub cpu: string::String,
+    pub state: FunctionState,
+    pub synthetic: bool,
+    pub canonical: string::String,
+    pub has_code_bytes: bool,
+    pub code_bytes: i64,
+    pub has_abi: bool,
+    pub abi: AbiPlanFact,
+    pub local_effects: EffectSet,
+    pub reachable_effects: EffectSet,
+    pub pass_status: [10]PassStatus,
+    pub pass_reason: [10]Reason,
+    pub pass_candidates: [10]i64,
+    pub pass_applied: [10]i64,
+    pub pass_rejected: [10]i64,
+    pub events: array::Array<DecisionEvent>,
+}
+
+pub struct BuildFacts {
+    pub target: TargetInfo,
+    pub scope: string::String,
+    pub functions: array::Array<FunctionFact>,
+    by_name: map::Map<[]u8, i64>,
+}
+
+pub fn new_build_facts(
+    var r: mem::Region,
+    triple: []u8,
+    cpu: []u8,
+    opt: []u8,
+    debug: bool,
+    emit: []u8,
+    is_native: bool,
+    is_wasm: bool
+) -> BuildFacts {
+    return BuildFacts {
+        target: TargetInfo {
+            triple: string::from_bytes(var r, triple),
+            cpu: string::from_bytes(var r, cpu),
+            opt: string::from_bytes(var r, opt),
+            debug: debug,
+            emit: string::from_bytes(var r, emit),
+            is_native: is_native,
+            is_wasm: is_wasm
+        },
+        scope: string::from_bytes(var r, "program"),
+        functions: array::new<FunctionFact>(var r),
+        by_name: map::new<[]u8, i64>(var r)
+    };
+}
+
+fn empty_pass_statuses() -> [10]PassStatus {
+    return [10]PassStatus{
+        PassStatus::Unset,
+        PassStatus::Unset,
+        PassStatus::Unset,
+        PassStatus::Unset,
+        PassStatus::Unset,
+        PassStatus::Unset,
+        PassStatus::Unset,
+        PassStatus::Unset,
+        PassStatus::Unset,
+        PassStatus::Unset
+    };
+}
+
+fn empty_pass_reasons() -> [10]Reason {
+    return [10]Reason{
+        Reason::None,
+        Reason::None,
+        Reason::None,
+        Reason::None,
+        Reason::None,
+        Reason::None,
+        Reason::None,
+        Reason::None,
+        Reason::None,
+        Reason::None
+    };
+}
+
+pub fn (var self: BuildFacts) ensure_function(
+    var r: mem::Region,
+    name: []u8,
+    signature: []u8,
+    cpu: []u8,
+    state: FunctionState,
+    synthetic: bool
+) -> i64 {
+    if self.by_name.get(name) |existing| {
+        if self.functions.at_mut(existing) |entry| {
+            if mem::len(signature) > 0 and entry.signature.len() == 0 {
+                entry.signature.append_bytes(var r, signature);
+            }
+            if mem::len(cpu) > 0 and entry.cpu.len() == 0 {
+                entry.cpu.append_bytes(var r, cpu);
+            }
+        }
+        return existing;
+    }
+    let idx = self.functions.len();
+    let entry = FunctionFact {
+        name: string::from_bytes(var r, name),
+        signature: string::from_bytes(var r, signature),
+        cpu: string::from_bytes(var r, cpu),
+        state: state,
+        synthetic: synthetic,
+        canonical: string::from_bytes(var r, name),
+        has_code_bytes: false,
+        code_bytes: 0,
+        has_abi: false,
+        abi: empty_abi_plan(var r),
+        local_effects: effect_set_unknown(),
+        reachable_effects: effect_set_unknown(),
+        pass_status: empty_pass_statuses(),
+        pass_reason: empty_pass_reasons(),
+        pass_candidates: [10]i64{},
+        pass_applied: [10]i64{},
+        pass_rejected: [10]i64{},
+        events: array::new<DecisionEvent>(var r)
+    };
+    self.functions.push(var r, move entry);
+    if self.functions.at(idx) |stored| {
+        let _ = self.by_name.put(var r, stored.name.as_bytes(), idx);
+    }
+    return idx;
+}
+
+pub fn (self: BuildFacts) lookup_function(name: []u8) -> ?i64 {
+    return self.by_name.get(name);
+}
+
+pub fn (var self: BuildFacts) set_function_identity(
+    var r: mem::Region,
+    name: []u8,
+    signature: []u8,
+    cpu: []u8
+) -> void {
+    if self.by_name.get(name) |idx| {
+        if self.functions.at_mut(idx) |entry| {
+            entry.signature.clear();
+            entry.signature.append_bytes(var r, signature);
+            entry.cpu.clear();
+            entry.cpu.append_bytes(var r, cpu);
+        }
+    }
+    return;
+}
+
+pub fn (var self: BuildFacts) set_state(name: []u8, state: FunctionState) -> void {
+    if self.by_name.get(name) |idx| {
+        if self.functions.at_mut(idx) |entry| {
+            entry.state = state;
+        }
+    }
+    return;
+}
+
+pub fn (var self: BuildFacts) set_canonical(var r: mem::Region, name: []u8, canonical: []u8) -> void {
+    if self.by_name.get(name) |idx| {
+        if self.functions.at_mut(idx) |entry| {
+            entry.canonical.clear();
+            entry.canonical.append_bytes(var r, canonical);
+        }
+    }
+    return;
+}
+
+pub fn (var self: BuildFacts) set_code_bytes(name: []u8, bytes: i64) -> void {
+    if self.by_name.get(name) |idx| {
+        if self.functions.at_mut(idx) |entry| {
+            entry.has_code_bytes = true;
+            entry.code_bytes = bytes;
+        }
+    }
+    return;
+}
+
+pub fn (var self: BuildFacts) set_abi(name: []u8, move plan: AbiPlanFact) -> void {
+    if self.by_name.get(name) |idx| {
+        if self.functions.at_mut(idx) |entry| {
+            entry.has_abi = true;
+            entry.abi = move plan;
+        }
+    }
+    return;
+}
+
+pub fn (var self: BuildFacts) set_effects(name: []u8, local: EffectSet, reachable: EffectSet) -> void {
+    if self.by_name.get(name) |idx| {
+        if self.functions.at_mut(idx) |entry| {
+            entry.local_effects = local;
+            entry.reachable_effects = reachable;
+        }
+    }
+    return;
+}
+
+pub struct LogMark {
+    pub fn_start: i64,
+    pub fn_len: i64,
+    pub pass: PassId,
+    pub status: PassStatus,
+    pub reason: Reason,
+}
+
+pub struct LogEvent {
+    pub fn_start: i64,
+    pub fn_len: i64,
+    pub raw: RawEvent,
+    pub text_start: i64,
+    pub text_len: i64,
+}
+
+pub struct FactLog {
+    pub strings: array::Array<u8>,
+    pub marks: array::Array<LogMark>,
+    pub events: array::Array<LogEvent>,
+}
+
+pub fn empty_fact_log() -> FactLog {
+    let page = mem::page_allocator();
+    return FactLog {
+        strings: array::new_alloc<u8>(page),
+        marks: array::new_alloc<LogMark>(page),
+        events: array::new_alloc<LogEvent>(page)
+    };
+}
+
+pub fn (move self: FactLog) free_page() -> void {
+    let page = mem::page_allocator();
+    var held = move self;
+    held.strings.deinit(page);
+    held.marks.deinit(page);
+    held.events.deinit(page);
+    return;
+}
+
+pub fn (var self: FactLog) push_mark(fn_name: []u8, pass: PassId, status: PassStatus, reason: Reason) -> void {
+    let page = mem::page_allocator();
+    let fn_start = self.strings.len();
+    let fn_len = mem::len(fn_name);
+    if self.strings.push_bytes_alloc(page, fn_name) {} else |_| { return; }
+    if self.marks.push_alloc(page, LogMark {
+        fn_start: fn_start,
+        fn_len: fn_len,
+        pass: pass,
+        status: status,
+        reason: reason
+    }) {} else |_| {}
+    return;
+}
+
+pub fn (var self: FactLog) push_event(fn_name: []u8, raw: RawEvent, detail_text: []u8) -> void {
+    let page = mem::page_allocator();
+    let fn_start = self.strings.len();
+    let fn_len = mem::len(fn_name);
+    if self.strings.push_bytes_alloc(page, fn_name) {} else |_| { return; }
+    let text_start = self.strings.len();
+    let text_len = mem::len(detail_text);
+    if text_len > 0 {
+        if self.strings.push_bytes_alloc(page, detail_text) {} else |_| { return; }
+    }
+    if self.events.push_alloc(page, LogEvent {
+        fn_start: fn_start,
+        fn_len: fn_len,
+        raw: raw,
+        text_start: text_start,
+        text_len: text_len
+    }) {} else |_| {}
+    return;
+}
+
+pub fn (self: FactLog) flush_into(var r: mem::Region, var out: BuildFacts) -> void {
+    let all = self.strings.as_bytes();
+    for 0..self.marks.len() |i| {
+        let m = self.marks.get_or_panic(i);
+        let fn_bytes = all[m.fn_start..m.fn_start + m.fn_len];
+        out.mark_pass(fn_bytes, m.pass, m.status, m.reason);
+    }
+    for 0..self.events.len() |i| {
+        let e = self.events.get_or_panic(i);
+        let fn_bytes = all[e.fn_start..e.fn_start + e.fn_len];
+        let text_bytes = if e.text_len > 0 {
+            all[e.text_start..e.text_start + e.text_len]
+        } else {
+            ""
+        };
+        out.add_event(var r, fn_bytes, e.raw, text_bytes);
+    }
+    return;
+}
+
+pub fn (var self: BuildFacts) mark_pass(name: []u8, pass: PassId, status: PassStatus, reason: Reason) -> void {
+    if self.by_name.get(name) |idx| {
+        let pi = pass_index(pass);
+        if self.functions.at_mut(idx) |entry| {
+            entry.pass_status[pi] = status;
+            entry.pass_reason[pi] = reason;
+        }
+    }
+    return;
+}
+
+pub fn (var self: BuildFacts) add_event(
+    var r: mem::Region,
+    name: []u8,
+    raw: RawEvent,
+    detail_text: []u8
+) -> void {
+    let idx = self.by_name.get(name) orelse return;
+    let pi = pass_index(raw.pass);
+    if self.functions.at_mut(idx) |entry| {
+        entry.pass_status[pi] = PassStatus::Ran;
+        entry.pass_reason[pi] = Reason::None;
+        let ev = DecisionEvent {
+            pass: raw.pass,
+            site: raw.site,
+            outcome: raw.outcome,
+            reason: raw.reason,
+            detail: raw.detail,
+            aux0: raw.aux0,
+            aux1: raw.aux1,
+            aux2: raw.aux2,
+            aux3: raw.aux3,
+            aux4: raw.aux4,
+            aux5: raw.aux5,
+            detail_text: string::from_bytes(var r, detail_text)
+        };
+        entry.events.push(var r, move ev);
+    }
+    return;
+}
+
+fn event_same_candidate(left: DecisionEvent, right: DecisionEvent) -> bool {
+    return pass_index(left.pass) == pass_index(right.pass) and
+        left.site.block == right.site.block and
+        left.site.instruction == right.site.instruction and
+        left.site.ordinal == right.site.ordinal;
+}
+
+fn event_before(events: array::Array<DecisionEvent>, left: i64, right: i64) -> bool {
+    if events.at(left) |a| {
+        if events.at(right) |b| {
+            let pa = pass_index(a.pass);
+            let pb = pass_index(b.pass);
+            if pa != pb { return pa < pb; }
+            if a.site.block != b.site.block { return a.site.block < b.site.block; }
+            if a.site.instruction != b.site.instruction { return a.site.instruction < b.site.instruction; }
+            if a.site.ordinal != b.site.ordinal { return a.site.ordinal < b.site.ordinal; }
+            let oa = outcome_rank(a.outcome);
+            let ob = outcome_rank(b.outcome);
+            if oa != ob { return oa < ob; }
+            let ra = reason_rank(a.reason);
+            let rb = reason_rank(b.reason);
+            if ra != rb { return ra < rb; }
+            let da = detail_rank(a.detail);
+            let db = detail_rank(b.detail);
+            if da != db { return da < db; }
+            let cmp = mem::compare(a.detail_text.as_bytes(), b.detail_text.as_bytes());
+            if cmp != 0 { return cmp < 0; }
+            if a.aux0 != b.aux0 { return a.aux0 < b.aux0; }
+            if a.aux1 != b.aux1 { return a.aux1 < b.aux1; }
+            if a.aux2 != b.aux2 { return a.aux2 < b.aux2; }
+            if a.aux3 != b.aux3 { return a.aux3 < b.aux3; }
+            if a.aux4 != b.aux4 { return a.aux4 < b.aux4; }
+            return a.aux5 < b.aux5;
+        }
+    }
+    return false;
+}
+
+fn sift_down_events(var events: array::Array<DecisionEvent>, start: i64, end: i64) -> void {
+    var root = start;
+    while root * 2 + 1 < end {
+        let child = root * 2 + 1;
+        var swap_idx = root;
+        if event_before(events, swap_idx, child) {
+            swap_idx = child;
+        }
+        if child + 1 < end and event_before(events, swap_idx, child + 1) {
+            swap_idx = child + 1;
+        }
+        if swap_idx == root {
+            return;
+        }
+        if events.swap(root, swap_idx) {} else |_| {}
+        root = swap_idx;
+    }
+    return;
+}
+
+fn sort_events(var events: array::Array<DecisionEvent>) -> void {
+    let n = events.len();
+    if n < 2 {
+        return;
+    }
+    var start = n / 2 - 1;
+    while start >= 0 {
+        sift_down_events(var events, start, n);
+        start = start - 1;
+    }
+    var end = n - 1;
+    while end > 0 {
+        if events.swap(0, end) {} else |_| {}
+        sift_down_events(var events, 0, end);
+        end = end - 1;
+    }
+    return;
+}
+
+fn dedup_events_keep_last(var r: mem::Region, var events: array::Array<DecisionEvent>) -> void {
+    let n = events.len();
+    if n < 2 {
+        return;
+    }
+    region scratch(r) {
+        var keep = array::with_capacity<bool>(var scratch, n);
+        for 0..n |_i| {
+            keep.push(var scratch, true);
+        }
+        var i = 0;
+        while i < n {
+            if keep.get_or_panic(i) {
+                var j = i + 1;
+                while j < n {
+                    if events.at(i) |ei| {
+                        if events.at(j) |ej| {
+                            if event_same_candidate(ei, ej) {
+                                keep[i] = false;
+                                break;
+                            }
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        var compacted = array::with_capacity<DecisionEvent>(var r, n);
+        var idx = 0;
+        while idx < n {
+            if keep.get_or_panic(idx) {
+                if events.at(idx) |ev| {
+                    let text_copy = string::from_bytes(var r, ev.detail_text.as_bytes());
+                    let copied = DecisionEvent {
+                        pass: ev.pass,
+                        site: ev.site,
+                        outcome: ev.outcome,
+                        reason: ev.reason,
+                        detail: ev.detail,
+                        aux0: ev.aux0,
+                        aux1: ev.aux1,
+                        aux2: ev.aux2,
+                        aux3: ev.aux3,
+                        aux4: ev.aux4,
+                        aux5: ev.aux5,
+                        detail_text: move text_copy
+                    };
+                    compacted.push(var r, move copied);
+                }
+            }
+            idx = idx + 1;
+        }
+        events = move compacted;
+    }
+    return;
+}
+
+fn function_before(functions: array::Array<FunctionFact>, left: i64, right: i64) -> bool {
+    if functions.at(left) |a| {
+        if functions.at(right) |b| {
+            let ncmp = mem::compare(a.name.as_bytes(), b.name.as_bytes());
+            if ncmp != 0 { return ncmp < 0; }
+            let scmp = mem::compare(a.signature.as_bytes(), b.signature.as_bytes());
+            if scmp != 0 { return scmp < 0; }
+            return mem::compare(a.cpu.as_bytes(), b.cpu.as_bytes()) < 0;
+        }
+    }
+    return false;
+}
+
+fn sift_down_functions(var functions: array::Array<FunctionFact>, start: i64, end: i64) -> void {
+    var root = start;
+    while root * 2 + 1 < end {
+        let child = root * 2 + 1;
+        var swap_idx = root;
+        if function_before(functions, swap_idx, child) {
+            swap_idx = child;
+        }
+        if child + 1 < end and function_before(functions, swap_idx, child + 1) {
+            swap_idx = child + 1;
+        }
+        if swap_idx == root {
+            return;
+        }
+        if functions.swap(root, swap_idx) {} else |_| {}
+        root = swap_idx;
+    }
+    return;
+}
+
+fn sort_functions(var functions: array::Array<FunctionFact>) -> void {
+    let n = functions.len();
+    if n < 2 {
+        return;
+    }
+    var start = n / 2 - 1;
+    while start >= 0 {
+        sift_down_functions(var functions, start, n);
+        start = start - 1;
+    }
+    var end = n - 1;
+    while end > 0 {
+        if functions.swap(0, end) {} else |_| {}
+        sift_down_functions(var functions, 0, end);
+        end = end - 1;
+    }
+    return;
+}
+
+fn default_pass_state(target: TargetInfo, state: FunctionState, synthetic: bool, pass: PassId) -> PassMark {
+    if state == FunctionState::Removed {
+        return PassMark { pass: pass, status: PassStatus::NotApplicable, reason: Reason::Removed };
+    }
+    if state == FunctionState::External {
+        return PassMark { pass: pass, status: PassStatus::NotApplicable, reason: Reason::External };
+    }
+    if state == FunctionState::IcfAlias {
+        return PassMark { pass: pass, status: PassStatus::NotApplicable, reason: Reason::IcfAlias };
+    }
+    let opt = target.opt.as_bytes();
+    let is_none = mem::equal_bytes(opt, "none");
+    let is_speed = mem::equal_bytes(opt, "speed");
+    if synthetic {
+        return match pass {
+            DirectInline => {
+                if !target.is_native {
+                    PassMark { pass: pass, status: PassStatus::NotApplicable, reason: Reason::TargetUnsupported }
+                } else if target.debug {
+                    PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::DebugInfo }
+                } else {
+                    PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+                }
+            },
+            DirectDivHoist => {
+                if !target.is_native {
+                    PassMark { pass: pass, status: PassStatus::NotApplicable, reason: Reason::TargetUnsupported }
+                } else if !is_speed {
+                    PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::OptLevel }
+                } else {
+                    PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+                }
+            },
+            _ => PassMark { pass: pass, status: PassStatus::NotApplicable, reason: Reason::Synthetic },
+        };
+    }
+    return match pass {
+        IrInline => {
+            if is_none {
+                PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::OptLevel }
+            } else {
+                PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+            }
+        },
+        IrBounds => {
+            if is_none {
+                PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::OptLevel }
+            } else {
+                PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+            }
+        },
+        IrBoundsVersion => {
+            if !is_speed {
+                PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::OptLevel }
+            } else {
+                PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+            }
+        },
+        IrBoundsCoalesce => {
+            if is_none {
+                PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::OptLevel }
+            } else {
+                PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+            }
+        },
+        IrLoopVectorize => {
+            if !target.is_wasm {
+                PassMark { pass: pass, status: PassStatus::NotApplicable, reason: Reason::TargetUnsupported }
+            } else if !is_speed {
+                PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::OptLevel }
+            } else {
+                PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+            }
+        },
+        IrSlp => {
+            if !is_speed {
+                PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::OptLevel }
+            } else {
+                PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+            }
+        },
+        DirectInternalAbi => {
+            if !target.is_native {
+                PassMark { pass: pass, status: PassStatus::NotApplicable, reason: Reason::TargetUnsupported }
+            } else if target.debug {
+                PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::DebugInfo }
+            } else if !is_speed {
+                PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::OptLevel }
+            } else {
+                PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+            }
+        },
+        DirectLoopVectorize => {
+            if !target.is_native {
+                PassMark { pass: pass, status: PassStatus::NotApplicable, reason: Reason::TargetUnsupported }
+            } else if is_none {
+                PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::OptLevel }
+            } else {
+                PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+            }
+        },
+        DirectInline => {
+            if !target.is_native {
+                PassMark { pass: pass, status: PassStatus::NotApplicable, reason: Reason::TargetUnsupported }
+            } else if target.debug {
+                PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::DebugInfo }
+            } else {
+                PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+            }
+        },
+        DirectDivHoist => {
+            if !target.is_native {
+                PassMark { pass: pass, status: PassStatus::NotApplicable, reason: Reason::TargetUnsupported }
+            } else if !is_speed {
+                PassMark { pass: pass, status: PassStatus::Disabled, reason: Reason::OptLevel }
+            } else {
+                PassMark { pass: pass, status: PassStatus::Ran, reason: Reason::None }
+            }
+        },
+    };
+}
+
+pub fn (var self: BuildFacts) finalize(var r: mem::Region) -> void {
+    let count = self.functions.len();
+    for 0..count |i| {
+        var alias_canon = string::new(var r);
+        var is_alias = false;
+        if self.functions.at(i) |entry| {
+            if entry.state == FunctionState::IcfAlias {
+                is_alias = true;
+                alias_canon.append_bytes(var r, entry.canonical.as_bytes());
+            }
+        }
+        if is_alias {
+            var canon_effects = effect_set_unknown();
+            var has_canon = false;
+            if self.by_name.get(alias_canon.as_bytes()) |cidx| {
+                if self.functions.at(cidx) |canon_entry| {
+                    canon_effects = canon_entry.reachable_effects;
+                    has_canon = true;
+                }
+            }
+            if self.functions.at_mut(i) |entry| {
+                entry.has_code_bytes = true;
+                entry.code_bytes = 0;
+                if has_canon {
+                    entry.reachable_effects = canon_effects;
+                }
+            }
+        }
+    }
+    for 0..count |i| {
+        if self.functions.at_mut(i) |entry| {
+            if entry.state == FunctionState::Removed or entry.state == FunctionState::External {
+                entry.has_code_bytes = false;
+                entry.code_bytes = 0;
+            }
+            dedup_events_keep_last(var r, var entry.events);
+            sort_events(var entry.events);
+            for 0..pass_count() |pi| {
+                entry.pass_candidates[pi] = 0;
+                entry.pass_applied[pi] = 0;
+                entry.pass_rejected[pi] = 0;
+                if entry.pass_status[pi] == PassStatus::Unset {
+                    let resolved = default_pass_state(self.target, entry.state, entry.synthetic, pass_at(pi));
+                    entry.pass_status[pi] = resolved.status;
+                    entry.pass_reason[pi] = resolved.reason;
+                }
+            }
+            for 0..entry.events.len() |ei| {
+                if entry.events.at(ei) |ev| {
+                    let pi = pass_index(ev.pass);
+                    entry.pass_status[pi] = PassStatus::Ran;
+                    entry.pass_reason[pi] = Reason::None;
+                    entry.pass_candidates[pi] = entry.pass_candidates[pi] + 1;
+                    if ev.outcome == Outcome::Applied {
+                        entry.pass_applied[pi] = entry.pass_applied[pi] + 1;
+                    } else {
+                        entry.pass_rejected[pi] = entry.pass_rejected[pi] + 1;
+                    }
+                }
+            }
+        }
+    }
+    sort_functions(var self.functions);
+    self.by_name = map::new<[]u8, i64>(var r);
+    for 0..self.functions.len() |i| {
+        if self.functions.at(i) |entry| {
+            let _ = self.by_name.put(var r, entry.name.as_bytes(), i);
+        }
+    }
+    return;
+}

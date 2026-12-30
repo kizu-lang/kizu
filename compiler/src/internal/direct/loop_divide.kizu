@@ -1,3 +1,4 @@
+import compiler::internal::facts;
 import compiler::internal::ir;
 import std::array;
 import std::mem;
@@ -282,27 +283,108 @@ fn divisor_index(plans: array::Array<HoistedDivisor>, inst: MInst) -> i64 {
     return -1;
 }
 
-fn plan_loop_divisions(
+fn plan_loop_divisions_core<collect: bool>(
     var r: mem::Region, func: MFunction, arch: Arch, pre: i64, header: i64, old_nv: i64, stamp: i64,
     blocks: array::Array<i64>, in_loop: array::Array<bool>, latches: array::Array<i64>, dom_latches: array::Array<bool>,
     non_par_stamp: array::Array<i64>, par_stamp: array::Array<i64>, hoisted_stamp: array::Array<i64>,
     biv_stamp: array::Array<i64>, biv_step: array::Array<i64>, const_valid: array::Array<bool>, const_val: array::Array<i64>,
-    var plans: array::Array<HoistedDivisor>
+    var plans: array::Array<HoistedDivisor>,
+    var div_events: array::Array<facts::RawEvent>
 ) -> void {
     var candidates = array::new<HoistedDivisor>(var r);
     for 0..blocks.len() |i| {
         let b = blocks.get_or_panic(i);
         if !dom_latches.get_or_panic(b) {
+            comptime if collect {
+                if func.blocks.at(b) |block| {
+                    for 0..block.insts.len() |j| {
+                        let inst = block.insts.get_or_panic(j);
+                        if inst.op == MOp::UDiv or inst.op == MOp::SDiv {
+                            let ev = facts::raw_event(
+                                facts::PassId::DirectDivHoist,
+                                facts::make_site(b, j, 0),
+                                facts::Outcome::Rejected,
+                                facts::Reason::DoesNotDominateLatches,
+                                facts::DetailKind::None
+                            );
+                            div_events.push(var r, ev);
+                        }
+                    }
+                }
+            }
             continue;
         }
         if func.blocks.at(b) |block| {
             if block.cold {
+                comptime if collect {
+                    for 0..block.insts.len() |j| {
+                        let inst = block.insts.get_or_panic(j);
+                        if inst.op == MOp::UDiv or inst.op == MOp::SDiv {
+                            let ev = facts::raw_event(
+                                facts::PassId::DirectDivHoist,
+                                facts::make_site(b, j, 0),
+                                facts::Outcome::Rejected,
+                                facts::Reason::ColdBlock,
+                                facts::DetailKind::None
+                            );
+                            div_events.push(var r, ev);
+                        }
+                    }
+                }
                 continue;
             }
             for 0..block.insts.len() |j| {
                 let inst = block.insts.get_or_panic(j);
-                if !division_candidate(inst) or !is_loop_inv_reg(inst.rm, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) or
-                    const_valid.get_or_panic(inst.rm - first_vreg()) {
+                if !division_candidate(inst) {
+                    comptime if collect {
+                        if inst.op == MOp::UDiv or inst.op == MOp::SDiv {
+                            let rej = if inst.volatile {
+                                facts::Reason::Volatile
+                            } else if inst.division_reciprocal_width == 0 {
+                                if !is_vreg(inst.rm) or (inst.rm - first_vreg() < const_valid.len() and const_valid.get_or_panic(inst.rm - first_vreg())) {
+                                    facts::Reason::ConstantDivisor
+                                } else {
+                                    facts::Reason::UnsupportedWidth
+                                }
+                            } else {
+                                facts::Reason::UnsupportedWidth
+                            };
+                            let ev = facts::raw_event(
+                                facts::PassId::DirectDivHoist,
+                                facts::make_site(b, j, 0),
+                                facts::Outcome::Rejected,
+                                rej,
+                                facts::DetailKind::None
+                            );
+                            div_events.push(var r, ev);
+                        }
+                    }
+                    continue;
+                }
+                if !is_loop_inv_reg(inst.rm, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) {
+                    comptime if collect {
+                        let ev = facts::raw_event(
+                            facts::PassId::DirectDivHoist,
+                            facts::make_site(b, j, 0),
+                            facts::Outcome::Rejected,
+                            facts::Reason::VariantDivisor,
+                            facts::DetailKind::None
+                        );
+                        div_events.push(var r, ev);
+                    }
+                    continue;
+                }
+                if const_valid.get_or_panic(inst.rm - first_vreg()) {
+                    comptime if collect {
+                        let ev = facts::raw_event(
+                            facts::PassId::DirectDivHoist,
+                            facts::make_site(b, j, 0),
+                            facts::Outcome::Rejected,
+                            facts::Reason::ConstantDivisor,
+                            facts::DetailKind::None
+                        );
+                        div_events.push(var r, ev);
+                    }
                     continue;
                 }
                 let idx = divisor_index(candidates, inst);
@@ -332,12 +414,50 @@ fn plan_loop_divisions(
     for 0..candidates.len() |i| {
         let plan = candidates.get_or_panic(i);
         let minimum = if plan.width == 4 { 2 } else { 4 };
-        if (trips >= 0 and trips < minimum) or (trips < 0 and !guarded and plan.uses < 2) {
+        if trips >= 0 and trips < minimum {
+            comptime if collect {
+                let ev = facts::raw_event(
+                    facts::PassId::DirectDivHoist,
+                    facts::make_site(header, -1, i + 1),
+                    facts::Outcome::Rejected,
+                    facts::Reason::TripCountTooSmall,
+                    facts::DetailKind::None
+                );
+                div_events.push(var r, ev);
+            }
+            continue;
+        }
+        if trips < 0 and !guarded and plan.uses < 2 {
+            comptime if collect {
+                let ev = facts::raw_event(
+                    facts::PassId::DirectDivHoist,
+                    facts::make_site(header, -1, i + 1),
+                    facts::Outcome::Rejected,
+                    facts::Reason::InsufficientReuse,
+                    facts::DetailKind::None
+                );
+                div_events.push(var r, ev);
+            }
+            continue;
+        }
+        if plans.len() >= max_divisors {
+            comptime if collect {
+                let ev = facts::raw_event(
+                    facts::PassId::DirectDivHoist,
+                    facts::make_site(header, -1, i + 1),
+                    facts::Outcome::Rejected,
+                    facts::Reason::DivisorBudget,
+                    facts::DetailKind::None
+                );
+                div_events.push(var r, ev);
+            }
             continue;
         }
         plans.push(var r, plan);
-        if plans.len() == max_divisors {
-            break;
+        comptime if !collect {
+            if plans.len() == max_divisors {
+                break;
+            }
         }
     }
 }
@@ -361,10 +481,19 @@ fn guard_loop_divisor(var r: mem::Region, var func: MFunction, b: i64, inst: MIn
     return next;
 }
 
-fn rewrite_loop_divisions(
-    var r: mem::Region, var func: MFunction, blocks: array::Array<i64>, dom_latches: array::Array<bool>,
-    def_count: array::Array<i64>, old_nv: i64, stamp: i64, biv_stamp: array::Array<i64>, var plans: array::Array<HoistedDivisor>
+fn rewrite_loop_divisions_core<collect: bool>(
+    var r: mem::Region, var func: MFunction, header: i64, blocks: array::Array<i64>, dom_latches: array::Array<bool>,
+    def_count: array::Array<i64>, old_nv: i64, stamp: i64, biv_stamp: array::Array<i64>,
+    var plans: array::Array<HoistedDivisor>, var div_events: array::Array<facts::RawEvent>
 ) -> void {
+    var _rewritten = 0;
+    var _reused = 0;
+    var _guards = 0;
+    comptime if !collect {
+        let _ = _rewritten;
+        let _ = _reused;
+        let _ = _guards;
+    }
     for 0..blocks.len() |i| {
         let b = blocks.get_or_panic(i);
         if !dom_latches.get_or_panic(b) {
@@ -403,6 +532,9 @@ fn rewrite_loop_divisions(
                 if inst.division_may_trap and !plan.checked {
                     current = guard_loop_divisor(var r, var func, current, inst);
                     plan.checked = true;
+                    comptime if collect {
+                        _guards = _guards + 1;
+                    }
                 }
                 let id = inst.rn - first_vreg();
                 let reusable = id < old_nv and (def_count.get_or_panic(id) == 1 or
@@ -410,17 +542,54 @@ fn rewrite_loop_divisions(
                 if !reusable or plan.dividend != inst.rn {
                     plan.quotient = reciprocal_quotient(var r, var func, current, inst.rn, plan);
                     plan.dividend = if reusable { inst.rn } else { reg_none() };
+                } else {
+                    comptime if collect {
+                        _reused = _reused + 1;
+                    }
                 }
                 var result = blank(MOp::Mov);
                 result.rd = inst.rd;
                 result.rn = plan.quotient;
                 result.loc_id = inst.loc_id;
                 func.emit(var r, current, result);
+                comptime if collect {
+                    _rewritten = _rewritten + 1;
+                }
             }
         }
         func.end(current, old.term, old.cond, old.treg, old.succ0, old.succ1);
         if func.blocks.at_mut(current) |last| {
             last.loc_id = old.loc_id;
+        }
+    }
+    comptime if collect {
+        if _rewritten > 0 {
+            var max_width: i64 = 0;
+            var any_signed = false;
+            for 0..plans.len() |pi| {
+                let p = plans.get_or_panic(pi);
+                let bits = cast<i64>(p.width) * 8;
+                if bits > max_width {
+                    max_width = bits;
+                }
+                if p.signed {
+                    any_signed = true;
+                }
+            }
+            var ev = facts::raw_event(
+                facts::PassId::DirectDivHoist,
+                facts::make_site(header, -1, 0),
+                facts::Outcome::Applied,
+                facts::Reason::None,
+                facts::DetailKind::DivHoist
+            );
+            ev.aux0 = plans.len();
+            ev.aux1 = _rewritten;
+            ev.aux2 = _reused;
+            ev.aux3 = _guards;
+            ev.aux4 = max_width;
+            ev.aux5 = if any_signed { 1 } else { 0 };
+            div_events.push(var r, ev);
         }
     }
 }

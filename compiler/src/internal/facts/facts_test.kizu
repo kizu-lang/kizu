@@ -1,0 +1,200 @@
+import compiler::internal::fsutil;
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+
+extern "c" fn chmod(path: ptr<const u8>, mode: u32) -> i32
+fn set_mode(var r: mem::Region, target: []u8, mode: u32) -> bool {
+    comptime if std::target::is_windows() {
+        return false;
+    }
+    region scratch(r) {
+        var cpath = string::from_bytes(var scratch, target);
+        cpath.append_byte(var scratch, 0);
+        let bytes = cpath.as_bytes();
+        return unsafe chmod(ptr_of(bytes), mode) == 0;
+    }
+}
+
+test "facts json escaping handles quotes backslashes and control characters" {
+    region r(mem::page_backing()) {
+        var out = string::new(var r);
+        var raw = string::from_bytes(var r, "a\"b\\c\n\r\t");
+        raw.append_byte(var r, 1);
+        raw.append_byte(var r, 31);
+        append_json_string(var r, raw.as_bytes(), var out);
+        testing::expect_equal<[]u8>("\"a\\\"b\\\\c\\n\\r\\t\\u0001\\u001f\"", out.as_bytes());
+    }
+}
+
+test "facts finalize sorts functions deterministically and deduplicates candidate events" {
+    region r(mem::page_backing()) {
+        var facts = new_build_facts(
+            var r, "x86_64-unknown-linux-gnu", "baseline", "speed", false, "exe", true, false
+        );
+        let _ = facts.ensure_function(var r, "z::work", "fn()->void", "baseline", FunctionState::Emitted, false);
+        let _ = facts.ensure_function(var r, "a::sum", "fn([]i32)->i64", "baseline", FunctionState::Emitted, false);
+        let _ = facts.ensure_function(var r, "b::alias", "fn([]i32)->i64", "baseline", FunctionState::IcfAlias, false);
+        let _ = facts.ensure_function(var r, "c::dead", "fn()->void", "baseline", FunctionState::Removed, false);
+        let _ = facts.ensure_function(var r, "d::ext", "fn(i32)->i32", "baseline", FunctionState::External, false);
+        facts.set_canonical(var r, "b::alias", "a::sum");
+        facts.set_code_bytes("a::sum", 128);
+        facts.set_code_bytes("z::work", 64);
+        facts.set_effects("a::sum", effect_set_no(), effect_set_no());
+        facts.set_effects("z::work", effect_set_no(), effect_set_no());
+        facts.set_effects("b::alias", effect_set_no(), effect_set_unknown());
+
+        var retry_fail = raw_event(
+            PassId::DirectLoopVectorize, make_site(1, 0, 0),
+            Outcome::Rejected, Reason::UnsupportedOperation, DetailKind::None
+        );
+        facts.add_event(var r, "a::sum", retry_fail, "");
+
+        var retry_ok = raw_event(
+            PassId::DirectLoopVectorize, make_site(1, 0, 0),
+            Outcome::Applied, Reason::None, DetailKind::VecSimd
+        );
+        retry_ok.aux0 = 4;
+        retry_ok.aux2 = 0;
+        facts.add_event(var r, "a::sum", retry_ok, "");
+
+        var inline_ev = raw_event(
+            PassId::IrInline, make_site(0, 2, 0),
+            Outcome::Applied, Reason::None, DetailKind::Inline
+        );
+        inline_ev.aux0 = 12;
+        inline_ev.aux1 = 40;
+        inline_ev.aux2 = 1;
+        facts.add_event(var r, "a::sum", inline_ev, "a::helper");
+
+        facts.finalize(var r);
+
+        testing::expect_equal<i64>(5, facts.functions.len());
+        if facts.functions.at(0) |f0| {
+            testing::expect_equal<[]u8>("a::sum", f0.name.as_bytes());
+            testing::expect(f0.has_code_bytes);
+            testing::expect_equal<i64>(128, f0.code_bytes);
+            testing::expect_equal<i64>(2, f0.events.len());
+            let vec_idx = pass_index(PassId::DirectLoopVectorize);
+            testing::expect(f0.pass_status[vec_idx] == PassStatus::Ran);
+            testing::expect_equal<i64>(1, f0.pass_candidates[vec_idx]);
+            testing::expect_equal<i64>(1, f0.pass_applied[vec_idx]);
+            testing::expect_equal<i64>(0, f0.pass_rejected[vec_idx]);
+            let ir_vec_idx = pass_index(PassId::IrLoopVectorize);
+            testing::expect(f0.pass_status[ir_vec_idx] == PassStatus::NotApplicable);
+            testing::expect(f0.pass_reason[ir_vec_idx] == Reason::TargetUnsupported);
+        } else {
+            testing::expect(false);
+        }
+        if facts.functions.at(1) |f1| {
+            testing::expect_equal<[]u8>("b::alias", f1.name.as_bytes());
+            testing::expect(f1.has_code_bytes);
+            testing::expect_equal<i64>(0, f1.code_bytes);
+            testing::expect(f1.reachable_effects.allocation == EffectValue::No);
+            testing::expect(f1.reachable_effects.syscall == EffectValue::No);
+            testing::expect(f1.reachable_effects.unsafe_op == EffectValue::No);
+        } else {
+            testing::expect(false);
+        }
+        if facts.functions.at(2) |f2| {
+            testing::expect_equal<[]u8>("c::dead", f2.name.as_bytes());
+            testing::expect(!f2.has_code_bytes);
+        } else {
+            testing::expect(false);
+        }
+        if facts.functions.at(3) |f3| {
+            testing::expect_equal<[]u8>("d::ext", f3.name.as_bytes());
+            testing::expect(!f3.has_code_bytes);
+        } else {
+            testing::expect(false);
+        }
+        if facts.functions.at(4) |f4| {
+            testing::expect_equal<[]u8>("z::work", f4.name.as_bytes());
+        } else {
+            testing::expect(false);
+        }
+
+        var encoded = string::new(var r);
+        encode_json(var r, facts, var encoded);
+        let bytes = encoded.as_bytes();
+        testing::expect(mem::len(bytes) > 0);
+        testing::expect_equal<u8>('\n', bytes[mem::len(bytes) - 1]);
+        testing::expect(mem::contains(bytes, "\"schema\": \"kizu.optimization-facts\""));
+        testing::expect(mem::contains(bytes, "\"version\": 1"));
+        testing::expect(mem::contains(bytes, "\"status\": \"not_applicable\""));
+        testing::expect(mem::contains(bytes, "\"candidates\": null"));
+        testing::expect(mem::contains(bytes, "\"kind\": \"simd\""));
+    }
+}
+
+test "facts distinguishes disabled pass status from zero candidates" {
+    region r(mem::page_backing()) {
+        var facts = new_build_facts(
+            var r, "aarch64-apple-darwin", "baseline", "none", false, "exe", true, false
+        );
+        let _ = facts.ensure_function(var r, "app::main", "fn()->void", "baseline", FunctionState::Emitted, false);
+        facts.set_code_bytes("app::main", 32);
+        facts.set_effects("app::main", effect_set_no(), effect_set_no());
+        facts.finalize(var r);
+        var encoded = string::new(var r);
+        encode_json(var r, facts, var encoded);
+        let bytes = encoded.as_bytes();
+        testing::expect(mem::contains(bytes, "\"pass\": \"ir.inline\",\n          \"status\": \"disabled\",\n          \"reason\": \"opt_level\",\n          \"candidates\": null"));
+        testing::expect(mem::contains(bytes, "\"pass\": \"direct.inline\",\n          \"status\": \"ran\",\n          \"reason\": null,\n          \"candidates\": 0"));
+    }
+}
+
+test "facts atomic write creates overwrites and rejects invalid or unwritable targets" {
+    let io = io::blocking();
+    region r(mem::page_backing()) {
+        let root = try fsutil::create_temp_dir(io, var r, "kizu-facts-test");
+        let root_bytes = root.as_bytes();
+        let target = fsutil::path_join(var r, root_bytes, "out.json");
+        let target_bytes = target.as_bytes();
+
+        try write_atomic(io, var r, target_bytes, "{\"ok\":1}\n");
+        let first = try fsutil::read_file(io, var r, target_bytes, mem::Limit::Bytes(1024));
+        testing::expect_equal<[]u8>("{\"ok\":1}\n", first.as_bytes());
+
+        try write_atomic(io, var r, target_bytes, "{\"ok\":2}\n");
+        let second = try fsutil::read_file(io, var r, target_bytes, mem::Limit::Bytes(1024));
+        testing::expect_equal<[]u8>("{\"ok\":2}\n", second.as_bytes());
+
+        var rejected_empty = false;
+        if write_atomic(io, var r, "", "{}\n") {} else |_| { rejected_empty = true; }
+        testing::expect(rejected_empty);
+
+        var rejected_stdout = false;
+        if write_atomic(io, var r, "-", "{}\n") {} else |_| { rejected_stdout = true; }
+        testing::expect(rejected_stdout);
+
+        var rejected_dir = false;
+        if write_atomic(io, var r, root_bytes, "{}\n") {} else |_| { rejected_dir = true; }
+        testing::expect(rejected_dir);
+
+        comptime if !std::target::is_windows() {
+            let locked_dir = fsutil::path_join(var r, root_bytes, "readonly");
+            let locked_bytes = locked_dir.as_bytes();
+            try fs::create_dir(io, locked_bytes);
+            let locked_file = fsutil::path_join(var r, locked_bytes, "facts.json");
+            let locked_file_bytes = locked_file.as_bytes();
+            try fs::write_file(io, locked_file_bytes, "keep-old\n");
+            if set_mode(var r, locked_bytes, 365) {
+                var failed_locked = false;
+                if write_atomic(io, var r, locked_file_bytes, "new\n") {} else |_| {
+                    failed_locked = true;
+                }
+                let _ = set_mode(var r, locked_bytes, 493);
+                testing::expect(failed_locked);
+                let kept = try fsutil::read_file(io, var r, locked_file_bytes, mem::Limit::Bytes(1024));
+                testing::expect_equal<[]u8>("keep-old\n", kept.as_bytes());
+                let entries = try fs::read_dir(io, var r, locked_bytes);
+                testing::expect_equal<i64>(1, entries.len());
+            }
+        }
+
+        if fs::remove_dir_all(io, var r, root_bytes) {} else |_| {}
+    }
+}

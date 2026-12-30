@@ -1,5 +1,6 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
+import compiler::internal::facts;
 import compiler::internal::ir;
 import compiler::internal::parallel;
 import compiler::internal::stdtarget;
@@ -76,6 +77,8 @@ struct SelectRecord {
     task_invokes_len: i64,
     spawn_invokes_start: i64,
     spawn_invokes_len: i64,
+    facts_events_start: i64,
+    facts_events_len: i64,
 }
 
 struct WorkerSelectState {
@@ -99,6 +102,7 @@ struct WorkerSelectState {
     task_invokes: array::Array<ir::Name>,
     spawn_invokes: array::Array<SpawnInvoke>,
     fail_bytes: array::Array<u8>,
+    facts_events: array::Array<facts::RawEvent>,
 }
 
 struct DirectSelectCtx {
@@ -143,7 +147,8 @@ fn new_worker_select_state(allocator: Allocator) -> WorkerSelectState {
         debug_slots: array::new_alloc<DebugSlot>(allocator),
         task_invokes: array::new_alloc<ir::Name>(allocator),
         spawn_invokes: array::new_alloc<SpawnInvoke>(allocator),
-        fail_bytes: array::new_alloc<u8>(allocator)
+        fail_bytes: array::new_alloc<u8>(allocator),
+        facts_events: array::new_alloc<facts::RawEvent>(allocator)
     };
 }
 
@@ -168,6 +173,7 @@ fn (var self: WorkerSelectState) clear(allocator: Allocator) -> void {
     self.task_invokes.clear(allocator);
     self.spawn_invokes.clear(allocator);
     self.fail_bytes.clear(allocator);
+    self.facts_events.clear(allocator);
     return;
 }
 
@@ -192,6 +198,7 @@ fn (move self: WorkerSelectState) free_buffers(allocator: Allocator) -> void {
     self.task_invokes.deinit(allocator);
     self.spawn_invokes.deinit(allocator);
     self.fail_bytes.deinit(allocator);
+    self.facts_events.deinit(allocator);
     return;
 }
 
@@ -313,7 +320,7 @@ fn reset_local_selector_for_fn(var r: mem::Region, var local_sel: Selector) -> v
     return;
 }
 
-fn select_one_with_hydrator(
+fn select_one_with_hydrator_core<collect: bool>(
     var r: mem::Region,
     ctx: DirectSelectCtx,
     batch_pos: i64,
@@ -370,7 +377,7 @@ fn select_one_with_hydrator(
     if thunk {
         exported = empty_sym();
     }
-    if local_sel.select_function(var r, hydrator.module, function) |failed| {
+    if select_function_core<collect>(var local_sel, var r, hydrator.module, function) |failed| {
         let fail_start = state.fail_bytes.len();
         let msg = failed.message.as_bytes();
         try push_bytes_page(var state.fail_bytes, msg);
@@ -408,7 +415,9 @@ fn select_one_with_hydrator(
             task_invokes_start: 0,
             task_invokes_len: 0,
             spawn_invokes_start: 0,
-            spawn_invokes_len: 0
+            spawn_invokes_len: 0,
+            facts_events_start: 0,
+            facts_events_len: 0
         }) catch return parallel::RunError::Failed;
         return;
     }
@@ -503,6 +512,15 @@ fn select_one_with_hydrator(
             context: map_local_ir_name(hydrator.local_to_global, sp.context)
         }) catch return parallel::RunError::Failed;
     }
+    var facts_events_start: i64 = 0;
+    var facts_events_len: i64 = 0;
+    comptime if collect {
+        facts_events_start = state.facts_events.len();
+        facts_events_len = local_sel.facts_events.len();
+        for 0..facts_events_len |ei| {
+            state.facts_events.push_alloc(page, local_sel.facts_events.get_or_panic(ei)) catch return parallel::RunError::Failed;
+        }
+    }
     state.records.push_alloc(page, SelectRecord {
         batch_pos: batch_pos,
         failed: false,
@@ -537,7 +555,9 @@ fn select_one_with_hydrator(
         task_invokes_start: task_invokes_start,
         task_invokes_len: task_invokes_len,
         spawn_invokes_start: spawn_invokes_start,
-        spawn_invokes_len: spawn_invokes_len
+        spawn_invokes_len: spawn_invokes_len,
+        facts_events_start: facts_events_start,
+        facts_events_len: facts_events_len
     }) catch return parallel::RunError::Failed;
     return;
 }
@@ -559,9 +579,18 @@ fn select_one_into_state(
     batch_pos: i64,
     var state: WorkerSelectState in _
 ) -> parallel::RunError!void {
+    return select_one_into_state_core<false>(var r, ctx, batch_pos, var state);
+}
+
+fn select_one_into_state_core<collect: bool>(
+    var r: mem::Region,
+    ctx: DirectSelectCtx,
+    batch_pos: i64,
+    var state: WorkerSelectState in _
+) -> parallel::RunError!void {
     var hydrator = ir::new_mini_hydrator(var r, ctx.ir_ctx.meta);
     var local_sel = make_worker_selector(var r, ctx);
-    return select_one_with_hydrator(var r, ctx, batch_pos, var hydrator, var local_sel, var state);
+    return select_one_with_hydrator_core<collect>(var r, ctx, batch_pos, var hydrator, var local_sel, var state);
 }
 
 fn is_small_select_fn(ctx: DirectSelectCtx, batch_pos: i64) -> bool {
@@ -569,7 +598,7 @@ fn is_small_select_fn(ctx: DirectSelectCtx, batch_pos: i64) -> bool {
     return b.blocks_len <= 64 and b.weight <= 1024;
 }
 
-fn select_worker(
+fn select_worker_core<collect: bool>(
     ctx: DirectSelectCtx,
     var state: WorkerSelectState,
     var chunk: []i64,
@@ -589,19 +618,37 @@ fn select_worker(
                     if !is_small_select_fn(ctx, next_pos) {
                         break;
                     }
-                    try select_one_with_hydrator(var mini_r, ctx, next_pos, var hydrator, var local_sel, var state);
+                    try select_one_with_hydrator_core<collect>(var mini_r, ctx, next_pos, var hydrator, var local_sel, var state);
                     i = i + 1;
                     batch_done = batch_done + 1;
                 }
             }
         } else {
             region fn_r(mem::page_backing()) {
-                try select_one_into_state(var fn_r, ctx, batch_pos, var state);
+                try select_one_into_state_core<collect>(var fn_r, ctx, batch_pos, var state);
             }
             i = i + 1;
         }
     }
     return;
+}
+
+fn select_worker(
+    ctx: DirectSelectCtx,
+    var state: WorkerSelectState,
+    var chunk: []i64,
+    chunk_index: i64
+) -> parallel::RunError!void {
+    return select_worker_core<false>(ctx, var state, var chunk, chunk_index);
+}
+
+fn select_worker_facts(
+    ctx: DirectSelectCtx,
+    var state: WorkerSelectState,
+    var chunk: []i64,
+    chunk_index: i64
+) -> parallel::RunError!void {
+    return select_worker_core<true>(ctx, var state, var chunk, chunk_index);
 }
 
 fn parse_decimal_suffix(bytes: []u8, prefix_len: i64) -> ?i64 {
@@ -701,9 +748,10 @@ fn rebuild_mfunc_from_state(
     };
 }
 
-fn merge_select_record(
+fn merge_select_record_core<collect: bool>(
     var batch_r: mem::Region,
     var mem_r: mem::Region,
+    module: ir::Module,
     var selector: Selector in mem_r,
     var inliner: Inliner in mem_r,
     state: WorkerSelectState,
@@ -711,7 +759,9 @@ fn merge_select_record(
     base_cpu: stdtarget::Cpu,
     optimized: bool,
     arch: Arch,
-    var batch: array::Array<BatchItem> in batch_r
+    var batch: array::Array<BatchItem> in batch_r,
+    var batch_names: array::Array<BatchFactItem> in _,
+    var dlog: DirectFactsLog in _
 ) -> ?diagnostic::Diagnostic in mem_r {
     if rec.failed {
         let all_fail = state.fail_bytes.as_bytes();
@@ -814,9 +864,27 @@ fn merge_select_record(
         let symbol = remap_select_sym(rec.symbol, sym_remap);
         let exported = remap_select_sym(rec.exported, sym_remap);
         var func = rebuild_mfunc_from_state(var batch_r, state, rec.main_func_idx, sym_remap, loc_remap);
-        if !rec.has_debug {
-            inliner.inline_into(var batch_r, var func, symbol, rec.fn_cpu);
-            inliner.remember(var mem_r, func, symbol, rec.fn_cpu);
+        comptime if collect {
+            let fn_text = ir::name_text(module.names, rec.fn_name);
+            let fn_bytes = fn_text.as_bytes();
+            if optimized {
+                dlog.flog.push_mark(fn_bytes, facts::PassId::DirectLoopVectorize, facts::PassStatus::Ran, facts::Reason::None);
+            }
+            for 0..rec.facts_events_len |ei| {
+                dlog.flog.push_event(fn_bytes, state.facts_events.get_or_panic(rec.facts_events_start + ei), "");
+            }
+            if !rec.has_debug {
+                inline_into_with_facts(inliner, var batch_r, var func, symbol, rec.fn_cpu, selector.syms, fn_bytes, var dlog.flog);
+                let _ = remember_kind_core<true>(var inliner, var mem_r, func, symbol, rec.fn_cpu);
+            } else {
+                dlog.flog.push_mark(fn_bytes, facts::PassId::DirectInline, facts::PassStatus::Disabled, facts::Reason::DebugInfo);
+            }
+            push_batch_fact_item(var dlog, var batch_names, fn_bytes, rec.fn_cpu, false);
+        } else {
+            if !rec.has_debug {
+                inliner.inline_into(var batch_r, var func, symbol, rec.fn_cpu);
+                inliner.remember(var mem_r, func, symbol, rec.fn_cpu);
+            }
         }
         let c_only = optimized and is_x86(arch) and !is_empty_sym(exported) and !selector.called_internally(rec.fn_name);
         var slots = array::with_capacity<DebugSlot>(var batch_r, rec.debug_slots_len);
@@ -847,8 +915,19 @@ fn merge_select_record(
             let thunk_symbol = remap_select_sym(rec.thunk_symbol, sym_remap);
             let c_symbol = remap_select_sym(rec.c_symbol, sym_remap);
             var thunk_func = rebuild_mfunc_from_state(var batch_r, state, rec.thunk_func_idx, sym_remap, loc_remap);
-            inliner.inline_into(var batch_r, var thunk_func, thunk_symbol, base_cpu);
-            inliner.remember(var mem_r, thunk_func, thunk_symbol, base_cpu);
+            comptime if collect {
+                let orig_text = ir::name_text(module.names, rec.fn_name);
+                let orig_bytes = orig_text.as_bytes();
+                var synth = string::from_bytes(var remap_r, "synthetic::export_thunk::");
+                synth.append_bytes(var remap_r, orig_bytes);
+                let sbytes = synth.as_bytes();
+                inline_into_with_facts(inliner, var batch_r, var thunk_func, thunk_symbol, base_cpu, selector.syms, sbytes, var dlog.flog);
+                let _ = remember_kind_core<true>(var inliner, var mem_r, thunk_func, thunk_symbol, base_cpu);
+                push_batch_fact_item(var dlog, var batch_names, sbytes, base_cpu, true);
+            } else {
+                inliner.inline_into(var batch_r, var thunk_func, thunk_symbol, base_cpu);
+                inliner.remember(var mem_r, thunk_func, thunk_symbol, base_cpu);
+            }
             let thunk_c_only = optimized and is_x86(arch) and !is_empty_sym(c_symbol) and !selector.called_internally(rec.fn_name);
             let thunk_weight = count_mfunc_weight(thunk_func);
             let empty_slots = array::new<DebugSlot>(var batch_r);
@@ -890,11 +969,12 @@ fn build_flat_function_spans(var r: mem::Region, module: ir::Module) -> array::A
     return move out;
 }
 
-fn select_batch_parallel(
+fn select_batch_parallel_core<collect: bool>(
     io: Io,
     var batch_r: mem::Region,
     var mem_r: mem::Region,
     var pool: parallel::BuildPool in _,
+    module: ir::Module,
     select_ctx: DirectSelectCtx,
     var selector: Selector in mem_r,
     var inliner: Inliner in mem_r,
@@ -902,7 +982,9 @@ fn select_batch_parallel(
     base_cpu: stdtarget::Cpu,
     optimized: bool,
     arch: Arch,
-    var batch: array::Array<BatchItem> in batch_r
+    var batch: array::Array<BatchItem> in batch_r,
+    var batch_names: array::Array<BatchFactItem> in _,
+    var dlog: DirectFactsLog in _
 ) -> ?diagnostic::Diagnostic in mem_r {
     let count = select_ctx.ir_ctx.bodies.len();
     clear_worker_select_states(var select_states);
@@ -920,9 +1002,15 @@ fn select_batch_parallel(
                 }
                 var schedule = parallel::schedule_lpt(var sched_r, weighted, workers);
                 let order_slice = schedule.order.as_mut_slice();
-                ran_parallel = parallel::run_with_shared<i64, DirectSelectCtx, WorkerSelectState>(
-                    io, var pool, var order_slice, schedule.chunk, select_ctx, var select_states, select_worker
-                );
+                comptime if collect {
+                    ran_parallel = parallel::run_with_shared<i64, DirectSelectCtx, WorkerSelectState>(
+                        io, var pool, var order_slice, schedule.chunk, select_ctx, var select_states, select_worker_facts
+                    );
+                } else {
+                    ran_parallel = parallel::run_with_shared<i64, DirectSelectCtx, WorkerSelectState>(
+                        io, var pool, var order_slice, schedule.chunk, select_ctx, var select_states, select_worker
+                    );
+                }
             }
         }
         if !ran_parallel {
@@ -930,7 +1018,7 @@ fn select_batch_parallel(
             if select_states.at_mut(0) |state0| {
                 for 0..count |i| {
                     region fn_r(sched_r) {
-                        if select_one_into_state(var fn_r, select_ctx, i, var state0) {} else |_| {}
+                        if select_one_into_state_core<collect>(var fn_r, select_ctx, i, var state0) {} else |_| {}
                     }
                 }
             }
@@ -957,9 +1045,9 @@ fn select_batch_parallel(
             let r = slot_record.get_or_panic(i);
             if select_states.at(w) |state| {
                 let rec = state.records.get_or_panic(r);
-                if merge_select_record(
-                    var batch_r, var mem_r, var selector, var inliner,
-                    state, rec, base_cpu, optimized, arch, var batch
+                if merge_select_record_core<collect>(
+                    var batch_r, var mem_r, module, var selector, var inliner,
+                    state, rec, base_cpu, optimized, arch, var batch, var batch_names, var dlog
                 ) |failed| {
                     return move failed;
                 }

@@ -1,3 +1,4 @@
+import compiler::internal::facts;
 import compiler::internal::ir;
 import compiler::internal::parallel;
 import compiler::internal::stdtarget;
@@ -5,6 +6,96 @@ import std::array;
 import std::map;
 import std::mem;
 import std::string;
+
+struct BatchFactItem {
+    name_start: i64,
+    name_len: i64,
+    cpu: stdtarget::Cpu,
+    synthetic: bool,
+}
+
+struct CodeFactItem {
+    name_start: i64,
+    name_len: i64,
+    cpu: stdtarget::Cpu,
+    synthetic: bool,
+    code_bytes: i64,
+}
+
+struct DirectFactsLog {
+    flog: facts::FactLog,
+    names: array::Array<u8>,
+    codes: array::Array<CodeFactItem>,
+}
+
+fn empty_direct_facts_log() -> DirectFactsLog {
+    let page = mem::page_allocator();
+    return DirectFactsLog {
+        flog: facts::empty_fact_log(),
+        names: array::new_alloc<u8>(page),
+        codes: array::new_alloc<CodeFactItem>(page)
+    };
+}
+
+fn (move self: DirectFactsLog) free_page() -> void {
+    let page = mem::page_allocator();
+    var held = move self;
+    held.flog.free_page();
+    held.names.deinit(page);
+    held.codes.deinit(page);
+    return;
+}
+
+fn push_batch_fact_item(
+    var dlog: DirectFactsLog in _,
+    var items: array::Array<BatchFactItem> in _,
+    name: []u8,
+    cpu: stdtarget::Cpu,
+    synthetic: bool
+) -> void {
+    let page = mem::page_allocator();
+    let start = dlog.names.len();
+    let nlen = mem::len(name);
+    if dlog.names.push_bytes_alloc(page, name) {} else |_| { return; }
+    if items.push_alloc(page, BatchFactItem {
+        name_start: start,
+        name_len: nlen,
+        cpu: cpu,
+        synthetic: synthetic
+    }) {} else |_| {}
+    return;
+}
+
+fn record_direct_code_bytes(
+    var dlog: DirectFactsLog in _,
+    item: BatchFactItem,
+    code_bytes: i64
+) -> void {
+    let page = mem::page_allocator();
+    if dlog.codes.push_alloc(page, CodeFactItem {
+        name_start: item.name_start,
+        name_len: item.name_len,
+        cpu: item.cpu,
+        synthetic: item.synthetic,
+        code_bytes: code_bytes
+    }) {} else |_| {}
+    return;
+}
+
+fn flush_direct_facts_log(var r: mem::Region, dlog: DirectFactsLog, var out: facts::BuildFacts) -> void {
+    let all = dlog.names.as_bytes();
+    for 0..dlog.codes.len() |i| {
+        let item = dlog.codes.get_or_panic(i);
+        let nb = all[item.name_start..item.name_start + item.name_len];
+        if item.synthetic {
+            let cpu_bytes = stdtarget::cpu_name(item.cpu);
+            let _ = out.ensure_function(var r, nb, "", cpu_bytes, facts::FunctionState::Emitted, true);
+        }
+        out.set_code_bytes(nb, item.code_bytes);
+    }
+    dlog.flog.flush_into(var r, var out);
+    return;
+}
 
 struct BatchItem {
     func: MFunction,
@@ -63,6 +154,8 @@ struct FnRecord {
     debug_frame_distance: i64,
     failure_start: i64,
     failure_len: i64,
+    div_events_start: i64,
+    div_events_len: i64,
 }
 
 struct WorkerDirectState {
@@ -81,6 +174,7 @@ struct WorkerDirectState {
     debug_rows: array::Array<DebugRow>,
     debug_vars: array::Array<DebugVariable>,
     failures: array::Array<u8>,
+    div_events: array::Array<facts::RawEvent>,
 }
 
 struct DirectCtx {
@@ -93,6 +187,7 @@ struct DirectCtx {
     arch: Arch,
     format: Format,
     optimized: bool,
+    div_hoist_enabled: bool,
 }
 
 fn new_worker_direct_state(allocator: Allocator) -> WorkerDirectState {
@@ -111,7 +206,8 @@ fn new_worker_direct_state(allocator: Allocator) -> WorkerDirectState {
         branches: array::new_alloc<Branch>(allocator),
         debug_rows: array::new_alloc<DebugRow>(allocator),
         debug_vars: array::new_alloc<DebugVariable>(allocator),
-        failures: array::new_alloc<u8>(allocator)
+        failures: array::new_alloc<u8>(allocator),
+        div_events: array::new_alloc<facts::RawEvent>(allocator)
     };
 }
 
@@ -131,6 +227,7 @@ fn (var self: WorkerDirectState) clear(allocator: Allocator) -> void {
     self.debug_rows.clear(allocator);
     self.debug_vars.clear(allocator);
     self.failures.clear(allocator);
+    self.div_events.clear(allocator);
     return;
 }
 
@@ -150,6 +247,7 @@ fn (move self: WorkerDirectState) free_buffers(allocator: Allocator) -> void {
     self.debug_rows.deinit(allocator);
     self.debug_vars.deinit(allocator);
     self.failures.deinit(allocator);
+    self.div_events.deinit(allocator);
     return;
 }
 
@@ -402,15 +500,17 @@ struct EncodeResult {
     hit_span: Span,
     key: string::String,
     local_out: Out,
+    div_events: array::Array<facts::RawEvent>,
 }
 
-fn encode_item_into_scratch(
+fn encode_item_into_scratch_core<collect: bool>(
     var scratch: mem::Region,
     ctx: DirectCtx,
     item: BatchItem
 ) -> EncodeResult {
     var func = clone_function(var scratch, item.func);
     var key = string::new(var scratch);
+    var div_events = array::new<facts::RawEvent>(var scratch);
     if ctx.reuse_enabled {
         function_key(
             var scratch, func, item.symbol, item.exported, ctx.syms,
@@ -431,7 +531,8 @@ fn encode_item_into_scratch(
                 hit: true,
                 hit_span: hit_span,
                 key: move key,
-                local_out: new_out(var scratch, ctx.format)
+                local_out: new_out(var scratch, ctx.format),
+                div_events: move div_events
             };
         }
     }
@@ -441,8 +542,9 @@ fn encode_item_into_scratch(
     let split_frame = ctx.optimized and !item.has_debug and (ctx.arch == Arch::Arm64 or use_x86_bp);
     let vex = is_x86(ctx.arch) and stdtarget::is_x86_64_v3(item.cpu);
     let evex = is_x86(ctx.arch) and stdtarget::is_x86_64_v4(item.cpu);
-    var allocation = allocate_for_frame_evex(
-        var scratch, var func, ctx.arch, item.symbol, use_x86_bp, split_frame, ctx.optimized, vex, evex
+    var allocation = allocate_for_frame_evex_core<collect>(
+        var scratch, var func, ctx.arch, item.symbol, use_x86_bp, split_frame, ctx.optimized, vex, evex,
+        ctx.div_hoist_enabled, var div_events
     );
     if ctx.optimized and !item.has_debug {
         remove_allocated_jump_stubs(var scratch, var func, var allocation.order, allocation.split_entry);
@@ -491,27 +593,29 @@ fn encode_item_into_scratch(
         hit: false,
         hit_span: Span { start: 0, end: 0 },
         key: move key,
-        local_out: move local_out
+        local_out: move local_out,
+        div_events: move div_events
     };
 }
 
-fn append_encode_result(
+fn append_encode_result_core<collect: bool>(
     batch_index: i64,
-    result: EncodeResult,
-    var state: WorkerDirectState
+    move result: EncodeResult in _,
+    var state: WorkerDirectState in _
 ) -> parallel::RunError!void {
     let page = mem::page_allocator();
+    var held = move result;
     let key_start = state.keys.len();
-    let key_bytes = result.key.as_bytes();
+    let key_bytes = held.key.as_bytes();
     let key_len = mem::len(key_bytes);
     if key_len > 0 {
         try push_bytes_page(var state.keys, key_bytes);
     }
-    if result.hit {
+    if held.hit {
         let rec = FnRecord {
             batch_index: batch_index,
             hit: true,
-            hit_span: result.hit_span,
+            hit_span: held.hit_span,
             key_start: key_start,
             key_len: key_len,
             text_start: 0,
@@ -541,7 +645,9 @@ fn append_encode_result(
             debug_vars_len: 0,
             debug_frame_distance: 0,
             failure_start: 0,
-            failure_len: 0
+            failure_len: 0,
+            div_events_start: 0,
+            div_events_len: 0
         };
         state.records.push_alloc(page, rec) catch return parallel::RunError::Failed;
         return;
@@ -549,7 +655,7 @@ fn append_encode_result(
     let text_start = state.text.len();
     var text_len = 0;
     var text_align = 0;
-    if result.local_out.obj.sections.at(0) |local_sec| {
+    if held.local_out.obj.sections.at(0) |local_sec| {
         let bytes = local_sec.bytes.as_bytes();
         text_len = mem::len(bytes);
         text_align = local_sec.align;
@@ -558,65 +664,74 @@ fn append_encode_result(
         }
     }
     let events_start = state.events.len();
-    let events_len = result.local_out.obj.deferred_events.len();
+    let events_len = held.local_out.obj.deferred_events.len();
     for 0..events_len |i| {
-        state.events.push_alloc(page, result.local_out.obj.deferred_events.get_or_panic(i)) catch return parallel::RunError::Failed;
+        state.events.push_alloc(page, held.local_out.obj.deferred_events.get_or_panic(i)) catch return parallel::RunError::Failed;
     }
     let relocs_start = state.relocs.len();
-    let relocs_len = result.local_out.obj.deferred_relocs.len();
+    let relocs_len = held.local_out.obj.deferred_relocs.len();
     for 0..relocs_len |i| {
-        state.relocs.push_alloc(page, result.local_out.obj.deferred_relocs.get_or_panic(i)) catch return parallel::RunError::Failed;
+        state.relocs.push_alloc(page, held.local_out.obj.deferred_relocs.get_or_panic(i)) catch return parallel::RunError::Failed;
     }
     let fp_start = state.fp_literals.len();
-    let fp_len = result.local_out.obj.deferred_fp_literals.len();
+    let fp_len = held.local_out.obj.deferred_fp_literals.len();
     for 0..fp_len |i| {
-        state.fp_literals.push_alloc(page, result.local_out.obj.deferred_fp_literals.get_or_panic(i)) catch return parallel::RunError::Failed;
+        state.fp_literals.push_alloc(page, held.local_out.obj.deferred_fp_literals.get_or_panic(i)) catch return parallel::RunError::Failed;
     }
     let jt_start = state.jump_tables.len();
-    let jt_len = result.local_out.obj.deferred_jump_tables.len();
+    let jt_len = held.local_out.obj.deferred_jump_tables.len();
     for 0..jt_len |i| {
-        state.jump_tables.push_alloc(page, result.local_out.obj.deferred_jump_tables.get_or_panic(i)) catch return parallel::RunError::Failed;
+        state.jump_tables.push_alloc(page, held.local_out.obj.deferred_jump_tables.get_or_panic(i)) catch return parallel::RunError::Failed;
     }
     let jt_entries_start = state.jt_entries.len();
-    let jt_entries_len = result.local_out.obj.jump_table_entries.len();
+    let jt_entries_len = held.local_out.obj.jump_table_entries.len();
     for 0..jt_entries_len |i| {
-        state.jt_entries.push_alloc(page, result.local_out.obj.jump_table_entries.get_or_panic(i)) catch return parallel::RunError::Failed;
+        state.jt_entries.push_alloc(page, held.local_out.obj.jump_table_entries.get_or_panic(i)) catch return parallel::RunError::Failed;
     }
     let block_at_start = state.block_at.len();
-    let block_at_len = result.local_out.obj.block_at.len();
+    let block_at_len = held.local_out.obj.block_at.len();
     for 0..block_at_len |i| {
-        state.block_at.push_alloc(page, result.local_out.obj.block_at.get_or_panic(i)) catch return parallel::RunError::Failed;
+        state.block_at.push_alloc(page, held.local_out.obj.block_at.get_or_panic(i)) catch return parallel::RunError::Failed;
     }
     let local_at_start = state.local_at.len();
-    let local_at_len = result.local_out.obj.local_at.len();
+    let local_at_len = held.local_out.obj.local_at.len();
     for 0..local_at_len |i| {
-        state.local_at.push_alloc(page, result.local_out.obj.local_at.get_or_panic(i)) catch return parallel::RunError::Failed;
+        state.local_at.push_alloc(page, held.local_out.obj.local_at.get_or_panic(i)) catch return parallel::RunError::Failed;
     }
     let jumps_start = state.jumps.len();
-    let jumps_len = result.local_out.obj.jumps.len();
+    let jumps_len = held.local_out.obj.jumps.len();
     for 0..jumps_len |i| {
-        state.jumps.push_alloc(page, result.local_out.obj.jumps.get_or_panic(i)) catch return parallel::RunError::Failed;
+        state.jumps.push_alloc(page, held.local_out.obj.jumps.get_or_panic(i)) catch return parallel::RunError::Failed;
     }
     let branches_start = state.branches.len();
-    let branches_len = result.local_out.obj.branches.len();
+    let branches_len = held.local_out.obj.branches.len();
     for 0..branches_len |i| {
-        state.branches.push_alloc(page, result.local_out.obj.branches.get_or_panic(i)) catch return parallel::RunError::Failed;
+        state.branches.push_alloc(page, held.local_out.obj.branches.get_or_panic(i)) catch return parallel::RunError::Failed;
     }
     let debug_rows_start = state.debug_rows.len();
-    let debug_rows_len = result.local_out.obj.debug_rows.len();
+    let debug_rows_len = held.local_out.obj.debug_rows.len();
     for 0..debug_rows_len |i| {
-        state.debug_rows.push_alloc(page, result.local_out.obj.debug_rows.get_or_panic(i)) catch return parallel::RunError::Failed;
+        state.debug_rows.push_alloc(page, held.local_out.obj.debug_rows.get_or_panic(i)) catch return parallel::RunError::Failed;
     }
     let debug_vars_start = state.debug_vars.len();
-    let debug_vars_len = result.local_out.obj.debug_variables.len();
+    let debug_vars_len = held.local_out.obj.debug_variables.len();
     for 0..debug_vars_len |i| {
-        state.debug_vars.push_alloc(page, result.local_out.obj.debug_variables.get_or_panic(i)) catch return parallel::RunError::Failed;
+        state.debug_vars.push_alloc(page, held.local_out.obj.debug_variables.get_or_panic(i)) catch return parallel::RunError::Failed;
     }
     let failure_start = state.failures.len();
-    let failure_len = result.local_out.obj.failure.len();
+    let failure_len = held.local_out.obj.failure.len();
     if failure_len > 0 {
-        let fail_bytes = result.local_out.obj.failure.as_bytes();
+        let fail_bytes = held.local_out.obj.failure.as_bytes();
         try push_bytes_page(var state.failures, fail_bytes);
+    }
+    var div_events_start: i64 = 0;
+    var div_events_len: i64 = 0;
+    comptime if collect {
+        div_events_start = state.div_events.len();
+        div_events_len = held.div_events.len();
+        for 0..div_events_len |i| {
+            state.div_events.push_alloc(page, held.div_events.get_or_panic(i)) catch return parallel::RunError::Failed;
+        }
     }
     let rec = FnRecord {
         batch_index: batch_index,
@@ -649,9 +764,11 @@ fn append_encode_result(
         debug_rows_len: debug_rows_len,
         debug_vars_start: debug_vars_start,
         debug_vars_len: debug_vars_len,
-        debug_frame_distance: result.local_out.obj.debug_frame_distance,
+        debug_frame_distance: held.local_out.obj.debug_frame_distance,
         failure_start: failure_start,
-        failure_len: failure_len
+        failure_len: failure_len,
+        div_events_start: div_events_start,
+        div_events_len: div_events_len
     };
     state.records.push_alloc(page, rec) catch return parallel::RunError::Failed;
     return;
@@ -664,7 +781,7 @@ fn is_small_batch_item(items: array::Array<BatchItem>, batch_index: i64) -> bool
     return false;
 }
 
-fn direct_worker(
+fn direct_worker_core<collect: bool>(
     ctx: DirectCtx,
     var state: WorkerDirectState,
     var chunk: []i64,
@@ -683,8 +800,8 @@ fn direct_worker(
                         break;
                     }
                     if ctx.items.at(next_idx) |item| {
-                        let result = encode_item_into_scratch(var mini_r, ctx, item);
-                        try append_encode_result(next_idx, result, var state);
+                        let result = encode_item_into_scratch_core<collect>(var mini_r, ctx, item);
+                        try append_encode_result_core<collect>(next_idx, move result, var state);
                     }
                     i = i + 1;
                     batch_done = batch_done + 1;
@@ -693,14 +810,32 @@ fn direct_worker(
         } else {
             region fn_r(mem::page_backing()) {
                 if ctx.items.at(batch_index) |item| {
-                    let result = encode_item_into_scratch(var fn_r, ctx, item);
-                    try append_encode_result(batch_index, result, var state);
+                    let result = encode_item_into_scratch_core<collect>(var fn_r, ctx, item);
+                    try append_encode_result_core<collect>(batch_index, move result, var state);
                 }
             }
             i = i + 1;
         }
     }
     return;
+}
+
+fn direct_worker(
+    ctx: DirectCtx,
+    var state: WorkerDirectState,
+    var chunk: []i64,
+    chunk_index: i64
+) -> parallel::RunError!void {
+    return direct_worker_core<false>(ctx, var state, var chunk, chunk_index);
+}
+
+fn direct_worker_facts(
+    ctx: DirectCtx,
+    var state: WorkerDirectState,
+    var chunk: []i64,
+    chunk_index: i64
+) -> parallel::RunError!void {
+    return direct_worker_core<true>(ctx, var state, var chunk, chunk_index);
 }
 
 fn begin_symbol_with_blocks(
@@ -894,6 +1029,29 @@ fn run_direct_d2(
     var states: array::Array<WorkerDirectState>,
     allow_parallel: bool
 ) -> void {
+    run_direct_d2_core<false>(
+        io, var pool, move ctx_syms, reuse_enabled, reuse_salt, reuse_entries,
+        known, arch, format, optimized, false, move batch, var states, allow_parallel
+    );
+    return;
+}
+
+fn run_direct_d2_core<collect: bool>(
+    io: Io,
+    var pool: parallel::BuildPool,
+    move ctx_syms: SymTable,
+    reuse_enabled: bool,
+    reuse_salt: []u8,
+    reuse_entries: []ReuseEntry,
+    known: []u8,
+    arch: Arch,
+    format: Format,
+    optimized: bool,
+    div_hoist_enabled: bool,
+    move batch: array::Array<BatchItem>,
+    var states: array::Array<WorkerDirectState>,
+    allow_parallel: bool
+) -> void {
     let count = batch.len();
     var ran_parallel = false;
     let ctx = DirectCtx {
@@ -905,7 +1063,8 @@ fn run_direct_d2(
         known: known,
         arch: arch,
         format: format,
-        optimized: optimized
+        optimized: optimized,
+        div_hoist_enabled: div_hoist_enabled
     };
     region sched_r(mem::page_backing()) {
         comptime if std::target::is_native() {
@@ -924,9 +1083,15 @@ fn run_direct_d2(
                 }
                 var schedule = parallel::schedule_lpt(var sched_r, weighted, workers);
                 let order_slice = schedule.order.as_mut_slice();
-                ran_parallel = parallel::run_with_shared<i64, DirectCtx, WorkerDirectState>(
-                    io, var pool, var order_slice, schedule.chunk, ctx, var states, direct_worker
-                );
+                comptime if collect {
+                    ran_parallel = parallel::run_with_shared<i64, DirectCtx, WorkerDirectState>(
+                        io, var pool, var order_slice, schedule.chunk, ctx, var states, direct_worker_facts
+                    );
+                } else {
+                    ran_parallel = parallel::run_with_shared<i64, DirectCtx, WorkerDirectState>(
+                        io, var pool, var order_slice, schedule.chunk, ctx, var states, direct_worker
+                    );
+                }
             }
         }
         if !ran_parallel {
@@ -935,8 +1100,8 @@ fn run_direct_d2(
                 for 0..count |i| {
                     region fn_r(sched_r) {
                         if ctx.items.at(i) |item| {
-                            let result = encode_item_into_scratch(var fn_r, ctx, item);
-                            if append_encode_result(i, result, var state0) {} else |_| {}
+                            let result = encode_item_into_scratch_core<collect>(var fn_r, ctx, item);
+                            if append_encode_result_core<collect>(i, move result, var state0) {} else |_| {}
                         }
                     }
                 }
@@ -961,10 +1126,42 @@ fn flush_direct_batch(
     var states: array::Array<WorkerDirectState>,
     allow_parallel: bool
 ) -> void {
+    var dlog = empty_direct_facts_log();
+    defer dlog.free_page();
+    var batch_names = array::new_alloc<BatchFactItem>(mem::page_allocator());
+    defer batch_names.deinit(mem::page_allocator());
+    flush_direct_batch_core<false>(
+        io, var reuse_r, var mem_r, var pool, var out, var syms,
+        var reuse, known, arch, format, false, false, move batch, var states, allow_parallel,
+        batch_names, var dlog
+    );
+    return;
+}
+
+fn flush_direct_batch_core<collect: bool>(
+    io: Io,
+    var reuse_r: mem::Region,
+    var mem_r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    var out: Out in mem_r,
+    var syms: SymTable in mem_r,
+    var reuse: Reuse in reuse_r,
+    known: []u8,
+    arch: Arch,
+    format: Format,
+    div_hoist_speed: bool,
+    div_hoist_ct: bool,
+    move batch: array::Array<BatchItem>,
+    var states: array::Array<WorkerDirectState>,
+    allow_parallel: bool,
+    batch_names: array::Array<BatchFactItem>,
+    var dlog: DirectFactsLog in _
+) -> void {
     let count = batch.len();
     if count == 0 {
         return;
     }
+    let div_enabled = div_hoist_speed and !div_hoist_ct;
     clear_worker_direct_states(var states);
     region merge_r(mem_r) {
         var metas = array::with_capacity<BatchMeta>(var merge_r, count);
@@ -983,9 +1180,9 @@ fn flush_direct_batch(
         }
         let with_lookup = arch == Arch::Amd64Windows or (reuse.enabled and reuse.entries.len() > 0);
         let ctx_syms = syms.clone_read_only(var merge_r, with_lookup);
-        run_direct_d2(
+        run_direct_d2_core<collect>(
             io, var pool, move ctx_syms, reuse.enabled, reuse.salt.as_bytes(), reuse.entries.as_slice(),
-            known, arch, format, out.optimized, move batch, var states, allow_parallel
+            known, arch, format, out.optimized, div_enabled, move batch, var states, allow_parallel
         );
         var slot_worker = array::with_capacity<i64>(var merge_r, count);
         var slot_record = array::with_capacity<i64>(var merge_r, count);
@@ -1009,6 +1206,24 @@ fn flush_direct_batch(
             if states.at(w) |state| {
                 let rec = state.records.get_or_panic(r);
                 replay_record_into_out(var reuse_r, var mem_r, var out, var syms, var reuse, known, meta, state, rec);
+                comptime if collect {
+                    if i < batch_names.len() {
+                        let bitem = batch_names.get_or_panic(i);
+                        record_direct_code_bytes(var dlog, bitem, out.obj.last_function_code_bytes);
+                        let all_n = dlog.names.as_bytes();
+                        let nb = all_n[bitem.name_start..bitem.name_start + bitem.name_len];
+                        if div_hoist_ct {
+                            dlog.flog.push_mark(nb, facts::PassId::DirectDivHoist, facts::PassStatus::Disabled, facts::Reason::CtSecrets);
+                        } else if !div_hoist_speed {
+                            dlog.flog.push_mark(nb, facts::PassId::DirectDivHoist, facts::PassStatus::Disabled, facts::Reason::OptLevel);
+                        } else {
+                            dlog.flog.push_mark(nb, facts::PassId::DirectDivHoist, facts::PassStatus::Ran, facts::Reason::None);
+                            for 0..rec.div_events_len |di| {
+                                dlog.flog.push_event(nb, state.div_events.get_or_panic(rec.div_events_start + di), "");
+                            }
+                        }
+                    }
+                }
             }
         }
     }

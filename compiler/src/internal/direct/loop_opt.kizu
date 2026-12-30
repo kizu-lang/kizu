@@ -1,3 +1,4 @@
+import compiler::internal::facts;
 import std::array;
 import std::mem;
 
@@ -505,7 +506,7 @@ fn loop_is_eligible_innermost(func: MFunction, header: i64, nb: i64, entry: i64,
     return true;
 }
 
-fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, optimized: bool, pre: i64, header: i64, old_nb: i64, old_nv: i64, stamp: i64, entry: i64, order: array::Array<i64>, idom: array::Array<i64>, in_loop: array::Array<bool>, latches: array::Array<i64>, def_count: array::Array<i64>, def_block: array::Array<i64>, def_pos: array::Array<i64>, early_read: array::Array<bool>, var use_count: array::Array<i64>, const_valid: array::Array<bool>, const_val: array::Array<i64>, var non_par_stamp: array::Array<i64>, var par_stamp: array::Array<i64>, var par_count: array::Array<i64>, var hoisted_stamp: array::Array<i64>, var biv_stamp: array::Array<i64>, var biv_step: array::Array<i64>, var reads_buf: array::Array<i64>) -> bool {
+fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction, arch: Arch, optimized: bool, pre: i64, header: i64, old_nb: i64, old_nv: i64, stamp: i64, entry: i64, order: array::Array<i64>, idom: array::Array<i64>, in_loop: array::Array<bool>, latches: array::Array<i64>, def_count: array::Array<i64>, def_block: array::Array<i64>, def_pos: array::Array<i64>, early_read: array::Array<bool>, var use_count: array::Array<i64>, const_valid: array::Array<bool>, const_val: array::Array<i64>, var non_par_stamp: array::Array<i64>, var par_stamp: array::Array<i64>, var par_count: array::Array<i64>, var hoisted_stamp: array::Array<i64>, var biv_stamp: array::Array<i64>, var biv_step: array::Array<i64>, var reads_buf: array::Array<i64>, div_enabled: bool, var div_events: array::Array<facts::RawEvent>) -> bool {
     var loop_blocks_list = array::new<i64>(var mem_r);
     var oi = 0;
     while order.get(oi) |b| {
@@ -850,10 +851,10 @@ fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, optimi
         }
     }
     var divisors = array::new<HoistedDivisor>(var mem_r);
-    if optimized and has_division {
-        plan_loop_divisions(
+    if optimized and (has_division or (collect and div_enabled)) {
+        plan_loop_divisions_core<collect>(
             var mem_r, func, arch, pre, header, old_nv, stamp, loop_blocks_list, in_loop, latches, dom_latches,
-            non_par_stamp, par_stamp, hoisted_stamp, biv_stamp, biv_step, const_valid, const_val, var divisors
+            non_par_stamp, par_stamp, hoisted_stamp, biv_stamp, biv_step, const_valid, const_val, var divisors, var div_events
         );
     }
     if preheader_insts.len() == 0 and divisors.len() == 0 {
@@ -1021,12 +1022,37 @@ fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, optimi
         }
     }
     if divisors.len() > 0 {
-        rewrite_loop_divisions(var mem_r, var func, loop_blocks_list, dom_latches, def_count, old_nv, stamp, biv_stamp, var divisors);
+        rewrite_loop_divisions_core<collect>(var mem_r, var func, header, loop_blocks_list, dom_latches, def_count, old_nv, stamp, biv_stamp, var divisors, var div_events);
     }
     return true;
 }
 
+fn loop_contains_any_div(func: MFunction, nb: i64, in_loop: array::Array<bool>) -> bool {
+    for 0..nb |b| {
+        if !in_loop.get_or_panic(b) {
+            continue;
+        }
+        if func.blocks.at(b) |block| {
+            for 0..block.insts.len() |ii| {
+                let op = block.insts.get_or_panic(ii).op;
+                if op == MOp::UDiv or op == MOp::SDiv {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn reduce_loop_strength(var mem_r: mem::Region, var func: MFunction, arch: Arch, optimized: bool) -> bool {
+    var dummy = array::new<facts::RawEvent>(var mem_r);
+    return reduce_loop_strength_core<false>(var mem_r, var func, arch, optimized, false, var dummy);
+}
+
+fn reduce_loop_strength_core<collect: bool>(
+    var mem_r: mem::Region, var func: MFunction, arch: Arch, optimized: bool,
+    div_enabled: bool, var div_events: array::Array<facts::RawEvent>
+) -> bool {
     let nb = func.blocks.len();
     let nv = func.vregs;
     if nb < 2 or nv <= 0 or !has_loop_opt_candidate(func) {
@@ -1085,14 +1111,44 @@ fn reduce_loop_strength(var mem_r: mem::Region, var func: MFunction, arch: Arch,
     var hi = 0;
     while headers.get(hi) |h| {
         hi = hi + 1;
+        var h_cold = false;
         if func.blocks.at(h) |hblk| {
-            if hblk.cold {
-                continue;
+            h_cold = hblk.cold;
+        }
+        if h_cold {
+            comptime if collect {
+                if optimized and div_enabled {
+                    collect_loop(var mem_r, h, nb, entry, place, idom, pred_start, preds, var in_loop, var latches, var stack);
+                    if loop_contains_any_div(func, nb, in_loop) {
+                        let ev = facts::raw_event(
+                            facts::PassId::DirectDivHoist,
+                            facts::make_site(h, -1, 0),
+                            facts::Outcome::Rejected,
+                            facts::Reason::ColdBlock,
+                            facts::DetailKind::None
+                        );
+                        div_events.push(var mem_r, ev);
+                    }
+                }
             }
+            continue;
         }
         collect_loop(var mem_r, h, nb, entry, place, idom, pred_start, preds, var in_loop, var latches, var stack);
         if loop_is_eligible_innermost(func, h, nb, entry, place, idom, pred_start, preds, is_header, in_loop, latches) {
             eligible.push(var mem_r, h);
+        } else {
+            comptime if collect {
+                if optimized and div_enabled and loop_contains_any_div(func, nb, in_loop) {
+                    let ev = facts::raw_event(
+                        facts::PassId::DirectDivHoist,
+                        facts::make_site(h, -1, 0),
+                        facts::Outcome::Rejected,
+                        facts::Reason::UnsupportedLoopShape,
+                        facts::DetailKind::None
+                    );
+                    div_events.push(var mem_r, ev);
+                }
+            }
         }
     }
     if eligible.len() == 0 {
@@ -1241,7 +1297,7 @@ fn reduce_loop_strength(var mem_r: mem::Region, var func: MFunction, arch: Arch,
             continue;
         }
         stamp = stamp + 1;
-        let changed = optimize_loop(var mem_r, var func, arch, optimized, pre, h, nb, nv, stamp, entry, order, idom, in_loop, latches, def_count, def_block, def_pos, early_read, var use_count, const_valid, const_val, var non_par_stamp, var par_stamp, var par_count, var hoisted_stamp, var biv_stamp, var biv_step, var reads_buf);
+        let changed = optimize_loop_core<collect>(var mem_r, var func, arch, optimized, pre, h, nb, nv, stamp, entry, order, idom, in_loop, latches, def_count, def_block, def_pos, early_read, var use_count, const_valid, const_val, var non_par_stamp, var par_stamp, var par_count, var hoisted_stamp, var biv_stamp, var biv_step, var reads_buf, div_enabled, var div_events);
         if changed {
             any_changed = true;
             for 0..nb |b| {
