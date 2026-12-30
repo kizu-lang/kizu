@@ -1,0 +1,1025 @@
+import compiler::internal::fsutil;
+import std::array;
+import std::fs;
+import std::map;
+import std::mem;
+import std::process;
+import std::string;
+
+enum LayerKind {
+    ModV1,
+    CgV1,
+    OptV1,
+    TestV1,
+}
+
+enum EvictKind {
+    NativeEntry,
+    OrphanTop,
+    SidecarTop,
+    ModV1,
+    CgV1,
+    OptV1,
+    TestV1,
+}
+
+enum DebugKind {
+    None,
+    Dwarf,
+    Pdb,
+}
+
+struct EvictItem {
+    kind: EvictKind,
+    path: string::String,
+    aux: string::String,
+    debug_kind: DebugKind,
+    size_bytes: i64,
+    used_ms: i64,
+}
+
+fn debug_kind_for(target: string::String) -> DebugKind {
+    if debug_sidecar(target) |suffix| {
+        if mem::equal_bytes(suffix, ".pdb") {
+            return DebugKind::Pdb;
+        }
+        return DebugKind::Dwarf;
+    }
+    return DebugKind::None;
+}
+
+fn debug_kind_suffix(kind: DebugKind) -> ?[]u8 {
+    match kind {
+        Dwarf => return ".dwarf",
+        Pdb => return ".pdb",
+        None => return null,
+    }
+}
+
+fn layer_name(layer: LayerKind) -> []u8 {
+    return match layer {
+        ModV1 => "mod-v1",
+        CgV1 => "cg-v1",
+        OptV1 => "opt-v1",
+        TestV1 => "test-v1",
+    };
+}
+
+fn layer_evict_kind(layer: LayerKind) -> EvictKind {
+    return match layer {
+        ModV1 => EvictKind::ModV1,
+        CgV1 => EvictKind::CgV1,
+        OptV1 => EvictKind::OptV1,
+        TestV1 => EvictKind::TestV1,
+    };
+}
+
+fn layer_at(index: i64) -> ?LayerKind {
+    if index == 0 {
+        return LayerKind::ModV1;
+    }
+    if index == 1 {
+        return LayerKind::CgV1;
+    }
+    if index == 2 {
+        return LayerKind::OptV1;
+    }
+    if index == 3 {
+        return LayerKind::TestV1;
+    }
+    return null;
+}
+
+fn evict_layer_name(kind: EvictKind) -> ?[]u8 {
+    match kind {
+        ModV1 => return "mod-v1",
+        CgV1 => return "cg-v1",
+        OptV1 => return "opt-v1",
+        TestV1 => return "test-v1",
+        _ => return null,
+    }
+}
+
+fn is_top_sidecar_file(name: []u8) -> bool {
+    if !fsutil::has_suffix(name, ".v1") {
+        return false;
+    }
+    return mem::starts_with(name, "compiler-digest-") or
+        mem::starts_with(name, "std-error-codes-") or
+        mem::starts_with(name, "darwin-sdk-");
+}
+
+fn is_top_bookkeeping_file(name: []u8) -> bool {
+    return mem::equal_bytes(name, "size-ledger.v1");
+}
+
+fn is_top_temp_file(name: []u8) -> bool {
+    if !fsutil::has_suffix(name, ".tmp") {
+        return false;
+    }
+    return mem::starts_with(name, ".compiler-digest-") or
+        mem::starts_with(name, ".std-error-codes-") or
+        mem::starts_with(name, ".darwin-sdk-") or
+        mem::starts_with(name, ".size-ledger-") or
+        mem::starts_with(name, ".meta-");
+}
+
+fn is_top_output_file(name: []u8) -> bool {
+    if mem::len(name) == 0 or name[0] == '.' or mem::starts_with(name, "artifact-") {
+        return false;
+    }
+    return fsutil::has_suffix(name, ".out") or
+        fsutil::has_suffix(name, ".out.pdb") or
+        fsutil::has_suffix(name, ".out.dwarf");
+}
+
+fn is_safe_output_name(name: []u8) -> bool {
+    let length = mem::len(name);
+    if length <= 4 or name[0] == '.' or mem::starts_with(name, "artifact-") {
+        return false;
+    }
+    if !fsutil::has_suffix(name, ".out") {
+        return false;
+    }
+    for 0..length |index| {
+        let ch = name[index];
+        if ch == '/' or ch == '\\' or ch == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn is_layer_cache_file(name: []u8) -> bool {
+    let length = mem::len(name);
+    if length <= 3 or name[0] == '.' {
+        return false;
+    }
+    return fsutil::has_suffix(name, ".v1");
+}
+
+fn is_layer_temp_file(name: []u8) -> bool {
+    let length = mem::len(name);
+    if length <= 5 or name[0] != '.' {
+        return false;
+    }
+    return fsutil::has_suffix(name, ".tmp");
+}
+
+fn parse_max_bytes_value(text: []u8) -> ?i64 {
+    let length = mem::len(text);
+    if length == 0 {
+        return null;
+    }
+    var value: u64 = 0;
+    let limit: u64 = 9223372036854775807;
+    for 0..length |index| {
+        let byte = text[index];
+        if byte < '0' or byte > '9' {
+            return null;
+        }
+        let digit = cast<u64>(byte - '0');
+        if value > (limit - digit) / 10 {
+            return null;
+        }
+        value = value * 10 + digit;
+    }
+    if value == 0 {
+        return null;
+    }
+    return cast<i64>(value);
+}
+
+fn resolve_max_bytes() -> i64 {
+    if process::env("KIZU_CACHE_MAX_BYTES") |given| {
+        if parse_max_bytes_value(given) |parsed| {
+            return parsed;
+        }
+    }
+    return default_max_bytes();
+}
+
+pub fn record_cache_write(io: Io, var r: mem::Region, cache_dir: []u8, added_bytes: i64) -> void {
+    if mem::len(cache_dir) == 0 or added_bytes <= 0 {
+        return;
+    }
+    region scratch(r) {
+        let cache = Cache {
+            dir: string::from_bytes(var scratch, cache_dir),
+            max_bytes: resolve_max_bytes(),
+            scratch_sequence: 0
+        };
+        if cache.enforce_limit_after(io, var scratch, added_bytes) {} else |_| {}
+    }
+    return;
+}
+
+fn open_dir_if_present(io: Io, target: []u8) -> Error!?fs::ReadDir {
+    if fs::open_dir(io, target) |opened| {
+        return move opened;
+    } else |err| {
+        match err {
+            NotFound => return null,
+            NotDirectory => return null,
+            _ => return err,
+        }
+    }
+}
+
+fn read_dir_next_tolerant(
+    io: Io,
+    var stream: fs::ReadDir,
+    alloc: Allocator,
+    var name: string::String
+) -> Error!?fs::EntryKind {
+    if stream.next(io, alloc, var name) |found| {
+        return found;
+    } else |err| {
+        match err {
+            NotFound => return null,
+            _ => return err,
+        }
+    }
+}
+
+fn symlink_info_if_present(io: Io, target: []u8) -> Error!?fs::FileMetadata {
+    if fs::symlink_metadata(io, target) |info| {
+        return info;
+    } else |err| {
+        match err {
+            NotFound => return null,
+            _ => return err,
+        }
+    }
+}
+
+fn symlink_regular_info(io: Io, target: []u8) -> Error!?fs::FileMetadata {
+    if try symlink_info_if_present(io, target) |info| {
+        if info.kind == fs::EntryKind::File {
+            return info;
+        }
+    }
+    return null;
+}
+
+fn metadata_size_i64(info: fs::FileMetadata) -> i64 {
+    let raw = cast<i64>(info.size);
+    if raw < 0 {
+        return 0;
+    }
+    return raw;
+}
+
+fn metadata_used_ms(info: fs::FileMetadata) -> i64 {
+    if info.times.modified |modified| {
+        return modified.as_millis();
+    }
+    return 0;
+}
+
+fn remove_file_tolerant(io: Io, target: []u8) -> Error!bool {
+    if fs::remove_file(io, target) {
+        return true;
+    } else |err| {
+        match err {
+            NotFound => return false,
+            _ => return err,
+        }
+    }
+}
+
+fn remove_dir_tolerant(io: Io, target: []u8) -> Error!bool {
+    if fs::remove_dir(io, target) {
+        return true;
+    } else |err| {
+        match err {
+            NotFound => return false,
+            DirectoryNotEmpty => return false,
+            _ => return err,
+        }
+    }
+}
+
+fn build_child_path_in(
+    var r: mem::Region,
+    parent: []u8,
+    name: []u8,
+    var out: string::String
+) -> void {
+    out.clear();
+    let parent_len = mem::len(parent);
+    out.append_bytes(var r, parent);
+    if parent_len > 0 and parent[parent_len - 1] != '/' and parent[parent_len - 1] != '\\' {
+        out.append_byte(var r, '/');
+    }
+    out.append_bytes(var r, name);
+    return;
+}
+
+fn remove_empty_parents_under(io: Io, file_path: []u8, stop_dir: []u8) -> void {
+    let stop_len = mem::len(stop_dir);
+    var end = mem::len(file_path);
+    while end > stop_len {
+        while end > stop_len and file_path[end - 1] != '/' {
+            end = end - 1;
+        }
+        if end <= stop_len + 1 {
+            break;
+        }
+        end = end - 1;
+        let cur = file_path[0..end];
+        if !mem::starts_with(cur, stop_dir) or cur[stop_len] != '/' {
+            break;
+        }
+        if fs::remove_dir(io, cur) {} else |_| {
+            break;
+        }
+    }
+    return;
+}
+
+fn (self: Cache) entry_actual_size(
+    io: Io,
+    var r: mem::Region,
+    entry: Entry,
+    var found_payload: bool
+) -> Error!i64 {
+    var total: i64 = 0;
+    found_payload = false;
+    region scratch(r) {
+        let output_bytes = entry.output.as_bytes();
+        let stored = self.output_path(var scratch, output_bytes);
+        let stored_bytes = stored.as_bytes();
+        if try symlink_regular_info(io, stored_bytes) |info| {
+            total = total + metadata_size_i64(info);
+            found_payload = true;
+        }
+        if debug_sidecar(entry.target) |suffix| {
+            let sidecar = sidecar_path(var scratch, stored_bytes, suffix);
+            let sidecar_bytes = sidecar.as_bytes();
+            if try symlink_regular_info(io, sidecar_bytes) |info| {
+                total = total + metadata_size_i64(info);
+                found_payload = true;
+            }
+        }
+    }
+    return total;
+}
+
+fn add_kind_bytes(
+    var r: mem::Region,
+    var kinds: array::Array<KindStatus>,
+    kind: []u8,
+    entries: i64,
+    size_bytes: i64
+) -> void {
+    if entries <= 0 {
+        return;
+    }
+    var at = 0;
+    while kinds.at_mut(at) |share| {
+        let name = share.kind.as_bytes();
+        if mem::equal_bytes(name, kind) {
+            share.entries = share.entries + entries;
+            share.size_bytes = share.size_bytes + size_bytes;
+            return;
+        }
+        at = at + 1;
+    }
+    let spelled = string::from_bytes(var r, kind);
+    kinds.push(var r, KindStatus {
+        kind: move spelled,
+        entries: entries,
+        size_bytes: size_bytes
+    });
+    var placed = kinds.len() - 1;
+    while placed > 0 and kind_before(kinds, placed, placed - 1) {
+        if kinds.swap(placed, placed - 1) {} else |_| {}
+        placed = placed - 1;
+    }
+    return;
+}
+
+fn scan_layer_stats(
+    io: Io,
+    var r: mem::Region,
+    layer_dir: []u8,
+    var out_entries: i64,
+    var out_bytes: i64
+) -> Error!void {
+    let root_info = try symlink_info_if_present(io, layer_dir) orelse return;
+    if root_info.kind != fs::EntryKind::Directory {
+        return;
+    }
+    region scratch(r) {
+        var dirs = array::new<string::String>(var scratch);
+        let root_copy = string::from_bytes(var scratch, layer_dir);
+        dirs.push(var scratch, move root_copy);
+        let name_alloc = mem::page_allocator();
+        var name = string::new_alloc(name_alloc);
+        defer name.deinit(name_alloc);
+        var child = string::new(var scratch);
+        while dirs.len() > 0 {
+            let cur = dirs.pop_or_panic();
+            let cur_bytes = cur.as_bytes();
+            var stream = try open_dir_if_present(io, cur_bytes) orelse continue;
+            defer stream.close(io);
+            while try read_dir_next_tolerant(io, var stream, name_alloc, var name) |raw_kind| {
+                if raw_kind == fs::EntryKind::Symlink {
+                    continue;
+                }
+                let name_bytes = name.as_bytes();
+                if raw_kind == fs::EntryKind::File and !is_layer_cache_file(name_bytes) {
+                    continue;
+                }
+                build_child_path_in(var scratch, cur_bytes, name_bytes, var child);
+                let child_bytes = child.as_bytes();
+                if raw_kind == fs::EntryKind::Directory {
+                    let next_dir = string::from_bytes(var scratch, child_bytes);
+                    dirs.push(var scratch, move next_dir);
+                    continue;
+                }
+                if try symlink_info_if_present(io, child_bytes) |info| {
+                    if info.kind == fs::EntryKind::Directory {
+                        let next_dir = string::from_bytes(var scratch, child_bytes);
+                        dirs.push(var scratch, move next_dir);
+                    } else if info.kind == fs::EntryKind::File and is_layer_cache_file(name_bytes) {
+                        out_entries = out_entries + 1;
+                        out_bytes = out_bytes + metadata_size_i64(info);
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn (self: Cache) status_all(io: Io, var r: mem::Region) -> Error!Status {
+    var total_size: i64 = 0;
+    var total_count: i64 = 0;
+    var kinds = array::new<KindStatus>(var r);
+    let dir_bytes = self.dir.as_bytes();
+    let dir_found = try fs::exists(io, dir_bytes);
+    if dir_found {
+        region scratch(r) {
+            var all = array::new<Entry>(var scratch);
+            try self.entries(io, var scratch, var all);
+            var claimed = map::new<[]u8, bool>(var scratch);
+            var index = 0;
+            while all.at(index) |entry| {
+                index = index + 1;
+                let output_bytes = entry.output.as_bytes();
+                let _ = claimed.put(var scratch, output_bytes, true);
+                if debug_sidecar(entry.target) |suffix| {
+                    let debug_name = sidecar_path(var scratch, output_bytes, suffix);
+                    let debug_name_bytes = debug_name.as_bytes();
+                    let _ = claimed.put(var scratch, debug_name_bytes, true);
+                }
+                var found_payload = false;
+                let actual = try self.entry_actual_size(io, var scratch, entry, var found_payload);
+                if found_payload {
+                    total_size = total_size + actual;
+                    total_count = total_count + 1;
+                    add_kind_bytes(var r, var kinds, entry_kind(entry), 1, actual);
+                }
+            }
+            if try open_dir_if_present(io, dir_bytes) |opened| {
+                var top_stream = move opened;
+                defer top_stream.close(io);
+                let name_alloc = mem::page_allocator();
+                var name = string::new_alloc(name_alloc);
+                defer name.deinit(name_alloc);
+                var child = string::new(var scratch);
+                var sidecar_count: i64 = 0;
+                var sidecar_bytes: i64 = 0;
+                var orphan_count: i64 = 0;
+                var orphan_bytes: i64 = 0;
+                while try read_dir_next_tolerant(io, var top_stream, name_alloc, var name) |raw_kind| {
+                    if raw_kind == fs::EntryKind::Directory or raw_kind == fs::EntryKind::Symlink {
+                        continue;
+                    }
+                    let name_bytes = name.as_bytes();
+                    let is_sidecar = is_top_sidecar_file(name_bytes);
+                    let is_orphan = !is_sidecar and is_top_output_file(name_bytes) and !claimed.contains(name_bytes);
+                    if !is_sidecar and !is_orphan {
+                        continue;
+                    }
+                    build_child_path_in(var scratch, dir_bytes, name_bytes, var child);
+                    let child_bytes = child.as_bytes();
+                    if try symlink_regular_info(io, child_bytes) |info| {
+                        let sz = metadata_size_i64(info);
+                        if is_sidecar {
+                            sidecar_count = sidecar_count + 1;
+                            sidecar_bytes = sidecar_bytes + sz;
+                        } else {
+                            orphan_count = orphan_count + 1;
+                            orphan_bytes = orphan_bytes + sz;
+                        }
+                    }
+                }
+                if sidecar_count > 0 {
+                    total_count = total_count + sidecar_count;
+                    total_size = total_size + sidecar_bytes;
+                    add_kind_bytes(var r, var kinds, "sidecar", sidecar_count, sidecar_bytes);
+                }
+                if orphan_count > 0 {
+                    total_count = total_count + orphan_count;
+                    total_size = total_size + orphan_bytes;
+                    add_kind_bytes(var r, var kinds, "native-orphan", orphan_count, orphan_bytes);
+                }
+            }
+            var layer_idx = 0;
+            while layer_at(layer_idx) |layer| {
+                layer_idx = layer_idx + 1;
+                let lname = layer_name(layer);
+                let lpath = fsutil::path_join(var scratch, dir_bytes, lname);
+                let lpath_bytes = lpath.as_bytes();
+                var lcount: i64 = 0;
+                var lbytes: i64 = 0;
+                try scan_layer_stats(io, var scratch, lpath_bytes, var lcount, var lbytes);
+                if lcount > 0 {
+                    total_count = total_count + lcount;
+                    total_size = total_size + lbytes;
+                    add_kind_bytes(var r, var kinds, lname, lcount, lbytes);
+                }
+            }
+        }
+    }
+    var dir = string::new(var r);
+    dir.append_string(var r, self.dir);
+    return Status {
+        dir: move dir,
+        max_bytes: self.max_bytes,
+        size_bytes: total_size,
+        entries: total_count,
+        kinds: move kinds
+    };
+}
+
+fn prune_layer_dir(
+    io: Io,
+    var r: mem::Region,
+    layer_dir: []u8,
+    var removed_entries: i64,
+    var removed_bytes: i64
+) -> Error!void {
+    let root_info = try symlink_info_if_present(io, layer_dir) orelse return;
+    if root_info.kind != fs::EntryKind::Directory {
+        return;
+    }
+    region scratch(r) {
+        var dirs = array::new<string::String>(var scratch);
+        var expanded = array::new<bool>(var scratch);
+        let root_copy = string::from_bytes(var scratch, layer_dir);
+        dirs.push(var scratch, move root_copy);
+        expanded.push(var scratch, false);
+        let name_alloc = mem::page_allocator();
+        var name = string::new_alloc(name_alloc);
+        defer name.deinit(name_alloc);
+        var child = string::new(var scratch);
+        var current_copy = string::new(var scratch);
+        while dirs.len() > 0 {
+            let top = dirs.len() - 1;
+            if expanded.get_or_panic(top) {
+                let _ = expanded.pop_or_panic();
+                let finished = dirs.pop_or_panic();
+                let finished_bytes = finished.as_bytes();
+                let _ = try remove_dir_tolerant(io, finished_bytes);
+                continue;
+            }
+            if expanded.set(top, true) {} else |_| {}
+            current_copy.clear();
+            if dirs.at(top) |entry| {
+                current_copy.append_string(var scratch, entry);
+            }
+            let cur_bytes = current_copy.as_bytes();
+            var stream = try open_dir_if_present(io, cur_bytes) orelse continue;
+            defer stream.close(io);
+            while try read_dir_next_tolerant(io, var stream, name_alloc, var name) |raw_kind| {
+                if raw_kind == fs::EntryKind::Symlink {
+                    continue;
+                }
+                let name_bytes = name.as_bytes();
+                let is_cache = is_layer_cache_file(name_bytes);
+                let is_temp = !is_cache and is_layer_temp_file(name_bytes);
+                if raw_kind == fs::EntryKind::File and !is_cache and !is_temp {
+                    continue;
+                }
+                build_child_path_in(var scratch, cur_bytes, name_bytes, var child);
+                let child_bytes = child.as_bytes();
+                if raw_kind == fs::EntryKind::Directory {
+                    let next_dir = string::from_bytes(var scratch, child_bytes);
+                    dirs.push(var scratch, move next_dir);
+                    expanded.push(var scratch, false);
+                    continue;
+                }
+                if try symlink_info_if_present(io, child_bytes) |info| {
+                    if info.kind == fs::EntryKind::Directory {
+                        let next_dir = string::from_bytes(var scratch, child_bytes);
+                        dirs.push(var scratch, move next_dir);
+                        expanded.push(var scratch, false);
+                    } else if info.kind == fs::EntryKind::File {
+                        if is_cache {
+                            let sz = metadata_size_i64(info);
+                            if try remove_file_tolerant(io, child_bytes) {
+                                removed_entries = removed_entries + 1;
+                                removed_bytes = removed_bytes + sz;
+                            }
+                        } else if is_temp {
+                            let _ = try remove_file_tolerant(io, child_bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn (self: Cache) prune_all(io: Io, var r: mem::Region) -> Error!PruneResult {
+    let dir_bytes = self.dir.as_bytes();
+    if !try fs::exists(io, dir_bytes) {
+        return PruneResult { entries: 0, bytes: 0 };
+    }
+    var removed_entries: i64 = 0;
+    var removed_bytes: i64 = 0;
+    region scratch(r) {
+        var all = array::new<Entry>(var scratch);
+        try self.entries(io, var scratch, var all);
+        var index = 0;
+        while all.at(index) |entry| {
+            index = index + 1;
+            var found_payload = false;
+            let actual = try self.entry_actual_size(io, var scratch, entry, var found_payload);
+            try self.remove_entry_files(io, var scratch, entry);
+            if found_payload {
+                removed_entries = removed_entries + 1;
+                removed_bytes = removed_bytes + actual;
+            }
+        }
+        if try open_dir_if_present(io, dir_bytes) |opened| {
+            var top_stream = move opened;
+            defer top_stream.close(io);
+            let name_alloc = mem::page_allocator();
+            var name = string::new_alloc(name_alloc);
+            defer name.deinit(name_alloc);
+            var child = string::new(var scratch);
+            while try read_dir_next_tolerant(io, var top_stream, name_alloc, var name) |raw_kind| {
+                if raw_kind == fs::EntryKind::Directory or raw_kind == fs::EntryKind::Symlink {
+                    continue;
+                }
+                let name_bytes = name.as_bytes();
+                let is_sidecar = is_top_sidecar_file(name_bytes);
+                let is_orphan = !is_sidecar and is_top_output_file(name_bytes);
+                let is_cleanup = !is_sidecar and !is_orphan and
+                    (is_top_bookkeeping_file(name_bytes) or is_top_temp_file(name_bytes));
+                if !is_sidecar and !is_orphan and !is_cleanup {
+                    continue;
+                }
+                build_child_path_in(var scratch, dir_bytes, name_bytes, var child);
+                let child_bytes = child.as_bytes();
+                if try symlink_regular_info(io, child_bytes) |info| {
+                    let sz = metadata_size_i64(info);
+                    if try remove_file_tolerant(io, child_bytes) {
+                        if is_sidecar or is_orphan {
+                            removed_entries = removed_entries + 1;
+                            removed_bytes = removed_bytes + sz;
+                        }
+                    }
+                }
+            }
+        }
+        var layer_idx = 0;
+        while layer_at(layer_idx) |layer| {
+            layer_idx = layer_idx + 1;
+            let lname = layer_name(layer);
+            let lpath = fsutil::path_join(var scratch, dir_bytes, lname);
+            let lpath_bytes = lpath.as_bytes();
+            try prune_layer_dir(io, var scratch, lpath_bytes, var removed_entries, var removed_bytes);
+        }
+    }
+    return PruneResult { entries: removed_entries, bytes: removed_bytes };
+}
+
+fn (self: Cache) stored_bytes_all(io: Io, var r: mem::Region) -> Error!i64 {
+    let dir_bytes = self.dir.as_bytes();
+    var total: i64 = 0;
+    region scratch(r) {
+        var top_stream = try open_dir_if_present(io, dir_bytes) orelse return 0;
+        defer top_stream.close(io);
+        let name_alloc = mem::page_allocator();
+        var name = string::new_alloc(name_alloc);
+        defer name.deinit(name_alloc);
+        var child = string::new(var scratch);
+        while try read_dir_next_tolerant(io, var top_stream, name_alloc, var name) |raw_kind| {
+            if raw_kind == fs::EntryKind::Directory or raw_kind == fs::EntryKind::Symlink {
+                continue;
+            }
+            let name_bytes = name.as_bytes();
+            if !is_top_output_file(name_bytes) and !is_top_sidecar_file(name_bytes) {
+                continue;
+            }
+            build_child_path_in(var scratch, dir_bytes, name_bytes, var child);
+            let child_bytes = child.as_bytes();
+            if try symlink_regular_info(io, child_bytes) |info| {
+                total = total + metadata_size_i64(info);
+            }
+        }
+        var layer_idx = 0;
+        while layer_at(layer_idx) |layer| {
+            layer_idx = layer_idx + 1;
+            let lname = layer_name(layer);
+            let lpath = fsutil::path_join(var scratch, dir_bytes, lname);
+            let lpath_bytes = lpath.as_bytes();
+            var lcount: i64 = 0;
+            var lbytes: i64 = 0;
+            try scan_layer_stats(io, var scratch, lpath_bytes, var lcount, var lbytes);
+            total = total + lbytes;
+        }
+    }
+    return total;
+}
+
+fn collect_layer_evict_items(
+    io: Io,
+    var r: mem::Region,
+    layer: LayerKind,
+    layer_dir: []u8,
+    var out: array::Array<EvictItem>
+) -> Error!void {
+    let root_info = try symlink_info_if_present(io, layer_dir) orelse return;
+    if root_info.kind != fs::EntryKind::Directory {
+        return;
+    }
+    let ekind = layer_evict_kind(layer);
+    region scratch(r) {
+        var dirs = array::new<string::String>(var scratch);
+        let root_copy = string::from_bytes(var scratch, layer_dir);
+        dirs.push(var scratch, move root_copy);
+        let name_alloc = mem::page_allocator();
+        var name = string::new_alloc(name_alloc);
+        defer name.deinit(name_alloc);
+        var child = string::new(var scratch);
+        while dirs.len() > 0 {
+            let cur = dirs.pop_or_panic();
+            let cur_bytes = cur.as_bytes();
+            var stream = try open_dir_if_present(io, cur_bytes) orelse continue;
+            defer stream.close(io);
+            while try read_dir_next_tolerant(io, var stream, name_alloc, var name) |raw_kind| {
+                if raw_kind == fs::EntryKind::Symlink {
+                    continue;
+                }
+                let name_bytes = name.as_bytes();
+                if raw_kind == fs::EntryKind::File and !is_layer_cache_file(name_bytes) {
+                    continue;
+                }
+                build_child_path_in(var scratch, cur_bytes, name_bytes, var child);
+                let child_bytes = child.as_bytes();
+                if raw_kind == fs::EntryKind::Directory {
+                    let next_dir = string::from_bytes(var scratch, child_bytes);
+                    dirs.push(var scratch, move next_dir);
+                    continue;
+                }
+                if try symlink_info_if_present(io, child_bytes) |info| {
+                    if info.kind == fs::EntryKind::Directory {
+                        let next_dir = string::from_bytes(var scratch, child_bytes);
+                        dirs.push(var scratch, move next_dir);
+                    } else if info.kind == fs::EntryKind::File and is_layer_cache_file(name_bytes) {
+                        let item_path = string::from_bytes(var r, child_bytes);
+                        let item_aux = string::new(var r);
+                        out.push(var r, EvictItem {
+                            kind: ekind,
+                            path: move item_path,
+                            aux: move item_aux,
+                            debug_kind: DebugKind::None,
+                            size_bytes: metadata_size_i64(info),
+                            used_ms: metadata_used_ms(info)
+                        });
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn (self: Cache) collect_all_evict_items(
+    io: Io,
+    var r: mem::Region,
+    var out: array::Array<EvictItem>
+) -> Error!void {
+    let dir_bytes = self.dir.as_bytes();
+    region scratch(r) {
+        var all = array::new<Entry>(var scratch);
+        try self.entries(io, var scratch, var all);
+        var claimed = map::new<[]u8, bool>(var scratch);
+        var index = 0;
+        while all.at(index) |entry| {
+            index = index + 1;
+            let output_bytes = entry.output.as_bytes();
+            let _ = claimed.put(var scratch, output_bytes, true);
+            let dkind = debug_kind_for(entry.target);
+            if debug_kind_suffix(dkind) |suffix| {
+                let debug_name = sidecar_path(var scratch, output_bytes, suffix);
+                let debug_name_bytes = debug_name.as_bytes();
+                let _ = claimed.put(var scratch, debug_name_bytes, true);
+            }
+            var found_payload = false;
+            let actual = try self.entry_actual_size(io, var scratch, entry, var found_payload);
+            if found_payload {
+                var used_ms: i64 = 0;
+                if used_moment(entry) |moment| {
+                    used_ms = moment.to_unix().as_millis();
+                }
+                let stored = self.output_path(var r, output_bytes);
+                let key_copy = string::from_bytes(var r, entry.key.as_bytes());
+                out.push(var r, EvictItem {
+                    kind: EvictKind::NativeEntry,
+                    path: move stored,
+                    aux: move key_copy,
+                    debug_kind: dkind,
+                    size_bytes: actual,
+                    used_ms: used_ms
+                });
+            } else {
+                let meta = self.meta_path(var scratch, entry.key.as_bytes());
+                let _ = try remove_file_tolerant(io, meta.as_bytes());
+            }
+        }
+        if try open_dir_if_present(io, dir_bytes) |opened| {
+            var top_stream = move opened;
+            defer top_stream.close(io);
+            let name_alloc = mem::page_allocator();
+            var name = string::new_alloc(name_alloc);
+            defer name.deinit(name_alloc);
+            var child = string::new(var scratch);
+            while try read_dir_next_tolerant(io, var top_stream, name_alloc, var name) |raw_kind| {
+                if raw_kind == fs::EntryKind::Directory or raw_kind == fs::EntryKind::Symlink {
+                    continue;
+                }
+                let name_bytes = name.as_bytes();
+                let is_sidecar = is_top_sidecar_file(name_bytes);
+                let is_orphan = !is_sidecar and is_top_output_file(name_bytes) and !claimed.contains(name_bytes);
+                if !is_sidecar and !is_orphan {
+                    continue;
+                }
+                build_child_path_in(var scratch, dir_bytes, name_bytes, var child);
+                let child_bytes = child.as_bytes();
+                if try symlink_regular_info(io, child_bytes) |info| {
+                    let ekind = if is_sidecar { EvictKind::SidecarTop } else { EvictKind::OrphanTop };
+                    let item_path = string::from_bytes(var r, child_bytes);
+                    let item_aux = string::new(var r);
+                    out.push(var r, EvictItem {
+                        kind: ekind,
+                        path: move item_path,
+                        aux: move item_aux,
+                        debug_kind: DebugKind::None,
+                        size_bytes: metadata_size_i64(info),
+                        used_ms: metadata_used_ms(info)
+                    });
+                }
+            }
+        }
+        var layer_idx = 0;
+        while layer_at(layer_idx) |layer| {
+            layer_idx = layer_idx + 1;
+            let lname = layer_name(layer);
+            let lpath = fsutil::path_join(var scratch, dir_bytes, lname);
+            let lpath_bytes = lpath.as_bytes();
+            try collect_layer_evict_items(io, var r, layer, lpath_bytes, var out);
+        }
+    }
+    return;
+}
+
+fn evict_sort_key(item: EvictItem) -> []u8 {
+    if item.kind == EvictKind::NativeEntry {
+        let aux_bytes = item.aux.as_bytes();
+        return aux_bytes;
+    }
+    let path_bytes = item.path.as_bytes();
+    return path_bytes;
+}
+
+fn evict_item_before(items: array::Array<EvictItem>, left: i64, right: i64) -> bool {
+    if items.at(left) |a| {
+        if items.at(right) |b| {
+            if a.used_ms != b.used_ms {
+                return a.used_ms < b.used_ms;
+            }
+            let a_key = evict_sort_key(a);
+            let b_key = evict_sort_key(b);
+            return mem::compare(a_key, b_key) < 0;
+        }
+    }
+    return false;
+}
+
+fn sift_down_min(var items: array::Array<EvictItem>, start: i64, end: i64) -> void {
+    var root = start;
+    while root < end / 2 {
+        let child = root * 2 + 1;
+        var smallest = child;
+        if child + 1 < end and evict_item_before(items, child + 1, child) {
+            smallest = child + 1;
+        }
+        if !evict_item_before(items, smallest, root) {
+            return;
+        }
+        if items.swap(root, smallest) {} else |_| {}
+        root = smallest;
+    }
+    return;
+}
+
+fn remove_file_evict(io: Io, target: []u8) -> bool {
+    if fs::remove_file(io, target) {
+        return true;
+    } else |err| {
+        match err {
+            NotFound => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn (self: Cache) remove_evict_item(io: Io, var r: mem::Region, item: EvictItem) -> bool {
+    region scratch(r) {
+        let path_bytes = item.path.as_bytes();
+        if item.kind == EvictKind::NativeEntry {
+            let meta = self.meta_path(var scratch, item.aux.as_bytes());
+            let _ = remove_file_evict(io, meta.as_bytes());
+            if debug_kind_suffix(item.debug_kind) |suffix| {
+                let sidecar = sidecar_path(var scratch, path_bytes, suffix);
+                let _ = remove_file_evict(io, sidecar.as_bytes());
+            }
+            return remove_file_evict(io, path_bytes);
+        }
+        let removed = remove_file_evict(io, path_bytes);
+        if removed {
+            if evict_layer_name(item.kind) |lname| {
+                let dir_bytes = self.dir.as_bytes();
+                let layer_root = fsutil::path_join(var scratch, dir_bytes, lname);
+                let layer_root_bytes = layer_root.as_bytes();
+                remove_empty_parents_under(io, path_bytes, layer_root_bytes);
+            }
+        }
+        return removed;
+    }
+}
+
+fn (self: Cache) enforce_limit_all(io: Io, var r: mem::Region) -> Error!void {
+    return self.enforce_limit_all_except(io, var r, "");
+}
+
+fn (self: Cache) enforce_limit_all_except(
+    io: Io,
+    var r: mem::Region,
+    protect_key: []u8
+) -> Error!void {
+    region scratch(r) {
+        let stored = try self.stored_bytes_all(io, var scratch);
+        if stored <= self.max_bytes {
+            self.write_ledger(io, var scratch, stored, 0);
+            return;
+        }
+        var items = array::new<EvictItem>(var scratch);
+        try self.collect_all_evict_items(io, var scratch, var items);
+        let count = items.len();
+        var size: i64 = 0;
+        var idx = 0;
+        while items.at(idx) |item| {
+            idx = idx + 1;
+            size = size + item.size_bytes;
+        }
+        var start = count / 2;
+        while start > 0 {
+            start = start - 1;
+            sift_down_min(var items, start, count);
+        }
+        var heap_end = count;
+        while size > self.max_bytes and heap_end > 0 {
+            heap_end = heap_end - 1;
+            if heap_end > 0 {
+                if items.swap(0, heap_end) {} else |_| {}
+                sift_down_min(var items, 0, heap_end);
+            }
+            if items.at(heap_end) |oldest| {
+                if mem::len(protect_key) > 0 and
+                    oldest.kind == EvictKind::NativeEntry and
+                    oldest.size_bytes <= self.max_bytes and
+                    mem::equal_bytes(oldest.aux.as_bytes(), protect_key) {
+                    continue;
+                }
+                if self.remove_evict_item(io, var scratch, oldest) {
+                    size = size - oldest.size_bytes;
+                }
+            }
+        }
+        if size < 0 {
+            size = 0;
+        }
+        self.write_ledger(io, var scratch, size, 0);
+    }
+    return;
+}

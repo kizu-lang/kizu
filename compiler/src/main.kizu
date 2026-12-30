@@ -4914,23 +4914,31 @@ fn native_target_with(
     }
     var exe = string::new(var r);
     var exe_key = string::new(var r);
-    if try native::executable_with_key(io, var r, var pool, options, machine, host, object, std_errors.sets, var exe, var exe_key) |failed| {
+    var exe_ephemeral = false;
+    if try native::executable_with_key(
+        io, var r, var pool, options, machine, host, object, std_errors.sets, var exe, var exe_key, var exe_ephemeral
+    ) |failed| {
         try report(io, var r, empty_sources, failed);
         return 1;
     }
-    if mem::len(exec_plan_request) > 0 and native::links_only_system(options) {
+    let exe_bytes = exe.as_bytes();
+    var done_verified = false;
+    let exec_result = if selective_test {
+        execute_built_test_with_sentinel(io, var r, exe_bytes, child_start, child_count, var done_verified)
+    } else {
+        execute_built(io, var r, exe_bytes, child_start, child_count)
+    };
+    if exe_ephemeral {
+        remove_ephemeral_exe(io, var r, exe_bytes);
+    }
+    let code = try exec_result;
+    if selective_test {
+        write_test_trace(io, var r, test_cached_count, test_run_names.len(), test_impure_count);
+    }
+    if !exe_ephemeral and exe_key.len() > 0 and mem::len(exec_plan_request) > 0 and native::links_only_system(options) {
         var plan_cache = try buildcache::new(io, var r);
         let exe_key_bytes = exe_key.as_bytes();
         try buildplan::store_exec(io, var r, var plan_cache, exec_plan_request, inputs, exe_key_bytes);
-    }
-    let exe_bytes = exe.as_bytes();
-    var code = 0;
-    var done_verified = false;
-    if selective_test {
-        code = try execute_built_test_with_sentinel(io, var r, exe_bytes, child_start, child_count, var done_verified);
-        write_test_trace(io, var r, test_cached_count, test_run_names.len(), test_impure_count);
-    } else {
-        code = try execute_built(io, var r, exe_bytes, child_start, child_count);
     }
     if code != 0 {
         return code;
@@ -5314,6 +5322,7 @@ fn save_opt_cache_shards(
         return;
     }
     let sd_bytes = shard_dir.as_bytes();
+    var written_bytes: i64 = 0;
     if fs::create_dir_all(io, sd_bytes) {
         for 0..dirty_count |di| {
             region save_r(scratch_r) {
@@ -5331,13 +5340,22 @@ fn save_opt_cache_shards(
                     let spath = fsutil::path_join(var save_r, sd_bytes, fname_bytes);
                     let spath_bytes = spath.as_bytes();
                     let blob_bytes = blob.as_bytes();
-                    buildcache::write_sidecar_atomic(
+                    if buildcache::write_sidecar_atomic_checked(
                         io, var save_r, sd_bytes, ".opt-", mhash_bytes, spath_bytes, blob_bytes
-                    );
+                    ) {
+                        written_bytes = written_bytes + mem::len(blob_bytes);
+                    }
                 }
             }
         }
     } else |_| {}
+    if written_bytes > 0 {
+        region ledger_r(scratch_r) {
+            var cache_dir = string::new(var ledger_r);
+            buildcache::append_cache_dir_best_effort(io, var ledger_r, var cache_dir);
+            buildcache::record_cache_write(io, var ledger_r, cache_dir.as_bytes(), written_bytes);
+        }
+    }
     return;
 }
 
@@ -5363,12 +5381,12 @@ fn emit_direct_object(
             return null;
         }
         var cg = direct::new_cg_cache(var emit_r);
+        var cg_cache_dir = string::new(var emit_r);
         var shard_dir = string::new(var emit_r);
         var digest = string::new(var r);
         if try compiler_digest(io, var r, var options, var digest) {
-            var cache_dir = string::new(var emit_r);
-            buildcache::append_cache_dir_best_effort(io, var emit_r, var cache_dir);
-            if cache_dir.len() > 0 {
+            buildcache::append_cache_dir_best_effort(io, var emit_r, var cg_cache_dir);
+            if cg_cache_dir.len() > 0 {
                 cg.salt.append_string(var emit_r, digest);
                 cg.enabled = true;
                 var tkey_in = string::from_bytes(var emit_r, "kizu-cg-target-v1\n");
@@ -5382,7 +5400,7 @@ fn emit_direct_object(
                 var tkey = string::new(var emit_r);
                 let tkey_in_bytes = tkey_in.as_bytes();
                 sha256::append_fast_hex_digest_in(var emit_r, tkey_in_bytes, var tkey);
-                let cache_dir_bytes = cache_dir.as_bytes();
+                let cache_dir_bytes = cg_cache_dir.as_bytes();
                 let cg_root = fsutil::path_join(var emit_r, cache_dir_bytes, "cg-v1");
                 let cg_root_bytes = cg_root.as_bytes();
                 let tkey_bytes = tkey.as_bytes();
@@ -5437,6 +5455,7 @@ fn emit_direct_object(
         let dirty_count = cg.dirty_shard_count();
         if cg.enabled and dirty_count > 0 and shard_dir.len() > 0 {
             let sd_bytes = shard_dir.as_bytes();
+            var written_bytes: i64 = 0;
             if fs::create_dir_all(io, sd_bytes) {
                 for 0..dirty_count |di| {
                     region save_r(emit_r) {
@@ -5454,13 +5473,18 @@ fn emit_direct_object(
                             let spath = fsutil::path_join(var save_r, sd_bytes, fname_bytes);
                             let spath_bytes = spath.as_bytes();
                             let blob_bytes = blob.as_bytes();
-                            buildcache::write_sidecar_atomic(
+                            if buildcache::write_sidecar_atomic_checked(
                                 io, var save_r, sd_bytes, ".cg-", mhash_bytes, spath_bytes, blob_bytes
-                            );
+                            ) {
+                                written_bytes = written_bytes + mem::len(blob_bytes);
+                            }
                         }
                     }
                 }
             } else |_| {}
+            if written_bytes > 0 {
+                buildcache::record_cache_write(io, var emit_r, cg_cache_dir.as_bytes(), written_bytes);
+            }
         }
     }
     return null;
@@ -5661,6 +5685,17 @@ fn execute_built_test_with_sentinel(
         }
         return code;
     }
+}
+
+fn remove_ephemeral_exe(io: Io, var r: mem::Region, exe: []u8) -> void {
+    if fs::remove_file(io, exe) {} else |_| {}
+    region scratch(r) {
+        let dwarf = buildcache::sidecar_path(var scratch, exe, ".dwarf");
+        if fs::remove_file(io, dwarf.as_bytes()) {} else |_| {}
+        let pdb = buildcache::sidecar_path(var scratch, exe, ".pdb");
+        if fs::remove_file(io, pdb.as_bytes()) {} else |_| {}
+    }
+    return;
 }
 
 fn execute_built(io: Io, var r: mem::Region, exe: []u8, arg_start: i64, arg_count: i64) -> CliError!i64 {
