@@ -1,0 +1,333 @@
+spec BuildCacheLruConcurrent
+
+enum EntryState {
+    Absent,
+    Partial,
+    Complete,
+}
+
+enum ProcState {
+    Idle,
+    WritingTemp,
+    Published,
+    LockHeld,
+    LedgerRead,
+    Done,
+    Crashed,
+}
+
+const MaxBytes: int
+const SkipLock: bool
+const FollowSymlink: bool
+const DeleteExternal: bool
+const NonAtomicWrite: bool
+const LeakLockOnFinish: bool
+
+var entry_state: [3]EntryState
+var entry_age: [3]int
+var clock: int
+var ledger_bytes: int
+var lock_owner: int
+var lock_stale: bool
+var pc: [2]ProcState
+var proc_slot: [2]int
+var proc_seen_ledger: [2]int
+var proc_unaccounted: [2]bool
+var skipped_count: int
+var ext_intact: bool
+var outside_target_intact: bool
+var corrupt_read: bool
+var pruned: bool
+var saw_eviction: bool
+var saw_stale_reclaim: bool
+var saw_timeout_skip: bool
+var saw_clean_read: bool
+
+def actual_bytes(a: EntryState, b: EntryState, c: EntryState) -> int {
+    (if a == EntryState::Complete then 1 else 0)
+        + (if b == EntryState::Complete then 1 else 0)
+        + (if c == EntryState::Complete then 1 else 0)
+}
+
+def unaccounted_count(u0: bool, u1: bool) -> int {
+    (if u0 then 1 else 0) + (if u1 then 1 else 0)
+}
+
+def slot_for_proc(p: int) -> int {
+    if p == 0 then 1 else 2
+}
+
+init {
+    entry_state[0] == EntryState::Complete
+    entry_state[1] == EntryState::Absent
+    entry_state[2] == EntryState::Absent
+    entry_age[0] == 1
+    entry_age[1] == 0
+    entry_age[2] == 0
+    clock == 1
+    ledger_bytes == 1
+    lock_owner == -1
+    lock_stale == false
+    pc[0] == ProcState::Idle
+    pc[1] == ProcState::Idle
+    proc_slot[0] == 1
+    proc_slot[1] == 2
+    proc_seen_ledger[0] == 0
+    proc_seen_ledger[1] == 0
+    proc_unaccounted[0] == false
+    proc_unaccounted[1] == false
+    skipped_count == 0
+    ext_intact == true
+    outside_target_intact == true
+    corrupt_read == false
+    pruned == false
+    saw_eviction == false
+    saw_stale_reclaim == false
+    saw_timeout_skip == false
+    saw_clean_read == false
+}
+
+action begin_write(p: int) {
+    require p >= 0 and p <= 1
+    require pc[p] == ProcState::Idle
+    let s = slot_for_proc(p)
+    pc'[p] = ProcState::WritingTemp
+    proc_slot'[p] = s
+    if NonAtomicWrite {
+        entry_state'[s] = EntryState::Partial
+    }
+}
+
+action publish_rename(p: int) {
+    require p >= 0 and p <= 1
+    require pc[p] == ProcState::WritingTemp
+    let s = proc_slot[p]
+    let next_clock = clock + 1
+    entry_state'[s] = EntryState::Complete
+    entry_age'[s] = next_clock
+    clock' = next_clock
+    proc_unaccounted'[p] = true
+    pc'[p] = ProcState::Published
+}
+
+action acquire_lock(p: int) {
+    require p >= 0 and p <= 1
+    require pc[p] == ProcState::Published
+    require lock_owner == -1 or SkipLock
+    if !SkipLock {
+        lock_owner' = p
+        lock_stale' = false
+    }
+    pc'[p] = ProcState::LockHeld
+}
+
+action crash_holding_lock {
+    require pc[0] == ProcState::LockHeld
+    require lock_owner == 0
+    require !lock_stale
+    pc'[0] = ProcState::Crashed
+    lock_stale' = true
+}
+
+action reclaim_stale_lock(p: int) {
+    require p >= 0 and p <= 1
+    require pc[p] == ProcState::Published
+    require lock_owner != -1 and lock_stale
+    lock_owner' = p
+    lock_stale' = false
+    saw_stale_reclaim' = true
+    pc'[p] = ProcState::LockHeld
+}
+
+action lock_timeout_skip(p: int) {
+    require p >= 0 and p <= 1
+    require pc[p] == ProcState::Published
+    require lock_owner != -1 and !lock_stale
+    proc_unaccounted'[p] = false
+    skipped_count' = skipped_count + 1
+    saw_timeout_skip' = true
+    pc'[p] = ProcState::Done
+}
+
+action read_ledger(p: int) {
+    require p >= 0 and p <= 1
+    require pc[p] == ProcState::LockHeld
+    proc_seen_ledger'[p] = ledger_bytes
+    pc'[p] = ProcState::LedgerRead
+}
+
+action commit_ledger_or_evict(p: int) {
+    require p >= 0 and p <= 1
+    require pc[p] == ProcState::LedgerRead
+    let next_est = proc_seen_ledger[p] + 1
+    if next_est <= MaxBytes {
+        ledger_bytes' = next_est
+        proc_unaccounted'[p] = false
+        if lock_owner == p and !LeakLockOnFinish {
+            lock_owner' = -1
+        }
+        pc'[p] = ProcState::Done
+    } else {
+        let cur = actual_bytes(entry_state[0], entry_state[1], entry_state[2])
+        if cur > MaxBytes {
+            if FollowSymlink {
+                outside_target_intact' = false
+            }
+            if DeleteExternal {
+                ext_intact' = false
+            }
+            if entry_state[0] == EntryState::Complete {
+                entry_state'[0] = EntryState::Absent
+                entry_age'[0] = 0
+                ledger_bytes' = cur - 1
+            } else if entry_state[1] == EntryState::Complete and proc_slot[p] != 1 {
+                entry_state'[1] = EntryState::Absent
+                entry_age'[1] = 0
+                ledger_bytes' = cur - 1
+            } else if entry_state[2] == EntryState::Complete and proc_slot[p] != 2 {
+                entry_state'[2] = EntryState::Absent
+                entry_age'[2] = 0
+                ledger_bytes' = cur - 1
+            } else {
+                ledger_bytes' = cur
+            }
+            saw_eviction' = true
+        } else {
+            ledger_bytes' = cur
+        }
+        proc_unaccounted'[p] = false
+        if lock_owner == p and !LeakLockOnFinish {
+            lock_owner' = -1
+        }
+        pc'[p] = ProcState::Done
+    }
+}
+
+action concurrent_read(s: int) {
+    require s >= 0 and s <= 2
+    require entry_state[s] != EntryState::Absent
+    if entry_state[s] == EntryState::Partial {
+        corrupt_read' = true
+    } else {
+        saw_clean_read' = true
+    }
+}
+
+action prune_cache {
+    require !pruned
+    require lock_owner == -1
+    if FollowSymlink {
+        outside_target_intact' = false
+    }
+    if DeleteExternal {
+        ext_intact' = false
+    }
+    entry_state'[0] = EntryState::Absent
+    entry_state'[1] = EntryState::Absent
+    entry_state'[2] = EntryState::Absent
+    entry_age'[0] = 0
+    entry_age'[1] = 0
+    entry_age'[2] = 0
+    ledger_bytes' = 0
+    pruned' = true
+}
+
+invariant type_ok {
+    ledger_bytes >= 0 and ledger_bytes <= 4
+    and clock >= 1 and clock <= 4
+    and lock_owner >= -1 and lock_owner <= 1
+    and skipped_count >= 0 and skipped_count <= 2
+}
+
+invariant no_corrupt_read_under_concurrent_evict {
+    !corrupt_read
+}
+
+invariant bounded_ledger_drift {
+    (actual_bytes(entry_state[0], entry_state[1], entry_state[2]) - ledger_bytes <= unaccounted_count(proc_unaccounted[0], proc_unaccounted[1]) + skipped_count)
+    and (ledger_bytes - actual_bytes(entry_state[0], entry_state[1], entry_state[2]) <= 2)
+    and ((pc[0] == ProcState::Done and pc[1] == ProcState::Done and skipped_count == 0 and !pruned)
+        => (ledger_bytes == actual_bytes(entry_state[0], entry_state[1], entry_state[2]) and actual_bytes(entry_state[0], entry_state[1], entry_state[2]) <= MaxBytes))
+}
+
+invariant never_follow_symlink_outside_root {
+    outside_target_intact
+}
+
+invariant external_files_untouched {
+    ext_intact
+}
+
+invariant no_lock_leak_on_finish {
+    ((pc[0] == ProcState::Done and pc[1] == ProcState::Done) => lock_owner == -1)
+    and (forall p in 0..1: pc[p] == ProcState::Done => lock_owner != p)
+}
+
+reach both_done_with_eviction {
+    pc[0] == ProcState::Done
+    and pc[1] == ProcState::Done
+    and saw_eviction
+    and saw_clean_read
+    and lock_owner == -1
+    and ledger_bytes == actual_bytes(entry_state[0], entry_state[1], entry_state[2])
+    and actual_bytes(entry_state[0], entry_state[1], entry_state[2]) <= MaxBytes
+}
+
+reach stale_lock_reclaimed {
+    pc[0] == ProcState::Crashed
+    and pc[1] == ProcState::Done
+    and saw_stale_reclaim
+    and lock_owner == -1
+}
+
+reach bounded_timeout_skip {
+    pc[0] == ProcState::Done
+    and pc[1] == ProcState::Done
+    and saw_timeout_skip
+    and lock_owner == -1
+}
+
+reach prune_clean_preserving_foreign {
+    pruned
+    and actual_bytes(entry_state[0], entry_state[1], entry_state[2]) == 0
+    and ledger_bytes == 0
+    and ext_intact
+    and outside_target_intact
+}
+
+explore {
+    MaxBytes = 2
+    SkipLock = false
+    FollowSymlink = false
+    DeleteExternal = false
+    NonAtomicWrite = false
+    LeakLockOnFinish = false
+    p in 0..1
+    s in 0..2
+    max_states = 200000
+}
+
+mutant skip_lock {
+    override const SkipLock = true
+    expect_fail bounded_ledger_drift
+}
+
+mutant follow_symlink {
+    override const FollowSymlink = true
+    expect_fail never_follow_symlink_outside_root
+}
+
+mutant delete_external {
+    override const DeleteExternal = true
+    expect_fail external_files_untouched
+}
+
+mutant non_atomic_write {
+    override const NonAtomicWrite = true
+    expect_fail no_corrupt_read_under_concurrent_evict
+}
+
+mutant leak_lock_on_finish {
+    override const LeakLockOnFinish = true
+    expect_fail no_lock_leak_on_finish
+}

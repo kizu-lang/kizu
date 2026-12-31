@@ -5,6 +5,7 @@ import std::io;
 import std::mem;
 import std::string;
 import std::testing;
+import std::thread;
 import std::time;
 
 fn test_cache(io: Io, var r: mem::Region) -> Error!Cache {
@@ -408,6 +409,7 @@ fn status_and_prune_all_layers_preserve_foreign(io: Io, var r: mem::Region) -> E
     let test_a = try write_cache_rel(io, var r, base, "test-v1/test-cache-a.v1", "01234567890123456789012345678901234567890123456789012345678901234567890123456789");
 
     let ledger_file = try write_cache_rel(io, var r, base, "size-ledger.v1", "kizu-cache-size-v1 391 1\n");
+    let reap_tmp = try write_cache_rel(io, var r, base, ".ledger-reap.tmp", "reap\n");
     let meta_tmp = try write_cache_rel(io, var r, base, ".meta-dbgkey-1.tmp", "temp1");
     let artifact_tmp = try write_cache_rel(io, var r, base, "artifact-abc-1-2-0", "inflight-art");
     let mod_tmp = try write_cache_rel(io, var r, base, "mod-v1/.check-a-1-2.tmp", "mod-temp");
@@ -452,6 +454,9 @@ fn status_and_prune_all_layers_preserve_foreign(io: Io, var r: mem::Region) -> E
     testing::expect(!try fs::exists(io, opt_a.as_bytes()));
     testing::expect(!try fs::exists(io, test_a.as_bytes()));
     testing::expect(!try fs::exists(io, ledger_file.as_bytes()));
+    testing::expect(!try fs::exists(io, reap_tmp.as_bytes()));
+    let lock_file = cache.ledger_lock_path(var r);
+    testing::expect(!try fs::exists(io, lock_file.as_bytes()));
     testing::expect(!try fs::exists(io, meta_tmp.as_bytes()));
     testing::expect(!try fs::exists(io, mod_tmp.as_bytes()));
     testing::expect(!try fs::exists(io, cg_tmp.as_bytes()));
@@ -687,5 +692,256 @@ test "enforce_limit protects newly installed key on timestamp ties and detects o
     region r(mem::page_backing()) {
         let stdio = io::blocking();
         try protect_key_and_pending_limit(stdio, var r);
+    }
+}
+
+fn ledger_lock_exclusion_stale_and_symlink(io: Io, var r: mem::Region) -> Error!void {
+    var cache = try test_cache(io, var r);
+    let base = cache.dir.as_bytes();
+    let lock_path = cache.ledger_lock_path(var r);
+    let lock_bytes = lock_path.as_bytes();
+    let reap_path = cache.ledger_reap_path(var r);
+    let reap_bytes = reap_path.as_bytes();
+
+    region hold_r(r) {
+        var first = cache.acquire_ledger_lock_with(io, var hold_r, 500, 60000, true);
+        defer first.release(io);
+        testing::expect(first.held);
+        testing::expect(try fs::exists(io, lock_bytes));
+
+        region contender_r(hold_r) {
+            var second = cache.acquire_ledger_lock_with(io, var contender_r, 30, 60000, true);
+            defer second.release(io);
+            testing::expect(!second.held);
+        }
+        testing::expect(try fs::exists(io, lock_bytes));
+
+        try cache.enforce_limit_after(io, var hold_r, 16);
+        testing::expect(try fs::exists(io, lock_bytes));
+    }
+    testing::expect(!try fs::exists(io, lock_bytes));
+
+    try fs::write_file(io, lock_bytes, "stale-holder\n");
+    var baseline_ms: i64 = 0;
+    if try symlink_regular_info(io, lock_bytes) |info| {
+        baseline_ms = metadata_used_ms(info);
+    }
+    try wait_for_newer_mtime(io, var r, base, baseline_ms);
+
+    region reclaim_r(r) {
+        var reclaimed = cache.acquire_ledger_lock_with(io, var reclaim_r, 500, 1, true);
+        defer reclaimed.release(io);
+        testing::expect(reclaimed.held);
+        testing::expect(try fs::exists(io, lock_bytes));
+    }
+    testing::expect(!try fs::exists(io, lock_bytes));
+    testing::expect(!try fs::exists(io, reap_bytes));
+
+    comptime if !std::target::is_windows() {
+        let outside_dir = try fsutil::create_temp_dir(io, var r, "kizu-lock-outside");
+        let outside_guard = fsutil::path_join(var r, outside_dir.as_bytes(), "guard.txt");
+        try fs::write_file(io, outside_guard.as_bytes(), "keep-guard");
+        testing::expect(create_symlink(var r, outside_guard.as_bytes(), lock_bytes));
+        region sym_r(r) {
+            var blocked = cache.acquire_ledger_lock_with(io, var sym_r, 30, 1, true);
+            defer blocked.release(io);
+            testing::expect(!blocked.held);
+        }
+        let guard_text = try fsutil::read_file(io, var r, outside_guard.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<[]u8>("keep-guard", guard_text.as_bytes());
+        let _ = try remove_file_tolerant(io, lock_bytes);
+        cleanup_tree(io, var r, outside_dir.as_bytes());
+    }
+    return drop_test_cache(io, var r, cache);
+}
+
+test "ledger lock enforces exclusion, recovers stale locks, and refuses symlinks" {
+    region r(mem::page_backing()) {
+        let stdio = io::blocking();
+        try ledger_lock_exclusion_stale_and_symlink(stdio, var r);
+    }
+}
+
+fn ledger_drift_reconcile(io: Io, var r: mem::Region) -> Error!void {
+    var cache = try test_cache(io, var r);
+    cache.max_bytes = 100;
+    try add_sized_artifact(io, var r, var cache, "01234567890123456789");
+    try add_sized_artifact(io, var r, var cache, "abcdefghijklmnopqrst");
+    let ledger_file = cache.ledger_path(var r);
+    try fs::write_file(io, ledger_file.as_bytes(), "kizu-cache-size-v1 999 5\n");
+    let reconciled = try cache.reconcile_ledger(io, var r);
+    testing::expect_equal<i64>(40, reconciled);
+    let after_reconcile = try ledger_text(io, var r, cache);
+    testing::expect_equal<[]u8>("kizu-cache-size-v1 40 0\n", after_reconcile.as_bytes());
+
+    try fs::write_file(io, ledger_file.as_bytes(), "kizu-cache-size-v1 5 1\n");
+    cache.max_bytes = 25;
+    try cache.enforce_limit(io, var r);
+    let stored = try cache.stored_bytes(io, var r);
+    testing::expect_equal<i64>(20, stored);
+    let after_evict = try ledger_text(io, var r, cache);
+    testing::expect_equal<[]u8>("kizu-cache-size-v1 20 0\n", after_evict.as_bytes());
+    let lock_file = cache.ledger_lock_path(var r);
+    testing::expect(!try fs::exists(io, lock_file.as_bytes()));
+    return drop_test_cache(io, var r, cache);
+}
+
+test "enforce_limit and reconcile_ledger correct drifted size-ledger.v1 to actual disk usage" {
+    region r(mem::page_backing()) {
+        let stdio = io::blocking();
+        try ledger_drift_reconcile(stdio, var r);
+    }
+}
+
+struct ParallelLedgerJob {
+    dir: [512]u8,
+    dir_len: i64,
+    worker: i64,
+    count: i64,
+    max_bytes: i64,
+}
+
+fn parallel_ledger_worker(move job: ParallelLedgerJob) -> bool {
+    region r(mem::page_backing()) {
+        let stdio = io::blocking();
+        for 0..job.count |idx| {
+            region one(r) {
+                var dir_str = string::new(var one);
+                for 0..job.dir_len |i| {
+                    dir_str.append_byte(var one, job.dir[i]);
+                }
+                var cache = Cache {
+                    dir: move dir_str,
+                    max_bytes: job.max_bytes,
+                    scratch_sequence: job.worker * 1000 + idx
+                };
+                var payload = string::new(var one);
+                payload.append_bytes(var one, "w");
+                stdfmt::append_i64(var one, var payload, job.worker);
+                payload.append_byte(var one, '-');
+                stdfmt::append_i64(var one, var payload, idx);
+                while payload.len() < 16 {
+                    payload.append_byte(var one, 'x');
+                }
+                let payload_bytes = payload.as_bytes();
+                let pending = cache.replace_artifact(
+                    stdio,
+                    var one,
+                    "par-ledger",
+                    "par/target",
+                    payload_bytes
+                ) catch return false;
+                fs::write_file(stdio, pending.scratch.as_bytes(), payload_bytes) catch return false;
+                cache.finish_artifact(stdio, var one, pending) catch return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn run_parallel_pair(io: Io, move job0: ParallelLedgerJob, move job1: ParallelLedgerJob) -> bool {
+    let alloc = mem::page_allocator();
+    match thread::spawn<ParallelLedgerJob, bool>(io, alloc, parallel_ledger_worker, move job0) {
+        Started(h0) => {
+            var ok1 = false;
+            match thread::spawn<ParallelLedgerJob, bool>(io, alloc, parallel_ledger_worker, move job1) {
+                Started(h1) => {
+                    ok1 = h1.join(alloc);
+                },
+                Failed(fail1) => {
+                    let _ = fail1.take_state();
+                },
+            }
+            let ok0 = h0.join(alloc);
+            return ok0 and ok1;
+        },
+        Failed(fail0) => {
+            let _ = fail0.take_state();
+            return false;
+        },
+    }
+}
+
+fn parallel_ledger_consistency(io: Io, var r: mem::Region) -> Error!void {
+    var cache = try test_cache(io, var r);
+    cache.max_bytes = 100000;
+    let base = cache.dir.as_bytes();
+    testing::expect(mem::len(base) < 512);
+    let initial = try cache.reconcile_ledger(io, var r);
+    testing::expect_equal<i64>(0, initial);
+
+    var buf0 = [512]u8{};
+    var buf1 = [512]u8{};
+    for 0..mem::len(base) |i| {
+        buf0[i] = base[i];
+        buf1[i] = base[i];
+    }
+    let job0 = ParallelLedgerJob {
+        dir: buf0,
+        dir_len: mem::len(base),
+        worker: 0,
+        count: 12,
+        max_bytes: 100000
+    };
+    let job1 = ParallelLedgerJob {
+        dir: buf1,
+        dir_len: mem::len(base),
+        worker: 1,
+        count: 12,
+        max_bytes: 100000
+    };
+    testing::expect(run_parallel_pair(io, move job0, move job1));
+
+    let lock_file = cache.ledger_lock_path(var r);
+    let reap_file = cache.ledger_reap_path(var r);
+    testing::expect(!try fs::exists(io, lock_file.as_bytes()));
+    testing::expect(!try fs::exists(io, reap_file.as_bytes()));
+    let stored = try cache.stored_bytes(io, var r);
+    testing::expect_equal<i64>(384, stored);
+    if cache.read_ledger(io, var r) |ledger| {
+        testing::expect_equal<i64>(384, ledger.bytes);
+        testing::expect_equal<i64>(24, ledger.updates);
+    } else {
+        testing::fail("expected size-ledger.v1 after parallel writes");
+    }
+
+    let tight0 = ParallelLedgerJob {
+        dir: buf0,
+        dir_len: mem::len(base),
+        worker: 2,
+        count: 8,
+        max_bytes: 128
+    };
+    let tight1 = ParallelLedgerJob {
+        dir: buf1,
+        dir_len: mem::len(base),
+        worker: 3,
+        count: 8,
+        max_bytes: 128
+    };
+    testing::expect(run_parallel_pair(io, move tight0, move tight1));
+
+    testing::expect(!try fs::exists(io, lock_file.as_bytes()));
+    testing::expect(!try fs::exists(io, reap_file.as_bytes()));
+    cache.max_bytes = 128;
+    let tight_stored = try cache.stored_bytes(io, var r);
+    testing::expect(tight_stored <= 160);
+    let tight_reconciled = try cache.reconcile_ledger(io, var r);
+    testing::expect_equal<i64>(tight_stored, tight_reconciled);
+    try cache.enforce_limit(io, var r);
+    let final_stored = try cache.stored_bytes(io, var r);
+    testing::expect(final_stored <= 128);
+    if cache.read_ledger(io, var r) |final_ledger| {
+        testing::expect_equal<i64>(final_stored, final_ledger.bytes);
+    } else {
+        testing::fail("expected size-ledger.v1 after tight parallel eviction");
+    }
+    return drop_test_cache(io, var r, cache);
+}
+
+test "parallel ledger updates preserve exact totals and tight eviction leaves no lock leaks" {
+    region r(mem::page_backing()) {
+        let stdio = io::blocking();
+        try parallel_ledger_consistency(stdio, var r);
     }
 }

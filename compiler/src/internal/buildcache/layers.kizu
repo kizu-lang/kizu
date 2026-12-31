@@ -1,10 +1,37 @@
 import compiler::internal::fsutil;
+import compiler::internal::stdfmt;
 import std::array;
 import std::fs;
 import std::map;
 import std::mem;
 import std::process;
 import std::string;
+import std::time;
+
+extern "c" fn fopen(path: ptr<const u8>, mode: ptr<const u8>) -> usize
+extern "c" fn fwrite(data: ptr<const u8>, size: usize, count: usize, stream: usize) -> usize
+extern "c" fn fclose(stream: usize) -> i32
+extern "c" fn __error() -> ptr<i32>
+extern "c" fn __errno_location() -> ptr<i32>
+extern "c" fn MultiByteToWideChar(page: u32, flags: u32, input: usize, size: i32, output: usize, room: i32) -> i32
+extern "c" fn CreateFileW(path: usize, access: u32, share: u32, attrs: usize, creation: u32, flags: u32, template: usize) -> usize
+extern "c" fn WriteFile(handle: usize, buffer: ptr<const u8>, count: u32, written: ptr<u32>, overlapped: usize) -> i32
+extern "c" fn CloseHandle(handle: usize) -> i32
+extern "c" fn GetLastError() -> u32
+enum LockCreate {
+    Acquired,
+    Busy,
+    MissingDir,
+    Failed,
+}
+
+struct LedgerLock {
+    held: bool,
+    path: string::String,
+    token: string::String,
+    device: u64,
+    inode: u64,
+}
 
 enum LayerKind {
     ModV1,
@@ -109,8 +136,12 @@ fn is_top_sidecar_file(name: []u8) -> bool {
         mem::starts_with(name, "darwin-sdk-");
 }
 
+fn is_top_lock_file(name: []u8) -> bool {
+    return mem::equal_bytes(name, "ledger.lock");
+}
+
 fn is_top_bookkeeping_file(name: []u8) -> bool {
-    return mem::equal_bytes(name, "size-ledger.v1");
+    return mem::equal_bytes(name, "size-ledger.v1") or is_top_lock_file(name);
 }
 
 fn is_top_temp_file(name: []u8) -> bool {
@@ -121,6 +152,7 @@ fn is_top_temp_file(name: []u8) -> bool {
         mem::starts_with(name, ".std-error-codes-") or
         mem::starts_with(name, ".darwin-sdk-") or
         mem::starts_with(name, ".size-ledger-") or
+        mem::starts_with(name, ".ledger-reap") or
         mem::starts_with(name, ".meta-");
 }
 
@@ -654,6 +686,299 @@ fn prune_layer_dir(
     return;
 }
 
+fn ledger_lock_wait_ms() -> i64 {
+    return 750;
+}
+
+fn ledger_lock_stale_ms() -> i64 {
+    return 30000;
+}
+
+fn (self: Cache) ledger_lock_path(var r: mem::Region) -> string::String {
+    let dir_bytes = self.dir.as_bytes();
+    return fsutil::path_join(var r, dir_bytes, "ledger.lock");
+}
+
+fn (self: Cache) ledger_reap_path(var r: mem::Region) -> string::String {
+    let dir_bytes = self.dir.as_bytes();
+    return fsutil::path_join(var r, dir_bytes, ".ledger-reap.tmp");
+}
+
+fn try_create_file_exclusive(var r: mem::Region, path: []u8, token: []u8) -> LockCreate {
+    let length = mem::len(path);
+    if length == 0 or has_nul(path) {
+        return LockCreate::Failed;
+    }
+    comptime if std::target::is_windows() {
+        region scratch(r) {
+            var utf8 = string::new(var scratch);
+            for 0..length |index| {
+                let ch = path[index];
+                utf8.append_byte(var scratch, if ch == '/' { '\\' } else { ch });
+            }
+            utf8.append_byte(var scratch, 0);
+            let utf8_bytes = utf8.as_bytes();
+            let utf8_addr = unsafe int_from_ptr<usize>(ptr_of(utf8_bytes));
+            let needed = unsafe MultiByteToWideChar(65001, 8, utf8_addr, cast<i32>(0 - 1), 0, 0);
+            if needed <= 0 {
+                return LockCreate::Failed;
+            }
+            var wide = array::with_capacity<u16>(var scratch, cast<i64>(needed));
+            for 0..cast<i64>(needed) |_| {
+                wide.push(var scratch, 0);
+            }
+            let wide_mut = wide.as_mut_slice();
+            let wide_addr = unsafe int_from_ptr<usize>(mut_ptr_of(wide_mut));
+            if unsafe MultiByteToWideChar(65001, 8, utf8_addr, cast<i32>(0 - 1), wide_addr, needed) != needed {
+                return LockCreate::Failed;
+            }
+            let invalid = cast<usize>(0) - 1;
+            let handle = unsafe CreateFileW(wide_addr, 0x40000000, 7, 0, 1, 0x80, 0);
+            if handle != invalid {
+                let token_len = mem::len(token);
+                if token_len > 0 {
+                    var written = [1]u32{ 0 };
+                    let written_mut = written.as_mut_slice();
+                    let _ = unsafe WriteFile(
+                        handle,
+                        ptr_of(token),
+                        cast<u32>(token_len),
+                        mut_ptr_of(written_mut),
+                        0
+                    );
+                }
+                let _ = unsafe CloseHandle(handle);
+                return LockCreate::Acquired;
+            }
+            let code = unsafe GetLastError();
+            if code == 80 or code == 183 or code == 5 or code == 32 {
+                return LockCreate::Busy;
+            }
+            if code == 2 or code == 3 {
+                return LockCreate::MissingDir;
+            }
+            return LockCreate::Failed;
+        }
+    }
+    comptime if std::target::is_darwin() or std::target::is_linux() {
+        region scratch(r) {
+            var cpath = string::from_bytes(var scratch, path);
+            cpath.append_byte(var scratch, 0);
+            let cpath_bytes = cpath.as_bytes();
+            let mode = "wbx\x00";
+            var attempt = 0;
+            while attempt < 4 {
+                attempt = attempt + 1;
+                let stream = unsafe fopen(ptr_of(cpath_bytes), ptr_of(mode));
+                if stream != 0 {
+                    let token_len = mem::len(token);
+                    if token_len > 0 {
+                        let _ = unsafe fwrite(ptr_of(token), 1, cast<usize>(token_len), stream);
+                    }
+                    let _ = unsafe fclose(stream);
+                    return LockCreate::Acquired;
+                }
+                var code: i32 = 0;
+                comptime if std::target::is_darwin() {
+                    let address = unsafe __error();
+                    code = unsafe ptr_read(address);
+                } else {
+                    let address = unsafe __errno_location();
+                    code = unsafe ptr_read(address);
+                }
+                if code == 4 {
+                    continue;
+                }
+                if code == 17 {
+                    return LockCreate::Busy;
+                }
+                if code == 2 {
+                    return LockCreate::MissingDir;
+                }
+                return LockCreate::Failed;
+            }
+            return LockCreate::Busy;
+        }
+    }
+    return LockCreate::Failed;
+}
+
+fn lock_file_is_stale(io: Io, path: []u8, stale_ms: i64, var unsafe_kind: bool) -> bool {
+    unsafe_kind = false;
+    let found = symlink_info_if_present(io, path) catch return false;
+    let info = found orelse return false;
+    if info.kind != fs::EntryKind::File {
+        unsafe_kind = true;
+        return false;
+    }
+    let mtime = metadata_used_ms(info);
+    let now = time::unix_millis(io);
+    return mtime > 0 and now > mtime and (now - mtime) >= stale_ms;
+}
+
+fn (self: Cache) try_reclaim_stale_lock(
+    io: Io,
+    var r: mem::Region,
+    lock_bytes: []u8,
+    stale_ms: i64
+) -> bool {
+    region scratch(r) {
+        let reap_path = self.ledger_reap_path(var scratch);
+        let reap_bytes = reap_path.as_bytes();
+        var reap_unsafe = false;
+        let reap_stale = lock_file_is_stale(io, reap_bytes, stale_ms, var reap_unsafe);
+        if reap_unsafe {
+            return false;
+        }
+        if reap_stale {
+            let _ = remove_file_tolerant(io, reap_bytes) catch false;
+        }
+        if try_create_file_exclusive(var scratch, reap_bytes, "reap\n") != LockCreate::Acquired {
+            return false;
+        }
+        var lock_unsafe = false;
+        let still_stale = lock_file_is_stale(io, lock_bytes, stale_ms, var lock_unsafe);
+        var reclaimed = false;
+        if !lock_unsafe and still_stale {
+            reclaimed = remove_file_tolerant(io, lock_bytes) catch false;
+        }
+        let _ = remove_file_tolerant(io, reap_bytes) catch false;
+        return reclaimed;
+    }
+}
+
+fn unheld_ledger_lock(var r: mem::Region) -> LedgerLock {
+    return LedgerLock {
+        held: false,
+        path: string::new(var r),
+        token: string::new(var r),
+        device: 0,
+        inode: 0
+    };
+}
+
+fn (self: Cache) acquire_ledger_lock_with(
+    io: Io,
+    var r: mem::Region,
+    max_wait_ms: i64,
+    stale_ms: i64,
+    create_dir: bool
+) -> LedgerLock {
+    let dir_bytes = self.dir.as_bytes();
+    if mem::len(dir_bytes) == 0 {
+        return unheld_ledger_lock(var r);
+    }
+    if create_dir {
+        let _ = ensure_dir_best_effort(io, dir_bytes);
+    }
+    let lock_path = self.ledger_lock_path(var r);
+    var token = string::new(var r);
+    stdfmt::append_i64(var r, var token, fsutil::current_pid());
+    token.append_byte(var r, '-');
+    stdfmt::append_i64(var r, var token, time::unix_millis(io));
+    token.append_byte(var r, '-');
+    stdfmt::append_i64(var r, var token, time::monotonic_millis(io));
+    token.append_byte(var r, '\n');
+    let start_ms = time::monotonic_millis(io);
+    var step_ms: i64 = 2;
+    var ensured = false;
+    var acquired = false;
+    var dev: u64 = 0;
+    var ino: u64 = 0;
+    with lock_path.as_bytes() |lock_bytes| {
+        with token.as_bytes() |token_bytes| {
+            while true {
+                let created = try_create_file_exclusive(var r, lock_bytes, token_bytes);
+                match created {
+                    Acquired => {
+                        if symlink_regular_info(io, lock_bytes) |maybe_info| {
+                            if maybe_info |info| {
+                                dev = info.id.device;
+                                ino = info.id.inode;
+                            }
+                        } else |_| {}
+                        acquired = true;
+                        break;
+                    },
+                    MissingDir => {
+                        if create_dir and !ensured and ensure_dir_best_effort(io, dir_bytes) {
+                            ensured = true;
+                            continue;
+                        }
+                        break;
+                    },
+                    Failed => {
+                        break;
+                    },
+                    Busy => {
+                        var unsafe_kind = false;
+                        let stale = lock_file_is_stale(io, lock_bytes, stale_ms, var unsafe_kind);
+                        if unsafe_kind {
+                            break;
+                        }
+                        if stale and self.try_reclaim_stale_lock(io, var r, lock_bytes, stale_ms) {
+                            continue;
+                        }
+                        let elapsed = time::monotonic_millis(io) - start_ms;
+                        if elapsed >= max_wait_ms {
+                            break;
+                        }
+                        let remaining = max_wait_ms - elapsed;
+                        let pause = if step_ms < remaining { step_ms } else { remaining };
+                        if pause > 0 {
+                            time::sleep(io, time::millis(pause));
+                        }
+                        if step_ms < 20 {
+                            step_ms = step_ms * 2;
+                        }
+                    },
+                }
+            }
+        }
+    }
+    if acquired {
+        return LedgerLock {
+            held: true,
+            path: move lock_path,
+            token: move token,
+            device: dev,
+            inode: ino
+        };
+    }
+    return unheld_ledger_lock(var r);
+}
+
+fn (self: Cache) acquire_ledger_lock(io: Io, var r: mem::Region) -> LedgerLock {
+    return self.acquire_ledger_lock_with(io, var r, ledger_lock_wait_ms(), ledger_lock_stale_ms(), true);
+}
+
+fn (self: LedgerLock) release(io: Io) -> void {
+    if !self.held {
+        return;
+    }
+    let lock_bytes = self.path.as_bytes();
+    let found = symlink_regular_info(io, lock_bytes) catch return;
+    let info = found orelse return;
+    if self.inode != 0 and info.id.inode != 0 {
+        if info.id.inode == self.inode and info.id.device == self.device {
+            let _ = remove_file_tolerant(io, lock_bytes) catch false;
+        }
+        return;
+    }
+    let token_bytes = self.token.as_bytes();
+    if fs::open(io, lock_bytes) |opened| {
+        var file = move opened;
+        var buf = [128]u8{};
+        var view = buf.as_mut_bytes();
+        let n = file.read(io, var view) catch -1;
+        file.deinit();
+        if n == mem::len(token_bytes) and mem::equal_bytes(view[0..n], token_bytes) {
+            let _ = remove_file_tolerant(io, lock_bytes) catch false;
+        }
+    } else |_| {}
+    return;
+}
+
 fn (self: Cache) prune_all(io: Io, var r: mem::Region) -> Error!PruneResult {
     let dir_bytes = self.dir.as_bytes();
     if !try fs::exists(io, dir_bytes) {
@@ -662,6 +987,14 @@ fn (self: Cache) prune_all(io: Io, var r: mem::Region) -> Error!PruneResult {
     var removed_entries: i64 = 0;
     var removed_bytes: i64 = 0;
     region scratch(r) {
+        var lock = self.acquire_ledger_lock_with(
+            io,
+            var scratch,
+            ledger_lock_wait_ms(),
+            ledger_lock_stale_ms(),
+            false
+        );
+        defer lock.release(io);
         var all = array::new<Entry>(var scratch);
         try self.entries(io, var scratch, var all);
         var index = 0;
@@ -690,7 +1023,9 @@ fn (self: Cache) prune_all(io: Io, var r: mem::Region) -> Error!PruneResult {
                 let is_sidecar = is_top_sidecar_file(name_bytes);
                 let is_orphan = !is_sidecar and is_top_output_file(name_bytes);
                 let is_cleanup = !is_sidecar and !is_orphan and
-                    (is_top_bookkeeping_file(name_bytes) or is_top_temp_file(name_bytes));
+                    ((is_top_bookkeeping_file(name_bytes) and !is_top_lock_file(name_bytes)) or
+                    (is_top_temp_file(name_bytes) and
+                        (lock.held or !mem::starts_with(name_bytes, ".ledger-reap"))));
                 if !is_sidecar and !is_orphan and !is_cleanup {
                     continue;
                 }
@@ -996,48 +1331,94 @@ fn (self: Cache) enforce_limit_all_except(
     protect_key: []u8
 ) -> Error!void {
     region scratch(r) {
-        let stored = try self.stored_bytes_all(io, var scratch);
-        if stored <= self.max_bytes {
-            self.write_ledger(io, var scratch, stored, 0);
+        var lock = self.acquire_ledger_lock(io, var scratch);
+        defer lock.release(io);
+        if !lock.held {
             return;
         }
-        var items = array::new<EvictItem>(var scratch);
-        try self.collect_all_evict_items(io, var scratch, var items);
-        let count = items.len();
-        var size: i64 = 0;
-        var idx = 0;
-        while items.at(idx) |item| {
-            idx = idx + 1;
-            size = size + item.size_bytes;
+        return self.enforce_limit_all_except_locked(io, var scratch, protect_key);
+    }
+}
+
+fn (self: Cache) write_ledger_reconciled(io: Io, var r: mem::Region, measured: i64) -> void {
+    if self.write_ledger_verified(io, var r, measured, 0) {
+        return;
+    }
+    if self.stored_bytes_all(io, var r) |actual| {
+        let _ = self.write_ledger(io, var r, actual, 0);
+    } else |_| {}
+    return;
+}
+
+fn (self: Cache) enforce_limit_all_except_locked(
+    io: Io,
+    var r: mem::Region,
+    protect_key: []u8
+) -> Error!void {
+    region scratch(r) {
+        let stored = try self.stored_bytes_all(io, var scratch);
+        if stored <= self.max_bytes {
+            self.write_ledger_reconciled(io, var scratch, stored);
+            return;
         }
-        var start = count / 2;
-        while start > 0 {
-            start = start - 1;
-            sift_down_min(var items, start, count);
-        }
-        var heap_end = count;
-        while size > self.max_bytes and heap_end > 0 {
-            heap_end = heap_end - 1;
-            if heap_end > 0 {
-                if items.swap(0, heap_end) {} else |_| {}
-                sift_down_min(var items, 0, heap_end);
-            }
-            if items.at(heap_end) |oldest| {
-                if mem::len(protect_key) > 0 and
-                    oldest.kind == EvictKind::NativeEntry and
-                    oldest.size_bytes <= self.max_bytes and
-                    mem::equal_bytes(oldest.aux.as_bytes(), protect_key) {
-                    continue;
+        var pass = 0;
+        while pass < 2 {
+            region pass_r(scratch) {
+                var items = array::new<EvictItem>(var pass_r);
+                try self.collect_all_evict_items(io, var pass_r, var items);
+                let count = items.len();
+                var size: i64 = 0;
+                var idx = 0;
+                while items.at(idx) |item| {
+                    idx = idx + 1;
+                    size = size + item.size_bytes;
                 }
-                if self.remove_evict_item(io, var scratch, oldest) {
-                    size = size - oldest.size_bytes;
+                var start = count / 2;
+                while start > 0 {
+                    start = start - 1;
+                    sift_down_min(var items, start, count);
+                }
+                var heap_end = count;
+                var evicted_any = false;
+                while size > self.max_bytes and heap_end > 0 {
+                    heap_end = heap_end - 1;
+                    if heap_end > 0 {
+                        if items.swap(0, heap_end) {} else |_| {}
+                        sift_down_min(var items, 0, heap_end);
+                    }
+                    if items.at(heap_end) |oldest| {
+                        if mem::len(protect_key) > 0 and
+                            oldest.kind == EvictKind::NativeEntry and
+                            oldest.size_bytes <= self.max_bytes and
+                            mem::equal_bytes(oldest.aux.as_bytes(), protect_key) {
+                            continue;
+                        }
+                        if self.remove_evict_item(io, var pass_r, oldest) {
+                            size = size - oldest.size_bytes;
+                            evicted_any = true;
+                        }
+                    }
+                }
+                let actual = try self.stored_bytes_all(io, var pass_r);
+                if actual <= self.max_bytes or !evicted_any or pass == 1 {
+                    self.write_ledger_reconciled(io, var pass_r, actual);
+                    return;
                 }
             }
+            pass = pass + 1;
         }
-        if size < 0 {
-            size = 0;
-        }
-        self.write_ledger(io, var scratch, size, 0);
     }
     return;
+}
+
+pub fn (self: Cache) reconcile_ledger(io: Io, var r: mem::Region) -> Error!i64 {
+    region scratch(r) {
+        var lock = self.acquire_ledger_lock(io, var scratch);
+        defer lock.release(io);
+        let actual = try self.stored_bytes_all(io, var scratch);
+        if lock.held {
+            self.write_ledger_reconciled(io, var scratch, actual);
+        }
+        return actual;
+    }
 }
