@@ -86,15 +86,21 @@ pub struct DeviceInfo {
     pub name: string::String,
 }
 
+struct DeviceState {
+    storage: array::Array<u64>,
+    retired: array::Array<std::gpu::internal::Retired>,
+    open_libraries: i64,
+    open_pipelines: i64,
+    open_buffers: i64,
+    encoder_open: bool,
+}
+
 /// An open GPU compute device and queue. Consume with `deinit(allocator)`.
-/// Native handles closed while a `CommandEncoder` is open are retired here and
-/// released once that encoder is submitted or cancelled; a handle the retired
-/// list has no memory to record stays alive instead of being released early.
 pub resource struct Device {
     driver: std::gpu::internal::Driver,
     allocator: Allocator,
-    retired: array::Array<std::gpu::internal::Retired>,
-    encoder_open: bool,
+    device_id: usize,
+    state: usize,
 }
 
 /// A loaded kernel module and its `kizu-gpu-v1` signature table. Consume with `close(var device)`.
@@ -126,6 +132,7 @@ pub resource struct Buffer<T> {
 pub resource struct CommandEncoder {
     driver: std::gpu::internal::Driver,
     allocator: Allocator,
+    device_id: usize,
     commands: std::gpu::internal::Commands,
     bound: bool,
     program: std::gpu::internal::Program,
@@ -168,7 +175,12 @@ pub fn open(io: Io, allocator: Allocator) -> Error!Device {
 pub fn open_device(io: Io, allocator: Allocator, index: i64) -> Error!Device {
     try require_driver_io(io);
     let driver = try std::gpu::internal::open_driver(allocator, index);
-    return new_device(driver, allocator);
+    if new_device(driver, allocator) |device| {
+        return move device;
+    } else |err| {
+        driver.close();
+        return err;
+    }
 }
 
 /// Opens the best device `backend` reaches, ranked as `list_devices` ranks them,
@@ -177,7 +189,51 @@ pub fn open_device(io: Io, allocator: Allocator, index: i64) -> Error!Device {
 pub fn open_backend(io: Io, allocator: Allocator, backend: Backend) -> Error!Device {
     try require_driver_io(io);
     let driver = try std::gpu::internal::open_backend_driver(allocator, backend);
-    return new_device(driver, allocator);
+    if new_device(driver, allocator) |device| {
+        return move device;
+    } else |err| {
+        driver.close();
+        return err;
+    }
+}
+
+fn device_state(handle: usize) -> ptr<DeviceState> {
+    return unsafe ptr_from_int<ptr<DeviceState>>(handle);
+}
+
+fn new_device_state(allocator: Allocator) -> Error!usize {
+    let words = (cast<i64>(mem::size_of<DeviceState>()) + 7) / 8;
+    var storage = array::new_alloc<u64>(allocator);
+    errdefer storage.deinit(allocator);
+    if storage.reserve_alloc(allocator, words) {} else |_| {
+        return Error::OutOfMemory;
+    }
+    var handle: usize = 0;
+    {
+        let view = storage.as_slice();
+        handle = unsafe int_from_ptr<usize>(ptr_of(view));
+    }
+    unsafe ptr_write(
+        device_state(handle),
+        DeviceState {
+        storage: move storage,
+        retired: array::new_alloc<std::gpu::internal::Retired>(allocator),
+        open_libraries: 0,
+        open_pipelines: 0,
+        open_buffers: 0,
+        encoder_open: false,
+    }
+    );
+    return handle;
+}
+
+fn free_device_state(handle: usize, allocator: Allocator) -> void {
+    let state = unsafe ptr_read(device_state(handle));
+    let retired = move state.retired;
+    let storage = move state.storage;
+    retired.deinit(allocator);
+    storage.deinit(allocator);
+    return;
 }
 
 fn require_driver_io(io: Io) -> Error!void {
@@ -187,12 +243,35 @@ fn require_driver_io(io: Io) -> Error!void {
     return;
 }
 
-fn new_device(driver: std::gpu::internal::Driver, allocator: Allocator) -> Device {
+fn allocator_word(var value: Allocator) -> usize {
+    let address = std::internal::builtin::sync_address<Allocator>(value);
+    return unsafe ptr_from_int<ptr<const usize>>(address).*;
+}
+
+fn allocator_address(allocator: Allocator) -> usize {
+    var actual = allocator;
+    return allocator_word(var actual);
+}
+
+fn same_allocator(left: Allocator, right: Allocator) -> bool {
+    return allocator_address(left) == allocator_address(right);
+}
+
+fn new_device(driver: std::gpu::internal::Driver, allocator: Allocator) -> Error!Device {
+    return new_device_with_id(driver, allocator, driver.identity());
+}
+
+fn new_device_with_id(
+    driver: std::gpu::internal::Driver,
+    allocator: Allocator,
+    device_id: usize
+) -> Error!Device {
+    let state = try new_device_state(allocator);
     return Device {
         driver: driver,
         allocator: allocator,
-        retired: array::new_alloc<std::gpu::internal::Retired>(allocator),
-        encoder_open: false,
+        device_id: device_id,
+        state: state,
     };
 }
 
@@ -201,27 +280,80 @@ pub fn (self: Device) backend() -> Backend {
     return self.driver.backend();
 }
 
+fn (self: Device) is_encoder_open() -> bool {
+    let control = device_state(self.state);
+    return unsafe control.*.encoder_open;
+}
+
+fn (self: Device) set_encoder_open(active: bool) -> void {
+    let control = device_state(self.state);
+    unsafe control.*.encoder_open = active;
+    return;
+}
+
+fn (self: Device) open_handles() -> i64 {
+    let control = device_state(self.state);
+    return (unsafe control.*.open_libraries) + (unsafe control.*.open_pipelines) + (unsafe control.*.open_buffers);
+}
+
+fn (self: Device) reserve_retire_slot() -> Error!void {
+    let control = device_state(self.state);
+    let state = std::internal::builtin::sync_borrow_mut<DeviceState>(unsafe control.*);
+    let open = state.open_libraries + state.open_pipelines + state.open_buffers;
+    let max_i64: i64 = 9223372036854775807;
+    if open >= max_i64 - state.retired.len() {
+        return Error::OutOfMemory;
+    }
+    let additional = open + 1;
+    if state.retired.capacity() - state.retired.len() >= additional {
+        return;
+    }
+    if state.retired.reserve_alloc(self.allocator, additional) {
+        return;
+    } else |_| {
+        return Error::OutOfMemory;
+    }
+}
+
 /// Releases the device, every handle retired while an encoder was open, and its host-side tables.
 pub fn (move self: Device) deinit(allocator: Allocator) -> void {
+    if !same_allocator(self.allocator, allocator) {
+        std::internal::builtin::panic("std::gpu::Device.deinit: deinit requires the construction allocator");
+    }
+    let control = device_state(self.state);
+    if unsafe control.*.encoder_open {
+        std::internal::builtin::panic("std::gpu::Device.deinit: command encoder is still open");
+    }
+    if (unsafe control.*.open_libraries) != 0 or (unsafe control.*.open_pipelines) != 0 or (unsafe control.*.open_buffers) != 0 {
+        std::internal::builtin::panic("std::gpu::Device.deinit: close all libraries, pipelines, and buffers before deinit");
+    }
     self.release_retired();
     self.driver.close();
-    self.retired.deinit(allocator);
+    free_device_state(self.state, allocator);
     return;
 }
 
 fn (var self: Device) release_retired() -> void {
-    while self.retired.pop() |retired| {
+    let control = device_state(self.state);
+    let state = std::internal::builtin::sync_borrow_mut<DeviceState>(unsafe control.*);
+    while state.retired.pop() |retired| {
         self.driver.release(retired);
     }
     return;
 }
 
 fn (var self: Device) retire(retired: std::gpu::internal::Retired) -> void {
-    if !self.encoder_open {
+    let control = device_state(self.state);
+    let state = std::internal::builtin::sync_borrow_mut<DeviceState>(unsafe control.*);
+    if !state.encoder_open {
         self.driver.release(retired);
         return;
     }
-    if self.retired.push_alloc(self.allocator, retired) {} else |_| {}
+    if state.retired.push_alloc(self.allocator, retired) {
+        return;
+    } else |_| {
+        std::internal::builtin::panic("std::gpu::Device.retire: retired queue capacity exhausted");
+    }
     return;
 }
 
@@ -239,6 +371,7 @@ pub fn (self: Device) create_library(
 ) -> Error!Library {
     try require_driver_io(io);
     let scratch = std::gpu::internal::read_table(var r, module_bytes) orelse return Error::InvalidModule;
+    try self.reserve_retire_slot();
     let module = try self.driver.new_library(var r, module_bytes);
     var table = string::new_alloc(self.allocator);
     if table.append_bytes_alloc(self.allocator, scratch.as_bytes()) {} else |_| {
@@ -246,11 +379,18 @@ pub fn (self: Device) create_library(
         self.driver.release(std::gpu::internal::retired_module(module));
         return Error::OutOfMemory;
     }
-    return Library { module: module, device_id: self.driver.identity(), table: move table };
+    let control = device_state(self.state);
+    unsafe control.*.open_libraries = (unsafe control.*.open_libraries) + 1;
+    return Library { module: module, device_id: self.device_id, table: move table };
 }
 
 /// Releases the loaded kernel module.
 pub fn (move self: Library) close(var device: Device) -> void {
+    let control = device_state(device.state);
+    if self.device_id != device.device_id or (unsafe control.*.open_libraries) <= 0 {
+        std::internal::builtin::panic("std::gpu::Library.close: device mismatch");
+    }
+    unsafe control.*.open_libraries = (unsafe control.*.open_libraries) - 1;
     device.retire(std::gpu::internal::retired_module(self.module));
     self.table.deinit(device.allocator);
     return;
@@ -312,7 +452,7 @@ fn (self: Device) build_pipeline(
     count: ?i64
 ) -> Error!Pipeline {
     try require_driver_io(io);
-    if library.device_id != self.driver.identity() {
+    if library.device_id != self.device_id {
         return Error::SignatureMismatch;
     }
     let table_bytes = library.table.as_bytes();
@@ -327,6 +467,7 @@ fn (self: Device) build_pipeline(
             return Error::LengthMismatch;
         }
     }
+    try self.reserve_retire_slot();
     let wg_x = width orelse entry.workgroup_x;
     let wg_y = entry.workgroup_y;
     let wg_z = entry.workgroup_z;
@@ -337,9 +478,11 @@ fn (self: Device) build_pipeline(
         self.driver.release(std::gpu::internal::retired_program(program));
         return Error::OutOfMemory;
     }
+    let control = device_state(self.state);
+    unsafe control.*.open_pipelines = (unsafe control.*.open_pipelines) + 1;
     return Pipeline {
         program: program,
-        device_id: self.driver.identity(),
+        device_id: self.device_id,
         wg_x: wg_x,
         wg_y: wg_y,
         wg_z: wg_z,
@@ -356,6 +499,11 @@ pub fn (self: Pipeline) workgroup_size() -> Grid {
 }
 
 pub fn (move self: Pipeline) close(var device: Device) -> void {
+    let control = device_state(device.state);
+    if self.device_id != device.device_id or (unsafe control.*.open_pipelines) <= 0 {
+        std::internal::builtin::panic("std::gpu::Pipeline.close: device mismatch");
+    }
+    unsafe control.*.open_pipelines = (unsafe control.*.open_pipelines) - 1;
     device.retire(std::gpu::internal::retired_program(self.program));
     self.signature.deinit(device.allocator);
     return;
@@ -371,8 +519,11 @@ pub fn (var self: Device) create_buffer<T>(io: Io, count: i64) -> Error!Buffer<T
     if size <= 0 or count > self.driver.buffer_limit() / size {
         return Error::BufferTooLarge;
     }
+    try self.reserve_retire_slot();
     let memory = try self.driver.new_buffer(count * size);
-    return Buffer<T> { memory: memory, device_id: self.driver.identity(), length: count };
+    let control = device_state(self.state);
+    unsafe control.*.open_buffers = (unsafe control.*.open_buffers) + 1;
+    return Buffer<T> { memory: memory, device_id: self.device_id, length: count };
 }
 
 /// Returns the number of `T` elements in the buffer.
@@ -388,7 +539,7 @@ pub fn (var self: Device) write_buffer<T>(
     src: []T
 ) -> Error!void {
     try require_driver_io(io);
-    if dst.device_id != self.driver.identity() {
+    if dst.device_id != self.device_id {
         return Error::SignatureMismatch;
     }
     let n = mem::count<T>(src);
@@ -408,7 +559,7 @@ pub fn (var self: Device) read_buffer<T>(
     var dst: []T
 ) -> Error!void {
     try require_driver_io(io);
-    if src.device_id != self.driver.identity() {
+    if src.device_id != self.device_id {
         return Error::SignatureMismatch;
     }
     let n = mem::count<T>(dst);
@@ -422,6 +573,11 @@ pub fn (var self: Device) read_buffer<T>(
 
 /// Releases the device buffer.
 pub fn (move self: Buffer<T>) close(var device: Device) -> void {
+    let control = device_state(device.state);
+    if self.device_id != device.device_id or (unsafe control.*.open_buffers) <= 0 {
+        std::internal::builtin::panic("std::gpu::Buffer.close: device mismatch");
+    }
+    unsafe control.*.open_buffers = (unsafe control.*.open_buffers) - 1;
     device.retire(std::gpu::internal::retired_memory(self.memory));
     return;
 }
@@ -429,14 +585,15 @@ pub fn (move self: Buffer<T>) close(var device: Device) -> void {
 /// Begins recording a batch of compute dispatches. Only one encoder may be active per `Device`.
 pub fn (var self: Device) begin_commands(io: Io) -> Error!CommandEncoder {
     try require_driver_io(io);
-    if self.encoder_open {
+    if self.is_encoder_open() {
         return Error::EncoderActive;
     }
     let commands = try self.driver.begin(self.allocator);
-    self.encoder_open = true;
+    self.set_encoder_open(true);
     return CommandEncoder {
         driver: self.driver,
         allocator: self.allocator,
+        device_id: self.device_id,
         commands: move commands,
         bound: false,
         program: std::gpu::internal::Program { object: 0, layout: 0, shared_bytes: 0, scratch_count: 0 },
@@ -455,12 +612,13 @@ pub fn (var self: Device) begin_commands(io: Io) -> Error!CommandEncoder {
 }
 
 pub fn (var self: CommandEncoder) bind_pipeline(pipeline: Pipeline) -> Error!void {
-    if pipeline.device_id != self.driver.identity() {
+    if pipeline.device_id != self.device_id {
         return Error::SignatureMismatch;
     }
     self.signature.clear();
     if self.signature.append_bytes_alloc(self.allocator, pipeline.signature.as_bytes()) {} else |_| {
         self.bound = false;
+        self.reset_arguments();
         return Error::OutOfMemory;
     }
     self.bound = true;
@@ -523,7 +681,7 @@ fn (var self: CommandEncoder) bind_view(
     count: i64,
     writable: bool
 ) -> Error!void {
-    if device_id != self.driver.identity() {
+    if device_id != self.device_id {
         return Error::SignatureMismatch;
     }
     if offset < 0 or count < 0 or offset > length or count > length - offset {
@@ -621,7 +779,7 @@ fn (var self: CommandEncoder) bind_constant_desc(
     index: i64
 ) -> Error!void {
     try self.expect_param_desc(std::gpu::internal::constant_kind(), desc);
-    if device_id != self.driver.identity() {
+    if device_id != self.device_id {
         return Error::SignatureMismatch;
     }
     if index < 0 or index >= length {
@@ -719,7 +877,7 @@ pub fn (var self: CommandEncoder) dispatch(groups: Grid) -> Error!void {
 
 pub unsafe fn(var self: CommandEncoder) dispatch_indirect(args: Buffer<u32>, word_offset: i64) -> Error!void {
     try self.check_dispatch_ready();
-    if args.device_id != self.driver.identity() {
+    if args.device_id != self.device_id {
         return Error::SignatureMismatch;
     }
     if word_offset < 0 or word_offset > max_indirect_word_offset or
@@ -734,21 +892,27 @@ pub unsafe fn(var self: CommandEncoder) dispatch_indirect(args: Buffer<u32>, wor
 }
 
 pub fn (move self: CommandEncoder) submit_and_wait(var device: Device, io: Io) -> Error!void {
+    if self.device_id != device.device_id or !same_allocator(self.allocator, device.allocator) or !device.is_encoder_open() {
+        std::internal::builtin::panic("std::gpu::CommandEncoder.submit_and_wait: device mismatch");
+    }
     if std::internal::builtin::io_virtual_address(io) != 0 {
         self.cancel(var device);
         return Error::UnsupportedTarget;
     }
     self.signature.deinit(self.allocator);
     let finished = self.driver.finish(move self.commands);
-    device.encoder_open = false;
+    device.set_encoder_open(false);
     device.release_retired();
     return move finished;
 }
 
 pub fn (move self: CommandEncoder) cancel(var device: Device) -> void {
+    if self.device_id != device.device_id or !same_allocator(self.allocator, device.allocator) or !device.is_encoder_open() {
+        std::internal::builtin::panic("std::gpu::CommandEncoder.cancel: device mismatch");
+    }
     self.signature.deinit(self.allocator);
     self.driver.abandon(move self.commands);
-    device.encoder_open = false;
+    device.set_encoder_open(false);
     device.release_retired();
     return;
 }
