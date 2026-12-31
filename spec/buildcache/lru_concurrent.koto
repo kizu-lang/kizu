@@ -10,14 +10,25 @@ enum ProcState {
     Idle,
     WritingTemp,
     Published,
+    FdOpened,
+    FlockAcquired,
     LockHeld,
     LedgerRead,
     Done,
     Crashed,
 }
 
+enum PruneState {
+    PruneIdle,
+    PruneLocked,
+    PruneUnlinked,
+    PruneDone,
+}
+
 const MaxBytes: int
 const SkipLock: bool
+const SkipFstatRecheckAfterPrune: bool
+const AllowUnownedSteal: bool
 const FollowSymlink: bool
 const DeleteExternal: bool
 const NonAtomicWrite: bool
@@ -27,19 +38,24 @@ var entry_state: [3]EntryState
 var entry_age: [3]int
 var clock: int
 var ledger_bytes: int
-var lock_owner: int
-var lock_stale: bool
+var path_inode: int
+var next_inode: int
+var inode_lock_owner: [2]int
 var pc: [2]ProcState
 var proc_slot: [2]int
+var proc_fd_inode: [2]int
 var proc_seen_ledger: [2]int
 var proc_unaccounted: [2]bool
+var prune_state: PruneState
+var prune_fd_inode: int
 var skipped_count: int
 var ext_intact: bool
 var outside_target_intact: bool
 var corrupt_read: bool
-var pruned: bool
+var lock_stolen: bool
 var saw_eviction: bool
-var saw_stale_reclaim: bool
+var saw_crash_auto_release: bool
+var saw_fstat_mismatch_retry: bool
 var saw_timeout_skip: bool
 var saw_clean_read: bool
 
@@ -57,6 +73,10 @@ def slot_for_proc(p: int) -> int {
     if p == 0 then 1 else 2
 }
 
+def in_ledger_cs(state: ProcState) -> bool {
+    state == ProcState::LockHeld or state == ProcState::LedgerRead
+}
+
 init {
     entry_state[0] == EntryState::Complete
     entry_state[1] == EntryState::Absent
@@ -66,23 +86,30 @@ init {
     entry_age[2] == 0
     clock == 1
     ledger_bytes == 1
-    lock_owner == -1
-    lock_stale == false
+    path_inode == 0
+    next_inode == 1
+    inode_lock_owner[0] == -1
+    inode_lock_owner[1] == -1
     pc[0] == ProcState::Idle
     pc[1] == ProcState::Idle
     proc_slot[0] == 1
     proc_slot[1] == 2
+    proc_fd_inode[0] == -1
+    proc_fd_inode[1] == -1
     proc_seen_ledger[0] == 0
     proc_seen_ledger[1] == 0
     proc_unaccounted[0] == false
     proc_unaccounted[1] == false
+    prune_state == PruneState::PruneIdle
+    prune_fd_inode == -1
     skipped_count == 0
     ext_intact == true
     outside_target_intact == true
     corrupt_read == false
-    pruned == false
+    lock_stolen == false
     saw_eviction == false
-    saw_stale_reclaim == false
+    saw_crash_auto_release == false
+    saw_fstat_mismatch_retry == false
     saw_timeout_skip == false
     saw_clean_read == false
 }
@@ -110,39 +137,85 @@ action publish_rename(p: int) {
     pc'[p] = ProcState::Published
 }
 
-action acquire_lock(p: int) {
+action open_lock_fd(p: int) {
     require p >= 0 and p <= 1
     require pc[p] == ProcState::Published
-    require lock_owner == -1 or SkipLock
-    if !SkipLock {
-        lock_owner' = p
-        lock_stale' = false
+    if FollowSymlink {
+        outside_target_intact' = false
     }
-    pc'[p] = ProcState::LockHeld
+    if path_inode >= 0 {
+        proc_fd_inode'[p] = path_inode
+        pc'[p] = ProcState::FdOpened
+    } else if next_inode < 2 {
+        path_inode' = next_inode
+        proc_fd_inode'[p] = next_inode
+        next_inode' = next_inode + 1
+        pc'[p] = ProcState::FdOpened
+    }
+}
+
+action try_flock(p: int) {
+    require p >= 0 and p <= 1
+    require pc[p] == ProcState::FdOpened
+    let ino = proc_fd_inode[p]
+    require ino >= 0 and ino <= 1
+    require inode_lock_owner[ino] == -1 or SkipLock
+    if !SkipLock {
+        inode_lock_owner'[ino] = p
+    }
+    pc'[p] = ProcState::FlockAcquired
+}
+
+action steal_active_lock(p: int) {
+    require AllowUnownedSteal
+    require p >= 0 and p <= 1
+    require pc[p] == ProcState::FdOpened
+    let ino = proc_fd_inode[p]
+    require ino >= 0 and ino <= 1
+    require inode_lock_owner[ino] != -1 and inode_lock_owner[ino] != p
+    inode_lock_owner'[ino] = p
+    lock_stolen' = true
+    pc'[p] = ProcState::FlockAcquired
+}
+
+action verify_fstat_lstat(p: int) {
+    require p >= 0 and p <= 1
+    require pc[p] == ProcState::FlockAcquired
+    let ino = proc_fd_inode[p]
+    require ino >= 0 and ino <= 1
+    if ino == path_inode or SkipFstatRecheckAfterPrune {
+        pc'[p] = ProcState::LockHeld
+    } else {
+        if inode_lock_owner[ino] == p {
+            inode_lock_owner'[ino] = -1
+        }
+        proc_fd_inode'[p] = -1
+        saw_fstat_mismatch_retry' = true
+        pc'[p] = ProcState::Published
+    }
 }
 
 action crash_holding_lock {
-    require pc[0] == ProcState::LockHeld
-    require lock_owner == 0
-    require !lock_stale
+    require pc[0] == ProcState::FlockAcquired
+        or pc[0] == ProcState::LockHeld
+        or pc[0] == ProcState::LedgerRead
+    let ino = proc_fd_inode[0]
+    require ino >= 0 and ino <= 1
+    if inode_lock_owner[ino] == 0 {
+        inode_lock_owner'[ino] = -1
+    }
+    proc_fd_inode'[0] = -1
+    saw_crash_auto_release' = true
     pc'[0] = ProcState::Crashed
-    lock_stale' = true
-}
-
-action reclaim_stale_lock(p: int) {
-    require p >= 0 and p <= 1
-    require pc[p] == ProcState::Published
-    require lock_owner != -1 and lock_stale
-    lock_owner' = p
-    lock_stale' = false
-    saw_stale_reclaim' = true
-    pc'[p] = ProcState::LockHeld
 }
 
 action lock_timeout_skip(p: int) {
     require p >= 0 and p <= 1
-    require pc[p] == ProcState::Published
-    require lock_owner != -1 and !lock_stale
+    require pc[p] == ProcState::FdOpened
+    let ino = proc_fd_inode[p]
+    require ino >= 0 and ino <= 1
+    require inode_lock_owner[ino] != -1
+    proc_fd_inode'[p] = -1
     proc_unaccounted'[p] = false
     skipped_count' = skipped_count + 1
     saw_timeout_skip' = true
@@ -159,12 +232,16 @@ action read_ledger(p: int) {
 action commit_ledger_or_evict(p: int) {
     require p >= 0 and p <= 1
     require pc[p] == ProcState::LedgerRead
+    let ino = proc_fd_inode[p]
     let next_est = proc_seen_ledger[p] + 1
     if next_est <= MaxBytes {
         ledger_bytes' = next_est
         proc_unaccounted'[p] = false
-        if lock_owner == p and !LeakLockOnFinish {
-            lock_owner' = -1
+        if !LeakLockOnFinish {
+            if ino >= 0 and ino <= 1 and inode_lock_owner[ino] == p {
+                inode_lock_owner'[ino] = -1
+            }
+            proc_fd_inode'[p] = -1
         }
         pc'[p] = ProcState::Done
     } else {
@@ -196,8 +273,11 @@ action commit_ledger_or_evict(p: int) {
             ledger_bytes' = cur
         }
         proc_unaccounted'[p] = false
-        if lock_owner == p and !LeakLockOnFinish {
-            lock_owner' = -1
+        if !LeakLockOnFinish {
+            if ino >= 0 and ino <= 1 and inode_lock_owner[ino] == p {
+                inode_lock_owner'[ino] = -1
+            }
+            proc_fd_inode'[p] = -1
         }
         pc'[p] = ProcState::Done
     }
@@ -213,9 +293,20 @@ action concurrent_read(s: int) {
     }
 }
 
-action prune_cache {
-    require !pruned
-    require lock_owner == -1
+action prune_acquire {
+    require prune_state == PruneState::PruneIdle
+    require path_inode >= 0 and path_inode <= 1
+    require inode_lock_owner[path_inode] == -1
+    if FollowSymlink {
+        outside_target_intact' = false
+    }
+    inode_lock_owner'[path_inode] = 2
+    prune_fd_inode' = path_inode
+    prune_state' = PruneState::PruneLocked
+}
+
+action prune_clear_and_unlink {
+    require prune_state == PruneState::PruneLocked
     if FollowSymlink {
         outside_target_intact' = false
     }
@@ -229,14 +320,48 @@ action prune_cache {
     entry_age'[1] = 0
     entry_age'[2] = 0
     ledger_bytes' = 0
-    pruned' = true
+    path_inode' = -1
+    prune_state' = PruneState::PruneUnlinked
+}
+
+action prune_close_fd {
+    require prune_state == PruneState::PruneUnlinked
+    let ino = prune_fd_inode
+    require ino >= 0 and ino <= 1
+    if !LeakLockOnFinish {
+        if inode_lock_owner[ino] == 2 {
+            inode_lock_owner'[ino] = -1
+        }
+        prune_fd_inode' = -1
+    }
+    prune_state' = PruneState::PruneDone
 }
 
 invariant type_ok {
     ledger_bytes >= 0 and ledger_bytes <= 4
     and clock >= 1 and clock <= 4
-    and lock_owner >= -1 and lock_owner <= 1
+    and path_inode >= -1 and path_inode <= 1
+    and next_inode >= 1 and next_inode <= 2
+    and inode_lock_owner[0] >= -1 and inode_lock_owner[0] <= 2
+    and inode_lock_owner[1] >= -1 and inode_lock_owner[1] <= 2
+    and proc_fd_inode[0] >= -1 and proc_fd_inode[0] <= 1
+    and proc_fd_inode[1] >= -1 and proc_fd_inode[1] <= 1
+    and prune_fd_inode >= -1 and prune_fd_inode <= 1
     and skipped_count >= 0 and skipped_count <= 2
+}
+
+invariant mutual_exclusion_on_ledger {
+    !(in_ledger_cs(pc[0]) and in_ledger_cs(pc[1]))
+    and !(in_ledger_cs(pc[0]) and prune_state == PruneState::PruneLocked)
+    and !(in_ledger_cs(pc[1]) and prune_state == PruneState::PruneLocked)
+}
+
+invariant no_unowned_lock_steal {
+    !lock_stolen
+    and (forall p in 0..1:
+        in_ledger_cs(pc[p]) => (proc_fd_inode[p] >= 0 and inode_lock_owner[proc_fd_inode[p]] == p))
+    and (prune_state == PruneState::PruneLocked =>
+        (prune_fd_inode >= 0 and inode_lock_owner[prune_fd_inode] == 2))
 }
 
 invariant no_corrupt_read_under_concurrent_evict {
@@ -246,7 +371,7 @@ invariant no_corrupt_read_under_concurrent_evict {
 invariant bounded_ledger_drift {
     (actual_bytes(entry_state[0], entry_state[1], entry_state[2]) - ledger_bytes <= unaccounted_count(proc_unaccounted[0], proc_unaccounted[1]) + skipped_count)
     and (ledger_bytes - actual_bytes(entry_state[0], entry_state[1], entry_state[2]) <= 2)
-    and ((pc[0] == ProcState::Done and pc[1] == ProcState::Done and skipped_count == 0 and !pruned)
+    and ((pc[0] == ProcState::Done and pc[1] == ProcState::Done and skipped_count == 0 and prune_state == PruneState::PruneIdle)
         => (ledger_bytes == actual_bytes(entry_state[0], entry_state[1], entry_state[2]) and actual_bytes(entry_state[0], entry_state[1], entry_state[2]) <= MaxBytes))
 }
 
@@ -259,8 +384,15 @@ invariant external_files_untouched {
 }
 
 invariant no_lock_leak_on_finish {
-    ((pc[0] == ProcState::Done and pc[1] == ProcState::Done) => lock_owner == -1)
-    and (forall p in 0..1: pc[p] == ProcState::Done => lock_owner != p)
+    (forall p in 0..1:
+        (pc[p] == ProcState::Done or pc[p] == ProcState::Crashed) =>
+            (proc_fd_inode[p] == -1 and inode_lock_owner[0] != p and inode_lock_owner[1] != p))
+    and (prune_state == PruneState::PruneDone =>
+        (prune_fd_inode == -1 and inode_lock_owner[0] != 2 and inode_lock_owner[1] != 2))
+    and (((pc[0] == ProcState::Done or pc[0] == ProcState::Crashed)
+          and (pc[1] == ProcState::Done or pc[1] == ProcState::Crashed)
+          and (prune_state == PruneState::PruneIdle or prune_state == PruneState::PruneDone))
+        => (inode_lock_owner[0] == -1 and inode_lock_owner[1] == -1))
 }
 
 reach both_done_with_eviction {
@@ -268,36 +400,54 @@ reach both_done_with_eviction {
     and pc[1] == ProcState::Done
     and saw_eviction
     and saw_clean_read
-    and lock_owner == -1
+    and prune_state == PruneState::PruneIdle
+    and inode_lock_owner[0] == -1
+    and inode_lock_owner[1] == -1
     and ledger_bytes == actual_bytes(entry_state[0], entry_state[1], entry_state[2])
     and actual_bytes(entry_state[0], entry_state[1], entry_state[2]) <= MaxBytes
 }
 
-reach stale_lock_reclaimed {
+reach crash_auto_releases_lock {
     pc[0] == ProcState::Crashed
     and pc[1] == ProcState::Done
-    and saw_stale_reclaim
-    and lock_owner == -1
+    and saw_crash_auto_release
+    and inode_lock_owner[0] == -1
+    and inode_lock_owner[1] == -1
+}
+
+reach fstat_mismatch_retried_safely {
+    pc[0] == ProcState::Done
+    and pc[1] == ProcState::Done
+    and prune_state == PruneState::PruneDone
+    and saw_fstat_mismatch_retry
+    and inode_lock_owner[0] == -1
+    and inode_lock_owner[1] == -1
 }
 
 reach bounded_timeout_skip {
     pc[0] == ProcState::Done
     and pc[1] == ProcState::Done
     and saw_timeout_skip
-    and lock_owner == -1
+    and inode_lock_owner[0] == -1
+    and inode_lock_owner[1] == -1
 }
 
 reach prune_clean_preserving_foreign {
-    pruned
+    prune_state == PruneState::PruneDone
+    and path_inode == -1
     and actual_bytes(entry_state[0], entry_state[1], entry_state[2]) == 0
     and ledger_bytes == 0
     and ext_intact
     and outside_target_intact
+    and inode_lock_owner[0] == -1
+    and inode_lock_owner[1] == -1
 }
 
 explore {
     MaxBytes = 2
     SkipLock = false
+    SkipFstatRecheckAfterPrune = false
+    AllowUnownedSteal = false
     FollowSymlink = false
     DeleteExternal = false
     NonAtomicWrite = false
@@ -309,7 +459,17 @@ explore {
 
 mutant skip_lock {
     override const SkipLock = true
-    expect_fail bounded_ledger_drift
+    expect_fail mutual_exclusion_on_ledger
+}
+
+mutant skip_fstat_recheck_after_prune {
+    override const SkipFstatRecheckAfterPrune = true
+    expect_fail mutual_exclusion_on_ledger
+}
+
+mutant allow_unowned_steal {
+    override const AllowUnownedSteal = true
+    expect_fail no_unowned_lock_steal
 }
 
 mutant follow_symlink {

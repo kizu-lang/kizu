@@ -1,5 +1,4 @@
 import compiler::internal::fsutil;
-import compiler::internal::stdfmt;
 import std::array;
 import std::fs;
 import std::map;
@@ -8,29 +7,39 @@ import std::process;
 import std::string;
 import std::time;
 
-extern "c" fn fopen(path: ptr<const u8>, mode: ptr<const u8>) -> usize
-extern "c" fn fwrite(data: ptr<const u8>, size: usize, count: usize, stream: usize) -> usize
-extern "c" fn fclose(stream: usize) -> i32
+extern "c" fn open(path: ptr<const u8>, flags: i32, ...) -> i32
+extern "c" fn close(fd: i32) -> i32
+extern "c" fn flock(fd: i32, operation: i32) -> i32
+extern "c" fn fstat(fd: i32, out: ptr<u8>) -> i32
+extern "c" fn lstat(path: ptr<const u8>, out: ptr<u8>) -> i32
 extern "c" fn __error() -> ptr<i32>
 extern "c" fn __errno_location() -> ptr<i32>
 extern "c" fn MultiByteToWideChar(page: u32, flags: u32, input: usize, size: i32, output: usize, room: i32) -> i32
 extern "c" fn CreateFileW(path: usize, access: u32, share: u32, attrs: usize, creation: u32, flags: u32, template: usize) -> usize
-extern "c" fn WriteFile(handle: usize, buffer: ptr<const u8>, count: u32, written: ptr<u32>, overlapped: usize) -> i32
+extern "c" fn GetFileInformationByHandle(handle: usize, information: usize) -> i32
+extern "c" fn LockFileEx(handle: usize, flags: u32, reserved: u32, low: u32, high: u32, overlapped: usize) -> i32
+extern "c" fn UnlockFileEx(handle: usize, reserved: u32, low: u32, high: u32, overlapped: usize) -> i32
 extern "c" fn CloseHandle(handle: usize) -> i32
 extern "c" fn GetLastError() -> u32
-enum LockCreate {
+enum LockAttempt {
     Acquired,
     Busy,
+    RetryNow,
     MissingDir,
     Failed,
+}
+
+struct PosixFileId {
+    valid: bool,
+    dev: u64,
+    ino: u64,
 }
 
 struct LedgerLock {
     held: bool,
     path: string::String,
-    token: string::String,
-    device: u64,
-    inode: u64,
+    fd: i32,
+    handle: usize,
 }
 
 enum LayerKind {
@@ -152,7 +161,6 @@ fn is_top_temp_file(name: []u8) -> bool {
         mem::starts_with(name, ".std-error-codes-") or
         mem::starts_with(name, ".darwin-sdk-") or
         mem::starts_with(name, ".size-ledger-") or
-        mem::starts_with(name, ".ledger-reap") or
         mem::starts_with(name, ".meta-");
 }
 
@@ -690,170 +698,391 @@ fn ledger_lock_wait_ms() -> i64 {
     return 750;
 }
 
-fn ledger_lock_stale_ms() -> i64 {
-    return 30000;
-}
-
 fn (self: Cache) ledger_lock_path(var r: mem::Region) -> string::String {
     let dir_bytes = self.dir.as_bytes();
     return fsutil::path_join(var r, dir_bytes, "ledger.lock");
 }
 
-fn (self: Cache) ledger_reap_path(var r: mem::Region) -> string::String {
-    let dir_bytes = self.dir.as_bytes();
-    return fsutil::path_join(var r, dir_bytes, ".ledger-reap.tmp");
+fn is_win_sep_u16(ch: u16) -> bool {
+    return ch == 47 or ch == 92;
 }
 
-fn try_create_file_exclusive(var r: mem::Region, path: []u8, token: []u8) -> LockCreate {
-    let length = mem::len(path);
-    if length == 0 or has_nul(path) {
-        return LockCreate::Failed;
-    }
-    comptime if std::target::is_windows() {
-        region scratch(r) {
-            var utf8 = string::new(var scratch);
-            for 0..length |index| {
-                let ch = path[index];
-                utf8.append_byte(var scratch, if ch == '/' { '\\' } else { ch });
+fn is_ascii_alpha_u16(ch: u16) -> bool {
+    return (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122);
+}
+
+fn wide_has_dot_component(wide: []u16, count: i64) -> bool {
+    var part: i64 = 0;
+    var at: i64 = 0;
+    while at <= count {
+        let end = at == count or wide[at] == 0;
+        if end or is_win_sep_u16(wide[at]) {
+            let span = at - part;
+            if span == 1 and wide[part] == 46 {
+                return true;
             }
+            if span == 2 and wide[part] == 46 and wide[part + 1] == 46 {
+                return true;
+            }
+            if end {
+                return false;
+            }
+            part = at + 1;
+        }
+        at = at + 1;
+    }
+    return false;
+}
+
+fn extend_windows_wide_units(
+    var r: mem::Region,
+    wide: []u16,
+    wide_len: i64,
+    utf8_len: i64
+) -> array::Array<u16> {
+    var out = array::new<u16>(var r);
+    var count = wide_len;
+    while count > 0 and wide[count - 1] == 0 {
+        count = count - 1;
+    }
+    let already_prefixed = count >= 4 and
+        is_win_sep_u16(wide[0]) and
+        is_win_sep_u16(wide[1]) and
+        (wide[2] == 63 or wide[2] == 46) and
+        is_win_sep_u16(wide[3]);
+    if utf8_len < 248 or already_prefixed or count < 3 or wide_has_dot_component(wide, count) {
+        for 0..count |index| {
+            let ch = wide[index];
+            out.push(var r, if !already_prefixed and ch == 47 { cast<u16>(92) } else { ch });
+        }
+        out.push(var r, 0);
+        return move out;
+    }
+    let unc = is_win_sep_u16(wide[0]) and is_win_sep_u16(wide[1]);
+    let drive = !unc and is_ascii_alpha_u16(wide[0]) and wide[1] == 58 and is_win_sep_u16(wide[2]);
+    if !unc and !drive {
+        for 0..count |index| {
+            let ch = wide[index];
+            out.push(var r, if ch == 47 { cast<u16>(92) } else { ch });
+        }
+        out.push(var r, 0);
+        return move out;
+    }
+    out.push(var r, 92);
+    out.push(var r, 92);
+    out.push(var r, 63);
+    out.push(var r, 92);
+    var start: i64 = 0;
+    if unc {
+        out.push(var r, 85);
+        out.push(var r, 78);
+        out.push(var r, 67);
+        out.push(var r, 92);
+        start = 2;
+    }
+    for start..count |index| {
+        let ch = wide[index];
+        out.push(var r, if ch == 47 { cast<u16>(92) } else { ch });
+    }
+    out.push(var r, 0);
+    return move out;
+}
+
+fn win_multibyte_into(utf8_addr: usize, needed: i32, var raw: array::Array<u16>) -> i32 {
+    comptime if std::target::is_windows() {
+        let raw_mut = raw.as_mut_slice();
+        let raw_addr = unsafe int_from_ptr<usize>(mut_ptr_of(raw_mut));
+        return unsafe MultiByteToWideChar(65001, 8, utf8_addr, cast<i32>(0 - 1), raw_addr, needed);
+    }
+    return 0;
+}
+
+fn windows_wide_path(var r: mem::Region, path: []u8) -> ?array::Array<u16> {
+    comptime if std::target::is_windows() {
+        let length = mem::len(path);
+        if length == 0 or has_nul(path) {
+            return null;
+        }
+        region scratch(r) {
+            var utf8 = string::from_bytes(var scratch, path);
             utf8.append_byte(var scratch, 0);
             let utf8_bytes = utf8.as_bytes();
             let utf8_addr = unsafe int_from_ptr<usize>(ptr_of(utf8_bytes));
             let needed = unsafe MultiByteToWideChar(65001, 8, utf8_addr, cast<i32>(0 - 1), 0, 0);
             if needed <= 0 {
-                return LockCreate::Failed;
+                return null;
             }
-            var wide = array::with_capacity<u16>(var scratch, cast<i64>(needed));
+            var raw = array::with_capacity<u16>(var scratch, cast<i64>(needed));
             for 0..cast<i64>(needed) |_| {
-                wide.push(var scratch, 0);
+                raw.push(var scratch, 0);
             }
-            let wide_mut = wide.as_mut_slice();
-            let wide_addr = unsafe int_from_ptr<usize>(mut_ptr_of(wide_mut));
-            if unsafe MultiByteToWideChar(65001, 8, utf8_addr, cast<i32>(0 - 1), wide_addr, needed) != needed {
-                return LockCreate::Failed;
+            if win_multibyte_into(utf8_addr, needed, var raw) != needed {
+                return null;
             }
-            let invalid = cast<usize>(0) - 1;
-            let handle = unsafe CreateFileW(wide_addr, 0x40000000, 7, 0, 1, 0x80, 0);
-            if handle != invalid {
-                let token_len = mem::len(token);
-                if token_len > 0 {
-                    var written = [1]u32{ 0 };
-                    let written_mut = written.as_mut_slice();
-                    let _ = unsafe WriteFile(
-                        handle,
-                        ptr_of(token),
-                        cast<u32>(token_len),
-                        mut_ptr_of(written_mut),
-                        0
-                    );
-                }
-                let _ = unsafe CloseHandle(handle);
-                return LockCreate::Acquired;
-            }
-            let code = unsafe GetLastError();
-            if code == 80 or code == 183 or code == 5 or code == 32 {
-                return LockCreate::Busy;
-            }
-            if code == 2 or code == 3 {
-                return LockCreate::MissingDir;
-            }
-            return LockCreate::Failed;
+            return extend_windows_wide_units(var r, raw.as_slice(), cast<i64>(needed), length);
         }
     }
-    comptime if std::target::is_darwin() or std::target::is_linux() {
-        region scratch(r) {
-            var cpath = string::from_bytes(var scratch, path);
-            cpath.append_byte(var scratch, 0);
-            let cpath_bytes = cpath.as_bytes();
-            let mode = "wbx\x00";
-            var attempt = 0;
-            while attempt < 4 {
-                attempt = attempt + 1;
-                let stream = unsafe fopen(ptr_of(cpath_bytes), ptr_of(mode));
-                if stream != 0 {
-                    let token_len = mem::len(token);
-                    if token_len > 0 {
-                        let _ = unsafe fwrite(ptr_of(token), 1, cast<usize>(token_len), stream);
-                    }
-                    let _ = unsafe fclose(stream);
-                    return LockCreate::Acquired;
-                }
-                var code: i32 = 0;
-                comptime if std::target::is_darwin() {
-                    let address = unsafe __error();
-                    code = unsafe ptr_read(address);
-                } else {
-                    let address = unsafe __errno_location();
-                    code = unsafe ptr_read(address);
-                }
-                if code == 4 {
-                    continue;
-                }
-                if code == 17 {
-                    return LockCreate::Busy;
-                }
-                if code == 2 {
-                    return LockCreate::MissingDir;
-                }
-                return LockCreate::Failed;
-            }
-            return LockCreate::Busy;
-        }
-    }
-    return LockCreate::Failed;
+    return null;
 }
 
-fn lock_file_is_stale(io: Io, path: []u8, stale_ms: i64, var unsafe_kind: bool) -> bool {
-    unsafe_kind = false;
-    let found = symlink_info_if_present(io, path) catch return false;
-    let info = found orelse return false;
-    if info.kind != fs::EntryKind::File {
-        unsafe_kind = true;
+fn windows_try_acquire_once(
+    io: Io,
+    lock_bytes: []u8,
+    wide_addr: usize,
+    var out_handle: usize
+) -> LockAttempt {
+    comptime if std::target::is_windows() {
+        let invalid = cast<usize>(0) - 1;
+        let handle = unsafe CreateFileW(
+            wide_addr,
+            cast<u32>(0xc0000000),
+            cast<u32>(3),
+            0,
+            cast<u32>(4),
+            cast<u32>(0x00200080),
+            0
+        );
+        if handle == invalid {
+            let code = unsafe GetLastError();
+            if code == 2 or code == 3 {
+                return LockAttempt::MissingDir;
+            }
+            if code == 32 {
+                return LockAttempt::Busy;
+            }
+            if code == 5 {
+                if symlink_info_if_present(io, lock_bytes) |found| {
+                    if found |info| {
+                        if info.kind != fs::EntryKind::File {
+                            return LockAttempt::Failed;
+                        }
+                    }
+                } else |_| {}
+                return LockAttempt::Busy;
+            }
+            return LockAttempt::Failed;
+        }
+        var info = [13]u32{};
+        let info_mut = info.as_mut_slice();
+        let info_addr = unsafe int_from_ptr<usize>(mut_ptr_of(info_mut));
+        if unsafe GetFileInformationByHandle(handle, info_addr) == 0 or (info_mut[0] & 0x0410) != 0 {
+            let _ = unsafe CloseHandle(handle);
+            return LockAttempt::Failed;
+        }
+        var overlapped = [4]u64{ 0, 0, 0, 0 };
+        let ov_mut = overlapped.as_mut_slice();
+        let ov_addr = unsafe int_from_ptr<usize>(mut_ptr_of(ov_mut));
+        if unsafe LockFileEx(handle, cast<u32>(3), 0, 1, 0, ov_addr) != 0 {
+            out_handle = handle;
+            return LockAttempt::Acquired;
+        }
+        let lock_code = unsafe GetLastError();
+        let _ = unsafe CloseHandle(handle);
+        if lock_code == 33 {
+            return LockAttempt::Busy;
+        }
+        return LockAttempt::Failed;
+    }
+    return LockAttempt::Failed;
+}
+
+fn posix_errno() -> i32 {
+    comptime if std::target::is_darwin() {
+        let address = unsafe __error();
+        return unsafe ptr_read(address);
+    } else comptime if std::target::is_linux() {
+        let address = unsafe __errno_location();
+        return unsafe ptr_read(address);
+    } else {
+        return 0;
+    }
+}
+
+fn posix_lock_open_flags() -> i32 {
+    comptime if std::target::is_darwin() {
+        return 0x01000302;
+    } else comptime if std::target::is_linux() {
+        comptime if std::target::is_arm64() {
+            return 0x00088042;
+        } else {
+            return 0x000a0042;
+        }
+    } else {
+        return 0;
+    }
+}
+
+fn posix_would_block_errno() -> i32 {
+    comptime if std::target::is_darwin() {
+        return 35;
+    } else {
+        return 11;
+    }
+}
+
+fn posix_decode_regular_id(bytes: []u8) -> PosixFileId {
+    comptime if std::target::is_darwin() {
+        let dev = cast<u64>(read_u32_le(bytes, 0));
+        comptime if std::target::is_arm64() {
+            let mode = read_u16_le(bytes, 4);
+            let ino = cast<u64>(read_i64_le(bytes, 8));
+            return PosixFileId {
+                valid: (mode & 61440) == 32768 and ino != 0,
+                dev: dev,
+                ino: ino
+            };
+        } else {
+            let ino = cast<u64>(read_u32_le(bytes, 4));
+            let mode = read_u16_le(bytes, 8);
+            return PosixFileId {
+                valid: (mode & 61440) == 32768 and ino != 0,
+                dev: dev,
+                ino: ino
+            };
+        }
+    } else comptime if std::target::is_linux() {
+        let dev = cast<u64>(read_i64_le(bytes, 0));
+        let ino = cast<u64>(read_i64_le(bytes, 8));
+        var mode: i64 = 0;
+        comptime if std::target::is_arm64() {
+            mode = read_u32_le(bytes, 16);
+        } else {
+            mode = read_u32_le(bytes, 24);
+        }
+        return PosixFileId {
+            valid: (mode & 61440) == 32768 and ino != 0,
+            dev: dev,
+            ino: ino
+        };
+    } else {
+        return PosixFileId { valid: false, dev: 0, ino: 0 };
+    }
+}
+
+fn posix_fstat_raw(fd: i32, var raw: [256]u8) -> i32 {
+    comptime if std::target::is_darwin() or std::target::is_linux() {
+        let raw_mut = raw.as_mut_bytes();
+        return unsafe fstat(fd, mut_ptr_of(raw_mut));
+    }
+    return -1;
+}
+
+fn posix_lstat_raw(cpath: []u8, var raw: [256]u8) -> i32 {
+    comptime if std::target::is_darwin() or std::target::is_linux() {
+        let raw_mut = raw.as_mut_bytes();
+        return unsafe lstat(ptr_of(cpath), mut_ptr_of(raw_mut));
+    }
+    return -1;
+}
+
+fn posix_fstat_regular_id(fd: i32) -> PosixFileId {
+    var raw = [256]u8{};
+    if posix_fstat_raw(fd, var raw) != 0 {
+        return PosixFileId { valid: false, dev: 0, ino: 0 };
+    }
+    return posix_decode_regular_id(raw.as_bytes());
+}
+
+fn posix_lstat_regular_id(cpath: []u8) -> PosixFileId {
+    var raw = [256]u8{};
+    if posix_lstat_raw(cpath, var raw) != 0 {
+        return PosixFileId { valid: false, dev: 0, ino: 0 };
+    }
+    return posix_decode_regular_id(raw.as_bytes());
+}
+
+fn posix_fd_matches_path(fd: i32, cpath: []u8) -> bool {
+    comptime if std::target::is_darwin() or std::target::is_linux() {
+        let fd_id = posix_fstat_regular_id(fd);
+        if !fd_id.valid {
+            return false;
+        }
+        let path_id = posix_lstat_regular_id(cpath);
+        return path_id.valid and fd_id.dev == path_id.dev and fd_id.ino == path_id.ino;
+    }
+    return false;
+}
+
+fn posix_try_acquire_once(cpath: []u8, var out_fd: i32) -> LockAttempt {
+    comptime if std::target::is_darwin() or std::target::is_linux() {
+        var fd: i32 = -1;
+        var open_tries = 0;
+        while open_tries < 4 {
+            open_tries = open_tries + 1;
+            fd = unsafe open(ptr_of(cpath), posix_lock_open_flags(), cast<i32>(384));
+            if fd >= 0 {
+                break;
+            }
+            let code = posix_errno();
+            if code == 4 {
+                continue;
+            }
+            if code == 2 {
+                return LockAttempt::MissingDir;
+            }
+            return LockAttempt::Failed;
+        }
+        if fd < 0 {
+            return LockAttempt::Busy;
+        }
+        let pre_id = posix_fstat_regular_id(fd);
+        if !pre_id.valid {
+            let _ = unsafe close(fd);
+            return LockAttempt::Failed;
+        }
+        var locked = false;
+        var flock_tries = 0;
+        while flock_tries < 4 {
+            flock_tries = flock_tries + 1;
+            if unsafe flock(fd, 6) == 0 {
+                locked = true;
+                break;
+            }
+            let code = posix_errno();
+            if code == 4 {
+                continue;
+            }
+            let _ = unsafe close(fd);
+            if code == posix_would_block_errno() {
+                return LockAttempt::Busy;
+            }
+            return LockAttempt::Failed;
+        }
+        if !locked {
+            let _ = unsafe close(fd);
+            return LockAttempt::Busy;
+        }
+        if !posix_fd_matches_path(fd, cpath) {
+            let _ = unsafe close(fd);
+            return LockAttempt::RetryNow;
+        }
+        out_fd = fd;
+        return LockAttempt::Acquired;
+    }
+    return LockAttempt::Failed;
+}
+
+fn sleep_lock_backoff(io: Io, start_ms: i64, max_wait_ms: i64, var step_ms: i64) -> bool {
+    let elapsed = time::monotonic_millis(io) - start_ms;
+    if elapsed >= max_wait_ms {
         return false;
     }
-    let mtime = metadata_used_ms(info);
-    let now = time::unix_millis(io);
-    return mtime > 0 and now > mtime and (now - mtime) >= stale_ms;
-}
-
-fn (self: Cache) try_reclaim_stale_lock(
-    io: Io,
-    var r: mem::Region,
-    lock_bytes: []u8,
-    stale_ms: i64
-) -> bool {
-    region scratch(r) {
-        let reap_path = self.ledger_reap_path(var scratch);
-        let reap_bytes = reap_path.as_bytes();
-        var reap_unsafe = false;
-        let reap_stale = lock_file_is_stale(io, reap_bytes, stale_ms, var reap_unsafe);
-        if reap_unsafe {
-            return false;
-        }
-        if reap_stale {
-            let _ = remove_file_tolerant(io, reap_bytes) catch false;
-        }
-        if try_create_file_exclusive(var scratch, reap_bytes, "reap\n") != LockCreate::Acquired {
-            return false;
-        }
-        var lock_unsafe = false;
-        let still_stale = lock_file_is_stale(io, lock_bytes, stale_ms, var lock_unsafe);
-        var reclaimed = false;
-        if !lock_unsafe and still_stale {
-            reclaimed = remove_file_tolerant(io, lock_bytes) catch false;
-        }
-        let _ = remove_file_tolerant(io, reap_bytes) catch false;
-        return reclaimed;
+    let remaining = max_wait_ms - elapsed;
+    let pause = if step_ms < remaining { step_ms } else { remaining };
+    if pause > 0 {
+        time::sleep(io, time::millis(pause));
     }
+    let doubled = step_ms * 2;
+    step_ms = if doubled < 50 { doubled } else { 50 };
+    return true;
 }
 
 fn unheld_ledger_lock(var r: mem::Region) -> LedgerLock {
     return LedgerLock {
         held: false,
         path: string::new(var r),
-        token: string::new(var r),
-        device: 0,
-        inode: 0
+        fd: -1,
+        handle: 0
     };
 }
 
@@ -861,121 +1090,173 @@ fn (self: Cache) acquire_ledger_lock_with(
     io: Io,
     var r: mem::Region,
     max_wait_ms: i64,
-    stale_ms: i64,
     create_dir: bool
 ) -> LedgerLock {
-    let dir_bytes = self.dir.as_bytes();
-    if mem::len(dir_bytes) == 0 {
-        return unheld_ledger_lock(var r);
-    }
-    if create_dir {
-        let _ = ensure_dir_best_effort(io, dir_bytes);
-    }
-    let lock_path = self.ledger_lock_path(var r);
-    var token = string::new(var r);
-    stdfmt::append_i64(var r, var token, fsutil::current_pid());
-    token.append_byte(var r, '-');
-    stdfmt::append_i64(var r, var token, time::unix_millis(io));
-    token.append_byte(var r, '-');
-    stdfmt::append_i64(var r, var token, time::monotonic_millis(io));
-    token.append_byte(var r, '\n');
-    let start_ms = time::monotonic_millis(io);
-    var step_ms: i64 = 2;
-    var ensured = false;
-    var acquired = false;
-    var dev: u64 = 0;
-    var ino: u64 = 0;
-    with lock_path.as_bytes() |lock_bytes| {
-        with token.as_bytes() |token_bytes| {
-            while true {
-                let created = try_create_file_exclusive(var r, lock_bytes, token_bytes);
-                match created {
-                    Acquired => {
-                        if symlink_regular_info(io, lock_bytes) |maybe_info| {
-                            if maybe_info |info| {
-                                dev = info.id.device;
-                                ino = info.id.inode;
+    comptime if std::target::is_windows() or std::target::is_darwin() or std::target::is_linux() {
+        let dir_bytes = self.dir.as_bytes();
+        if mem::len(dir_bytes) == 0 {
+            return unheld_ledger_lock(var r);
+        }
+        if create_dir {
+            let _ = ensure_dir_best_effort(io, dir_bytes);
+        }
+        let lock_path = self.ledger_lock_path(var r);
+        let start_ms = time::monotonic_millis(io);
+        var step_ms: i64 = 10;
+        var immediate_retries: i64 = 0;
+        var ensured = false;
+        var acquired = false;
+        var fd: i32 = -1;
+        var handle: usize = 0;
+        with lock_path.as_bytes() |lock_bytes| {
+            if mem::len(lock_bytes) > 0 and !has_nul(lock_bytes) {
+                comptime if std::target::is_windows() {
+                    region win_r(r) {
+                        if windows_wide_path(var win_r, lock_bytes) |wide| {
+                            let wide_slice = wide.as_slice();
+                            let wide_addr = unsafe int_from_ptr<usize>(ptr_of(wide_slice));
+                            while true {
+                                let attempt = windows_try_acquire_once(io, lock_bytes, wide_addr, var handle);
+                                match attempt {
+                                    Acquired => {
+                                        acquired = true;
+                                        break;
+                                    },
+                                    MissingDir => {
+                                        if create_dir and !ensured and ensure_dir_best_effort(io, dir_bytes) {
+                                            ensured = true;
+                                            continue;
+                                        }
+                                        break;
+                                    },
+                                    Failed => {
+                                        break;
+                                    },
+                                    RetryNow => {
+                                        if immediate_retries < 2 {
+                                            immediate_retries = immediate_retries + 1;
+                                            continue;
+                                        }
+                                        if !sleep_lock_backoff(io, start_ms, max_wait_ms, var step_ms) {
+                                            break;
+                                        }
+                                    },
+                                    Busy => {
+                                        if !sleep_lock_backoff(io, start_ms, max_wait_ms, var step_ms) {
+                                            break;
+                                        }
+                                    },
+                                }
                             }
-                        } else |_| {}
-                        acquired = true;
-                        break;
-                    },
-                    MissingDir => {
-                        if create_dir and !ensured and ensure_dir_best_effort(io, dir_bytes) {
-                            ensured = true;
-                            continue;
                         }
-                        break;
-                    },
-                    Failed => {
-                        break;
-                    },
-                    Busy => {
-                        var unsafe_kind = false;
-                        let stale = lock_file_is_stale(io, lock_bytes, stale_ms, var unsafe_kind);
-                        if unsafe_kind {
-                            break;
+                    }
+                } else comptime if std::target::is_darwin() or std::target::is_linux() {
+                    region posix_r(r) {
+                        var cpath = string::from_bytes(var posix_r, lock_bytes);
+                        cpath.append_byte(var posix_r, 0);
+                        let cpath_bytes = cpath.as_bytes();
+                        while true {
+                            let attempt = posix_try_acquire_once(cpath_bytes, var fd);
+                            match attempt {
+                                Acquired => {
+                                    acquired = true;
+                                    break;
+                                },
+                                MissingDir => {
+                                    if create_dir and !ensured and ensure_dir_best_effort(io, dir_bytes) {
+                                        ensured = true;
+                                        continue;
+                                    }
+                                    break;
+                                },
+                                Failed => {
+                                    break;
+                                },
+                                RetryNow => {
+                                    if immediate_retries < 2 {
+                                        immediate_retries = immediate_retries + 1;
+                                        continue;
+                                    }
+                                    if !sleep_lock_backoff(io, start_ms, max_wait_ms, var step_ms) {
+                                        break;
+                                    }
+                                },
+                                Busy => {
+                                    if !sleep_lock_backoff(io, start_ms, max_wait_ms, var step_ms) {
+                                        break;
+                                    }
+                                },
+                            }
                         }
-                        if stale and self.try_reclaim_stale_lock(io, var r, lock_bytes, stale_ms) {
-                            continue;
-                        }
-                        let elapsed = time::monotonic_millis(io) - start_ms;
-                        if elapsed >= max_wait_ms {
-                            break;
-                        }
-                        let remaining = max_wait_ms - elapsed;
-                        let pause = if step_ms < remaining { step_ms } else { remaining };
-                        if pause > 0 {
-                            time::sleep(io, time::millis(pause));
-                        }
-                        if step_ms < 20 {
-                            step_ms = step_ms * 2;
-                        }
-                    },
+                    }
                 }
             }
         }
-    }
-    if acquired {
-        return LedgerLock {
-            held: true,
-            path: move lock_path,
-            token: move token,
-            device: dev,
-            inode: ino
-        };
+        if acquired {
+            return LedgerLock {
+                held: true,
+                path: move lock_path,
+                fd: fd,
+                handle: handle
+            };
+        }
     }
     return unheld_ledger_lock(var r);
 }
 
 fn (self: Cache) acquire_ledger_lock(io: Io, var r: mem::Region) -> LedgerLock {
-    return self.acquire_ledger_lock_with(io, var r, ledger_lock_wait_ms(), ledger_lock_stale_ms(), true);
+    return self.acquire_ledger_lock_with(io, var r, ledger_lock_wait_ms(), true);
 }
 
-fn (self: LedgerLock) release(io: Io) -> void {
+fn (var self: LedgerLock) release() -> void {
     if !self.held {
         return;
     }
-    let lock_bytes = self.path.as_bytes();
-    let found = symlink_regular_info(io, lock_bytes) catch return;
-    let info = found orelse return;
-    if self.inode != 0 and info.id.inode != 0 {
-        if info.id.inode == self.inode and info.id.device == self.device {
-            let _ = remove_file_tolerant(io, lock_bytes) catch false;
-        }
+    self.held = false;
+    comptime if std::target::is_windows() {
+        var overlapped = [4]u64{ 0, 0, 0, 0 };
+        let ov_mut = overlapped.as_mut_slice();
+        let ov_addr = unsafe int_from_ptr<usize>(mut_ptr_of(ov_mut));
+        let _ = unsafe UnlockFileEx(self.handle, 0, 1, 0, ov_addr);
+        let _ = unsafe CloseHandle(self.handle);
+        self.handle = 0;
+    } else comptime if std::target::is_darwin() or std::target::is_linux() {
+        let _ = unsafe close(self.fd);
+        self.fd = -1;
+    }
+    return;
+}
+
+fn (var self: LedgerLock) release_and_unlink(io: Io, var r: mem::Region) -> void {
+    if !self.held {
         return;
     }
-    let token_bytes = self.token.as_bytes();
-    if fs::open(io, lock_bytes) |opened| {
-        var file = move opened;
-        var buf = [128]u8{};
-        var view = buf.as_mut_bytes();
-        let n = file.read(io, var view) catch -1;
-        file.deinit();
-        if n == mem::len(token_bytes) and mem::equal_bytes(view[0..n], token_bytes) {
-            let _ = remove_file_tolerant(io, lock_bytes) catch false;
+    self.held = false;
+    comptime if std::target::is_windows() {
+        let lock_bytes = self.path.as_bytes();
+        var overlapped = [4]u64{ 0, 0, 0, 0 };
+        let ov_mut = overlapped.as_mut_slice();
+        let ov_addr = unsafe int_from_ptr<usize>(mut_ptr_of(ov_mut));
+        let _ = unsafe UnlockFileEx(self.handle, 0, 1, 0, ov_addr);
+        let _ = unsafe CloseHandle(self.handle);
+        self.handle = 0;
+        if symlink_regular_info(io, lock_bytes) |found| {
+            if found |_| {
+                let _ = remove_file_tolerant(io, lock_bytes) catch false;
+            }
+        } else |_| {}
+    } else comptime if std::target::is_darwin() or std::target::is_linux() {
+        let lock_bytes = self.path.as_bytes();
+        region scratch(r) {
+            var cpath = string::from_bytes(var scratch, lock_bytes);
+            cpath.append_byte(var scratch, 0);
+            if posix_fd_matches_path(self.fd, cpath.as_bytes()) {
+                let _ = remove_file_tolerant(io, lock_bytes) catch false;
+            }
         }
-    } else |_| {}
+        let _ = unsafe close(self.fd);
+        self.fd = -1;
+    }
     return;
 }
 
@@ -991,10 +1272,9 @@ fn (self: Cache) prune_all(io: Io, var r: mem::Region) -> Error!PruneResult {
             io,
             var scratch,
             ledger_lock_wait_ms(),
-            ledger_lock_stale_ms(),
             false
         );
-        defer lock.release(io);
+        defer lock.release();
         var all = array::new<Entry>(var scratch);
         try self.entries(io, var scratch, var all);
         var index = 0;
@@ -1024,8 +1304,7 @@ fn (self: Cache) prune_all(io: Io, var r: mem::Region) -> Error!PruneResult {
                 let is_orphan = !is_sidecar and is_top_output_file(name_bytes);
                 let is_cleanup = !is_sidecar and !is_orphan and
                     ((is_top_bookkeeping_file(name_bytes) and !is_top_lock_file(name_bytes)) or
-                    (is_top_temp_file(name_bytes) and
-                        (lock.held or !mem::starts_with(name_bytes, ".ledger-reap"))));
+                    is_top_temp_file(name_bytes));
                 if !is_sidecar and !is_orphan and !is_cleanup {
                     continue;
                 }
@@ -1050,6 +1329,7 @@ fn (self: Cache) prune_all(io: Io, var r: mem::Region) -> Error!PruneResult {
             let lpath_bytes = lpath.as_bytes();
             try prune_layer_dir(io, var scratch, lpath_bytes, var removed_entries, var removed_bytes);
         }
+        lock.release_and_unlink(io, var scratch);
     }
     return PruneResult { entries: removed_entries, bytes: removed_bytes };
 }
@@ -1332,7 +1612,7 @@ fn (self: Cache) enforce_limit_all_except(
 ) -> Error!void {
     region scratch(r) {
         var lock = self.acquire_ledger_lock(io, var scratch);
-        defer lock.release(io);
+        defer lock.release();
         if !lock.held {
             return;
         }
@@ -1414,7 +1694,7 @@ fn (self: Cache) enforce_limit_all_except_locked(
 pub fn (self: Cache) reconcile_ledger(io: Io, var r: mem::Region) -> Error!i64 {
     region scratch(r) {
         var lock = self.acquire_ledger_lock(io, var scratch);
-        defer lock.release(io);
+        defer lock.release();
         let actual = try self.stored_bytes_all(io, var scratch);
         if lock.held {
             self.write_ledger_reconciled(io, var scratch, actual);

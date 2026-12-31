@@ -1576,6 +1576,7 @@ def exercise_cache_accounting_and_prune(kizu, root):
         assert not (cache_dir / layer).exists(), layer
     assert not orphan_dwarf.exists()
     assert not (cache_dir / "size-ledger.v1").exists()
+    assert not (cache_dir / "ledger.lock").exists()
     assert foreign_file.read_bytes() == b"keep-foreign-tool-bytes"
     assert pkg_marker.read_text(encoding="utf-8") == "0123456789abcdef"
     assert foreign_lock.read_text(encoding="utf-8") == "locked"
@@ -1634,8 +1635,6 @@ def exercise_cache_accounting_and_prune(kizu, root):
         run_cached("cache", "status", extra_env={"KIZU_CACHE_MAX_BYTES": "65536"}).stdout
     )
     assert after_par["size_bytes"] <= 65536 * 2, after_par
-    assert not (cache_dir / "ledger.lock").exists()
-    assert not (cache_dir / ".ledger-reap.tmp").exists()
     par_ledger_path = cache_dir / "size-ledger.v1"
     assert par_ledger_path.is_file()
     par_ledger_parts = par_ledger_path.read_text(encoding="utf-8").strip().split()
@@ -1646,7 +1645,6 @@ def exercise_cache_accounting_and_prune(kizu, root):
     tight_test = run_cached("test", pkg, extra_env={"KIZU_CACHE_MAX_BYTES": "65536"})
     assert "test: ok" in tight_test.stdout, tight_test.stdout
     assert not list(cache_dir.glob("artifact-*")), list(cache_dir.glob("artifact-*"))
-    assert not (cache_dir / "ledger.lock").exists()
     after_tight_exec = parse_cache_status(
         run_cached("cache", "status", extra_env={"KIZU_CACHE_MAX_BYTES": "65536"}).stdout
     )
@@ -1656,6 +1654,7 @@ def exercise_cache_accounting_and_prune(kizu, root):
     assert foreign_lock.read_text(encoding="utf-8") == "locked"
     run_cached("cache", "prune")
     assert not (cache_dir / "ledger.lock").exists()
+    assert not (cache_dir / "size-ledger.v1").exists()
     assert parse_cache_status(run_cached("cache", "status").stdout)["entries"] == 0
 
 
