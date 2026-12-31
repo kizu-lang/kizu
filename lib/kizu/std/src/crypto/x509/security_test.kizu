@@ -1,0 +1,688 @@
+import std::array;
+import std::crypto;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn der_tlv(allocator: Allocator, tag: u8, body: []u8) -> mem::Error!string::String {
+    var out = string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    try out.append_byte_alloc(allocator, tag);
+    let length = mem::len(body);
+    if length < 128 {
+        try out.append_byte_alloc(allocator, cast<u8>(length));
+    } else if length < 256 {
+        try out.append_byte_alloc(allocator, 0x81);
+        try out.append_byte_alloc(allocator, cast<u8>(length));
+    } else {
+        try out.append_byte_alloc(allocator, 0x82);
+        try out.append_byte_alloc(allocator, cast<u8>((length >> 8) & 255));
+        try out.append_byte_alloc(allocator, cast<u8>(length & 255));
+    }
+    try out.append_bytes_alloc(allocator, body);
+    return move out;
+}
+
+fn der_name(allocator: Allocator, cn: []u8) -> mem::Error!string::String {
+    var oid_val = string::new_alloc(allocator);
+    defer oid_val.deinit(allocator);
+    try oid_val.append_bytes_alloc(allocator, "\x06\x03\x55\x04\x03");
+    let utf8 = try der_tlv(allocator, 0x0c, cn);
+    defer utf8.deinit(allocator);
+    try oid_val.append_bytes_alloc(allocator, utf8.as_bytes());
+    let atv = try der_tlv(allocator, 0x30, oid_val.as_bytes());
+    defer atv.deinit(allocator);
+    let rdn = try der_tlv(allocator, 0x31, atv.as_bytes());
+    defer rdn.deinit(allocator);
+    return der_tlv(allocator, 0x30, rdn.as_bytes());
+}
+
+fn der_validity(allocator: Allocator, not_before: []u8, not_after: []u8) -> mem::Error!string::String {
+    var body = string::new_alloc(allocator);
+    defer body.deinit(allocator);
+    let nb = try der_tlv(allocator, 0x17, not_before);
+    defer nb.deinit(allocator);
+    let na = try der_tlv(allocator, 0x17, not_after);
+    defer na.deinit(allocator);
+    try body.append_bytes_alloc(allocator, nb.as_bytes());
+    try body.append_bytes_alloc(allocator, na.as_bytes());
+    return der_tlv(allocator, 0x30, body.as_bytes());
+}
+
+fn der_ed25519_spki(allocator: Allocator, pubkey: []u8) -> mem::Error!string::String {
+    var body = string::new_alloc(allocator);
+    defer body.deinit(allocator);
+    try body.append_bytes_alloc(allocator, "\x30\x05\x06\x03\x2b\x65\x70");
+    var bit_body = string::new_alloc(allocator);
+    defer bit_body.deinit(allocator);
+    try bit_body.append_byte_alloc(allocator, 0);
+    try bit_body.append_bytes_alloc(allocator, pubkey);
+    let bits = try der_tlv(allocator, 0x03, bit_body.as_bytes());
+    defer bits.deinit(allocator);
+    try body.append_bytes_alloc(allocator, bits.as_bytes());
+    return der_tlv(allocator, 0x30, body.as_bytes());
+}
+
+fn der_rsa_spki(allocator: Allocator, modulus: []u8, exponent: []u8) -> mem::Error!string::String {
+    var rsa_body = string::new_alloc(allocator);
+    defer rsa_body.deinit(allocator);
+    let n_elem = try der_tlv(allocator, 0x02, modulus);
+    defer n_elem.deinit(allocator);
+    let e_elem = try der_tlv(allocator, 0x02, exponent);
+    defer e_elem.deinit(allocator);
+    try rsa_body.append_bytes_alloc(allocator, n_elem.as_bytes());
+    try rsa_body.append_bytes_alloc(allocator, e_elem.as_bytes());
+    let rsa_seq = try der_tlv(allocator, 0x30, rsa_body.as_bytes());
+    defer rsa_seq.deinit(allocator);
+    var bit_body = string::new_alloc(allocator);
+    defer bit_body.deinit(allocator);
+    try bit_body.append_byte_alloc(allocator, 0);
+    try bit_body.append_bytes_alloc(allocator, rsa_seq.as_bytes());
+    let bits = try der_tlv(allocator, 0x03, bit_body.as_bytes());
+    defer bits.deinit(allocator);
+    var spki_body = string::new_alloc(allocator);
+    defer spki_body.deinit(allocator);
+    try spki_body.append_bytes_alloc(allocator, "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00");
+    try spki_body.append_bytes_alloc(allocator, bits.as_bytes());
+    return der_tlv(allocator, 0x30, spki_body.as_bytes());
+}
+
+fn der_extension(allocator: Allocator, oid: []u8, critical: bool, value: []u8) -> mem::Error!string::String {
+    var body = string::new_alloc(allocator);
+    defer body.deinit(allocator);
+    try body.append_bytes_alloc(allocator, oid);
+    if critical {
+        try body.append_bytes_alloc(allocator, "\x01\x01\xff");
+    }
+    let octets = try der_tlv(allocator, 0x04, value);
+    defer octets.deinit(allocator);
+    try body.append_bytes_alloc(allocator, octets.as_bytes());
+    return der_tlv(allocator, 0x30, body.as_bytes());
+}
+
+fn der_san_ext(allocator: Allocator, dns_name: []u8) -> mem::Error!string::String {
+    let entry = try der_tlv(allocator, 0x82, dns_name);
+    defer entry.deinit(allocator);
+    let seq = try der_tlv(allocator, 0x30, entry.as_bytes());
+    defer seq.deinit(allocator);
+    return der_extension(allocator, "\x06\x03\x55\x1d\x11", false, seq.as_bytes());
+}
+
+fn der_bc_ext(allocator: Allocator, critical: bool, is_ca: bool, path_len: ?i64) -> mem::Error!string::String {
+    var inner = string::new_alloc(allocator);
+    defer inner.deinit(allocator);
+    if is_ca {
+        try inner.append_bytes_alloc(allocator, "\x01\x01\xff");
+    }
+    if path_len |limit| {
+        var byte = [1]u8{ cast<u8>(limit) };
+        let pl = try der_tlv(allocator, 0x02, byte.as_bytes());
+        defer pl.deinit(allocator);
+        try inner.append_bytes_alloc(allocator, pl.as_bytes());
+    }
+    let seq = try der_tlv(allocator, 0x30, inner.as_bytes());
+    defer seq.deinit(allocator);
+    return der_extension(allocator, "\x06\x03\x55\x1d\x13", critical, seq.as_bytes());
+}
+
+fn der_ku_ext(allocator: Allocator, bit_string_der: []u8) -> mem::Error!string::String {
+    return der_extension(allocator, "\x06\x03\x55\x1d\x0f", true, bit_string_der);
+}
+
+fn der_eku_ext(allocator: Allocator, oid_tlv: []u8) -> mem::Error!string::String {
+    let seq = try der_tlv(allocator, 0x30, oid_tlv);
+    defer seq.deinit(allocator);
+    return der_extension(allocator, "\x06\x03\x55\x1d\x25", false, seq.as_bytes());
+}
+
+fn build_ed25519_cert(
+    allocator: Allocator,
+    serial_der: []u8,
+    tbs_sig_alg: []u8,
+    outer_sig_alg: []u8,
+    issuer_cn: []u8,
+    subject_cn: []u8,
+    not_before: []u8,
+    not_after: []u8,
+    spki_der: []u8,
+    extensions_inner: []u8,
+    signer_seed: []u8
+) -> Failure!string::String {
+    var tbs_body = string::new_alloc(allocator);
+    defer tbs_body.deinit(allocator);
+    try tbs_body.append_bytes_alloc(allocator, "\xa0\x03\x02\x01\x02");
+    try tbs_body.append_bytes_alloc(allocator, serial_der);
+    try tbs_body.append_bytes_alloc(allocator, tbs_sig_alg);
+    let issuer = try der_name(allocator, issuer_cn);
+    defer issuer.deinit(allocator);
+    try tbs_body.append_bytes_alloc(allocator, issuer.as_bytes());
+    let validity = try der_validity(allocator, not_before, not_after);
+    defer validity.deinit(allocator);
+    try tbs_body.append_bytes_alloc(allocator, validity.as_bytes());
+    let subject = try der_name(allocator, subject_cn);
+    defer subject.deinit(allocator);
+    try tbs_body.append_bytes_alloc(allocator, subject.as_bytes());
+    try tbs_body.append_bytes_alloc(allocator, spki_der);
+    if mem::len(extensions_inner) > 0 {
+        let ext_seq = try der_tlv(allocator, 0x30, extensions_inner);
+        defer ext_seq.deinit(allocator);
+        let ext_ctx = try der_tlv(allocator, 0xa3, ext_seq.as_bytes());
+        defer ext_ctx.deinit(allocator);
+        try tbs_body.append_bytes_alloc(allocator, ext_ctx.as_bytes());
+    }
+    let tbs = try der_tlv(allocator, 0x30, tbs_body.as_bytes());
+    defer tbs.deinit(allocator);
+
+    var sig = [64]u8{};
+    try crypto::ed25519_sign(signer_seed, tbs.as_bytes(), var sig.as_mut_bytes());
+
+    var sig_bits_body = string::new_alloc(allocator);
+    defer sig_bits_body.deinit(allocator);
+    try sig_bits_body.append_byte_alloc(allocator, 0);
+    try sig_bits_body.append_bytes_alloc(allocator, sig.as_bytes());
+    let sig_bits = try der_tlv(allocator, 0x03, sig_bits_body.as_bytes());
+    defer sig_bits.deinit(allocator);
+
+    var cert_body = string::new_alloc(allocator);
+    defer cert_body.deinit(allocator);
+    try cert_body.append_bytes_alloc(allocator, tbs.as_bytes());
+    try cert_body.append_bytes_alloc(allocator, outer_sig_alg);
+    try cert_body.append_bytes_alloc(allocator, sig_bits.as_bytes());
+    return der_tlv(allocator, 0x30, cert_body.as_bytes());
+}
+
+fn make_seed(tag: u8) -> [32]u8 {
+    var seed = [32]u8{};
+    for 0..32 |i| {
+        seed[i] = tag ^ cast<u8>(i + 1);
+    }
+    return seed;
+}
+
+fn make_spki(allocator: Allocator, seed: []u8) -> Failure!string::String {
+    var pub_buf = [32]u8{};
+    try crypto::ed25519_keygen_from_seed(seed, var pub_buf.as_mut_bytes());
+    return der_ed25519_spki(allocator, pub_buf.as_bytes());
+}
+
+fn ed_alg() -> []u8 {
+    return "\x30\x05\x06\x03\x2b\x65\x70";
+}
+
+fn rsa_sha256_alg() -> []u8 {
+    return "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00";
+}
+
+fn push_copy(allocator: Allocator, var list: array::Array<string::String>, bytes: []u8) -> mem::Error!void {
+    let copy = try string::from_bytes_alloc(allocator, bytes);
+    try list.push_alloc(allocator, move copy);
+    return;
+}
+
+test "X.509 enforces root and intermediate validity, critical BasicConstraints, pathLen, and cycle caps" {
+    let allocator = mem::page_allocator();
+    let now: i64 = 1800000000;
+
+    let root_seed = make_seed(0x11);
+    let inter_seed = make_seed(0x22);
+    let inter2_seed = make_seed(0x33);
+    let leaf_seed = make_seed(0x44);
+
+    let root_spki = try make_spki(allocator, root_seed.as_bytes());
+    defer root_spki.deinit(allocator);
+    let inter_spki = try make_spki(allocator, inter_seed.as_bytes());
+    defer inter_spki.deinit(allocator);
+    let inter2_spki = try make_spki(allocator, inter2_seed.as_bytes());
+    defer inter2_spki.deinit(allocator);
+    let leaf_spki = try make_spki(allocator, leaf_seed.as_bytes());
+    defer leaf_spki.deinit(allocator);
+
+    var root_exts = string::new_alloc(allocator);
+    defer root_exts.deinit(allocator);
+    let root_bc = try der_bc_ext(allocator, true, true, null);
+    defer root_bc.deinit(allocator);
+    let ca_ku = try der_ku_ext(allocator, "\x03\x02\x02\x04");
+    defer ca_ku.deinit(allocator);
+    try root_exts.append_bytes_alloc(allocator, root_bc.as_bytes());
+    try root_exts.append_bytes_alloc(allocator, ca_ku.as_bytes());
+
+    let valid_root = try build_ed25519_cert(
+        allocator, "\x02\x01\x01", ed_alg(), ed_alg(), "Root CA", "Root CA",
+        "250101000000Z", "300101000000Z", root_spki.as_bytes(), root_exts.as_bytes(), root_seed.as_bytes()
+    );
+    defer valid_root.deinit(allocator);
+
+    let expired_root = try build_ed25519_cert(
+        allocator, "\x02\x01\x01", ed_alg(), ed_alg(), "Root CA", "Root CA",
+        "200101000000Z", "260101000000Z", root_spki.as_bytes(), root_exts.as_bytes(), root_seed.as_bytes()
+    );
+    defer expired_root.deinit(allocator);
+
+    let future_root = try build_ed25519_cert(
+        allocator, "\x02\x01\x01", ed_alg(), ed_alg(), "Root CA", "Root CA",
+        "280101000000Z", "320101000000Z", root_spki.as_bytes(), root_exts.as_bytes(), root_seed.as_bytes()
+    );
+    defer future_root.deinit(allocator);
+
+    var inter_exts = string::new_alloc(allocator);
+    defer inter_exts.deinit(allocator);
+    let inter_bc = try der_bc_ext(allocator, true, true, 0);
+    defer inter_bc.deinit(allocator);
+    try inter_exts.append_bytes_alloc(allocator, inter_bc.as_bytes());
+    try inter_exts.append_bytes_alloc(allocator, ca_ku.as_bytes());
+
+    let valid_inter = try build_ed25519_cert(
+        allocator, "\x02\x01\x02", ed_alg(), ed_alg(), "Root CA", "Inter CA",
+        "250101000000Z", "300101000000Z", inter_spki.as_bytes(), inter_exts.as_bytes(), root_seed.as_bytes()
+    );
+    defer valid_inter.deinit(allocator);
+
+    var noncrit_exts = string::new_alloc(allocator);
+    defer noncrit_exts.deinit(allocator);
+    let noncrit_bc = try der_bc_ext(allocator, false, true, null);
+    defer noncrit_bc.deinit(allocator);
+    try noncrit_exts.append_bytes_alloc(allocator, noncrit_bc.as_bytes());
+    try noncrit_exts.append_bytes_alloc(allocator, ca_ku.as_bytes());
+
+    let noncrit_inter = try build_ed25519_cert(
+        allocator, "\x02\x01\x03", ed_alg(), ed_alg(), "Root CA", "Inter CA",
+        "250101000000Z", "300101000000Z", inter_spki.as_bytes(), noncrit_exts.as_bytes(), root_seed.as_bytes()
+    );
+    defer noncrit_inter.deinit(allocator);
+
+    var leaf_exts = string::new_alloc(allocator);
+    defer leaf_exts.deinit(allocator);
+    let leaf_san = try der_san_ext(allocator, "app.example.com");
+    defer leaf_san.deinit(allocator);
+    let leaf_ku = try der_ku_ext(allocator, "\x03\x02\x07\x80");
+    defer leaf_ku.deinit(allocator);
+    let server_eku = try der_eku_ext(allocator, "\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01");
+    defer server_eku.deinit(allocator);
+    try leaf_exts.append_bytes_alloc(allocator, leaf_san.as_bytes());
+    try leaf_exts.append_bytes_alloc(allocator, leaf_ku.as_bytes());
+    try leaf_exts.append_bytes_alloc(allocator, server_eku.as_bytes());
+
+    let leaf = try build_ed25519_cert(
+        allocator, "\x02\x01\x04", ed_alg(), ed_alg(), "Inter CA", "app.example.com",
+        "250101000000Z", "300101000000Z", leaf_spki.as_bytes(), leaf_exts.as_bytes(), inter_seed.as_bytes()
+    );
+    defer leaf.deinit(allocator);
+
+    var chain = array::new_alloc<string::String>(allocator);
+    defer chain.deinit(allocator);
+    try push_copy(allocator, var chain, leaf.as_bytes());
+    try push_copy(allocator, var chain, valid_inter.as_bytes());
+
+    var valid_roots = array::new_alloc<string::String>(allocator);
+    defer valid_roots.deinit(allocator);
+    try push_copy(allocator, var valid_roots, valid_root.as_bytes());
+    try verify_chain(chain, valid_roots, "app.example.com", now);
+    try verify_chain(chain, valid_roots, "APP.EXAMPLE.COM", now);
+
+    var expired_roots = array::new_alloc<string::String>(allocator);
+    defer expired_roots.deinit(allocator);
+    try push_copy(allocator, var expired_roots, expired_root.as_bytes());
+    if verify_chain(chain, expired_roots, "app.example.com", now) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::Expired);
+    }
+
+    var future_roots = array::new_alloc<string::String>(allocator);
+    defer future_roots.deinit(allocator);
+    try push_copy(allocator, var future_roots, future_root.as_bytes());
+    if verify_chain(chain, future_roots, "app.example.com", now) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::Expired);
+    }
+
+    var cross_roots = array::new_alloc<string::String>(allocator);
+    defer cross_roots.deinit(allocator);
+    try push_copy(allocator, var cross_roots, expired_root.as_bytes());
+    try push_copy(allocator, var cross_roots, valid_root.as_bytes());
+    try verify_chain(chain, cross_roots, "app.example.com", now);
+
+    var noncrit_chain = array::new_alloc<string::String>(allocator);
+    defer noncrit_chain.deinit(allocator);
+    try push_copy(allocator, var noncrit_chain, leaf.as_bytes());
+    try push_copy(allocator, var noncrit_chain, noncrit_inter.as_bytes());
+    if verify_chain(noncrit_chain, valid_roots, "app.example.com", now) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::Unsupported);
+    }
+
+    var pl0_root_exts = string::new_alloc(allocator);
+    defer pl0_root_exts.deinit(allocator);
+    let pl0_bc = try der_bc_ext(allocator, true, true, 0);
+    defer pl0_bc.deinit(allocator);
+    try pl0_root_exts.append_bytes_alloc(allocator, pl0_bc.as_bytes());
+    try pl0_root_exts.append_bytes_alloc(allocator, ca_ku.as_bytes());
+    let pl0_root = try build_ed25519_cert(
+        allocator, "\x02\x01\x05", ed_alg(), ed_alg(), "Root CA", "Root CA",
+        "250101000000Z", "300101000000Z", root_spki.as_bytes(), pl0_root_exts.as_bytes(), root_seed.as_bytes()
+    );
+    defer pl0_root.deinit(allocator);
+    var pl0_roots = array::new_alloc<string::String>(allocator);
+    defer pl0_roots.deinit(allocator);
+    try push_copy(allocator, var pl0_roots, pl0_root.as_bytes());
+    if verify_chain(chain, pl0_roots, "app.example.com", now) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::UnknownIssuer);
+    }
+
+    let self_issued_inter = try build_ed25519_cert(
+        allocator, "\x02\x01\x06", ed_alg(), ed_alg(), "Root CA", "Root CA",
+        "250101000000Z", "300101000000Z", inter2_spki.as_bytes(), inter_exts.as_bytes(), root_seed.as_bytes()
+    );
+    defer self_issued_inter.deinit(allocator);
+    let leaf_from_rollover = try build_ed25519_cert(
+        allocator, "\x02\x01\x07", ed_alg(), ed_alg(), "Root CA", "app.example.com",
+        "250101000000Z", "300101000000Z", leaf_spki.as_bytes(), leaf_exts.as_bytes(), inter2_seed.as_bytes()
+    );
+    defer leaf_from_rollover.deinit(allocator);
+    var rollover_chain = array::new_alloc<string::String>(allocator);
+    defer rollover_chain.deinit(allocator);
+    try push_copy(allocator, var rollover_chain, leaf_from_rollover.as_bytes());
+    try push_copy(allocator, var rollover_chain, self_issued_inter.as_bytes());
+    try verify_chain(rollover_chain, pl0_roots, "app.example.com", now);
+
+    let untrusted_loop_ca = try build_ed25519_cert(
+        allocator, "\x02\x01\x08", ed_alg(), ed_alg(), "Loop CA", "Loop CA",
+        "250101000000Z", "300101000000Z", inter_spki.as_bytes(), inter_exts.as_bytes(), inter_seed.as_bytes()
+    );
+    defer untrusted_loop_ca.deinit(allocator);
+    let loop_leaf = try build_ed25519_cert(
+        allocator, "\x02\x01\x09", ed_alg(), ed_alg(), "Loop CA", "app.example.com",
+        "250101000000Z", "300101000000Z", leaf_spki.as_bytes(), leaf_exts.as_bytes(), inter_seed.as_bytes()
+    );
+    defer loop_leaf.deinit(allocator);
+    var cycle_chain = array::new_alloc<string::String>(allocator);
+    defer cycle_chain.deinit(allocator);
+    try push_copy(allocator, var cycle_chain, loop_leaf.as_bytes());
+    try push_copy(allocator, var cycle_chain, untrusted_loop_ca.as_bytes());
+    try push_copy(allocator, var cycle_chain, untrusted_loop_ca.as_bytes());
+    if verify_chain(cycle_chain, valid_roots, "app.example.com", now) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::Malformed);
+    }
+
+    var long_chain = array::new_alloc<string::String>(allocator);
+    defer long_chain.deinit(allocator);
+    for 0..17 |_| {
+        try push_copy(allocator, var long_chain, leaf.as_bytes());
+    }
+    if verify_chain(long_chain, valid_roots, "app.example.com", now) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::Unsupported);
+    }
+
+    let expired_inter = try build_ed25519_cert(
+        allocator, "\x02\x01\x0b", ed_alg(), ed_alg(), "Root CA", "Inter CA",
+        "200101000000Z", "260101000000Z", inter_spki.as_bytes(), inter_exts.as_bytes(), root_seed.as_bytes()
+    );
+    defer expired_inter.deinit(allocator);
+    var exp_inter_chain = array::new_alloc<string::String>(allocator);
+    defer exp_inter_chain.deinit(allocator);
+    try push_copy(allocator, var exp_inter_chain, leaf.as_bytes());
+    try push_copy(allocator, var exp_inter_chain, expired_inter.as_bytes());
+    if verify_chain(exp_inter_chain, valid_roots, "app.example.com", now) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::Expired);
+    }
+
+    let future_leaf = try build_ed25519_cert(
+        allocator, "\x02\x01\x0c", ed_alg(), ed_alg(), "Inter CA", "app.example.com",
+        "280101000000Z", "320101000000Z", leaf_spki.as_bytes(), leaf_exts.as_bytes(), inter_seed.as_bytes()
+    );
+    defer future_leaf.deinit(allocator);
+    var fut_leaf_chain = array::new_alloc<string::String>(allocator);
+    defer fut_leaf_chain.deinit(allocator);
+    try push_copy(allocator, var fut_leaf_chain, future_leaf.as_bytes());
+    try push_copy(allocator, var fut_leaf_chain, valid_inter.as_bytes());
+    if verify_chain(fut_leaf_chain, valid_roots, "app.example.com", now) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::Expired);
+    }
+
+    var client_eku_exts = string::new_alloc(allocator);
+    defer client_eku_exts.deinit(allocator);
+    let client_eku = try der_eku_ext(allocator, "\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x02");
+    defer client_eku.deinit(allocator);
+    try client_eku_exts.append_bytes_alloc(allocator, leaf_san.as_bytes());
+    try client_eku_exts.append_bytes_alloc(allocator, client_eku.as_bytes());
+    let client_only_leaf = try build_ed25519_cert(
+        allocator, "\x02\x01\x0d", ed_alg(), ed_alg(), "Inter CA", "app.example.com",
+        "250101000000Z", "300101000000Z", leaf_spki.as_bytes(), client_eku_exts.as_bytes(), inter_seed.as_bytes()
+    );
+    defer client_only_leaf.deinit(allocator);
+    var client_only_chain = array::new_alloc<string::String>(allocator);
+    defer client_only_chain.deinit(allocator);
+    try push_copy(allocator, var client_only_chain, client_only_leaf.as_bytes());
+    try push_copy(allocator, var client_only_chain, valid_inter.as_bytes());
+    if verify_chain(client_only_chain, valid_roots, "app.example.com", now) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::Unsupported);
+    }
+
+    let leaf_signed = try build_ed25519_cert(
+        allocator, "\x02\x01\x0e", ed_alg(), ed_alg(), "app.example.com", "sub.example.com",
+        "250101000000Z", "300101000000Z", leaf_spki.as_bytes(), leaf_exts.as_bytes(), leaf_seed.as_bytes()
+    );
+    defer leaf_signed.deinit(allocator);
+    let leaf_bytes = leaf.as_bytes();
+    let leaf_signed_bytes = leaf_signed.as_bytes();
+    let parsed_leaf = try parse(leaf_bytes);
+    let parsed_leaf_signed = try parse(leaf_signed_bytes);
+    testing::expect(!parsed_leaf_signed.issued_by(parsed_leaf));
+}
+
+fn expect_parse_malformed(der: []u8) -> void {
+    if parse(der) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::Malformed);
+    }
+    return;
+}
+
+test "X.509 rejects DER non-canonical encodings, duplicate unknown extensions, algorithm confusion, and weak RSA" {
+    let allocator = mem::page_allocator();
+    let seed = make_seed(0x55);
+    let spki = try make_spki(allocator, seed.as_bytes());
+    defer spki.deinit(allocator);
+    let san = try der_san_ext(allocator, "example.com");
+    defer san.deinit(allocator);
+
+    let bad_serial = try build_ed25519_cert(
+        allocator, "\x02\x02\x00\x01", ed_alg(), ed_alg(), "CA", "example.com",
+        "250101000000Z", "300101000000Z", spki.as_bytes(), san.as_bytes(), seed.as_bytes()
+    );
+    defer bad_serial.deinit(allocator);
+    expect_parse_malformed(bad_serial.as_bytes());
+
+    let bad_neg_serial = try build_ed25519_cert(
+        allocator, "\x02\x02\xff\x80", ed_alg(), ed_alg(), "CA", "example.com",
+        "250101000000Z", "300101000000Z", spki.as_bytes(), san.as_bytes(), seed.as_bytes()
+    );
+    defer bad_neg_serial.deinit(allocator);
+    expect_parse_malformed(bad_neg_serial.as_bytes());
+
+    let inverted_time = try build_ed25519_cert(
+        allocator, "\x02\x01\x01", ed_alg(), ed_alg(), "CA", "example.com",
+        "300101000000Z", "250101000000Z", spki.as_bytes(), san.as_bytes(), seed.as_bytes()
+    );
+    defer inverted_time.deinit(allocator);
+    expect_parse_malformed(inverted_time.as_bytes());
+
+    let feb30 = try build_ed25519_cert(
+        allocator, "\x02\x01\x01", ed_alg(), ed_alg(), "CA", "example.com",
+        "250230000000Z", "300101000000Z", spki.as_bytes(), san.as_bytes(), seed.as_bytes()
+    );
+    defer feb30.deinit(allocator);
+    expect_parse_malformed(feb30.as_bytes());
+
+    let alg_mismatch = try build_ed25519_cert(
+        allocator, "\x02\x01\x01", ed_alg(), rsa_sha256_alg(), "CA", "example.com",
+        "250101000000Z", "300101000000Z", spki.as_bytes(), san.as_bytes(), seed.as_bytes()
+    );
+    defer alg_mismatch.deinit(allocator);
+    expect_parse_malformed(alg_mismatch.as_bytes());
+
+    var dup_unknown_exts = string::new_alloc(allocator);
+    defer dup_unknown_exts.deinit(allocator);
+    let unk = try der_extension(allocator, "\x06\x03\x2a\x03\x04", false, "\x05\x00");
+    defer unk.deinit(allocator);
+    try dup_unknown_exts.append_bytes_alloc(allocator, san.as_bytes());
+    try dup_unknown_exts.append_bytes_alloc(allocator, unk.as_bytes());
+    try dup_unknown_exts.append_bytes_alloc(allocator, unk.as_bytes());
+    let dup_unknown = try build_ed25519_cert(
+        allocator, "\x02\x01\x01", ed_alg(), ed_alg(), "CA", "example.com",
+        "250101000000Z", "300101000000Z", spki.as_bytes(), dup_unknown_exts.as_bytes(), seed.as_bytes()
+    );
+    defer dup_unknown.deinit(allocator);
+    expect_parse_malformed(dup_unknown.as_bytes());
+
+    var explicit_false_exts = string::new_alloc(allocator);
+    defer explicit_false_exts.deinit(allocator);
+    try explicit_false_exts.append_bytes_alloc(allocator, "\x30\x0c\x06\x03\x2a\x03\x04\x01\x01\x00\x04\x02\x05\x00");
+    let explicit_false = try build_ed25519_cert(
+        allocator, "\x02\x01\x01", ed_alg(), ed_alg(), "CA", "example.com",
+        "250101000000Z", "300101000000Z", spki.as_bytes(), explicit_false_exts.as_bytes(), seed.as_bytes()
+    );
+    defer explicit_false.deinit(allocator);
+    expect_parse_malformed(explicit_false.as_bytes());
+
+    var valid_with_trailing = try build_ed25519_cert(
+        allocator, "\x02\x01\x01", ed_alg(), ed_alg(), "CA", "example.com",
+        "250101000000Z", "300101000000Z", spki.as_bytes(), san.as_bytes(), seed.as_bytes()
+    );
+    defer valid_with_trailing.deinit(allocator);
+    try valid_with_trailing.append_byte_alloc(allocator, 0);
+    expect_parse_malformed(valid_with_trailing.as_bytes());
+
+    let ed_ca_exts = try der_bc_ext(allocator, true, true, null);
+    defer ed_ca_exts.deinit(allocator);
+    let ed_ca_der = try build_ed25519_cert(
+        allocator, "\x02\x01\x01", ed_alg(), ed_alg(), "Ed CA", "Ed CA",
+        "250101000000Z", "300101000000Z", spki.as_bytes(), ed_ca_exts.as_bytes(), seed.as_bytes()
+    );
+    defer ed_ca_der.deinit(allocator);
+    let rsa_sig_leaf_der = try build_ed25519_cert(
+        allocator, "\x02\x01\x02", rsa_sha256_alg(), rsa_sha256_alg(), "Ed CA", "example.com",
+        "250101000000Z", "300101000000Z", spki.as_bytes(), san.as_bytes(), seed.as_bytes()
+    );
+    defer rsa_sig_leaf_der.deinit(allocator);
+    let ed_ca_bytes = ed_ca_der.as_bytes();
+    let rsa_sig_leaf_bytes = rsa_sig_leaf_der.as_bytes();
+    let ed_ca = try parse(ed_ca_bytes);
+    let rsa_sig_leaf = try parse(rsa_sig_leaf_bytes);
+    testing::expect(!rsa_sig_leaf.issued_by(ed_ca));
+
+    var weak_mod = [257]u8{};
+    weak_mod[0] = 0x00;
+    weak_mod[1] = 0x80;
+    weak_mod[256] = 0x01;
+    let weak_rsa_spki = try der_rsa_spki(allocator, weak_mod.as_bytes(), "\x01");
+    defer weak_rsa_spki.deinit(allocator);
+    let weak_leaf_der = try build_ed25519_cert(
+        allocator, "\x02\x01\x03", ed_alg(), ed_alg(), "Ed CA", "example.com",
+        "250101000000Z", "300101000000Z", weak_rsa_spki.as_bytes(), san.as_bytes(), seed.as_bytes()
+    );
+    defer weak_leaf_der.deinit(allocator);
+    var weak_chain = array::new_alloc<string::String>(allocator);
+    defer weak_chain.deinit(allocator);
+    try push_copy(allocator, var weak_chain, weak_leaf_der.as_bytes());
+    var ed_roots = array::new_alloc<string::String>(allocator);
+    defer ed_roots.deinit(allocator);
+    try push_copy(allocator, var ed_roots, ed_ca_der.as_bytes());
+    if verify_chain(weak_chain, ed_roots, "example.com", 1800000000) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::Unsupported);
+    }
+
+    let bad_pem = "-----BEGIN CERTIFICATE-----\nAA==\n-----END PRIVATE KEY-----\n";
+    testing::expect(next_pem_block(bad_pem, 0) == null);
+
+    expect_parse_malformed("\x30\x81\x01\x00");
+    expect_parse_malformed("\x30\x80\x05\x00\x00\x00");
+
+    var p256_pub = [65]u8{};
+    p256_pub[0] = 0x04;
+    var p256_digest = [32]u8{};
+    testing::expect(!ecdsa_signature_verifies(p256_pub.as_bytes(), p256_digest.as_bytes(), "\x30\x07\x02\x02\x00\x01\x02\x01\x01"));
+    testing::expect(!ecdsa_signature_verifies(p256_pub.as_bytes(), p256_digest.as_bytes(), "\x30\x06\x02\x01\xff\x02\x01\x01"));
+
+    let bad_rsa_mod_spki = try der_rsa_spki(allocator, "\x00\x01", "\x03");
+    defer bad_rsa_mod_spki.deinit(allocator);
+    let bad_rsa_cert = try build_ed25519_cert(
+        allocator, "\x02\x01\x0a", ed_alg(), ed_alg(), "CA", "example.com",
+        "250101000000Z", "300101000000Z", bad_rsa_mod_spki.as_bytes(), san.as_bytes(), seed.as_bytes()
+    );
+    defer bad_rsa_cert.deinit(allocator);
+    expect_parse_malformed(bad_rsa_cert.as_bytes());
+}
+
+test "X.509 SAN hostname matching enforces RFC 6125 wildcard rules and prohibits CN fallback" {
+    let allocator = mem::page_allocator();
+    let seed = make_seed(0x66);
+    let spki = try make_spki(allocator, seed.as_bytes());
+    defer spki.deinit(allocator);
+
+    let wild_san = try der_san_ext(allocator, "*.example.com");
+    defer wild_san.deinit(allocator);
+    let wild_der = try build_ed25519_cert(
+        allocator, "\x02\x01\x01", ed_alg(), ed_alg(), "CA", "other.example.net",
+        "250101000000Z", "300101000000Z", spki.as_bytes(), wild_san.as_bytes(), seed.as_bytes()
+    );
+    defer wild_der.deinit(allocator);
+    let wild_bytes = wild_der.as_bytes();
+    let wild = try parse(wild_bytes);
+    testing::expect(wild.matches_host("api.example.com"));
+    testing::expect(wild.matches_host("API.Example.COM"));
+    testing::expect(!wild.matches_host("example.com"));
+    testing::expect(!wild.matches_host("a.b.example.com"));
+    testing::expect(!wild.matches_host("other.example.net"));
+    testing::expect(!wild.matches_host("a.example.com\x00.evil.com"));
+    testing::expect(!wild.matches_host(".example.com"));
+    testing::expect(!wild.matches_host("a..example.com"));
+
+    try expect_san_rejected(allocator, spki.as_bytes(), seed.as_bytes(), "a*.example.com", "ab.example.com");
+    try expect_san_rejected(allocator, spki.as_bytes(), seed.as_bytes(), "*a.example.com", "ba.example.com");
+    try expect_san_rejected(allocator, spki.as_bytes(), seed.as_bytes(), "foo.*.example.com", "foo.bar.example.com");
+    try expect_san_rejected(allocator, spki.as_bytes(), seed.as_bytes(), "*.*.example.com", "a.b.example.com");
+    try expect_san_rejected(allocator, spki.as_bytes(), seed.as_bytes(), "*.com", "example.com");
+    try expect_san_rejected(allocator, spki.as_bytes(), seed.as_bytes(), "*.0.0.1", "127.0.0.1");
+    try expect_san_rejected(allocator, spki.as_bytes(), seed.as_bytes(), "127.0.0.1", "127.0.0.1");
+
+    let no_san_der = try build_ed25519_cert(
+        allocator, "\x02\x01\x03", ed_alg(), ed_alg(), "CA", "example.com",
+        "250101000000Z", "300101000000Z", spki.as_bytes(), "", seed.as_bytes()
+    );
+    defer no_san_der.deinit(allocator);
+    let no_san_bytes = no_san_der.as_bytes();
+    let no_san = try parse(no_san_bytes);
+    testing::expect(!no_san.matches_host("example.com"));
+}
+
+fn expect_san_rejected(allocator: Allocator, spki: []u8, seed: []u8, pattern: []u8, host: []u8) -> Failure!void {
+    let san = try der_san_ext(allocator, pattern);
+    defer san.deinit(allocator);
+    let der = try build_ed25519_cert(
+        allocator, "\x02\x01\x02", ed_alg(), ed_alg(), "CA", host,
+        "250101000000Z", "300101000000Z", spki, san.as_bytes(), seed
+    );
+    defer der.deinit(allocator);
+    let der_bytes = der.as_bytes();
+    let cert = try parse(der_bytes);
+    testing::expect(!cert.matches_host(host));
+    return;
+}

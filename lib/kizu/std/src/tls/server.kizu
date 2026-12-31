@@ -149,6 +149,10 @@ fn (var self: HandshakeEngine) take_client_hello(
         return std::tls::Error::UnexpectedMessage;
     }
     try self.advance_server_with(std::tls::model::ServerEvent::ClientHello);
+    if chain.len() == 0 {
+        self.fail(alert_internal_error());
+        return std::crypto::x509::Error::Malformed;
+    }
     let offered = try self.read_client_hello_or_alert(hello_bytes);
     if self.mode == WireMode::Quic and offered.session_id_start != offered.session_id_end {
         self.fail(alert_illegal_parameter());
@@ -158,7 +162,7 @@ fn (var self: HandshakeEngine) take_client_hello(
     let scheme = try self.choose_or_alert(offered, key.algorithm);
     self.server_name.clear();
     try self.server_name.append_bytes_alloc(allocator, hello_bytes[offered.server_name_start..offered.server_name_end]);
-    try self.transcript.append_bytes_alloc(allocator, hello_bytes);
+    try self.append_transcript(allocator, hello_bytes);
 
     try self.exchange_client_hello(io, allocator, hello_bytes, offered);
 
@@ -166,14 +170,14 @@ fn (var self: HandshakeEngine) take_client_hello(
     defer extensions.deinit(allocator);
     try self.write_extensions(allocator, var extensions, transport);
     let extensions_bytes = extensions.as_bytes();
-    try self.transcript.append_bytes_alloc(allocator, extensions_bytes);
+    try self.append_transcript(allocator, extensions_bytes);
     try self.handshake_out.append_bytes_alloc(allocator, extensions_bytes);
 
     var certificate = std::string::new_alloc(allocator);
     defer certificate.deinit(allocator);
     try std::tls::internal::write_certificate(allocator, var certificate, chain);
     let certificate_bytes = certificate.as_bytes();
-    try self.transcript.append_bytes_alloc(allocator, certificate_bytes);
+    try self.append_transcript(allocator, certificate_bytes);
     try self.handshake_out.append_bytes_alloc(allocator, certificate_bytes);
 
     try self.send_certificate_verify(io, allocator, key, scheme);
@@ -302,7 +306,7 @@ fn (var self: HandshakeEngine) send_server_hello(allocator: Allocator,
     defer hello.deinit(allocator);
     try std::tls::internal::write_server_hello_share(allocator, var hello, random, session_id, self.suite, group, share);
     let hello_bytes = hello.as_bytes();
-    try self.transcript.append_bytes_alloc(allocator, hello_bytes);
+    try self.append_transcript(allocator, hello_bytes);
     try self.initial_out.append_bytes_alloc(allocator, hello_bytes);
     self.group = group;
     return;
@@ -328,8 +332,9 @@ fn (var self: HandshakeEngine) send_certificate_verify(
     let digest = digest_buffer.as_mut_bytes();
     try self.certificate_verify_digest(allocator, kind, var digest);
     let digest_bytes = digest[0..std::crypto::digest_length(kind)];
-    let salt = try self.entropy.draw(io, allocator, std::crypto::digest_length(kind));
+    var salt = try self.entropy.draw(io, allocator, std::crypto::digest_length(kind));
     defer salt.deinit(allocator);
+    defer wipe_string(var salt);
     let salt_bytes = salt.as_bytes();
     let signature = try std::crypto::x509::sign(allocator, key, kind, digest_bytes, salt_bytes);
     defer signature.deinit(allocator);
@@ -346,23 +351,21 @@ fn (var self: HandshakeEngine) send_signed_certificate_verify(
     defer verify.deinit(allocator);
     try std::tls::internal::write_certificate_verify(allocator, var verify, scheme, signature_bytes);
     let verify_bytes = verify.as_bytes();
-    try self.transcript.append_bytes_alloc(allocator, verify_bytes);
+    try self.append_transcript(allocator, verify_bytes);
     try self.handshake_out.append_bytes_alloc(allocator, verify_bytes);
     return;
 }
 
 fn (var self: HandshakeEngine) send_finished(allocator: Allocator) -> std::tls::Failure!void {
     var own_buffer = [32]u8{};
-    {
-        let own = own_buffer.as_mut_bytes();
-        self.own_finished(var own);
-    }
-    let own_bytes = own_buffer.as_bytes();
+    let own = own_buffer.as_mut_bytes();
+    defer std::crypto::wipe(var own);
+    self.own_finished(var own);
     var finished = std::string::new_alloc(allocator);
     defer finished.deinit(allocator);
-    try std::tls::internal::write_finished(allocator, var finished, own_bytes);
+    try std::tls::internal::write_finished(allocator, var finished, own);
     let finished_bytes = finished.as_bytes();
-    try self.transcript.append_bytes_alloc(allocator, finished_bytes);
+    try self.append_transcript(allocator, finished_bytes);
     try self.handshake_out.append_bytes_alloc(allocator, finished_bytes);
     return;
 }
@@ -370,6 +373,9 @@ fn (var self: HandshakeEngine) send_finished(allocator: Allocator) -> std::tls::
 fn (var self: HandshakeEngine) take_client_finished(
     message_bytes: []u8
 ) -> std::tls::Failure!void {
+    if self.server_state != std::tls::model::ServerState::WaitFinished {
+        return self.advance_server_with(std::tls::model::ServerEvent::Finished);
+    }
     if message_bytes[0] != std::tls::internal::handshake_finished() {
         self.fail(alert_unexpected_message());
         return std::tls::Error::UnexpectedMessage;

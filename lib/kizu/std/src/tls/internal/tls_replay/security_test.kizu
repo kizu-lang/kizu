@@ -1,0 +1,152 @@
+import std::array;
+import std::crypto;
+import std::io;
+import std::mem;
+import std::net;
+import std::string;
+import std::testing;
+import std::tls;
+
+test "TLS engine rejects out-of-order Finished with unexpected_message alert and malformed CertificateRequest" {
+    let allocator = mem::page_allocator();
+    let handle = testing::failing_io();
+    let group = tls::NamedGroup::X25519;
+    var client = tls::handshake_engine(allocator, tls::Role::Client, tls::WireMode::TlsRecord, group, tls::predictable_entropy("client-fin-order"));
+    defer client.deinit(allocator);
+    var roots = array::new_alloc<string::String>(allocator);
+    defer roots.deinit(allocator);
+    var config = tls::default_client_config(allocator);
+    defer config.deinit(allocator);
+    try client.start_client(handle, allocator, "localhost", config.alpn_protocols, "");
+
+    var server_hello = string::new_alloc(allocator);
+    defer server_hello.deinit(allocator);
+    {
+        var outgoing = string::new_alloc(allocator);
+        defer outgoing.deinit(allocator);
+        try client.append_outbound(allocator, tls::EncryptionLevel::Initial, var outgoing);
+        let ch = outgoing.as_bytes();
+        let offered = try std::tls::internal::read_client_hello(ch);
+        var scalar = [32]u8{};
+        scalar[0] = 7;
+        var share = [32]u8{};
+        crypto::x25519_base(scalar.as_bytes(), var share.as_mut_bytes());
+        try std::tls::internal::write_server_hello_share(allocator, var server_hello, scalar.as_bytes(),
+            ch[offered.session_id_start..offered.session_id_end], tls::CipherSuite::Aes128GcmSha256, group, share.as_bytes());
+    }
+    try client.receive_on_client(allocator, tls::EncryptionLevel::Initial, server_hello.as_bytes(), "localhost", roots, 1893456000);
+
+    var ee = string::new_alloc(allocator);
+    defer ee.deinit(allocator);
+    try std::tls::internal::write_encrypted_extensions(allocator, var ee);
+    try client.receive_on_client(allocator, tls::EncryptionLevel::Handshake, ee.as_bytes(), "localhost", roots, 1893456000);
+
+    var fake_fin = string::new_alloc(allocator);
+    defer fake_fin.deinit(allocator);
+    var zeros = [32]u8{};
+    try std::tls::internal::write_finished(allocator, var fake_fin, zeros.as_bytes());
+    if client.receive_on_client(allocator, tls::EncryptionLevel::Handshake, fake_fin.as_bytes(), "localhost", roots, 1893456000) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == tls::Error::UnexpectedMessage);
+        testing::expect((client.alert() orelse 0) == 10);
+    }
+}
+
+fn expect_client_connection_rejects(payload: []u8, want: tls::Error) -> Failure!void {
+    let allocator = mem::page_allocator();
+    let handle = io::blocking();
+    var listener = try net::tcp_listen(handle, "127.0.0.1:0");
+    defer listener.deinit();
+    let port = try listener.local_port();
+    let address = try loopback(allocator, port);
+    defer address.deinit(allocator);
+    var client_stream = try net::tcp_connect(handle, address.as_bytes());
+    errdefer client_stream.deinit();
+    var server_stream = try listener.accept(handle);
+    defer server_stream.deinit();
+    try server_stream.write_all(handle, payload);
+    server_stream.close_write();
+
+    var roots = array::new_alloc<string::String>(allocator);
+    defer roots.deinit(allocator);
+    var config = tls::default_client_config(allocator);
+    defer config.deinit(allocator);
+    config.preferred_group = tls::NamedGroup::X25519;
+    if tls::take_client_config_before(handle, allocator, move client_stream, "localhost", roots, 1893456000,
+        tls::predictable_entropy("conn-sec"), config, null) |conn| {
+        conn.deinit(allocator);
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == want);
+    }
+    return;
+}
+
+test "TLS connection rejects oversized plaintext records, zero-length handshake records, bad versions, and bad alerts" {
+    try expect_client_connection_rejects("\x16\x03\x03\x40\x01", tls::Error::BadRecord);
+    try expect_client_connection_rejects("\x16\x03\x03\x00\x00", tls::Error::UnexpectedMessage);
+    try expect_client_connection_rejects("\x16\x03\x00\x00\x04\x02\x00\x00\x00", tls::Error::BadRecord);
+    try expect_client_connection_rejects("\x14\x03\x03\x00\x01\x01", tls::Error::UnexpectedMessage);
+    try expect_client_connection_rejects("\x15\x03\x03\x00\x02\x00\x00", tls::Error::IllegalParameter);
+}
+
+test "TLS connection rejects handshake messages coalesced across ServerHello key change" {
+    let allocator = mem::page_allocator();
+    let handle = io::blocking();
+    var listener = try net::tcp_listen(handle, "127.0.0.1:0");
+    defer listener.deinit();
+    let port = try listener.local_port();
+    let address = try loopback(allocator, port);
+    defer address.deinit(allocator);
+    var client_stream = try net::tcp_connect(handle, address.as_bytes());
+    errdefer client_stream.deinit();
+    var server_stream = try listener.accept(handle);
+    defer server_stream.deinit();
+
+    var probe = tls::handshake_engine(allocator, tls::Role::Client, tls::WireMode::TlsRecord, tls::NamedGroup::X25519, tls::predictable_entropy("coalesce-seed"));
+    defer probe.deinit(allocator);
+    var empty_protocols = array::new_alloc<string::String>(allocator);
+    defer empty_protocols.deinit(allocator);
+    try probe.start_client(handle, allocator, "localhost", empty_protocols, "");
+    var ch_out = string::new_alloc(allocator);
+    defer ch_out.deinit(allocator);
+    try probe.append_outbound(allocator, tls::EncryptionLevel::Initial, var ch_out);
+    let ch_bytes = ch_out.as_bytes();
+    let offered = try std::tls::internal::read_client_hello(ch_bytes);
+
+    var scalar = [32]u8{};
+    scalar[0] = 9;
+    var share = [32]u8{};
+    crypto::x25519_base(scalar.as_bytes(), var share.as_mut_bytes());
+    var coalesced = string::new_alloc(allocator);
+    defer coalesced.deinit(allocator);
+    try std::tls::internal::write_server_hello_share(allocator, var coalesced, scalar.as_bytes(),
+        ch_bytes[offered.session_id_start..offered.session_id_end], tls::CipherSuite::Aes128GcmSha256, tls::NamedGroup::X25519, share.as_bytes());
+    try std::tls::internal::write_encrypted_extensions(allocator, var coalesced);
+
+    var record = string::new_alloc(allocator);
+    defer record.deinit(allocator);
+    let body_len = coalesced.len();
+    try record.append_byte_alloc(allocator, 22);
+    try record.append_byte_alloc(allocator, 3);
+    try record.append_byte_alloc(allocator, 3);
+    try record.append_byte_alloc(allocator, cast<u8>((body_len >> 8) & 255));
+    try record.append_byte_alloc(allocator, cast<u8>(body_len & 255));
+    try record.append_bytes_alloc(allocator, coalesced.as_bytes());
+    try server_stream.write_all(handle, record.as_bytes());
+    server_stream.close_write();
+
+    var roots = array::new_alloc<string::String>(allocator);
+    defer roots.deinit(allocator);
+    var config = tls::default_client_config(allocator);
+    defer config.deinit(allocator);
+    config.preferred_group = tls::NamedGroup::X25519;
+    if tls::take_client_config_before(handle, allocator, move client_stream, "localhost", roots, 1893456000,
+        tls::predictable_entropy("coalesce-seed"), config, null) |conn| {
+        conn.deinit(allocator);
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == tls::Error::UnexpectedMessage);
+    }
+}

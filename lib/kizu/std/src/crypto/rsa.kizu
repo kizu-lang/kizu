@@ -173,14 +173,13 @@ pub fn rsa_oaep_encrypt_with_seed(
     var ciphertext: []u8
 ) -> Error!void {
     let h_len = digest_length(hash);
+    if std::mem::len(modulus) > 520 or std::mem::len(exponent) > 8 {
+        return Error::InvalidKey;
+    }
     let n_bytes = without_leading_zeros(modulus);
     let e_bytes = without_leading_zeros(exponent);
     let k = std::mem::len(n_bytes);
-    let e_len = std::mem::len(e_bytes);
-    if k == 0 or k > 512 or (n_bytes[k - 1] & 1) == 0 or k < 2 * h_len + 2 {
-        return Error::InvalidKey;
-    }
-    if e_len == 0 or e_len > 4 or (e_bytes[e_len - 1] & 1) == 0 or (e_len == 1 and e_bytes[0] < 3) {
+    if !rsa_public_parts_valid(n_bytes, e_bytes) or k < 2 * h_len + 2 {
         return Error::InvalidKey;
     }
     if std::mem::len(seed) != h_len {
@@ -291,9 +290,14 @@ pub fn rsa_oaep_decrypt(
     var out: []u8
 ) -> Error!i64 {
     let h_len = digest_length(hash);
+    if std::mem::len(key.modulus) > 520 or std::mem::len(key.public_exponent) > 8 {
+        wipe(var out);
+        return Error::AuthenticationFailed;
+    }
     let n_bytes = without_leading_zeros(key.modulus);
+    let e_bytes = without_leading_zeros(key.public_exponent);
     let k = std::mem::len(n_bytes);
-    if k == 0 or k > 512 or k < 2 * h_len + 2 or std::mem::len(ciphertext) != k {
+    if !rsa_public_parts_valid(n_bytes, e_bytes) or k < 2 * h_len + 2 or std::mem::len(ciphertext) != k {
         wipe(var out);
         return Error::AuthenticationFailed;
     }
@@ -504,16 +508,15 @@ fn crt_modular_exp_secret(
     var crt_bad_out: u64
 ) -> Error!void {
     let length = std::mem::len(n_bytes);
-    if length == 0 or length > 512 or n_bytes[length - 1] & 1 == 0 {
+    if std::mem::len(public_exponent) > 8 {
+        return Error::InvalidKey;
+    }
+    let e_bytes = without_leading_zeros(public_exponent);
+    if !rsa_public_parts_valid(n_bytes, e_bytes) {
         return Error::InvalidKey;
     }
     let count = (length + 3) / 4;
     let half = (count + 1) / 2;
-    let e_bytes = without_leading_zeros(public_exponent);
-    let e_length = std::mem::len(e_bytes);
-    if e_length == 0 or e_length > 4 or e_bytes[e_length - 1] & 1 == 0 {
-        return Error::InvalidKey;
-    }
     var m_buffer = [130]u64{};
     var p_buffer = [130]u64{};
     var q_buffer = [130]u64{};
@@ -655,6 +658,7 @@ fn bytes_of_fixed_width(var o: []u8, bytes: []u8, width: i64) -> u8 {
 fn limbs_of_secret_bytes(var o: []u64, bytes: []u8, count: i64) -> u8 {
     var padded = [512]u8{};
     let padded_bytes = padded.as_mut_bytes();
+    defer wipe(var padded_bytes);
     let spill = bytes_of_fixed_width(var padded_bytes, bytes, count * 4);
     let padded_view = padded_bytes[0..count * 4];
     limbs_of_bytes(var o, padded_view);
@@ -666,6 +670,8 @@ fn power_of_wide(var o: []u64, a: []u64, e: []u8, m: []u64) -> void {
     var u_buffer = [130]u64{};
     let t = t_buffer.as_mut_slice();
     let u = u_buffer.as_mut_slice();
+    defer wipe_limbs(var t);
+    defer wipe_limbs(var u);
     reduce_wide(var t, a, m);
     to_mont(var u, t, m);
     mont_pow_secret(var t, u, e, m);
@@ -706,34 +712,38 @@ fn pss_encode(var out: []u8, length: i64, modulus_bits: i64, hash: Hash, digest:
         return false;
     }
     var prime = [136]u8{};
+    let prime_mut = prime.as_mut_bytes();
+    defer wipe(var prime_mut);
     for 0..hash_length |index| {
-        prime[8 + index] = digest[index];
+        prime_mut[8 + index] = digest[index];
     }
     for 0..salt_length |index| {
-        prime[8 + hash_length + index] = salt[index];
+        prime_mut[8 + hash_length + index] = salt[index];
     }
     var h_buffer = [64]u8{};
     let h = h_buffer.as_mut_bytes();
-    let prime_bytes = prime.as_bytes();
-    let prime_view = prime_bytes[0..8 + hash_length + salt_length];
+    defer wipe(var h);
+    let prime_view = prime_mut[0..8 + hash_length + salt_length];
     digest_of(hash, prime_view, var h);
     let block_length = encoded_length - hash_length - 1;
     var block = [512]u8{};
+    let block_mut = block.as_mut_bytes();
+    defer wipe(var block_mut);
     let h_view = h[0..hash_length];
-    mgf1(hash, h_view, var block, block_length);
+    mgf1(hash, h_view, var block_mut, block_length);
     let salt_at = block_length - salt_length;
-    block[salt_at - 1] = block[salt_at - 1] ^ 1;
+    block_mut[salt_at - 1] = block_mut[salt_at - 1] ^ 1;
     for 0..salt_length |index| {
-        block[salt_at + index] = block[salt_at + index] ^ salt[index];
+        block_mut[salt_at + index] = block_mut[salt_at + index] ^ salt[index];
     }
     let spare = cast<u8>(encoded_length * 8 - bits);
-    block[0] = block[0] & (255 >> spare);
+    block_mut[0] = block_mut[0] & (255 >> spare);
     let lead = length - encoded_length;
     for 0..lead |index| {
         out[index] = 0;
     }
     for 0..block_length |index| {
-        out[lead + index] = block[index];
+        out[lead + index] = block_mut[index];
     }
     for 0..hash_length |index| {
         out[lead + block_length + index] = h[index];
@@ -742,17 +752,50 @@ fn pss_encode(var out: []u8, length: i64, modulus_bits: i64, hash: Hash, digest:
     return true;
 }
 
-fn recover_encoded(modulus: []u8, exponent: []u8, signature: []u8, var out: []u8) -> i64 {
-    let n_bytes = without_leading_zeros(modulus);
-    let e_bytes = without_leading_zeros(exponent);
+const min_rsa_modulus_bits: i64 = 1024;
+
+fn bytes_less_than(a: []u8, b: []u8) -> bool {
+    let a_len = std::mem::len(a);
+    let b_len = std::mem::len(b);
+    if a_len != b_len {
+        return a_len < b_len;
+    }
+    for 0..a_len |index| {
+        if a[index] != b[index] {
+            return a[index] < b[index];
+        }
+    }
+    return false;
+}
+
+fn rsa_public_parts_valid(n_bytes: []u8, e_bytes: []u8) -> bool {
     let length = std::mem::len(n_bytes);
-    if length == 0 or length > 512 or n_bytes[length - 1] & 1 == 0 {
-        return 0;
+    if length == 0 or length > 512 or (n_bytes[length - 1] & 1) == 0 {
+        return false;
+    }
+    if bit_length_of_bytes(n_bytes) < min_rsa_modulus_bits {
+        return false;
     }
     let e_length = std::mem::len(e_bytes);
-    if e_length == 0 or e_length > 4 or e_bytes[e_length - 1] & 1 == 0 {
+    if e_length == 0 or e_length > 4 or (e_bytes[e_length - 1] & 1) == 0 {
+        return false;
+    }
+    if e_length == 1 and e_bytes[0] < 3 {
+        return false;
+    }
+    return bytes_less_than(e_bytes, n_bytes);
+}
+
+fn recover_encoded(modulus: []u8, exponent: []u8, signature: []u8, var out: []u8) -> i64 {
+    if std::mem::len(modulus) > 520 or std::mem::len(exponent) > 8 {
         return 0;
     }
+    let n_bytes = without_leading_zeros(modulus);
+    let e_bytes = without_leading_zeros(exponent);
+    if !rsa_public_parts_valid(n_bytes, e_bytes) {
+        return 0;
+    }
+    let length = std::mem::len(n_bytes);
     if std::mem::len(signature) != length {
         return 0;
     }
@@ -821,28 +864,17 @@ fn bit_length_of_bytes(bytes: []u8) -> i64 {
 }
 
 fn pkcs1_encoded(message: []u8, hash: Hash, digest: []u8) -> bool {
-    let prefix = digest_info(hash);
-    let prefix_length = std::mem::len(prefix) / 2;
-    let trailer = prefix_length + std::mem::len(digest);
     let length = std::mem::len(message);
-    if length < trailer + 11 {
+    if length == 0 or length > 512 {
         return false;
     }
-    if message[0] != 0 or message[1] != 1 {
+    var expected = [512]u8{};
+    let expected_mut = expected.as_mut_bytes();
+    defer wipe(var expected_mut);
+    if !pkcs1_encode(var expected_mut, length, hash, digest) {
         return false;
     }
-    for 2..length - trailer - 1 |index| {
-        if message[index] != 255 {
-            return false;
-        }
-    }
-    if message[length - trailer - 1] != 0 {
-        return false;
-    }
-    if !matches_hex(message[length - trailer..length - std::mem::len(digest)], prefix) {
-        return false;
-    }
-    return std::mem::equal_bytes(message[length - std::mem::len(digest)..length], digest);
+    return equal_constant_time(message, expected_mut[0..length]);
 }
 
 fn digest_info(hash: Hash) -> []u8 {
@@ -851,20 +883,6 @@ fn digest_info(hash: Hash) -> []u8 {
         Sha384 => "3041300d060960864801650304020205000430",
         Sha512 => "3051300d060960864801650304020305000440",
     };
-}
-
-fn matches_hex(bytes: []u8, hex: []u8) -> bool {
-    if std::mem::len(bytes) * 2 != std::mem::len(hex) {
-        return false;
-    }
-    for 0..std::mem::len(bytes) |index| {
-        let high = hex_digit(hex[index * 2]);
-        let low = hex_digit(hex[index * 2 + 1]);
-        if cast<i64>(bytes[index]) != high * 16 + low {
-            return false;
-        }
-    }
-    return true;
 }
 
 fn pss_encoded(message: []u8, modulus_bits: i64, hash: Hash, digest: []u8) -> bool {
@@ -876,49 +894,53 @@ fn pss_encoded(message: []u8, modulus_bits: i64, hash: Hash, digest: []u8) -> bo
     if length > width {
         return false;
     }
-    if length < width and message[0] != 0 {
-        return false;
+    var bad: u8 = 0;
+    for 0..width - length |index| {
+        bad = bad | message[index];
     }
     let encoded = message[width - length..width];
-    if length < hash_length + salt_length + 2 or encoded[length - 1] != 188 {
+    if length < hash_length + salt_length + 2 {
         return false;
     }
+    bad = bad | (encoded[length - 1] ^ 188);
     let block_length = length - hash_length - 1;
     let masked = encoded[0..block_length];
     let h = encoded[block_length..block_length + hash_length];
     let spare = cast<u8>(length * 8 - bits);
-    if spare > 0 and (masked[0] >> (8 - spare)) != 0 {
-        return false;
+    if spare > 0 {
+        bad = bad | (masked[0] >> (8 - spare));
     }
     var block = [512]u8{};
-    mgf1(hash, h, var block, block_length);
+    let block_mut = block.as_mut_bytes();
+    defer wipe(var block_mut);
+    mgf1(hash, h, var block_mut, block_length);
     for 0..block_length |index| {
-        block[index] = block[index] ^ masked[index];
+        block_mut[index] = block_mut[index] ^ masked[index];
     }
-    block[0] = block[0] & (255 >> spare);
+    block_mut[0] = block_mut[0] & (255 >> spare);
     let salt_at = block_length - salt_length;
     for 0..salt_at - 1 |index| {
-        if block[index] != 0 {
-            return false;
-        }
+        bad = bad | block_mut[index];
     }
-    if block[salt_at - 1] != 1 {
-        return false;
-    }
+    bad = bad | (block_mut[salt_at - 1] ^ 1);
     var prime = [136]u8{};
+    let prime_mut = prime.as_mut_bytes();
+    defer wipe(var prime_mut);
     for 0..hash_length |index| {
-        prime[8 + index] = digest[index];
+        prime_mut[8 + index] = digest[index];
     }
     for 0..salt_length |index| {
-        prime[8 + hash_length + index] = block[salt_at + index];
+        prime_mut[8 + hash_length + index] = block_mut[salt_at + index];
     }
     var want_buffer = [64]u8{};
     let want = want_buffer.as_mut_bytes();
-    let prime_bytes = prime.as_bytes();
-    let prime_view = prime_bytes[0..8 + hash_length + salt_length];
+    defer wipe(var want);
+    let prime_view = prime_mut[0..8 + hash_length + salt_length];
     digest_of(hash, prime_view, var want);
     let got = want[0..hash_length];
-    return std::mem::equal_bytes(got, h);
+    let hash_ok = equal_mask(got, h);
+    let bad_mask = ct_nonzero_mask_u8(bad);
+    return declassify<u8>(hash_ok & (255 ^ bad_mask)) == 255;
 }
 
 fn mgf1(hash: Hash, seed: []u8, var out: []u8, length: i64) -> void {
