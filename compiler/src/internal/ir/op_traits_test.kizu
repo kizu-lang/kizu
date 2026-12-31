@@ -29,7 +29,7 @@ test "op_traits covers all IR ops and satisfies orthogonal invariants" {
             testing::expect(t.trap == TrapKind::Never or t.trap == TrapKind::BinaryDivOrRem);
         }
         if t.ct == CtClass::AtomicReadModify {
-            testing::expect(t.mem == MemEffect::ReadWrite);
+            testing::expect(t.mem == MemEffect::Barrier);
             testing::expect(t.keep_alive_without_uses);
         }
         if t.ct == CtClass::ScalarTagRead or t.ct == CtClass::PublicLengthRead {
@@ -45,8 +45,20 @@ test "op_traits covers all IR ops and satisfies orthogonal invariants" {
 
 test "op_traits pins key security, aliasing, and aggregate classifications" {
     testing::expect(op_traits(Op::GpuGroupScratch).keep_alive_without_uses);
-    testing::expect(op_traits(Op::AtomicStore).keep_alive_without_uses);
-    testing::expect(op_traits(Op::AtomicRmw).keep_alive_without_uses);
+    let ordered_ops = [7]Op{
+        Op::VolatileLoad,
+        Op::VolatileStore,
+        Op::AtomicLoad,
+        Op::AtomicStore,
+        Op::AtomicRmw,
+        Op::AtomicCas,
+        Op::AtomicFence
+    };
+    for 0..7 |i| {
+        let ot = op_traits(ordered_ops[i]);
+        testing::expect(ot.mem == MemEffect::Barrier);
+        testing::expect(ot.keep_alive_without_uses);
+    }
     let scan = op_traits(Op::GpuSimdScan);
     testing::expect(scan.arity == ArityRule::Exact1);
     testing::expect(scan.mem == MemEffect::Barrier and scan.keep_alive_without_uses);
@@ -128,5 +140,37 @@ test "dead_code_eliminate preserves unused CtSecret instructions" {
         let body = module.blocks.at(entry.node);
         testing::expect_equal<i64>(1, body.instrs.len());
         testing::expect(module.instr_op(body.instrs.get_or_panic(0)) == Op::CtSecret);
+    }
+}
+
+test "raw_access writes_header classifies volatile and atomic barrier ops as header writers" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "void");
+        let function = module.functions.get_or_panic(0);
+        let fn_name = module.function_nodes.at(function.node).name;
+        let _ = module.unsafe_functions.put(var r, name_id(fn_name), true);
+        let entry = entry_block(module);
+        let p = field_test_value(var r, var module, "%p", "ptr<i64>");
+        let v = field_test_value(var r, var module, "%v", "i64");
+        let expected = field_test_value(var r, var module, "%exp", "i64");
+        field_test_param(var r, var module, function, p);
+        field_test_param(var r, var module, function, v);
+        field_test_param(var r, var module, function, expected);
+        let void_v = Value { name: empty_name(), type_name: module.names.intern(var r, "void") };
+        let rmw_res = field_test_value(var r, var module, "%rmw", "i64");
+        let cas_res = field_test_value(var r, var module, "%cas", "i64");
+        let seq = module.names.intern(var r, "seq_cst");
+        let add_seq = module.names.intern(var r, "add:seq_cst");
+        let vs = module.emit_instr2(var r, entry, void_v, Op::VolatileStore, empty_name(), empty_name(), p, v);
+        let ast = module.emit_instr2(var r, entry, void_v, Op::AtomicStore, empty_name(), seq, p, v);
+        let armw = module.emit_instr2(var r, entry, rmw_res, Op::AtomicRmw, add_seq, empty_name(), p, v);
+        let acas = module.emit_instr3(var r, entry, cas_res, Op::AtomicCas, seq, empty_name(), p, expected, v);
+        module.set_terminator(entry, return_terminator(void_v));
+
+        let raw = raw_access(var r, module, function);
+        testing::expect(raw.writes_header(module, vs));
+        testing::expect(raw.writes_header(module, ast));
+        testing::expect(raw.writes_header(module, armw));
+        testing::expect(raw.writes_header(module, acas));
     }
 }

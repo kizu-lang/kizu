@@ -5,8 +5,11 @@ data Stmt {
     UseView(id: int),
     Borrow(id: int),
     UseBorrow(id: int),
+    MutBorrow(id: int),
+    UseMutBorrow(id: int),
     ReadOwner,
     Mutate,
+    SelfVarAlias,
     Deinit,
     MoveOut,
     DeferDeinit,
@@ -14,6 +17,9 @@ data Stmt {
     LoopBegin(id: int),
     WhileBegin(id: int),
     LoopEnd,
+    BranchBegin(id: int),
+    BranchElse,
+    BranchEnd,
     TurnBegin,
     TurnEnd,
 }
@@ -24,6 +30,7 @@ enum Kind {
     DoubleDefer,
     Leak,
     LoopConsume,
+    BranchMismatch,
 }
 
 enum Fault {
@@ -31,6 +38,7 @@ enum Fault {
     DanglingView,
     DanglingBorrow,
     SharedMutated,
+    AliasedMutBorrow,
     DoubleFree,
     LeakAtExit,
     LeakOnError,
@@ -41,11 +49,23 @@ struct LoopEndWalk {
     end_pos: int,
 }
 
+struct BranchFrame {
+    preConsumed: bool,
+    preOuterDefer: bool,
+    preBodyDefer: list<bool>,
+    preBodyConsumes: list<bool>,
+    inElse: bool,
+    thenConsumed: bool,
+    thenBodyConsumes: list<bool>,
+    armDefer: bool,
+}
+
 struct CheckState {
     consumed: bool,
     outerDefer: bool,
     bodyDefer: list<bool>,
     bodyConsumes: list<bool>,
+    branches: list<BranchFrame>,
     errs: set<Kind>,
 }
 
@@ -54,11 +74,23 @@ struct UnrollAcc {
     pending: list<Stmt>,
 }
 
+struct BranchResolveAcc {
+    out: list<Stmt>,
+    thenBuf: list<Stmt>,
+    elseBuf: list<Stmt>,
+    state: int,
+    mask: int,
+}
+
 struct RunState {
     alive: bool,
     gen: int,
     viewGen: map<int, int>,
     borrowGen: map<int, int>,
+    mutBorrowGen: map<int, int>,
+    activeMut: set<int>,
+    readAfterMut: set<int>,
+    turnMut: list<set<int>>,
     outerDefers: int,
     turnDefers: list<int>,
     faults: set<Fault>,
@@ -78,6 +110,7 @@ const ALL_KINDS: set<Kind> = set_of(
     Kind::Leak,
     Kind::LoopConsume
 )
+const EXTENDED_KINDS: set<Kind> = set_add(ALL_KINDS, Kind::BranchMismatch)
 const TARGETS: set<set<Kind>> = filter(
     set_powerset(ALL_KINDS),
     k => k != set_empty<Kind>() and (set_has(k, Kind::LoopConsume) => set_has(k, Kind::UseAfterMove))
@@ -91,6 +124,7 @@ def isUseOf(s: Stmt, id: int) -> bool {
     match s {
         Stmt::UseView(x) => x == id,
         Stmt::UseBorrow(x) => x == id,
+        Stmt::UseMutBorrow(x) => x == id,
         _ => false,
     }
 }
@@ -99,6 +133,7 @@ def isUseViewOrBorrow(s: Stmt) -> bool {
     match s {
         Stmt::UseView(_) => true,
         Stmt::UseBorrow(_) => true,
+        Stmt::UseMutBorrow(_) => true,
         _ => false,
     }
 }
@@ -107,6 +142,7 @@ def useTargetId(s: Stmt) -> int {
     match s {
         Stmt::UseView(x) => x,
         Stmt::UseBorrow(x) => x,
+        Stmt::UseMutBorrow(x) => x,
         _ => -1,
     }
 }
@@ -115,7 +151,22 @@ def bindingId(s: Stmt) -> int {
     match s {
         Stmt::View(x) => x,
         Stmt::Borrow(x) => x,
+        Stmt::MutBorrow(x) => x,
         _ => -1,
+    }
+}
+
+def isMutBorrow(s: Stmt) -> bool {
+    match s {
+        Stmt::MutBorrow(_) => true,
+        _ => false,
+    }
+}
+
+def isBranchBegin(s: Stmt) -> bool {
+    match s {
+        Stmt::BranchBegin(_) => true,
+        _ => false,
     }
 }
 
@@ -123,8 +174,10 @@ def usesOwner(s: Stmt) -> bool {
     match s {
         Stmt::View(_) => true,
         Stmt::Borrow(_) => true,
+        Stmt::MutBorrow(_) => true,
         Stmt::ReadOwner => true,
         Stmt::Mutate => true,
+        Stmt::SelfVarAlias => true,
         Stmt::Deinit => true,
         Stmt::MoveOut => true,
         Stmt::DeferDeinit => true,
@@ -133,7 +186,14 @@ def usesOwner(s: Stmt) -> bool {
 }
 
 def exclusive(s: Stmt) -> bool {
-    s == Stmt::Mutate or s == Stmt::Deinit or s == Stmt::MoveOut
+    match s {
+        Stmt::MutBorrow(_) => true,
+        Stmt::Mutate => true,
+        Stmt::SelfVarAlias => true,
+        Stmt::Deinit => true,
+        Stmt::MoveOut => true,
+        _ => false,
+    }
 }
 
 def consumes(s: Stmt) -> bool {
@@ -188,18 +248,51 @@ def anyOf(l: list<bool>) -> bool {
     fold(l, false, (acc, b) => acc or b)
 }
 
-def openLoops(p: list<Stmt>, i: int) -> list<int> {
+def lastBranch(l: list<BranchFrame>) -> BranchFrame {
+    list_get(l, list_len(l) - 1)
+}
+
+def popBranch(l: list<BranchFrame>) -> list<BranchFrame> {
+    list_slice(l, 0, list_len(l) - 1)
+}
+
+def setLastBranch(l: list<BranchFrame>, x: BranchFrame) -> list<BranchFrame> {
+    list_set(l, list_len(l) - 1, x)
+}
+
+def anyOfBranchDefer(l: list<BranchFrame>) -> bool {
+    fold(l, false, (acc, b) => acc or b.armDefer)
+}
+
+def orBoolLists(a: list<bool>, b: list<bool>) -> list<bool> {
+    fold(
+        list_range(0, list_len(a)),
+        list_empty<bool>(),
+        (acc, k) => list_append(acc, list_get(a, k) or list_get(b, k))
+    )
+}
+
+def openScopes(p: list<Stmt>, i: int) -> list<int> {
     fold(
         list_range(0, i),
         list_empty<int>(),
-        (op, j) => if isLoopBegin(list_get(p, j)) {
-            list_append(op, j)
-        } else if list_get(p, j) == Stmt::LoopEnd {
-            popInt(op)
-        } else {
-            op
-        }
+        (op, j) => let s = list_get(p, j) in
+            if isLoopBegin(s) {
+                list_append(op, j + 1)
+            } else if isBranchBegin(s) {
+                list_append(op, 0 - (2 * j + 2))
+            } else if s == Stmt::BranchElse {
+                setLastInt(op, lastInt(op) - 1)
+            } else if s == Stmt::LoopEnd or s == Stmt::BranchEnd {
+                popInt(op)
+            } else {
+                op
+            }
     )
+}
+
+def openLoops(p: list<Stmt>, i: int) -> list<int> {
+    openScopes(p, i)
 }
 
 def loopEndOf(p: list<Stmt>, b: int) -> int {
@@ -230,24 +323,34 @@ def isPrefixOf(a: list<int>, b: list<int>) -> bool {
 }
 
 def liveAt(p: list<Stmt>, decl: int, pos: int) -> bool {
-    isPrefixOf(openLoops(p, decl), openLoops(p, pos))
+    isPrefixOf(openScopes(p, decl), openScopes(p, pos))
 }
 
 def borrowedAt(p: list<Stmt>, pos: int) -> bool {
     exists d in list_range(0, pos): bindingId(list_get(p, d)) >= 0 and liveAt(p, d, pos)
 }
 
+def mutBorrowedAt(p: list<Stmt>, pos: int) -> bool {
+    exists d in list_range(0, pos): isMutBorrow(list_get(p, d)) and liveAt(p, d, pos)
+}
+
 def outerBorrowedAtEnd(p: list<Stmt>, pos: int) -> bool {
-    let outer = popInt(openLoops(p, pos)) in
-    exists d in list_range(0, pos): bindingId(list_get(p, d)) >= 0 and isPrefixOf(openLoops(p, d), outer)
+    let outer = popInt(openScopes(p, pos)) in
+    exists d in list_range(0, pos): bindingId(list_get(p, d)) >= 0 and isPrefixOf(openScopes(p, d), outer)
 }
 
 def checkStmt(p: list<Stmt>, st: CheckState, i: int) -> CheckState {
     let s = list_get(p, i) in
+    let scopes = openScopes(p, i) in
     let inLoop = list_len(st.bodyDefer) > 0 in
-    let deferred = st.outerDefer or anyOf(st.bodyDefer) in
+    let innermostBranch = list_len(scopes) > 0 and lastInt(scopes) < 0 in
+    let innermostLoop = list_len(scopes) > 0 and lastInt(scopes) > 0 in
+    let deferred = st.outerDefer or anyOf(st.bodyDefer) or anyOfBranchDefer(st.branches) in
     let afterMove = if usesOwner(s) and st.consumed { set_of(Kind::UseAfterMove) } else { set_empty<Kind>() } in
-    let borrowed = if (exclusive(s) or s == Stmt::DeferDeinit) and borrowedAt(p, i) { set_of(Kind::Borrowed) } else { set_empty<Kind>() } in
+    let borrowConflict = ((exclusive(s) or s == Stmt::DeferDeinit) and borrowedAt(p, i))
+        or (usesOwner(s) and mutBorrowedAt(p, i))
+        or s == Stmt::SelfVarAlias in
+    let borrowed = if borrowConflict { set_of(Kind::Borrowed) } else { set_empty<Kind>() } in
     let leak = if s == Stmt::Mutate and !st.consumed and !deferred { set_of(Kind::Leak) } else { set_empty<Kind>() } in
     let consumesInLoop = inLoop and (consumes(s) or s == Stmt::DeferDeinit) in
     let loopConsume = if consumesInLoop { set_of(Kind::LoopConsume) } else { set_empty<Kind>() } in
@@ -267,6 +370,7 @@ def checkStmt(p: list<Stmt>, st: CheckState, i: int) -> CheckState {
             outerDefer: st.outerDefer,
             bodyDefer: popBool(st.bodyDefer),
             bodyConsumes: if list_len(outer) > 0 and ownConsumes { setLastBool(outer, true) } else { outer },
+            branches: st.branches,
             errs: set_union(set_union(errs, deferBorrowed), nextTurn),
         }
     } else if isLoopBegin(s) {
@@ -276,12 +380,63 @@ def checkStmt(p: list<Stmt>, st: CheckState, i: int) -> CheckState {
             bodyConsumes: list_append(st.bodyConsumes, false),
             errs: errs,
         }
+    } else if isBranchBegin(s) {
+        let frame = BranchFrame {
+            preConsumed: st.consumed,
+            preOuterDefer: st.outerDefer,
+            preBodyDefer: st.bodyDefer,
+            preBodyConsumes: st.bodyConsumes,
+            inElse: false,
+            thenConsumed: false,
+            thenBodyConsumes: st.bodyConsumes,
+            armDefer: false,
+        } in
+        {
+            ...st,
+            branches: list_append(st.branches, frame),
+            errs: errs,
+        }
+    } else if s == Stmt::BranchElse {
+        let f = lastBranch(st.branches) in
+        let deferAfterMove = if f.armDefer and st.consumed { set_of(Kind::UseAfterMove) } else { set_empty<Kind>() } in
+        let deferBorrowed = if f.armDefer and outerBorrowedAtEnd(p, i) { set_of(Kind::Borrowed) } else { set_empty<Kind>() } in
+        let thenFinal = st.consumed or f.armDefer in
+        let nextFrame = { ...f, inElse: true, thenConsumed: thenFinal, thenBodyConsumes: st.bodyConsumes, armDefer: false } in
+        CheckState {
+            consumed: f.preConsumed,
+            outerDefer: f.preOuterDefer,
+            bodyDefer: f.preBodyDefer,
+            bodyConsumes: f.preBodyConsumes,
+            branches: setLastBranch(st.branches, nextFrame),
+            errs: set_union(set_union(errs, deferAfterMove), deferBorrowed),
+        }
+    } else if s == Stmt::BranchEnd {
+        let f = lastBranch(st.branches) in
+        let deferAfterMove = if f.armDefer and st.consumed { set_of(Kind::UseAfterMove) } else { set_empty<Kind>() } in
+        let deferBorrowed = if f.armDefer and outerBorrowedAtEnd(p, i) { set_of(Kind::Borrowed) } else { set_empty<Kind>() } in
+        let elseFinal = st.consumed or f.armDefer in
+        let mismatch = if f.thenConsumed != elseFinal { set_of(Kind::BranchMismatch) } else { set_empty<Kind>() } in
+        CheckState {
+            consumed: f.thenConsumed and elseFinal,
+            outerDefer: f.preOuterDefer,
+            bodyDefer: f.preBodyDefer,
+            bodyConsumes: orBoolLists(f.thenBodyConsumes, st.bodyConsumes),
+            branches: popBranch(st.branches),
+            errs: set_union(set_union(set_union(errs, deferAfterMove), deferBorrowed), mismatch),
+        }
     } else {
+        let nextBranches = if s == Stmt::DeferDeinit and innermostBranch {
+            let f = lastBranch(st.branches) in
+            setLastBranch(st.branches, { ...f, armDefer: true })
+        } else {
+            st.branches
+        } in
         CheckState {
             consumed: st.consumed or consumes(s),
-            outerDefer: st.outerDefer or (s == Stmt::DeferDeinit and !inLoop),
-            bodyDefer: if s == Stmt::DeferDeinit and inLoop { setLastBool(st.bodyDefer, true) } else { st.bodyDefer },
+            outerDefer: st.outerDefer or (s == Stmt::DeferDeinit and list_len(scopes) == 0),
+            bodyDefer: if s == Stmt::DeferDeinit and innermostLoop { setLastBool(st.bodyDefer, true) } else { st.bodyDefer },
             bodyConsumes: if consumesInLoop { setLastBool(st.bodyConsumes, true) } else { st.bodyConsumes },
+            branches: nextBranches,
             errs: errs,
         }
     }
@@ -292,6 +447,7 @@ const CHECK_START: CheckState = CheckState {
     outerDefer: false,
     bodyDefer: [],
     bodyConsumes: [],
+    branches: [],
     errs: set_empty<Kind>(),
 }
 
@@ -349,6 +505,55 @@ def releaseBuf(st: RunState, n: int) -> RunState {
     )
 }
 
+def hasBranch(p: list<Stmt>) -> bool {
+    exists i in list_range(0, list_len(p)): isBranchBegin(list_get(p, i))
+}
+
+def resolveBranchInnermost(p: list<Stmt>, mask: int) -> BranchResolveAcc {
+    let r = fold(
+        p,
+        BranchResolveAcc { out: list_empty<Stmt>(), thenBuf: list_empty<Stmt>(), elseBuf: list_empty<Stmt>(), state: 0, mask: mask },
+        (acc, s) => if isBranchBegin(s) {
+            BranchResolveAcc {
+                out: list_concat(list_concat(acc.out, acc.thenBuf), acc.elseBuf),
+                thenBuf: [s],
+                elseBuf: list_empty<Stmt>(),
+                state: 1,
+                mask: acc.mask,
+            }
+        } else if s == Stmt::BranchElse and acc.state == 1 {
+            { ...acc, elseBuf: [s], state: 2 }
+        } else if s == Stmt::BranchEnd and acc.state == 2 {
+            let body = if acc.mask % 2 == 0 {
+                list_slice(acc.thenBuf, 1, list_len(acc.thenBuf))
+            } else {
+                list_slice(acc.elseBuf, 1, list_len(acc.elseBuf))
+            } in
+            let wrapped = list_append(list_concat(list_append(acc.out, Stmt::TurnBegin), body), Stmt::TurnEnd) in
+            BranchResolveAcc {
+                out: wrapped,
+                thenBuf: list_empty<Stmt>(),
+                elseBuf: list_empty<Stmt>(),
+                state: 0,
+                mask: acc.mask / 2,
+            }
+        } else if acc.state == 1 {
+            { ...acc, thenBuf: list_append(acc.thenBuf, s) }
+        } else if acc.state == 2 {
+            { ...acc, elseBuf: list_append(acc.elseBuf, s) }
+        } else {
+            { ...acc, out: list_append(acc.out, s) }
+        }
+    ) in
+    { ...r, out: list_concat(list_concat(r.out, r.thenBuf), r.elseBuf) }
+}
+
+def resolveBranches(p: list<Stmt>, mask: int) -> list<Stmt> {
+    let r1 = resolveBranchInnermost(p, mask) in
+    let r2 = resolveBranchInnermost(r1.out, r1.mask) in
+    r2.out
+}
+
 def runStmt(st: RunState, s: Stmt) -> RunState {
     let dead = if st.alive { set_empty<Fault>() } else { set_of(Fault::UseAfterFree) } in
     match s {
@@ -366,7 +571,42 @@ def runStmt(st: RunState, s: Stmt) -> RunState {
             let f1 = if st.alive { st.faults } else { set_add(st.faults, Fault::DanglingBorrow) } in
             let f2 = if lookupInt(st.borrowGen, id) == st.gen { f1 } else { set_add(f1, Fault::SharedMutated) } in
             { ...st, faults: f2 },
-        Stmt::ReadOwner => { ...st, faults: set_union(st.faults, dead) },
+        Stmt::MutBorrow(id) =>
+            let nextTurnMut = if list_len(st.turnMut) > 0 {
+                setLastSet(st.turnMut, set_add(lastSet(st.turnMut), id))
+            } else {
+                st.turnMut
+            } in
+            {
+                ...st,
+                mutBorrowGen: map_set(st.mutBorrowGen, id, st.gen),
+                activeMut: set_add(st.activeMut, id),
+                readAfterMut: set_remove(st.readAfterMut, id),
+                turnMut: nextTurnMut,
+                faults: set_union(st.faults, dead),
+            },
+        Stmt::UseMutBorrow(id) =>
+            let f1 = if st.alive { st.faults } else { set_add(st.faults, Fault::DanglingBorrow) } in
+            let f2 = if lookupInt(st.mutBorrowGen, id) == st.gen { f1 } else { set_add(f1, Fault::AliasedMutBorrow) } in
+            let f3 = if set_has(st.readAfterMut, id) { set_add(f2, Fault::SharedMutated) } else { f2 } in
+            let nextGen = st.gen + 1 in
+            {
+                ...st,
+                gen: nextGen,
+                mutBorrowGen: map_set(st.mutBorrowGen, id, nextGen),
+                readAfterMut: set_remove(st.readAfterMut, id),
+                faults: f3,
+            },
+        Stmt::ReadOwner => {
+            ...st,
+            readAfterMut: set_union(st.readAfterMut, st.activeMut),
+            faults: set_union(st.faults, dead),
+        },
+        Stmt::SelfVarAlias => {
+            ...st,
+            gen: st.gen + 1,
+            faults: set_add(set_union(st.faults, dead), Fault::SharedMutated),
+        },
         Stmt::Mutate =>
             let pending = st.outerDefers + fold(st.turnDefers, 0, (n, k) => n + k) in
             let onError = if pending == 0 {
@@ -385,25 +625,55 @@ def runStmt(st: RunState, s: Stmt) -> RunState {
             } else {
                 { ...st, outerDefers: st.outerDefers + 1 }
             },
-        Stmt::TurnBegin => { ...st, turnDefers: list_append(st.turnDefers, 0) },
-        Stmt::TurnEnd => { ...releaseBuf(st, lastInt(st.turnDefers)), turnDefers: popInt(st.turnDefers) },
+        Stmt::TurnBegin => {
+            ...st,
+            turnDefers: list_append(st.turnDefers, 0),
+            turnMut: list_append(st.turnMut, set_empty<int>()),
+        },
+        Stmt::TurnEnd =>
+            let ended = lastSet(st.turnMut) in
+            let released = releaseBuf(st, lastInt(st.turnDefers)) in
+            {
+                ...released,
+                activeMut: set_diff(released.activeMut, ended),
+                readAfterMut: set_diff(released.readAfterMut, ended),
+                turnMut: popSet(released.turnMut),
+                turnDefers: popInt(released.turnDefers),
+            },
         _ => st,
     }
 }
 
-def runWith(p: list<Stmt>, turns: int) -> set<Fault> {
+def runTrace(p: list<Stmt>) -> set<Fault> {
     let start = RunState {
         alive: true,
         gen: 0,
         viewGen: map_empty<int, int>(),
         borrowGen: map_empty<int, int>(),
+        mutBorrowGen: map_empty<int, int>(),
+        activeMut: set_empty<int>(),
+        readAfterMut: set_empty<int>(),
+        turnMut: list_empty<set<int>>(),
         outerDefers: 0,
         turnDefers: list_empty<int>(),
         faults: set_empty<Fault>(),
     } in
-    let st = fold(unroll(p, turns), start, (acc, s) => runStmt(acc, s)) in
+    let st = fold(p, start, (acc, s) => runStmt(acc, s)) in
     let exited = releaseBuf(st, st.outerDefers) in
     if exited.alive { set_add(exited.faults, Fault::LeakAtExit) } else { exited.faults }
+}
+
+def runWith(p: list<Stmt>, turns: int) -> set<Fault> {
+    let expanded = unroll(p, turns) in
+    if !hasBranch(expanded) {
+        runTrace(expanded)
+    } else {
+        fold(
+            set_of(0, 1, 2, 3),
+            set_empty<Fault>(),
+            (acc, mask) => set_union(acc, runTrace(resolveBranches(expanded, mask)))
+        )
+    }
 }
 
 def faultsOf(p: list<Stmt>) -> set<Fault> {
@@ -448,11 +718,14 @@ var prog: list<Stmt>
 var nextId: int
 var views: set<int>
 var borrows: set<int>
+var mutBorrows: set<int>
 var bodyNames: list<set<int>>
+var frameKind: list<int>
 var unused: set<int>
 var budget: int
 var allowed: set<Kind>
 var exact: bool
+var extended: bool
 var mistakes: int
 var broken: set<Kind>
 var done: bool
@@ -480,6 +753,16 @@ action declare(s: Stmt, isView: bool) {
     unused' = set_add(unused, nextId)
 }
 
+action declareMutBorrow {
+    require extended
+    require list_len(prog) < MAX_LEN
+    take(Stmt::MutBorrow(nextId))
+    nextId' = nextId + 1
+    mutBorrows' = set_add(mutBorrows, nextId)
+    bodyNames' = if list_len(bodyNames) > 0 { setLastSet(bodyNames, set_add(lastSet(bodyNames), nextId)) } else { bodyNames }
+    unused' = set_add(unused, nextId)
+}
+
 action read(s: Stmt, id: int) {
     require list_len(prog) < MAX_LEN or set_has(unused, id)
     take(s)
@@ -503,15 +786,55 @@ action openLoop(isWhile: bool) {
     take(if isWhile { Stmt::WhileBegin(nextId) } else { Stmt::LoopBegin(nextId) })
     nextId' = nextId + 1
     bodyNames' = list_append(bodyNames, set_empty<int>())
+    frameKind' = list_append(frameKind, 0)
 }
 
 action closeLoop {
     require list_len(bodyNames) > 0
+    require lastInt(frameKind) == 0
     require set_inter(unused, lastSet(bodyNames)) == set_empty<int>()
     take(Stmt::LoopEnd)
     views' = set_diff(views, lastSet(bodyNames))
     borrows' = set_diff(borrows, lastSet(bodyNames))
+    mutBorrows' = set_diff(mutBorrows, lastSet(bodyNames))
     bodyNames' = popSet(bodyNames)
+    frameKind' = popInt(frameKind)
+}
+
+action openBranch {
+    require extended
+    require list_len(prog) < MAX_LEN
+    require list_len(bodyNames) < MAX_DEPTH
+    take(Stmt::BranchBegin(nextId))
+    nextId' = nextId + 1
+    bodyNames' = list_append(bodyNames, set_empty<int>())
+    frameKind' = list_append(frameKind, 1)
+}
+
+action elseBranch {
+    require extended
+    require list_len(bodyNames) > 0
+    require lastInt(frameKind) == 1
+    require set_inter(unused, lastSet(bodyNames)) == set_empty<int>()
+    take(Stmt::BranchElse)
+    views' = set_diff(views, lastSet(bodyNames))
+    borrows' = set_diff(borrows, lastSet(bodyNames))
+    mutBorrows' = set_diff(mutBorrows, lastSet(bodyNames))
+    bodyNames' = setLastSet(bodyNames, set_empty<int>())
+    frameKind' = setLastInt(frameKind, 2)
+}
+
+action closeBranch {
+    require extended
+    require list_len(bodyNames) > 0
+    require lastInt(frameKind) == 2
+    require set_inter(unused, lastSet(bodyNames)) == set_empty<int>()
+    take(Stmt::BranchEnd)
+    views' = set_diff(views, lastSet(bodyNames))
+    borrows' = set_diff(borrows, lastSet(bodyNames))
+    mutBorrows' = set_diff(mutBorrows, lastSet(bodyNames))
+    bodyNames' = popSet(bodyNames)
+    frameKind' = popInt(frameKind)
 }
 
 action finish(closing: list<Stmt>) {
@@ -541,11 +864,14 @@ action start(rules: int, kinds: set<Kind>, exactly: bool) {
     nextId' = 0
     views' = set_empty<int>()
     borrows' = set_empty<int>()
+    mutBorrows' = set_empty<int>()
     bodyNames' = []
+    frameKind' = []
     unused' = set_empty<int>()
     budget' = rules
     allowed' = kinds
     exact' = exactly
+    extended' = false
     mistakes' = 0
     broken' = set_empty<Kind>()
     done' = false
@@ -575,6 +901,27 @@ init initTargeted {
     nondet single = SINGLE_TARGETS
     nondet some = TARGETS
     start(MAX_LEN, if roll == 0 { single } else { some }, true)
+}
+
+init initExtended {
+    nondet b = set_of(0, 1, MAX_LEN)
+    prog' = []
+    nextId' = 0
+    views' = set_empty<int>()
+    borrows' = set_empty<int>()
+    mutBorrows' = set_empty<int>()
+    bodyNames' = []
+    frameKind' = []
+    unused' = set_empty<int>()
+    budget' = b
+    allowed' = if b == 0 { set_empty<Kind>() } else { EXTENDED_KINDS }
+    exact' = false
+    extended' = true
+    mistakes' = 0
+    broken' = set_empty<Kind>()
+    done' = false
+    expected' = set_empty<Kind>()
+    faults' = set_empty<Fault>()
 }
 
 action aim {
@@ -607,8 +954,11 @@ action step {
         any {
             declare(Stmt::View(nextId), true),
             { nondet id = set_add(views, -1); require id >= 0; read(Stmt::UseView(id), id) },
+            declareMutBorrow(),
+            { require extended; nondet id = set_add(mutBorrows, -1); require id >= 0; read(Stmt::UseMutBorrow(id), id) },
             plain(Stmt::ReadOwner),
             plain(Stmt::Mutate),
+            { require extended; plain(Stmt::SelfVarAlias) },
             plain(Stmt::Deinit),
             plain(Stmt::MoveOut),
             plain(Stmt::DeferDeinit),
@@ -616,6 +966,9 @@ action step {
             openLoop(false),
             openLoop(true),
             closeLoop(),
+            openBranch(),
+            elseBranch(),
+            closeBranch(),
             finish(list_empty<Stmt>()),
             finish([Stmt::Deinit]),
             stutter(),
@@ -639,6 +992,10 @@ invariant noSharedMutation {
     (done and expected == set_empty<Kind>()) => !set_has(faults, Fault::SharedMutated)
 }
 
+invariant noAliasedMutBorrow {
+    (done and expected == set_empty<Kind>()) => !set_has(faults, Fault::AliasedMutBorrow)
+}
+
 invariant atMostOneDeinit {
     (done and expected == set_empty<Kind>()) => !set_has(faults, Fault::DoubleFree)
 }
@@ -653,6 +1010,7 @@ invariant soundness {
         and !set_has(faults, Fault::DanglingView)
         and !set_has(faults, Fault::DanglingBorrow)
         and !set_has(faults, Fault::SharedMutated)
+        and !set_has(faults, Fault::AliasedMutBorrow)
         and !set_has(faults, Fault::DoubleFree)
         and set_inter(faults, set_of(Fault::LeakAtExit, Fault::LeakOnError)) == set_empty<Fault>()
     )
@@ -700,4 +1058,24 @@ reach reachedOnlyDoubleDefer {
 
 reach reachedOnlyLoopConsume {
     done and expected == set_of(Kind::LoopConsume, Kind::UseAfterMove)
+}
+
+reach reachedSelfVarAlias {
+    done and set_has(expected, Kind::Borrowed) and (exists i in list_range(0, list_len(prog)): list_get(prog, i) == Stmt::SelfVarAlias)
+}
+
+reach reachedMutBorrowAccept {
+    done and expected == set_empty<Kind>() and (exists i in list_range(0, list_len(prog)): isMutBorrow(list_get(prog, i)))
+}
+
+reach reachedMutBorrowConflict {
+    done and set_has(expected, Kind::Borrowed) and (exists i in list_range(0, list_len(prog)): isMutBorrow(list_get(prog, i)))
+}
+
+reach reachedBranchAccept {
+    done and expected == set_empty<Kind>() and (exists i in list_range(0, list_len(prog)): isBranchBegin(list_get(prog, i)))
+}
+
+reach reachedBranchMismatch {
+    done and set_has(expected, Kind::BranchMismatch)
 }

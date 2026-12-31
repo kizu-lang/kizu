@@ -292,11 +292,17 @@ fn (var self: Engine) check_method_args_at(var r: mem::Region, tree: ast::Ast, e
     var has_arena_or_handle = false;
     var has_borrow_param = false;
     var receiver_mut = false;
+    var receiver_shared = false;
+    var receiver_consumes = false;
     with self.functions |functions| {
         let info = functions.at(method.index);
         has_arena_or_handle = info.has_arena_or_handle_param;
         has_borrow_param = info.has_borrow_param;
-        receiver_mut = info.params.get_or_panic(0).mut_borrow;
+        let first = info.params.get_or_panic(0);
+        receiver_mut = first.mut_borrow;
+        receiver_consumes = !first.mut_borrow and
+            (info.consumes_receiver or first.mode == ast::ParamMode::Move or info.is_void_deinit);
+        receiver_shared = first.borrow and !first.mut_borrow and !receiver_consumes;
     }
     if has_arena_or_handle {
         if self.check_call_handle_pairing_at(var r, tree, env, method, 1, args, arg_offset) {
@@ -304,15 +310,23 @@ fn (var self: Engine) check_method_args_at(var r: mem::Region, tree: ast::Ast, e
         }
     }
     let place = self.receiver_place(receiver);
-    if receiver_mut {
+    let reserve_receiver = receiver_mut or receiver_consumes;
+    if reserve_receiver {
         self.activate_borrow(var r, place.target, place.field, false);
         self.store.adjust_reservations(var r, place.target, 1);
         self.active_reservations_buf.push(var r, TemporaryBorrow { value: place.target, field: place.field, mutable: false });
     }
     let borrow_base = self.temp_borrows_buf.len();
+    if receiver_shared {
+        if self.check_borrow_conflict_for_field(var r, tree, env, place.target, place.field, false) {
+            return true;
+        }
+        self.activate_borrow(var r, place.target, place.field, false);
+        self.temp_borrows_buf.push(var r, TemporaryBorrow { value: place.target, field: place.field, mutable: false });
+    }
     if has_borrow_param {
         if self.activate_borrow_args_at(var r, tree, env, method, 1, args, arg_offset, borrow_base) {
-            if receiver_mut {
+            if reserve_receiver {
                 self.release_reservation(var r, place);
             }
             return true;
@@ -324,7 +338,7 @@ fn (var self: Engine) check_method_args_at(var r: mem::Region, tree: ast::Ast, e
         index = index + 1;
         if self.check_atomic_order(var r, tree, method, position + 1, arg) or
             self.check_method_arg(var r, tree, env, method, position + 1, arg, lent) {
-            if receiver_mut {
+            if reserve_receiver {
                 self.release_reservation(var r, place);
             }
             self.release_temporary_borrows_from(var r, borrow_base);
@@ -337,8 +351,36 @@ fn (var self: Engine) check_method_args_at(var r: mem::Region, tree: ast::Ast, e
             self.release_temporary_borrows_from(var r, borrow_base);
             return true;
         }
+    } else if receiver_consumes {
+        self.release_reservation(var r, place);
+        if self.temp_borrows_overlap_place(borrow_base, place) {
+            self.release_temporary_borrows_from(var r, borrow_base);
+            let _ = self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be moved while borrowed", Arg::Str(self.store.binding_name(receiver)));
+            return self.attach_borrower(var r, env, place.target);
+        }
     }
     self.release_temporary_borrows_from(var r, borrow_base);
+    return false;
+}
+
+fn (self: Engine) temp_borrows_overlap_place(borrow_base: i64, place: ReceiverPlace) -> bool {
+    let target_id = self.store.binding_id(place.target);
+    var index = borrow_base;
+    while index < self.temp_borrows_buf.len() {
+        let entry = self.temp_borrows_buf.get_or_panic(index);
+        index = index + 1;
+        if self.store.binding_id(entry.value) != target_id {
+            continue;
+        }
+        if is_empty(place.field) or is_empty(entry.field) {
+            return true;
+        }
+        let left = name_text(self.names, place.field);
+        let right = name_text(self.names, entry.field);
+        if field_paths_overlap(left.as_bytes(), right.as_bytes()) {
+            return true;
+        }
+    }
     return false;
 }
 
