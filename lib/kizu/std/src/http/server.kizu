@@ -831,6 +831,7 @@ fn (var self: Server) opening(
         counting: false,
         served: 0,
         persisted: false,
+        poisoned: false,
         limits: self.limits,
         token: -1
     };
@@ -1054,17 +1055,25 @@ fn (var self: Exchange) step_head(
     let found = self.reader.find_head();
     if found |head_length| {
         if head_length > limits.max_head_bytes {
+            self.poisoned = true;
+            self.persisted = false;
             return std::http::Error::HeadTooLarge;
         }
         var head = std::string::new_alloc(allocator);
         defer head.deinit(allocator);
         try self.reader.copy_head(allocator, head_length, var head);
-        try parse_staged_head(allocator, head, limits, var self.request);
+        if parse_staged_head(allocator, head, limits, var self.request) {} else |err| {
+            self.poisoned = true;
+            self.persisted = false;
+            return err;
+        }
         self.reader.took(head_length);
         try self.begin_body(io, allocator);
         return std::http::Progress::Request;
     }
     if self.reader.held_len() >= limits.max_head_bytes {
+        self.poisoned = true;
+        self.persisted = false;
         return std::http::Error::HeadTooLarge;
     }
     return std::http::Progress::NeedMore;
@@ -1084,11 +1093,28 @@ pub fn (var self: Exchange) begin_body(
     io: Io,
     _allocator: Allocator
 ) -> std::http::Failure!void {
-    if try std::http::chunked_framing(self.request.headers) {
-        self.reader.bind_chunked(std::mem::Limit::Unlimited);
-    } else {
-        let declared = try self.request.content_length();
-        self.reader.bind_length(declared orelse 0);
+    if self.request.version == std::http::Version::Http10
+        and self.request.headers.has("Transfer-Encoding") {
+        self.poisoned = true;
+        self.persisted = false;
+        return std::http::Error::MalformedRequest;
+    }
+    if std::http::chunked_framing(self.request.headers) |is_chunked| {
+        if is_chunked {
+            self.reader.bind_chunked(std::mem::Limit::Unlimited);
+        } else {
+            if self.request.content_length() |declared| {
+                self.reader.bind_length(declared orelse 0);
+            } else |err| {
+                self.poisoned = true;
+                self.persisted = false;
+                return err;
+            }
+        }
+    } else |err| {
+        self.poisoned = true;
+        self.persisted = false;
+        return err;
     }
     let body_millis = self.limits.read_body_millis;
     self.arm_read_phase(io, body_millis);
@@ -1138,6 +1164,7 @@ pub resource struct Exchange {
     counting: bool,
     served: i64,
     persisted: bool,
+    poisoned: bool,
     limits: std::http::Limits,
     chain: std::array::Array<std::string::String>,
     key: std::string::String,
@@ -1228,7 +1255,11 @@ pub fn (var self: Exchange) finish_body(
         try std::http::append_crlf(allocator, var out);
         try std::http::append_crlf(allocator, var out);
         let wire = out.as_bytes();
-        try self.reader.write_all(io, allocator, wire);
+        if self.reader.write_all(io, allocator, wire) {} else |err| {
+            self.poisoned = true;
+            self.persisted = false;
+            return err;
+        }
     }
     self.body_open = false;
     return;
@@ -1287,6 +1318,9 @@ fn (var self: Exchange) send_head(
 }
 
 fn (self: Exchange) will_persist(framing: std::http::Framing) -> bool {
+    if self.poisoned {
+        return false;
+    }
     if self.served + 1 >= self.limits.max_requests {
         return false;
     }
@@ -1307,6 +1341,9 @@ fn delimited(framing: std::http::Framing) -> bool {
 }
 
 fn (self: Exchange) carries_another() -> bool {
+    if self.poisoned {
+        return false;
+    }
     if !self.answered or self.body_open {
         return false;
     }
@@ -1336,6 +1373,13 @@ pub fn (var self: Exchange) next_head(
     io: Io,
     allocator: Allocator
 ) -> std::http::Failure!bool {
+    if self.poisoned {
+        self.persisted = false;
+        if self.answered {
+            self.linger(io, allocator);
+        }
+        return false;
+    }
     if self.answered and is_raw_framing(self.framing) {
         return false;
     }
@@ -1381,8 +1425,12 @@ pub fn (var self: Exchange) next(
     if !arrived {
         return false;
     }
-    let _ = try self.take_whole_body(io, allocator, max);
-    return true;
+    if self.take_whole_body(io, allocator, max) |_| {
+        return true;
+    } else |failure| {
+        self.refuse_and_linger(io, allocator, failure);
+        return failure;
+    }
 }
 
 fn (var self: Exchange) take_whole_body(
@@ -1390,29 +1438,47 @@ fn (var self: Exchange) take_whole_body(
     allocator: Allocator,
     max: i64
 ) -> std::http::Failure!i64 {
-    let declared = try self.request.content_length();
-    if declared |length| {
-        if length > max {
-            return std::http::Error::BodyTooLarge;
+    if max < 0 {
+        self.poisoned = true;
+        self.persisted = false;
+        return std::http::Error::BodyTooLarge;
+    }
+    if self.reader.is_chunked() {
+        self.reader.set_chunk_limit(std::mem::Limit::Bytes(max));
+    } else {
+        let declared = try self.request.content_length();
+        if declared |length| {
+            if length > max {
+                self.poisoned = true;
+                self.persisted = false;
+                return std::http::Error::BodyTooLarge;
+            }
         }
     }
-    var got = try self.take_body_piece(io, allocator);
-    while got > 0 {
+    while true {
+        let remaining = max - self.body.len();
+        let step = if remaining >= 4095 { 4096 } else { remaining + 1 };
+        let got = try self.take_body_piece(io, allocator, step);
+        if got == 0 {
+            break;
+        }
         if self.body.len() > max {
+            self.poisoned = true;
+            self.persisted = false;
             return std::http::Error::BodyTooLarge;
         }
-        got = try self.take_body_piece(io, allocator);
     }
     return self.body.len();
 }
 
 fn (var self: Exchange) take_body_piece(
     io: Io,
-    allocator: Allocator
+    allocator: Allocator,
+    limit: i64
 ) -> std::http::Failure!i64 {
     var piece = std::string::new_alloc(allocator);
     defer piece.deinit(allocator);
-    let got = try self.read_into(io, allocator, var piece, 4096);
+    let got = try self.read_into(io, allocator, var piece, limit);
     try self.append_body(allocator, piece);
     return got;
 }
@@ -1430,6 +1496,9 @@ fn (var self: Exchange) reopen(
     io: Io,
     allocator: Allocator
 ) -> std::http::Failure!void {
+    if self.poisoned {
+        return std::http::Error::ExchangeUnfinished;
+    }
     self.served = self.served + 1;
     try self.reader.reopen(allocator);
     self.phase = std::http::Phase::ReadingHead;
@@ -1437,6 +1506,7 @@ fn (var self: Exchange) reopen(
     self.response.reset(allocator);
     self.body.clear();
     self.answered = false;
+    self.persisted = false;
     self.framing = std::http::Framing::Buffered;
     self.owed = 0;
     self.counting = false;
@@ -1463,17 +1533,25 @@ pub fn (var self: Exchange) write_all(
     bytes: []u8
 ) -> std::http::Failure!void {
     let count = std::mem::len(bytes);
-    if self.counting {
-        if count > self.owed {
-            return std::http::Error::ResponseOverrun;
-        }
-        self.owed = self.owed - count;
+    if self.counting and count > self.owed {
+        return std::http::Error::ResponseOverrun;
     }
     if self.body_open and is_chunked_framing(self.framing) {
-        try self.write_chunk(io, allocator, bytes, count);
+        if self.write_chunk(io, allocator, bytes, count) {} else |err| {
+            self.poisoned = true;
+            self.persisted = false;
+            return err;
+        }
         return;
     }
-    try self.reader.write_all(io, allocator, bytes);
+    if self.reader.write_all(io, allocator, bytes) {} else |err| {
+        self.poisoned = true;
+        self.persisted = false;
+        return err;
+    }
+    if self.counting {
+        self.owed = self.owed - count;
+    }
     return;
 }
 
@@ -1496,7 +1574,11 @@ pub fn (var self: Exchange) write_chunk(
     try out.append_bytes_alloc(allocator, bytes);
     try std::http::append_crlf(allocator, var out);
     let wire = out.as_bytes();
-    try self.reader.write_all(io, allocator, wire);
+    if self.reader.write_all(io, allocator, wire) {} else |err| {
+        self.poisoned = true;
+        self.persisted = false;
+        return err;
+    }
     return;
 }
 
@@ -1537,11 +1619,16 @@ pub fn (var self: Exchange) read_into(
     var out: std::string::String,
     max: i64
 ) -> std::http::Failure!i64 {
-    let count = try self.reader.read_into(io, allocator, var out, max);
-    if count == 0 {
-        try self.collect_trailers(allocator);
+    if self.reader.read_into(io, allocator, var out, max) |count| {
+        if count == 0 {
+            try self.collect_trailers(allocator);
+        }
+        return count;
+    } else |err| {
+        self.poisoned = true;
+        self.persisted = false;
+        return err;
     }
-    return count;
 }
 
 pub fn (var self: Exchange) read_ready_into(
@@ -1550,14 +1637,19 @@ pub fn (var self: Exchange) read_ready_into(
     var out: std::string::String,
     max: i64
 ) -> std::http::Failure!?i64 {
-    let count = try self.reader.read_ready_into(io, allocator, var out, max);
-    if count |got| {
-        if got == 0 {
-            try self.collect_trailers(allocator);
+    if self.reader.read_ready_into(io, allocator, var out, max) |count| {
+        if count |got| {
+            if got == 0 {
+                try self.collect_trailers(allocator);
+            }
+            return got;
         }
-        return got;
+        return null;
+    } else |err| {
+        self.poisoned = true;
+        self.persisted = false;
+        return err;
     }
-    return null;
 }
 
 fn (var self: Exchange) collect_trailers(
@@ -1599,12 +1691,12 @@ pub fn (move self: Exchange) deinit(allocator: Allocator) -> void {
 }
 
 pub fn (move self: Exchange) into_upgraded(allocator: Allocator) -> std::http::Failure!std::http::Connection {
-    if !self.answered or self.response.status().get() != 101 or !self.body_open or !is_raw_framing(self.framing) {
+    if self.poisoned or !self.answered or self.response.status().get() != 101 or !self.body_open or !is_raw_framing(self.framing) {
         self.deinit(allocator);
         return std::http::Error::ExchangeUnfinished;
     }
     return Connection {
-        upload_open: false, upload_remaining: 0,
+        upload_open: false, upload_remaining: 0, poisoned: false, close_after_body: false,
         reader: self.take_reader(allocator),
     };
 }
@@ -1651,6 +1743,8 @@ pub fn (var self: Exchange) refuse_status(
     allocator: Allocator,
     status: std::http::StatusCode
 ) -> void {
+    self.poisoned = true;
+    self.persisted = false;
     var out = std::string::new_alloc(allocator);
     defer out.deinit(allocator);
     var response = std::http::response_new(allocator);

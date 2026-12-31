@@ -43,6 +43,11 @@ fn (var self: ChunkState) finish() -> void {
     return;
 }
 
+fn (var self: ChunkState) set_limit(limit: std::mem::Limit) -> void {
+    self.limit = limit;
+    return;
+}
+
 fn (var self: ChunkState) take(
     allocator: Allocator,
     source: []u8,
@@ -105,11 +110,41 @@ fn (var self: ChunkState) take(
 fn (var self: ChunkState) read_header(
     source: []u8,
     at: i64,
-    _limits: std::http::Limits
+    limits: std::http::Limits
 ) -> std::http::Failure!std::http::ChunkTake {
-    let line_end = std::http::index_of(source, '\r', at) orelse
+    let length = std::mem::len(source);
+    let max_head = limits.max_head_bytes;
+    if max_head <= 0 {
+        return std::http::Error::HeadTooLarge;
+    }
+    var index = at;
+    var found_cr = false;
+    var line_end = at;
+    while index < length {
+        let byte = source[index];
+        if byte == '\n' {
+            return std::http::Error::MalformedChunk;
+        }
+        if byte == '\r' {
+            found_cr = true;
+            line_end = index;
+            break;
+        }
+        if index - at >= max_head {
+            return std::http::Error::HeadTooLarge;
+        }
+        index = index + 1;
+    }
+    if !found_cr {
+        if length - at + 2 > max_head {
+            return std::http::Error::HeadTooLarge;
+        }
         return ChunkTake { taken: 0, consumed: at, need_more: true };
-    if line_end + 1 >= std::mem::len(source) {
+    }
+    if line_end + 2 - at > max_head {
+        return std::http::Error::HeadTooLarge;
+    }
+    if line_end + 1 >= length {
         return ChunkTake { taken: 0, consumed: at, need_more: true };
     }
     if source[line_end + 1] != '\n' {
@@ -122,7 +157,10 @@ fn (var self: ChunkState) read_header(
         return ChunkTake { taken: 0, consumed: line_end + 2, need_more: false };
     }
     let ceiling = std::mem::limit_bytes(self.limit);
-    if ceiling >= 0 and self.seen + size > ceiling {
+    if ceiling >= 0 and size > ceiling - self.seen {
+        return std::http::Error::BodyTooLarge;
+    }
+    if size > 9223372036854775807 - self.seen {
         return std::http::Error::BodyTooLarge;
     }
     self.seen = self.seen + size;
@@ -132,24 +170,96 @@ fn (var self: ChunkState) read_header(
 }
 
 fn chunk_size(line: []u8) -> std::http::Failure!i64 {
-    var end = std::mem::len(line);
-    if std::http::index_of(line, ';', 0) |semicolon| {
-        end = semicolon;
+    let total = std::mem::len(line);
+    var index = 0;
+    var value: i64 = 0;
+    while index < total {
+        if std::http::hex_value(line[index]) |digit| {
+            if value > (9223372036854775807 - digit) / 16 {
+                return std::http::Error::MalformedChunk;
+            }
+            value = value * 16 + digit;
+            index = index + 1;
+        } else {
+            break;
+        }
     }
-    let digits = line[0..end];
-    let count = std::mem::len(digits);
-    if count == 0 or count > 15 {
+    if index == 0 {
         return std::http::Error::MalformedChunk;
     }
-    var value = 0;
-    var index = 0;
-    while index < count {
-        let digit = std::http::hex_value(digits[index]) orelse
-            return std::http::Error::MalformedChunk;
-        value = value * 16 + digit;
-        index = index + 1;
+    if index < total {
+        try validate_chunk_ext(line[index..total]);
     }
     return value;
+}
+
+fn validate_chunk_ext(ext: []u8) -> std::http::Failure!void {
+    let length = std::mem::len(ext);
+    var i = 0;
+    while i < length {
+        while i < length and std::http::is_space_or_tab(ext[i]) {
+            i = i + 1;
+        }
+        if i >= length or ext[i] != ';' {
+            return std::http::Error::MalformedChunk;
+        }
+        i = i + 1;
+        while i < length and std::http::is_space_or_tab(ext[i]) {
+            i = i + 1;
+        }
+        let name_start = i;
+        while i < length and std::http::is_token_byte(ext[i]) {
+            i = i + 1;
+        }
+        if i == name_start {
+            return std::http::Error::MalformedChunk;
+        }
+        var look = i;
+        while look < length and std::http::is_space_or_tab(ext[look]) {
+            look = look + 1;
+        }
+        if look < length and ext[look] == '=' {
+            i = look + 1;
+            while i < length and std::http::is_space_or_tab(ext[i]) {
+                i = i + 1;
+            }
+            if i < length and ext[i] == '\x22' {
+                i = i + 1;
+                var closed = false;
+                while i < length {
+                    let b = ext[i];
+                    if b == '\x5c' {
+                        i = i + 1;
+                        if i >= length or !std::http::is_value_byte(ext[i]) {
+                            return std::http::Error::MalformedChunk;
+                        }
+                        i = i + 1;
+                    } else if b == '\x22' {
+                        i = i + 1;
+                        closed = true;
+                        break;
+                    } else {
+                        if !std::http::is_value_byte(b) {
+                            return std::http::Error::MalformedChunk;
+                        }
+                        i = i + 1;
+                    }
+                }
+                if !closed {
+                    return std::http::Error::MalformedChunk;
+                }
+            } else {
+                let val_start = i;
+                while i < length and std::http::is_token_byte(ext[i]) {
+                    i = i + 1;
+                }
+                if i == val_start {
+                    return std::http::Error::MalformedChunk;
+                }
+            }
+        }
+    }
+    return;
 }
 
 fn chunked_framing(headers: std::http::Headers) -> std::http::Failure!bool {
@@ -159,13 +269,71 @@ fn chunked_framing(headers: std::http::Headers) -> std::http::Failure!bool {
     if headers.has("Content-Length") {
         return std::http::Error::ConflictingFraming;
     }
-    if headers.find("Transfer-Encoding") |field| {
-        let value = field.value.as_bytes();
-        let coding = std::http::trim_ows(value);
-        if !std::http::equal_ascii_fold(coding, "chunked") {
-            return std::http::Error::UnsupportedEncoding;
+    var codings = 0;
+    var has_unknown = false;
+    var index = 0;
+    while headers.at(index) |field| {
+        if std::http::equal_ascii_fold(field.name.as_bytes(), "Transfer-Encoding") {
+            let value = field.value.as_bytes();
+            let length = std::mem::len(value);
+            var start = 0;
+            while start <= length {
+                var end = start;
+                while end < length and value[end] != ',' {
+                    end = end + 1;
+                }
+                let coding = std::http::trim_ows(value[start..end]);
+                if std::mem::len(coding) == 0 {
+                    return std::http::Error::ConflictingFraming;
+                }
+                codings = codings + 1;
+                if !std::http::equal_ascii_fold(coding, "chunked") {
+                    has_unknown = true;
+                }
+                start = end + 1;
+            }
         }
-        return true;
+        index = index + 1;
     }
-    return false;
+    if has_unknown {
+        return std::http::Error::UnsupportedEncoding;
+    }
+    if codings != 1 {
+        return std::http::Error::ConflictingFraming;
+    }
+    return true;
+}
+
+fn content_length_headers(
+    headers: std::http::Headers,
+    malformed: std::http::Error
+) -> std::http::Failure!?i64 {
+    var found: ?i64 = null;
+    var index = 0;
+    while headers.at(index) |field| {
+        if std::http::equal_ascii_fold(field.name.as_bytes(), "Content-Length") {
+            let text = field.value.as_bytes();
+            let value = std::http::parse_decimal(text) orelse return malformed;
+            if found != null {
+                return std::http::Error::ConflictingFraming;
+            }
+            found = value;
+        }
+        index = index + 1;
+    }
+    return found;
+}
+
+fn validate_trailer_fields(trailers: std::http::Headers) -> std::http::Failure!void {
+    var index = 0;
+    while trailers.at(index) |field| {
+        let name = field.name.as_bytes();
+        if std::http::equal_ascii_fold(name, "Content-Length")
+            or std::http::equal_ascii_fold(name, "Transfer-Encoding")
+            or std::http::equal_ascii_fold(name, "Host") {
+            return std::http::Error::MalformedChunk;
+        }
+        index = index + 1;
+    }
+    return;
 }

@@ -269,6 +269,30 @@ pub fn (self: Cache) finish_artifact(
     return self.enforce_limit_after_for(io, var r, added, pending.input.key.as_bytes());
 }
 
+fn rename_cache_file(io: Io, from: []u8, to: []u8) -> Error!void {
+    if fs::rename(io, from, to) {
+        return;
+    } else |err| {
+        comptime if std::target::is_windows() {
+            if err == fs::Error::PermissionDenied {
+                var attempt = 0;
+                while attempt < 5 {
+                    attempt = attempt + 1;
+                    time::sleep(io, time::millis(10 * attempt));
+                    if fs::rename(io, from, to) {
+                        return;
+                    } else |retry_err| {
+                        if retry_err != fs::Error::PermissionDenied {
+                            return retry_err;
+                        }
+                    }
+                }
+            }
+        }
+        return err;
+    }
+}
+
 fn (self: Cache) install_artifact(
     io: Io,
     var r: mem::Region,
@@ -284,10 +308,10 @@ fn (self: Cache) install_artifact(
         let source_bytes = source.as_bytes();
         let destination_bytes = destination.as_bytes();
         let sidecar_info = try fs::metadata(io, source_bytes);
-        try fs::rename(io, source_bytes, destination_bytes);
+        try rename_cache_file(io, source_bytes, destination_bytes);
         size = size + sidecar_info.size;
     }
-    try fs::rename(io, scratch_bytes, output_bytes);
+    try rename_cache_file(io, scratch_bytes, output_bytes);
     let stored_bytes = pending.stored.as_bytes();
     try self.write_meta(io, var r, pending.input, stored_bytes, size);
     return size;
@@ -301,7 +325,7 @@ fn (self: Cache) mark_used(io: Io, var r: mem::Region, key: string::String) -> E
             append_now(io, var scratch, var stamp);
             let created = entry.created_at.as_bytes();
             let stamp_bytes = stamp.as_bytes();
-            return self.write_entry(io, var scratch, entry, created, stamp_bytes);
+            if self.write_entry(io, var scratch, entry, created, stamp_bytes) {} else |_| {}
         }
     }
     return;
@@ -467,12 +491,20 @@ fn (self: Cache) write_fields(
         scratch_name.append_bytes(var scratch, key_bytes);
         scratch_name.append_byte(var scratch, '-');
         stdfmt::append_i64(var scratch, var scratch_name, fsutil::current_pid());
+        scratch_name.append_byte(var scratch, '-');
+        stdfmt::append_i64(var scratch, var scratch_name, time::monotonic_millis(io));
         scratch_name.append_bytes(var scratch, ".tmp");
         let scratch_path = self.output_path_of(var scratch, scratch_name);
         let scratch_bytes = scratch_path.as_bytes();
         let text = out.as_bytes();
-        try fs::write_file(io, scratch_bytes, text);
-        try fs::rename(io, scratch_bytes, meta_bytes);
+        if fs::write_file(io, scratch_bytes, text) {} else |err| {
+            if fs::remove_file(io, scratch_bytes) {} else |_| {}
+            return err;
+        }
+        if rename_cache_file(io, scratch_bytes, meta_bytes) {} else |err| {
+            if fs::remove_file(io, scratch_bytes) {} else |_| {}
+            return err;
+        }
     }
     return;
 }
@@ -616,6 +648,12 @@ fn append_entry_at(
             match err {
                 NotFound => return,
                 LimitExceeded => return,
+                PermissionDenied => {
+                    comptime if std::target::is_windows() {
+                        return;
+                    }
+                    return err;
+                },
                 _ => return err,
             }
         }

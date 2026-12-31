@@ -59,13 +59,7 @@ pub fn (move self: Request) deinit(allocator: Allocator) -> void {
 /// not the same as zero: a request with no Content-Length and no body is
 /// complete, and one whose Content-Length cannot be read is malformed.
 pub fn (self: Request) content_length() -> std::http::Failure!?i64 {
-    if self.headers.find("Content-Length") |field| {
-        let text = field.value.as_bytes();
-        let value = std::http::parse_decimal(text) orelse
-            return std::http::Error::MalformedRequest;
-        return value;
-    }
-    return null;
+    return std::http::content_length_headers(self.headers, std::http::Error::MalformedRequest);
 }
 
 /// path_of is the target up to the first `?`. The target is what the client
@@ -131,8 +125,22 @@ fn parse_request_head_into(
     head: []u8,
     limits: std::http::Limits
 ) -> std::http::Failure!void {
+    if std::mem::len(head) > limits.max_head_bytes {
+        return std::http::Error::HeadTooLarge;
+    }
     let after_line = try parse_request_line(allocator, var request, head);
-    try parse_header_fields(allocator, var request.headers, head, after_line, limits);
+    try parse_header_fields_with(allocator, var request.headers, head, after_line, limits, std::http::Error::MalformedRequest);
+    var host_count = 0;
+    var index = 0;
+    while request.headers.at(index) |field| {
+        if std::http::equal_ascii_fold(field.name.as_bytes(), "Host") {
+            host_count = host_count + 1;
+            if host_count > 1 {
+                return std::http::Error::MalformedRequest;
+            }
+        }
+        index = index + 1;
+    }
     return;
 }
 
@@ -161,6 +169,9 @@ fn parse_request_line(
         return std::http::Error::MalformedRequest;
     }
     let line = head[0..line_end];
+    if std::http::index_of(line, '\n', 0) != null {
+        return std::http::Error::MalformedRequest;
+    }
     let first_space = std::http::index_of(line, ' ', 0) orelse
         return std::http::Error::MalformedRequest;
     let second_space = std::http::index_of(line, ' ', first_space + 1) orelse
@@ -190,7 +201,8 @@ fn parse_version(text: []u8) -> std::http::Failure!std::http::Version {
     if std::mem::equal_bytes(text, "HTTP/1.0") {
         return std::http::Version::Http10;
     }
-    if std::mem::starts_with(text, "HTTP/") {
+    if std::mem::len(text) == 8 and std::mem::starts_with(text, "HTTP/")
+        and std::http::is_digit(text[5]) and text[6] == '.' and std::http::is_digit(text[7]) {
         return std::http::Error::UnsupportedVersion;
     }
     return std::http::Error::MalformedRequest;
@@ -201,7 +213,7 @@ fn valid_target(target: []u8) -> bool {
     var index = 0;
     while index < length {
         let byte = target[index];
-        if byte <= ' ' or byte == 127 {
+        if byte <= ' ' or byte >= 127 {
             return false;
         }
         index = index + 1;
@@ -209,54 +221,62 @@ fn valid_target(target: []u8) -> bool {
     return true;
 }
 
-fn parse_header_fields(
+fn parse_header_fields_with(
     allocator: Allocator,
     var headers: std::http::Headers,
     head: []u8,
     from: i64,
-    limits: std::http::Limits
+    limits: std::http::Limits,
+    malformed: std::http::Error
 ) -> std::http::Failure!void {
     var cursor = from;
     var count = 0;
     let length = std::mem::len(head);
     while cursor < length {
         let line_end = std::http::index_of(head, '\r', cursor) orelse
-            return std::http::Error::MalformedRequest;
+            return malformed;
         if line_end + 1 >= length or head[line_end + 1] != '\n' {
-            return std::http::Error::MalformedRequest;
+            return malformed;
         }
         if line_end == cursor {
+            if line_end + 2 != length {
+                return malformed;
+            }
             return;
         }
         if count >= limits.max_headers {
             return std::http::Error::HeadTooLarge;
         }
         let line = head[cursor..line_end];
-        try parse_field(allocator, var headers, line);
+        try parse_field_with(allocator, var headers, line, malformed);
         count = count + 1;
         cursor = line_end + 2;
     }
-    return;
+    return malformed;
 }
 
-fn parse_field(
+fn parse_field_with(
     allocator: Allocator,
     var headers: std::http::Headers,
-    line: []u8
+    line: []u8,
+    malformed: std::http::Error
 ) -> std::http::Failure!void {
+    if std::http::index_of(line, '\n', 0) != null {
+        return malformed;
+    }
     if std::http::is_space_or_tab(line[0]) {
-        return std::http::Error::MalformedRequest;
+        return malformed;
     }
     let colon = std::http::index_of(line, ':', 0) orelse
-        return std::http::Error::MalformedRequest;
+        return malformed;
     let name = line[0..colon];
     if !std::http::valid_field_name(name) {
-        return std::http::Error::MalformedRequest;
+        return malformed;
     }
     let raw = line[colon + 1..std::mem::len(line)];
     let value = trim_ows(raw);
     if !std::http::valid_field_value(value) {
-        return std::http::Error::MalformedRequest;
+        return malformed;
     }
     try headers.add_unchecked(allocator, name, value);
     return;

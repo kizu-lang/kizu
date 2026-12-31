@@ -1,0 +1,547 @@
+spec Http1Framing
+
+enum ConnPhase { Head, BodyLength, BodyChunkHead, BodyChunkData, BodyTrailers, Done, Error, Closed }
+enum FramingKind { None, ContentLength, Chunked }
+enum ErrorKind { None, ConflictingFraming, HeadTooLarge, MalformedChunk, MalformedHeader, BodyTooLarge }
+
+const MaxHeadBytes: int
+const MaxBodyBytes: int
+const MaxRequests: int
+const AllowTeAndCl: bool
+const AllowChunkHeaderOverflow: bool
+const AllowBareLfChunkExt: bool
+const AllowDupClMismatch: bool
+const AllowReuseAfterError: bool
+const AllowHeaderCrlfInjection: bool
+
+var phase: ConnPhase
+var framing: FramingKind
+var keep_alive: bool
+var requests_completed: int
+var cl_count: int
+var cl_value: int
+var cl_mismatch: bool
+var cl_remaining: int
+var has_te_chunked: bool
+var head_bytes: int
+var body_bytes: int
+var chunk_remaining: int
+var chunk_ext_valid_seen: bool
+var chunk_ext_bare_lf: bool
+var header_crlf_injected: bool
+var framing_error_seen: bool
+var reused_after_error: bool
+var last_error: ErrorKind
+var saw_cl_request: bool
+var saw_chunked_with_ext_and_trailers: bool
+
+def in_accepted_message(p: ConnPhase) -> bool {
+    p == ConnPhase::BodyLength
+        or p == ConnPhase::BodyChunkHead
+        or p == ConnPhase::BodyChunkData
+        or p == ConnPhase::BodyTrailers
+        or p == ConnPhase::Done
+}
+
+init {
+    phase == ConnPhase::Head
+    framing == FramingKind::None
+    keep_alive == true
+    requests_completed == 0
+    cl_count == 0
+    cl_value == -1
+    cl_mismatch == false
+    cl_remaining == 0
+    has_te_chunked == false
+    head_bytes == 0
+    body_bytes == 0
+    chunk_remaining == 0
+    chunk_ext_valid_seen == false
+    chunk_ext_bare_lf == false
+    header_crlf_injected == false
+    framing_error_seen == false
+    reused_after_error == false
+    last_error == ErrorKind::None
+    saw_cl_request == false
+    saw_chunked_with_ext_and_trailers == false
+}
+
+action add_content_length(len: int) {
+    require phase == ConnPhase::Head and head_bytes < MaxHeadBytes and cl_count < 2
+    require len >= 0 and len <= MaxBodyBytes
+    if cl_count == 0 {
+        cl_count' = 1
+        cl_value' = len
+        head_bytes' = head_bytes + 1
+    } else if AllowDupClMismatch and len != cl_value {
+        cl_count' = 2
+        cl_mismatch' = true
+        head_bytes' = head_bytes + 1
+    } else {
+        phase' = ConnPhase::Error
+        framing' = FramingKind::None
+        keep_alive' = false
+        cl_count' = 0
+        cl_value' = -1
+        cl_mismatch' = false
+        cl_remaining' = 0
+        has_te_chunked' = false
+        head_bytes' = 0
+        body_bytes' = 0
+        chunk_remaining' = 0
+        chunk_ext_valid_seen' = false
+        framing_error_seen' = true
+        last_error' = ErrorKind::ConflictingFraming
+    }
+}
+
+action add_transfer_encoding_chunked {
+    require phase == ConnPhase::Head and head_bytes < MaxHeadBytes
+    if has_te_chunked {
+        phase' = ConnPhase::Error
+        framing' = FramingKind::None
+        keep_alive' = false
+        cl_count' = 0
+        cl_value' = -1
+        cl_mismatch' = false
+        cl_remaining' = 0
+        has_te_chunked' = false
+        head_bytes' = 0
+        body_bytes' = 0
+        chunk_remaining' = 0
+        chunk_ext_valid_seen' = false
+        framing_error_seen' = true
+        last_error' = ErrorKind::ConflictingFraming
+    } else {
+        has_te_chunked' = true
+        head_bytes' = head_bytes + 1
+    }
+}
+
+action add_header_with_crlf {
+    require phase == ConnPhase::Head and head_bytes < MaxHeadBytes
+    if AllowHeaderCrlfInjection {
+        header_crlf_injected' = true
+        head_bytes' = head_bytes + 1
+    } else {
+        phase' = ConnPhase::Error
+        framing' = FramingKind::None
+        keep_alive' = false
+        cl_count' = 0
+        cl_value' = -1
+        cl_mismatch' = false
+        cl_remaining' = 0
+        has_te_chunked' = false
+        head_bytes' = 0
+        body_bytes' = 0
+        chunk_remaining' = 0
+        chunk_ext_valid_seen' = false
+        framing_error_seen' = true
+        last_error' = ErrorKind::MalformedHeader
+    }
+}
+
+action set_connection_close {
+    require phase == ConnPhase::Head and keep_alive and head_bytes < MaxHeadBytes
+    keep_alive' = false
+    head_bytes' = head_bytes + 1
+}
+
+action exceed_request_head_limit {
+    require phase == ConnPhase::Head and head_bytes == MaxHeadBytes
+    phase' = ConnPhase::Error
+    framing' = FramingKind::None
+    keep_alive' = false
+    cl_count' = 0
+    cl_value' = -1
+    cl_mismatch' = false
+    cl_remaining' = 0
+    has_te_chunked' = false
+    head_bytes' = 0
+    body_bytes' = 0
+    chunk_remaining' = 0
+    chunk_ext_valid_seen' = false
+    framing_error_seen' = true
+    last_error' = ErrorKind::HeadTooLarge
+}
+
+action finish_head {
+    require phase == ConnPhase::Head
+    if has_te_chunked and cl_count > 0 {
+        if AllowTeAndCl {
+            framing' = FramingKind::Chunked
+            phase' = ConnPhase::BodyChunkHead
+            head_bytes' = 0
+            body_bytes' = 0
+        } else {
+            phase' = ConnPhase::Error
+            framing' = FramingKind::None
+            keep_alive' = false
+            cl_count' = 0
+            cl_value' = -1
+            cl_mismatch' = false
+            cl_remaining' = 0
+            has_te_chunked' = false
+            head_bytes' = 0
+            body_bytes' = 0
+            chunk_remaining' = 0
+            chunk_ext_valid_seen' = false
+            framing_error_seen' = true
+            last_error' = ErrorKind::ConflictingFraming
+        }
+    } else if has_te_chunked {
+        framing' = FramingKind::Chunked
+        phase' = ConnPhase::BodyChunkHead
+        head_bytes' = 0
+        body_bytes' = 0
+    } else if cl_count > 0 {
+        framing' = FramingKind::ContentLength
+        head_bytes' = 0
+        body_bytes' = 0
+        if cl_value == 0 {
+            phase' = ConnPhase::Done
+            requests_completed' = requests_completed + 1
+            saw_cl_request' = true
+        } else {
+            phase' = ConnPhase::BodyLength
+            cl_remaining' = cl_value
+        }
+    } else {
+        framing' = FramingKind::None
+        head_bytes' = 0
+        body_bytes' = 0
+        phase' = ConnPhase::Done
+        requests_completed' = requests_completed + 1
+    }
+}
+
+action read_length_byte {
+    require phase == ConnPhase::BodyLength and cl_remaining > 0
+    body_bytes' = body_bytes + 1
+    cl_remaining' = cl_remaining - 1
+    if cl_remaining == 1 {
+        phase' = ConnPhase::Done
+        requests_completed' = requests_completed + 1
+        saw_cl_request' = true
+    }
+}
+
+action feed_chunk_head_byte {
+    require phase == ConnPhase::BodyChunkHead and head_bytes <= MaxHeadBytes
+    if head_bytes == MaxHeadBytes {
+        if AllowChunkHeaderOverflow {
+            head_bytes' = head_bytes + 1
+        } else {
+            phase' = ConnPhase::Error
+            framing' = FramingKind::None
+            keep_alive' = false
+            cl_count' = 0
+            cl_value' = -1
+            cl_mismatch' = false
+            cl_remaining' = 0
+            has_te_chunked' = false
+            head_bytes' = 0
+            body_bytes' = 0
+            chunk_remaining' = 0
+            chunk_ext_valid_seen' = false
+            framing_error_seen' = true
+            last_error' = ErrorKind::HeadTooLarge
+        }
+    } else {
+        head_bytes' = head_bytes + 1
+    }
+}
+
+action parse_chunk_header(size: int, ext: int) {
+    require phase == ConnPhase::BodyChunkHead
+    require size >= 0 and size <= MaxBodyBytes
+    require ext >= 0 and ext <= 2
+    if ext == 2 {
+        if AllowBareLfChunkExt {
+            chunk_ext_bare_lf' = true
+            if body_bytes + size > MaxBodyBytes {
+                phase' = ConnPhase::Error
+                framing' = FramingKind::None
+                keep_alive' = false
+                cl_count' = 0
+                cl_value' = -1
+                cl_mismatch' = false
+                cl_remaining' = 0
+                has_te_chunked' = false
+                head_bytes' = 0
+                body_bytes' = 0
+                chunk_remaining' = 0
+                chunk_ext_valid_seen' = false
+                framing_error_seen' = true
+                last_error' = ErrorKind::BodyTooLarge
+            } else if size == 0 {
+                phase' = ConnPhase::BodyTrailers
+                head_bytes' = 0
+            } else {
+                phase' = ConnPhase::BodyChunkData
+                chunk_remaining' = size
+                head_bytes' = 0
+            }
+        } else {
+            phase' = ConnPhase::Error
+            framing' = FramingKind::None
+            keep_alive' = false
+            cl_count' = 0
+            cl_value' = -1
+            cl_mismatch' = false
+            cl_remaining' = 0
+            has_te_chunked' = false
+            head_bytes' = 0
+            body_bytes' = 0
+            chunk_remaining' = 0
+            chunk_ext_valid_seen' = false
+            framing_error_seen' = true
+            last_error' = ErrorKind::MalformedChunk
+        }
+    } else if body_bytes + size > MaxBodyBytes {
+        phase' = ConnPhase::Error
+        framing' = FramingKind::None
+        keep_alive' = false
+        cl_count' = 0
+        cl_value' = -1
+        cl_mismatch' = false
+        cl_remaining' = 0
+        has_te_chunked' = false
+        head_bytes' = 0
+        body_bytes' = 0
+        chunk_remaining' = 0
+        chunk_ext_valid_seen' = false
+        framing_error_seen' = true
+        last_error' = ErrorKind::BodyTooLarge
+    } else if size == 0 {
+        phase' = ConnPhase::BodyTrailers
+        head_bytes' = 0
+        if ext == 1 {
+            chunk_ext_valid_seen' = true
+        }
+    } else {
+        phase' = ConnPhase::BodyChunkData
+        chunk_remaining' = size
+        head_bytes' = 0
+        if ext == 1 {
+            chunk_ext_valid_seen' = true
+        }
+    }
+}
+
+action read_chunk_data_byte {
+    require phase == ConnPhase::BodyChunkData and chunk_remaining > 0
+    body_bytes' = body_bytes + 1
+    chunk_remaining' = chunk_remaining - 1
+    if chunk_remaining == 1 {
+        phase' = ConnPhase::BodyChunkHead
+        head_bytes' = 0
+    }
+}
+
+action add_trailer_header(forbidden: int) {
+    require phase == ConnPhase::BodyTrailers and forbidden >= 0 and forbidden <= 1
+    if forbidden == 1 {
+        phase' = ConnPhase::Error
+        framing' = FramingKind::None
+        keep_alive' = false
+        cl_count' = 0
+        cl_value' = -1
+        cl_mismatch' = false
+        cl_remaining' = 0
+        has_te_chunked' = false
+        head_bytes' = 0
+        body_bytes' = 0
+        chunk_remaining' = 0
+        chunk_ext_valid_seen' = false
+        framing_error_seen' = true
+        last_error' = ErrorKind::MalformedChunk
+    } else if head_bytes == MaxHeadBytes {
+        phase' = ConnPhase::Error
+        framing' = FramingKind::None
+        keep_alive' = false
+        cl_count' = 0
+        cl_value' = -1
+        cl_mismatch' = false
+        cl_remaining' = 0
+        has_te_chunked' = false
+        head_bytes' = 0
+        body_bytes' = 0
+        chunk_remaining' = 0
+        chunk_ext_valid_seen' = false
+        framing_error_seen' = true
+        last_error' = ErrorKind::HeadTooLarge
+    } else {
+        head_bytes' = head_bytes + 1
+    }
+}
+
+action finish_trailers {
+    require phase == ConnPhase::BodyTrailers
+    if chunk_ext_valid_seen and head_bytes > 0 {
+        saw_chunked_with_ext_and_trailers' = true
+    }
+    phase' = ConnPhase::Done
+    head_bytes' = 0
+    requests_completed' = requests_completed + 1
+}
+
+action reuse_connection {
+    require requests_completed < MaxRequests
+    require (phase == ConnPhase::Done and keep_alive and !framing_error_seen)
+        or (AllowReuseAfterError and phase == ConnPhase::Error)
+    if phase == ConnPhase::Error {
+        reused_after_error' = true
+        keep_alive' = true
+    }
+    phase' = ConnPhase::Head
+    framing' = FramingKind::None
+    cl_count' = 0
+    cl_value' = -1
+    cl_mismatch' = false
+    cl_remaining' = 0
+    has_te_chunked' = false
+    head_bytes' = 0
+    body_bytes' = 0
+    chunk_remaining' = 0
+    chunk_ext_valid_seen' = false
+}
+
+action close_connection {
+    require phase == ConnPhase::Done or phase == ConnPhase::Error
+    phase' = ConnPhase::Closed
+    framing' = FramingKind::None
+    keep_alive' = false
+    cl_count' = 0
+    cl_value' = -1
+    cl_mismatch' = false
+    cl_remaining' = 0
+    has_te_chunked' = false
+    head_bytes' = 0
+    body_bytes' = 0
+    chunk_remaining' = 0
+    chunk_ext_valid_seen' = false
+}
+
+invariant type_ok {
+    requests_completed >= 0 and requests_completed <= MaxRequests
+    and cl_count >= 0 and cl_count <= 2
+    and cl_value >= -1 and cl_value <= MaxBodyBytes
+    and cl_remaining >= 0 and cl_remaining <= MaxBodyBytes
+    and head_bytes >= 0 and head_bytes <= MaxHeadBytes + 1
+    and body_bytes >= 0 and body_bytes <= MaxBodyBytes
+    and chunk_remaining >= 0 and chunk_remaining <= MaxBodyBytes
+}
+
+invariant http1_single_framing_unambiguous {
+    !cl_mismatch
+    and (in_accepted_message(phase) => (
+        (framing == FramingKind::Chunked => (has_te_chunked and cl_count == 0))
+        and (framing == FramingKind::ContentLength => (!has_te_chunked and cl_count == 1))
+        and (framing == FramingKind::None => (!has_te_chunked and cl_count == 0))
+    ))
+}
+
+invariant no_te_cl_smuggling {
+    in_accepted_message(phase) => !(has_te_chunked and cl_count > 0)
+}
+
+invariant no_unbounded_chunk_header {
+    head_bytes <= MaxHeadBytes
+}
+
+invariant no_bare_lf_in_chunk_ext {
+    !chunk_ext_bare_lf
+}
+
+invariant no_keepalive_after_framing_error {
+    (framing_error_seen => !keep_alive)
+    and !reused_after_error
+}
+
+invariant no_header_crlf_injection {
+    !header_crlf_injected
+}
+
+invariant body_within_limit {
+    body_bytes <= MaxBodyBytes
+    and body_bytes + cl_remaining <= MaxBodyBytes
+    and body_bytes + chunk_remaining <= MaxBodyBytes
+}
+
+reach keepalive_cl_then_chunked {
+    phase == ConnPhase::Done
+    and framing == FramingKind::Chunked
+    and saw_cl_request
+    and requests_completed == MaxRequests
+}
+
+reach chunked_with_ext_and_trailers {
+    phase == ConnPhase::Done
+    and saw_chunked_with_ext_and_trailers
+}
+
+reach te_cl_rejected_and_closed {
+    phase == ConnPhase::Closed
+    and framing_error_seen
+    and last_error == ErrorKind::ConflictingFraming
+}
+
+reach chunk_head_limit_rejected {
+    phase == ConnPhase::Error
+    and framing_error_seen
+    and last_error == ErrorKind::HeadTooLarge
+}
+
+reach bare_lf_chunk_ext_rejected {
+    phase == ConnPhase::Error
+    and framing_error_seen
+    and last_error == ErrorKind::MalformedChunk
+}
+
+explore {
+    MaxHeadBytes = 3
+    MaxBodyBytes = 2
+    MaxRequests = 2
+    AllowTeAndCl = false
+    AllowChunkHeaderOverflow = false
+    AllowBareLfChunkExt = false
+    AllowDupClMismatch = false
+    AllowReuseAfterError = false
+    AllowHeaderCrlfInjection = false
+    len in 0..2
+    size in 0..2
+    ext in 0..2
+    forbidden in 0..1
+    max_states = 500000
+}
+
+mutant allow_te_and_cl {
+    override const AllowTeAndCl = true
+    expect_fail no_te_cl_smuggling
+}
+
+mutant allow_chunk_header_overflow {
+    override const AllowChunkHeaderOverflow = true
+    expect_fail no_unbounded_chunk_header
+}
+
+mutant allow_bare_lf_chunk_ext {
+    override const AllowBareLfChunkExt = true
+    expect_fail no_bare_lf_in_chunk_ext
+}
+
+mutant allow_dup_cl_mismatch {
+    override const AllowDupClMismatch = true
+    expect_fail http1_single_framing_unambiguous
+}
+
+mutant allow_reuse_after_error {
+    override const AllowReuseAfterError = true
+    expect_fail no_keepalive_after_framing_error
+}
+
+mutant allow_header_crlf_injection {
+    override const AllowHeaderCrlfInjection = true
+    expect_fail no_header_crlf_injection
+}
