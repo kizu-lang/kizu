@@ -1,7 +1,9 @@
 import std::array;
+import std::fs;
 import std::io;
 import std::mem;
 import std::meta;
+import std::net;
 import std::string;
 import std::sync;
 import std::testing;
@@ -858,6 +860,325 @@ test "multi-waiter timeout forwards single wake to remaining parked peer" {
         }
     }
     testing::expect_equal<u32>(1, tx_ctx.long_sent.load(sync::Ordering::Acquire));
+}
+
+resource struct TrackedDrop {
+    counter_addr: usize,
+}
+
+pub fn (move self: TrackedDrop) deinit() -> void {
+    let counter = unsafe ptr_from_int<ptr<i64>>(self.counter_addr);
+    unsafe counter.* = unsafe counter.* + 1;
+}
+
+struct TrackedOwned {
+    counter_addr: usize,
+    text: string::String,
+}
+
+pub fn (move self: TrackedOwned) deinit(allocator: Allocator) -> void {
+    self.text.deinit(allocator);
+    let counter = unsafe ptr_from_int<ptr<i64>>(self.counter_addr);
+    unsafe counter.* = unsafe counter.* + 1;
+}
+
+struct ZeroArgOwned {
+    counter_addr: usize,
+}
+
+pub fn (move self: ZeroArgOwned) deinit() -> void {
+    let counter = unsafe ptr_from_int<ptr<i64>>(self.counter_addr);
+    unsafe counter.* = unsafe counter.* + 1;
+}
+
+struct TrackedComposite {
+    label: string::String,
+    numbers: array::Array<i64>,
+    pair: [2]?TrackedOwned,
+    tail: ZeroArgOwned,
+}
+
+test "channel drop drains buffered strings, arrays, files, fixed buffers, and tracked resources" {
+    let allocator = mem::page_allocator();
+    testing::expect(meta::has_deinit<string::String>());
+    testing::expect(meta::has_deinit<array::Array<i64>>());
+    testing::expect(meta::has_deinit<fs::File>());
+    testing::expect(meta::has_deinit<[2]?string::String>());
+    testing::expect(meta::has_deinit<[2]string::String>());
+    testing::expect(meta::has_deinit<sync::Mutex<i64>>());
+    testing::expect(!meta::has_deinit<sync::Mutex<string::String>>());
+    testing::expect(!meta::has_deinit<ChannelToken>());
+    testing::expect(!meta::has_deinit<i64>());
+
+    var drops = [1]i64{ 0 };
+    var addr: usize = 0;
+    {
+        let view = drops.as_mut_slice();
+        addr = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    }
+
+    {
+        let ch = try sync::channel<string::String>(allocator, 3);
+        let tx = move ch.tx;
+        let rx = move ch.rx;
+        errdefer tx.deinit(allocator);
+        errdefer rx.deinit(allocator);
+        for 0..3 |_| {
+            let s = try string::from_bytes_alloc(allocator, "wrapped");
+            let outcome = tx.try_send_owned(move s);
+            match outcome {
+                Sent => {},
+                Full(v) => {
+                    v.deinit(allocator);
+                    testing::fail("unexpected full");
+                },
+                Closed(v) => {
+                    v.deinit(allocator);
+                    testing::fail("unexpected closed");
+                },
+            }
+        }
+        if rx.try_recv() |first| {
+            first.deinit(allocator);
+        } else |_| {
+            testing::fail("expected first string");
+        }
+        let extra = try string::from_bytes_alloc(allocator, "tail");
+        let wrap_out = tx.try_send_owned(move extra);
+        match wrap_out {
+            Sent => {},
+            Full(v) => {
+                v.deinit(allocator);
+                testing::fail("unexpected full on wrap");
+            },
+            Closed(v) => {
+                v.deinit(allocator);
+                testing::fail("unexpected closed on wrap");
+            },
+        }
+        tx.deinit(allocator);
+        rx.deinit(allocator);
+    }
+
+    {
+        let ch = try sync::channel<array::Array<i64>>(allocator, 2);
+        let tx = move ch.tx;
+        let rx = move ch.rx;
+        errdefer tx.deinit(allocator);
+        errdefer rx.deinit(allocator);
+        for 0..2 |i| {
+            var a = array::new_alloc<i64>(allocator);
+            errdefer a.deinit(allocator);
+            try a.push_alloc(allocator, i);
+            let outcome = tx.try_send_owned(move a);
+            match outcome {
+                Sent => {},
+                Full(v) => {
+                    v.deinit(allocator);
+                    testing::fail("unexpected full array");
+                },
+                Closed(v) => {
+                    v.deinit(allocator);
+                    testing::fail("unexpected closed array");
+                },
+            }
+        }
+        rx.deinit(allocator);
+        tx.deinit(allocator);
+    }
+
+    {
+        let ch = try sync::channel<net::TcpListener>(allocator, 1);
+        let tx = move ch.tx;
+        let rx = move ch.rx;
+        errdefer tx.deinit(allocator);
+        errdefer rx.deinit(allocator);
+        let listener = try net::tcp_listen(io::blocking(), "127.0.0.1:0");
+        let outcome = tx.try_send_owned(move listener);
+        match outcome {
+            Sent => {},
+            Full(v) => {
+                v.deinit();
+                testing::fail("unexpected full listener");
+            },
+            Closed(v) => {
+                v.deinit();
+                testing::fail("unexpected closed listener");
+            },
+        }
+        tx.deinit(allocator);
+        rx.deinit(allocator);
+    }
+
+    {
+        let ch = try sync::channel<TrackedDrop>(allocator, 3);
+        let tx = move ch.tx;
+        let rx = move ch.rx;
+        for 0..3 |_| {
+            let outcome = tx.try_send_owned(TrackedDrop { counter_addr: addr });
+            match outcome {
+                Sent => {},
+                Full(v) => {
+                    v.deinit();
+                    testing::fail("unexpected full drop");
+                },
+                Closed(v) => {
+                    v.deinit();
+                    testing::fail("unexpected closed drop");
+                },
+            }
+        }
+        if rx.try_recv() |one| {
+            one.deinit();
+        } else |_| {
+            testing::fail("expected first drop item");
+        }
+        let wrap_drop = tx.try_send_owned(TrackedDrop { counter_addr: addr });
+        match wrap_drop {
+            Sent => {},
+            Full(v) => {
+                v.deinit();
+                testing::fail("unexpected full wrap drop");
+            },
+            Closed(v) => {
+                v.deinit();
+                testing::fail("unexpected closed wrap drop");
+            },
+        }
+        rx.deinit(allocator);
+        testing::expect_equal<i64>(4, drops[0]);
+        tx.deinit(allocator);
+    }
+
+    {
+        let ch = try sync::channel<[2]?TrackedOwned>(allocator, 2);
+        let tx = move ch.tx;
+        let rx = move ch.rx;
+        errdefer tx.deinit(allocator);
+        errdefer rx.deinit(allocator);
+        for 0..2 |_| {
+            let first = TrackedOwned { counter_addr: addr, text: try string::from_bytes_alloc(allocator, "first") };
+            errdefer first.deinit(allocator);
+            let second = TrackedOwned { counter_addr: addr, text: try string::from_bytes_alloc(allocator, "second") };
+            let pair = [2]?TrackedOwned { move first, move second };
+            let outcome = tx.try_send_owned(move pair);
+            match outcome {
+                Sent => {},
+                Full(v) => {
+                    mem::release_owned<[2]?TrackedOwned>(allocator, move v);
+                    testing::fail("unexpected full pair");
+                },
+                Closed(v) => {
+                    mem::release_owned<[2]?TrackedOwned>(allocator, move v);
+                    testing::fail("unexpected closed pair");
+                },
+            }
+        }
+        tx.deinit(allocator);
+        rx.deinit(allocator);
+        testing::expect_equal<i64>(8, drops[0]);
+    }
+
+    {
+        let ch = try sync::channel<[2]?TrackedDrop>(allocator, 2);
+        let tx = move ch.tx;
+        let rx = move ch.rx;
+        let first_pair = [2]?TrackedDrop { TrackedDrop { counter_addr: addr }, null };
+        let out1 = tx.try_send_owned(move first_pair);
+        match out1 {
+            Sent => {},
+            Full(v) => {
+                mem::release_owned<[2]?TrackedDrop>(allocator, move v);
+                testing::fail("unexpected full drop pair");
+            },
+            Closed(v) => {
+                mem::release_owned<[2]?TrackedDrop>(allocator, move v);
+                testing::fail("unexpected closed drop pair");
+            },
+        }
+        let second_pair = [2]?TrackedDrop { TrackedDrop { counter_addr: addr }, TrackedDrop { counter_addr: addr } };
+        let out2 = tx.try_send_owned(move second_pair);
+        match out2 {
+            Sent => {},
+            Full(v) => {
+                mem::release_owned<[2]?TrackedDrop>(allocator, move v);
+                testing::fail("unexpected full drop pair 2");
+            },
+            Closed(v) => {
+                mem::release_owned<[2]?TrackedDrop>(allocator, move v);
+                testing::fail("unexpected closed drop pair 2");
+            },
+        }
+        rx.deinit(allocator);
+        tx.deinit(allocator);
+        testing::expect_equal<i64>(11, drops[0]);
+    }
+
+    {
+        let ch = try sync::channel<TrackedComposite>(allocator, 2);
+        let tx = move ch.tx;
+        let rx = move ch.rx;
+        errdefer tx.deinit(allocator);
+        errdefer rx.deinit(allocator);
+        let label = try string::from_bytes_alloc(allocator, "comp");
+        errdefer label.deinit(allocator);
+        var nums = array::new_alloc<i64>(allocator);
+        errdefer nums.deinit(allocator);
+        try nums.push_alloc(allocator, 7);
+        let item = TrackedOwned { counter_addr: addr, text: try string::from_bytes_alloc(allocator, "inner") };
+        let comp = TrackedComposite {
+            label: move label,
+            numbers: move nums,
+            pair: [2]?TrackedOwned { move item, null },
+            tail: ZeroArgOwned { counter_addr: addr },
+        };
+        let outcome = tx.try_send_owned(move comp);
+        match outcome {
+            Sent => {},
+            Full(v) => {
+                v.deinit(allocator);
+                testing::fail("unexpected full comp");
+            },
+            Closed(v) => {
+                v.deinit(allocator);
+                testing::fail("unexpected closed comp");
+            },
+        }
+        tx.deinit(allocator);
+        rx.deinit(allocator);
+        testing::expect_equal<i64>(13, drops[0]);
+    }
+
+    {
+        var sel = try sync::select_new(allocator, 2);
+        defer sel.deinit(allocator);
+        let ch = try sync::channel<TrackedOwned>(allocator, 2);
+        let tx = move ch.tx;
+        let rx = move ch.rx;
+        errdefer tx.deinit(allocator);
+        errdefer rx.deinit(allocator);
+        sel.watch_recv<TrackedOwned>(rx, 1);
+        for 0..2 |_| {
+            let item = TrackedOwned { counter_addr: addr, text: try string::from_bytes_alloc(allocator, "sel") };
+            let outcome = tx.try_send_owned(move item);
+            match outcome {
+                Sent => {},
+                Full(v) => {
+                    v.deinit(allocator);
+                    testing::fail("unexpected full sel");
+                },
+                Closed(v) => {
+                    v.deinit(allocator);
+                    testing::fail("unexpected closed sel");
+                },
+            }
+        }
+        tx.deinit(allocator);
+        rx.deinit(allocator);
+        testing::expect_equal<i64>(15, drops[0]);
+        let _ = sel.unwatch(1);
+    }
+    testing::expect_equal<i64>(15, drops[0]);
 }
 
 // test

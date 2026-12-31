@@ -395,4 +395,131 @@ test "lock reflection classifies payloads and thread-affine guards" {
     classify<sync::LockPair2<i64, bool>>(false, false);
 }
 
+resource struct CondvarRaceState {
+    items: sync::Mutex<i64>,
+    cv: sync::Condvar,
+    entered: sync::AtomicU32,
+    short_done: sync::AtomicU32,
+    short_got: sync::AtomicU32,
+    long_got: sync::AtomicU32,
+}
+
+fn (move self: CondvarRaceState) deinit() -> void {
+    self.items.deinit();
+    self.cv.deinit();
+}
+
+fn condvar_race_worker(state: CondvarRaceState, move mode: i64) -> void {
+    let io = io::blocking();
+    var guard = state.items.lock();
+    defer guard.unlock();
+    let _ = state.entered.fetch_add(1, sync::Ordering::Release);
+    if mode == 0 {
+        let deadline = time::after(io, time::millis(1));
+        while true {
+            {
+                let count = guard.borrow_mut();
+                if count > 0 {
+                    count = count - 1;
+                    state.short_got.store(1, sync::Ordering::Release);
+                    break;
+                }
+            }
+            var woke = false;
+            with state.cv |cv| {
+                woke = cv.wait_until<i64>(var guard, deadline);
+            }
+            if !woke {
+                break;
+            }
+        }
+        state.short_done.store(1, sync::Ordering::Release);
+    } else {
+        let deadline = time::after(io, time::millis(5000));
+        while true {
+            {
+                let count = guard.borrow_mut();
+                if count > 0 {
+                    count = count - 1;
+                    state.long_got.store(1, sync::Ordering::Release);
+                    break;
+                }
+            }
+            var woke = false;
+            with state.cv |cv| {
+                woke = cv.wait_until<i64>(var guard, deadline);
+            }
+            if !woke {
+                testing::fail("condvar remaining waiter lost wakeup on peer timeout");
+                break;
+            }
+        }
+    }
+}
+
+test "condvar wait_until timeout forwards notify_one wake to remaining waiter" {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    let state = CondvarRaceState {
+        items: sync::mutex<i64>(0),
+        cv: sync::condvar(),
+        entered: sync::atomic_u32(0),
+        short_done: sync::atomic_u32(0),
+        short_got: sync::atomic_u32(0),
+        long_got: sync::atomic_u32(0),
+    };
+    defer state.deinit();
+
+    for 0..16 |round| {
+        state.entered.store(0, sync::Ordering::Release);
+        state.short_done.store(0, sync::Ordering::Release);
+        state.short_got.store(0, sync::Ordering::Release);
+        state.long_got.store(0, sync::Ordering::Release);
+        {
+            var scope = try thread::scope<CondvarRaceState>(io, allocator, state);
+            defer scope.deinit(allocator);
+            match scope.spawn<i64>(condvar_race_worker, 1) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("long condvar waiter failed to start");
+                },
+            }
+            match scope.spawn<i64>(condvar_race_worker, 0) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("short condvar waiter failed to start");
+                },
+            }
+            while state.entered.load(sync::Ordering::Acquire) != 2 {
+                sync::spin_loop_hint();
+            }
+            if round % 2 == 0 {
+                time::sleep(io, time::millis(1));
+            }
+            {
+                var guard = state.items.lock();
+                defer guard.unlock();
+                let count = guard.borrow_mut();
+                count = count + 1;
+            }
+            state.cv.notify_one();
+            while state.short_done.load(sync::Ordering::Acquire) == 0 {
+                sync::spin_loop_hint();
+            }
+            if state.short_got.load(sync::Ordering::Acquire) == 1 {
+                {
+                    var guard = state.items.lock();
+                    defer guard.unlock();
+                    let count = guard.borrow_mut();
+                    count = count + 1;
+                }
+                state.cv.notify_one();
+            }
+        }
+        testing::expect_equal<u32>(1, state.long_got.load(sync::Ordering::Acquire));
+    }
+}
+
 // features: std-sync std-thread ownership

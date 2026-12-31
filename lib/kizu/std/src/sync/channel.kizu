@@ -121,6 +121,20 @@ struct ChannelControl {
     select_send_head: usize,
 }
 
+fn channel_drain_ring<T>(ring: usize, capacity: i64, start: i64, total: i64, allocator: Allocator) -> void {
+    var head = start;
+    var remaining = total;
+    let stride = channel_stride<T>();
+    while remaining > 0 {
+        let slot = unsafe ptr_from_int<ptr<T>>(ring + cast<usize>(head * stride));
+        let value = unsafe ptr_read(slot);
+        mem::release_owned<T>(allocator, move value);
+        head = if head + 1 == capacity { 0 } else { head + 1 };
+        remaining = remaining - 1;
+    }
+    return;
+}
+
 const tx_closed = cast<u32>(1);
 const rx_closed = cast<u32>(2);
 const ready_bit = cast<u32>(2147483648);
@@ -327,15 +341,37 @@ fn channel_allocator_address(allocator: Allocator) -> usize {
     return unsafe ptr_read(unsafe ptr_from_int<ptr<usize>>(address));
 }
 
-fn channel_release(control: ptr<ChannelControl>, allocator: Allocator) -> void {
+fn channel_check_allocator(control: ptr<ChannelControl>, allocator: Allocator) -> void {
     let origin = unsafe control.*.allocator;
     if channel_allocator_address(origin) != channel_allocator_address(allocator) {
         std::internal::builtin::panic("channel: deinit requires the construction allocator");
     }
+}
+
+fn channel_destroy_storage(control: ptr<ChannelControl>) -> void {
+    let origin = unsafe control.*.allocator;
+    let state = unsafe ptr_read(control);
+    let buffer = move state.storage;
+    buffer.deinit(origin);
+}
+
+fn channel_release<T>(control: ptr<ChannelControl>, allocator: Allocator) -> void {
+    channel_check_allocator(control, allocator);
     if (unsafe control.*.live).fetch_sub(1, Ordering::AcqRel) == 1 {
-        let state = unsafe ptr_read(control);
-        let buffer = move state.storage;
-        buffer.deinit(origin);
+        comptime if std::meta::is_owner<T>() and std::meta::has_deinit<T>() {
+            let remaining = unsafe control.*.count;
+            if remaining > 0 {
+                let head = unsafe control.*.head;
+                let capacity = unsafe control.*.capacity;
+                let ring = unsafe control.*.ring;
+                let origin = unsafe control.*.allocator;
+                unsafe control.*.count = 0;
+                unsafe control.*.head = 0;
+                unsafe control.*.tail = 0;
+                channel_drain_ring<T>(ring, capacity, head, remaining, origin);
+            }
+        }
+        channel_destroy_storage(control);
     }
 }
 
@@ -364,10 +400,7 @@ fn channel_retain_control(handle: usize) -> void {
 fn channel_release_control(handle: usize) -> void {
     let control = channel_control(handle);
     if channel_live_release(unsafe control.*.live) {
-        let origin = unsafe control.*.allocator;
-        let state = unsafe ptr_read(control);
-        let buffer = move state.storage;
-        buffer.deinit(origin);
+        channel_destroy_storage(control);
     }
 }
 
@@ -496,6 +529,7 @@ pub fn (self: Sender<T>) send_until(value: T, deadline: time::Instant) -> SendUn
 /// The final endpoint releases channel storage to the construction allocator.
 pub fn (move self: Sender<T>) deinit(allocator: Allocator) -> void {
     let control = channel_control(self.handle);
+    channel_check_allocator(control, allocator);
     mutex_acquire(unsafe control.*.lock, false);
     if (unsafe control.*.senders).fetch_sub(1, Ordering::AcqRel) == 1 {
         unsafe control.*.flags = unsafe control.*.flags | tx_closed;
@@ -505,7 +539,7 @@ pub fn (move self: Sender<T>) deinit(allocator: Allocator) -> void {
         }
     }
     mutex_release(unsafe control.*.lock);
-    channel_release(control, allocator);
+    channel_release<T>(control, allocator);
 }
 
 /// Creates another consumer endpoint for this channel.
@@ -564,20 +598,43 @@ pub fn (self: Receiver<T>) capacity() -> i64 {
     return unsafe control.*.capacity;
 }
 
-/// Consumes this consumer endpoint. The last receiver wakes all senders.
-/// Disconnect and drain owning or resource payloads before closing the last receiver.
-/// The final endpoint releases channel storage to the construction allocator.
 pub fn (move self: Receiver<T>) deinit(allocator: Allocator) -> void {
     let control = channel_control(self.handle);
-    mutex_acquire(unsafe control.*.lock, false);
-    if (unsafe control.*.receivers).fetch_sub(1, Ordering::AcqRel) == 1 {
-        comptime if std::meta::is_owner<T>() {
-            if unsafe control.*.count != 0 {
-                std::internal::builtin::panic("channel: disconnect and drain owning or resource payloads before closing the last receiver");
+    channel_check_allocator(control, allocator);
+    comptime if std::meta::is_owner<T>() and std::meta::has_deinit<T>() {
+        var drain_ring: usize = 0;
+        var drain_capacity: i64 = 0;
+        var drain_head: i64 = 0;
+        var drain_count: i64 = 0;
+        mutex_acquire(unsafe control.*.lock, false);
+        if (unsafe control.*.receivers).fetch_sub(1, Ordering::AcqRel) == 1 {
+            drain_count = unsafe control.*.count;
+            if drain_count > 0 {
+                drain_ring = unsafe control.*.ring;
+                drain_capacity = unsafe control.*.capacity;
+                drain_head = unsafe control.*.head;
+                unsafe control.*.count = 0;
+                unsafe control.*.head = 0;
+                unsafe control.*.tail = 0;
             }
+            channel_close_receive(control);
         }
-        channel_close_receive(control);
+        mutex_release(unsafe control.*.lock);
+        if drain_count > 0 {
+            channel_drain_ring<T>(drain_ring, drain_capacity, drain_head, drain_count, unsafe control.*.allocator);
+        }
+    } else {
+        mutex_acquire(unsafe control.*.lock, false);
+        if (unsafe control.*.receivers).fetch_sub(1, Ordering::AcqRel) == 1 {
+            comptime if std::meta::is_owner<T>() {
+                if unsafe control.*.count != 0 {
+                    mutex_release(unsafe control.*.lock);
+                    std::internal::builtin::panic("channel: disconnect and drain owning or resource payloads before closing the last receiver");
+                }
+            }
+            channel_close_receive(control);
+        }
+        mutex_release(unsafe control.*.lock);
     }
-    mutex_release(unsafe control.*.lock);
-    channel_release(control, allocator);
+    channel_release<T>(control, allocator);
 }

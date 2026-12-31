@@ -43,21 +43,59 @@ fn park_slot(loop: ptr<RuntimeLoop>, index: usize) -> ptr<Park> {
     return unsafe ptr_from_int<ptr<Park>>(unsafe loop.*.parks + index * park_bytes);
 }
 
+fn next_table_capacity(cap: usize, elem_bytes: usize) -> usize {
+    if elem_bytes == 0 {
+        return 0;
+    }
+    let limit = cast<usize>(max_size) / elem_bytes;
+    if cap == 0 {
+        return if limit < 8 { 0 } else { cast<usize>(8) };
+    }
+    if cap > limit / 2 {
+        return 0;
+    }
+    return cap * 2;
+}
+
+fn max_park_stride() -> usize {
+    var stride = park_bytes;
+    if poll_fd_bytes > stride {
+        stride = poll_fd_bytes;
+    }
+    if cast<usize>(8) > stride {
+        stride = cast<usize>(8);
+    }
+    return stride;
+}
+
 fn grow_parks(loop: ptr<RuntimeLoop>) -> bool {
     let cap = unsafe loop.*.park_cap;
-    let want = if cap == 0 { cast<usize>(8) } else { cap * 2 };
+    let count = unsafe loop.*.park_count;
+    if count > cap {
+        return false;
+    }
+    let want = next_table_capacity(cap, max_park_stride());
+    if want == 0 {
+        return false;
+    }
     let parks = kizu_rt_alloc(0, cast<i64>(want * park_bytes));
+    if parks == 0 {
+        return false;
+    }
     let descriptors = kizu_rt_alloc(0, cast<i64>(want * poll_fd_bytes));
+    if descriptors == 0 {
+        free_address(parks);
+        return false;
+    }
     let indices = kizu_rt_alloc(0, cast<i64>(want * 8));
-    if parks == 0 or descriptors == 0 or indices == 0 {
+    if indices == 0 {
         free_address(parks);
         free_address(descriptors);
-        free_address(indices);
         return false;
     }
     let old_parks = unsafe loop.*.parks;
-    if old_parks != 0 {
-        copy_bytes(parks, old_parks, cast<i64>(unsafe loop.*.park_count * park_bytes));
+    if old_parks != 0 and count > 0 {
+        copy_bytes(parks, old_parks, cast<i64>(count * park_bytes));
     }
     free_address(old_parks);
     free_address(unsafe loop.*.pfds);
@@ -67,6 +105,38 @@ fn grow_parks(loop: ptr<RuntimeLoop>) -> bool {
     unsafe loop.*.pfd_park = indices;
     unsafe loop.*.park_cap = want;
     return true;
+}
+
+fn release_park(loop: ptr<RuntimeLoop>, index: usize) -> void {
+    if index < unsafe loop.*.park_count {
+        let slot = park_slot(loop, index);
+        unsafe slot.*.live = false;
+        unsafe slot.*.done = false;
+        unsafe slot.*.coro = 0;
+        var count = unsafe loop.*.park_count;
+        while count > 0 and !unsafe park_slot(loop, count - 1).*.live {
+            count = count - 1;
+        }
+        unsafe loop.*.park_count = count;
+    }
+}
+
+fn clear_parks_for(loop: ptr<RuntimeLoop>, handle: usize) -> void {
+    var index = cast<usize>(0);
+    while index < unsafe loop.*.park_count {
+        let slot = park_slot(loop, index);
+        if unsafe slot.*.live and unsafe slot.*.coro == handle {
+            unsafe slot.*.live = false;
+            unsafe slot.*.done = false;
+            unsafe slot.*.coro = 0;
+        }
+        index = index + 1;
+    }
+    var count = unsafe loop.*.park_count;
+    while count > 0 and !unsafe park_slot(loop, count - 1).*.live {
+        count = count - 1;
+    }
+    unsafe loop.*.park_count = count;
 }
 
 fn claim_park(loop: ptr<RuntimeLoop>) -> ?usize {
@@ -110,7 +180,7 @@ export "c" fn kizu_loop_park_io(io: usize, fd: i64, events: i16, deadline: i64, 
     unsafe coro.*.parked = false;
     let slot = park_slot(loop, index);
     unsafe out.* = if unsafe coro.*.canceled { KIZU_ERR_STD_NET_ERROR_CANCELED } else { unsafe slot.*.outcome };
-    unsafe slot.*.live = false;
+    release_park(loop, index);
     return 1;
 }
 
@@ -199,7 +269,7 @@ fn turn_loop(address: usize) -> bool {
         let park = park_slot(loop, index);
         if unsafe park.*.live and unsafe park.*.done {
             let handle = unsafe park.*.coro;
-            if !unsafe coroutine(handle).*.running {
+            if handle != 0 and !unsafe coroutine(handle).*.finished and !unsafe coroutine(handle).*.running {
                 unsafe park.*.done = false;
                 let _ = std__internal__builtin__coro_resume(cast<i64>(handle));
                 ran = true;
@@ -216,7 +286,10 @@ fn track_loop(address: usize, handle: usize) -> bool {
     let count = unsafe loop.*.task_count;
     let cap = unsafe loop.*.task_cap;
     if count == cap {
-        let want = if cap == 0 { cast<usize>(8) } else { cap * 2 };
+        let want = next_table_capacity(cap, cast<usize>(8));
+        if want == 0 {
+            return false;
+        }
         let grown = kizu_rt_realloc(0, unsafe loop.*.tasks, cast<i64>(cap * 8), cast<i64>(want * 8));
         if grown == 0 {
             return false;
@@ -244,6 +317,7 @@ fn remove_task(tasks: usize, count: usize, handle: usize) -> bool {
 
 fn forget_loop(address: usize, handle: usize) -> void {
     let loop = unsafe ptr_from_int<ptr<RuntimeLoop>>(address);
+    clear_parks_for(loop, handle);
     let count = unsafe loop.*.task_count;
     if remove_task(unsafe loop.*.tasks, count, handle) {
         unsafe loop.*.task_count = count - 1;
@@ -263,7 +337,10 @@ fn reserve_task(set: ptr<TaskSet>, allocator: usize) -> bool {
     if unsafe set.*.count < cap {
         return true;
     }
-    let want = if cap == 0 { cast<usize>(8) } else { cap * 2 };
+    let want = next_table_capacity(cap, cast<usize>(8));
+    if want == 0 {
+        return false;
+    }
     let address = kizu_rt_realloc(allocator, unsafe set.*.tasks, cast<i64>(cap * 8), cast<i64>(want * 8));
     if address == 0 {
         return false;
@@ -284,9 +361,25 @@ fn forget_set(address: usize, handle: usize) -> void {
 
 fn release_task(handle: usize) -> void {
     let coro = coroutine(handle);
+    if unsafe coro.*.tag != coro_tag or unsafe coro.*.closed or !unsafe coro.*.is_task {
+        coro_trap(c"task: invalid or double close");
+    }
+    if unsafe coro.*.running or current_coroutine() == handle {
+        coro_trap(c"task: cannot close running task");
+    }
+    unsafe coro.*.closed = true;
+    unsafe coro.*.tag = 0;
     let allocator = unsafe coro.*.allocator;
-    kizu_rt_free(allocator, unsafe coro.*.owned_state, unsafe coro.*.owned_size);
-    free_stack(unsafe coro.*.stack, allocator);
+    let owned_state = unsafe coro.*.owned_state;
+    let owned_size = unsafe coro.*.owned_size;
+    let stack = unsafe coro.*.stack;
+    unsafe coro.*.owned_state = 0;
+    unsafe coro.*.owned_size = 0;
+    unsafe coro.*.stack = RuntimeStack {
+        base: 0, size: 0, allocation: 0, allocation_size: 0, guard: 0, page: 0,
+    };
+    kizu_rt_free(allocator, owned_state, owned_size);
+    free_stack(stack, allocator);
     kizu_rt_free(allocator, handle, coro_bytes);
 }
 
@@ -365,6 +458,7 @@ fn make_task(io: usize, allocator: usize, entry: usize, state: usize) -> usize {
     let address = zero_alloc(allocator, coro_bytes);
     if address != 0 {
         let coro = coroutine(address);
+        unsafe coro.*.tag = coro_tag;
         unsafe coro.*.is_task = true;
         unsafe coro.*.allocator = allocator;
         unsafe coro.*.entry = entry;
@@ -486,7 +580,9 @@ export "c" fn std__internal__builtin__task_set_spawn(out: ptr<TaskFailure>, id: 
     unsafe coro.*.state = owned;
     unsafe coro.*.invoke = invoke;
     if loop == 0 {
-        copy_bytes(owned, state, state_bytes);
+        if state_bytes > 0 {
+            copy_bytes(owned, state, state_bytes);
+        }
         run_coroutine_task(coro);
         release_task(handle);
     } else {
@@ -500,7 +596,9 @@ export "c" fn std__internal__builtin__task_set_spawn(out: ptr<TaskFailure>, id: 
         let count = unsafe set.*.count;
         unsafe handle_slot(unsafe set.*.tasks, count).* = handle;
         unsafe set.*.count = count + 1;
-        copy_bytes(owned, state, state_bytes);
+        if state_bytes > 0 {
+            copy_bytes(owned, state, state_bytes);
+        }
     }
     unsafe out.*.error = 0;
 }
