@@ -4,7 +4,7 @@ import std::string;
 import std::testing;
 
 fn (move self: Device) drop_for_test(allocator: Allocator) -> void {
-    self.retired.deinit(allocator);
+    free_device_state(self.state, allocator);
     return;
 }
 
@@ -16,7 +16,7 @@ fn (move self: Buffer<T>) drop_for_test() -> void {
 test "write_buffer and read_buffer reject a buffer from another device" {
     let stdio = io::blocking();
     let allocator = mem::page_allocator();
-    var device = new_device(std::gpu::internal::closed_driver(Backend::Metal), allocator);
+    var device = try new_device(std::gpu::internal::closed_driver(Backend::Metal), allocator);
     defer device.drop_for_test(allocator);
     var foreign = Buffer<u32> {
         memory: std::gpu::internal::Memory { object: 0, memory: 0, address: 0, contents: 0, cached: false },
@@ -95,7 +95,7 @@ fn expect_gpu_error(result: Error!void, expected: Error) -> void {
 test "dispatch_indirect validates bounds, overflow, devices, aliasing, and preserves cursor on CUDA MissingFeature" {
     let stdio = io::blocking();
     let allocator = mem::page_allocator();
-    var device = new_device(std::gpu::internal::closed_driver(Backend::Cuda), allocator);
+    var device = try new_device(std::gpu::internal::closed_driver(Backend::Cuda), allocator);
     defer device.drop_for_test(allocator);
     let dev_id = device.driver.identity();
 
@@ -177,4 +177,267 @@ struct TestTag {
     b: u32,
     c: u32,
     d: u32,
+}
+unsafe struct BudgetAllocator {
+    header: mem::AllocatorHeader,
+    storage: [8192]u8,
+    offset: i64,
+    remaining_allocs: i64,
+    alloc_calls: i64,
+    refused_calls: i64,
+    free_calls: i64,
+}
+unsafe fn budget_alloc(var self: BudgetAllocator, size: i64) -> ?ptr<u8> {
+    unsafe self.alloc_calls = self.alloc_calls + 1;
+    if self.remaining_allocs <= 0 or size < 0 {
+        unsafe self.refused_calls = self.refused_calls + 1;
+        return null;
+    }
+    let aligned = if size == 0 { 8 } else { (size + 7) & (0 - 8) };
+    if aligned > 8192 - self.offset {
+        unsafe self.refused_calls = self.refused_calls + 1;
+        return null;
+    }
+    let start = self.offset;
+    unsafe self.offset = start + aligned;
+    unsafe self.remaining_allocs = self.remaining_allocs - 1;
+    var view = self.storage.as_mut_bytes();
+    return unsafe ptr_offset(mut_ptr_of(view), start);
+}
+unsafe fn budget_free(var self: BudgetAllocator, _p: ptr<u8>, _size: i64) -> void {
+    unsafe self.free_calls = self.free_calls + 1;
+    return;
+}
+
+fn (self: Device) make_test_library(table_bytes: []u8) -> Library {
+    var table = string::new_alloc(self.allocator);
+    if table.append_bytes_alloc(self.allocator, table_bytes) {} else |_| {}
+    return Library {
+        module: std::gpu::internal::Module { object: 0x500 },
+        device_id: self.device_id,
+        table: move table,
+    };
+}
+
+fn (self: Device) make_test_pipeline(sig_line: []u8) -> Pipeline {
+    return make_test_pipeline(self.allocator, self.device_id, sig_line);
+}
+
+fn (move self: Library) drop_for_test(allocator: Allocator) -> void {
+    self.table.deinit(allocator);
+    return;
+}
+
+test "allocator identity distinguishes distinct allocators" {
+    let page = mem::page_allocator();
+    testing::expect(same_allocator(page, mem::page_allocator()));
+    var buf_a = [256]u8{};
+    var buf_b = [256]u8{};
+    var view_a = buf_a.as_mut_bytes();
+    var view_b = buf_b.as_mut_bytes();
+    let alloc_a = mem::fixed_buffer(var view_a);
+    let alloc_b = mem::fixed_buffer(var view_b);
+    testing::expect(same_allocator(alloc_a, alloc_a));
+    testing::expect(!same_allocator(page, alloc_a));
+    testing::expect(!same_allocator(alloc_a, alloc_b));
+}
+
+test "cross-device operations reject foreign libraries, pipelines, and buffers across all encoder and device methods" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    var dev1 = try new_device_with_id(std::gpu::internal::closed_driver(Backend::Cuda), allocator, 101);
+    defer dev1.drop_for_test(allocator);
+    var dev2 = try new_device_with_id(std::gpu::internal::closed_driver(Backend::Cuda), allocator, 202);
+    defer dev2.drop_for_test(allocator);
+
+    let sig_src = "kizu-gpu-v2 entries=1\nkizu-gpu-v2 entry=k workgroup=fixed:64,1,1 params=slice:u32|mut_slice:u32|atomic_slice:au32|constant:s(16,4,16;0:u32,4:u32,8:u32,12:u32)\n";
+    let lib2 = dev2.make_test_library(sig_src);
+    defer lib2.drop_for_test(allocator);
+
+    region r(mem::page_backing()) {
+        if dev1.create_pipeline(stdio, var r, lib2, "k") |p| {
+            p.drop_for_test(allocator);
+            testing::fail("expected create_pipeline to reject foreign library");
+        } else |err| {
+            testing::expect(err == Error::SignatureMismatch);
+        }
+        if dev1.create_pipeline_with_scratch(stdio, var r, lib2, "k", 4) |p| {
+            p.drop_for_test(allocator);
+            testing::fail("expected create_pipeline_with_scratch to reject foreign library");
+        } else |err| {
+            testing::expect(err == Error::SignatureMismatch);
+        }
+        if dev1.create_pipeline_1d(stdio, var r, lib2, "k", 32) |p| {
+            p.drop_for_test(allocator);
+            testing::fail("expected create_pipeline_1d to reject foreign library");
+        } else |err| {
+            testing::expect(err == Error::SignatureMismatch);
+        }
+        if dev1.create_pipeline_1d_with_scratch(stdio, var r, lib2, "k", 32, 4) |p| {
+            p.drop_for_test(allocator);
+            testing::fail("expected create_pipeline_1d_with_scratch to reject foreign library");
+        } else |err| {
+            testing::expect(err == Error::SignatureMismatch);
+        }
+    }
+
+    var buf1_ro = make_test_buffer<u32>(0x1000, dev1.device_id, 8);
+    defer buf1_ro.drop_for_test();
+    var buf1_mut = make_test_buffer<u32>(0x1100, dev1.device_id, 8);
+    defer buf1_mut.drop_for_test();
+    var buf1_atom = make_test_buffer<u32>(0x1200, dev1.device_id, 8);
+    defer buf1_atom.drop_for_test();
+    var buf2 = make_test_buffer<u32>(0x2000, dev2.device_id, 8);
+    defer buf2.drop_for_test();
+    var const2 = make_test_buffer<TestTag>(0x2100, dev2.device_id, 2);
+    defer const2.drop_for_test();
+
+    var enc1 = try dev1.begin_commands(stdio);
+    defer enc1.cancel(var dev1);
+    testing::expect_equal<usize>(dev1.device_id, enc1.device_id);
+    testing::expect(dev1.is_encoder_open());
+
+    if dev1.begin_commands(stdio) |dup| {
+        dup.cancel(var dev1);
+        testing::fail("expected Error::EncoderActive for second encoder");
+    } else |err| {
+        testing::expect(err == Error::EncoderActive);
+    }
+
+    let pipe2 = make_test_pipeline(allocator, dev2.device_id, sig_src);
+    defer pipe2.drop_for_test(allocator);
+    expect_gpu_error(enc1.bind_pipeline(pipe2), Error::SignatureMismatch);
+
+    let pipe1 = make_test_pipeline(allocator, dev1.device_id, sig_src);
+    defer pipe1.drop_for_test(allocator);
+    try enc1.bind_pipeline(pipe1);
+
+    expect_gpu_error(enc1.arg_view<u32>(buf2), Error::SignatureMismatch);
+    expect_gpu_error(enc1.arg_slice<u32>(buf2, 0, 4), Error::SignatureMismatch);
+    testing::expect_equal<i64>(0, enc1.arguments.count);
+    try enc1.arg_view<u32>(buf1_ro);
+
+    expect_gpu_error(enc1.arg_view_mut<u32>(var buf2), Error::SignatureMismatch);
+    expect_gpu_error(enc1.arg_slice_mut<u32>(var buf2, 0, 4), Error::SignatureMismatch);
+    testing::expect_equal<i64>(1, enc1.arguments.count);
+    try enc1.arg_view_mut<u32>(var buf1_mut);
+
+    expect_gpu_error(enc1.arg_atomic_slice<u32>(var buf2, 0, 4), Error::SignatureMismatch);
+    testing::expect_equal<i64>(2, enc1.arguments.count);
+    try enc1.arg_atomic_slice<u32>(var buf1_atom, 0, 4);
+
+    expect_gpu_error(enc1.arg_constant<TestTag>(const2, 0), Error::SignatureMismatch);
+    testing::expect_equal<i64>(3, enc1.arguments.count);
+}
+
+fn (self: Device) retired_len_for_test() -> i64 {
+    let control = device_state(self.state);
+    let st = std::internal::builtin::sync_borrow<DeviceState>(unsafe control.*);
+    return st.retired.len();
+}
+
+fn (self: Device) retired_cap_for_test() -> i64 {
+    let control = device_state(self.state);
+    let st = std::internal::builtin::sync_borrow<DeviceState>(unsafe control.*);
+    return st.retired.capacity();
+}
+
+fn run_retire_oom_zero_budget(var state: BudgetAllocator) -> Error!void {
+    let alloc = mem::allocator_from<BudgetAllocator>(var state, budget_alloc, budget_free);
+    var device = try new_device_with_id(std::gpu::internal::closed_driver(Backend::Cuda), alloc, 301);
+    defer device.drop_for_test(alloc);
+    expect_gpu_error(device.reserve_retire_slot(), Error::OutOfMemory);
+    testing::expect_equal<i64>(0, device.retired_len_for_test());
+    testing::expect_equal<i64>(0, device.retired_cap_for_test());
+    return;
+}
+
+fn run_retire_oom_pre_reserved(var state: BudgetAllocator) -> Error!void {
+    let stdio = io::blocking();
+    let alloc = mem::allocator_from<BudgetAllocator>(var state, budget_alloc, budget_free);
+    var device = try new_device_with_id(std::gpu::internal::closed_driver(Backend::Cuda), alloc, 302);
+    defer device.drop_for_test(alloc);
+
+    try device.reserve_retire_slot();
+    let cap = device.retired_cap_for_test();
+    testing::expect(cap >= 2);
+
+    let sig_src = "kizu-gpu-v1 entries=1\nkizu-gpu-v1 entry=k workgroup=fixed:64,1,1 params=slice:u32\n";
+    var lib = device.make_test_library(sig_src);
+    let control = device_state(device.state);
+    unsafe control.*.open_libraries = 1;
+    errdefer lib.close(var device);
+
+    try device.reserve_retire_slot();
+    var pipe = device.make_test_pipeline(sig_src);
+    unsafe control.*.open_pipelines = 1;
+    errdefer pipe.close(var device);
+
+    let extra_buffers = cap - 2;
+    for 0..extra_buffers |_| {
+        try device.reserve_retire_slot();
+        unsafe control.*.open_buffers = (unsafe control.*.open_buffers) + 1;
+    }
+    testing::expect_equal<i64>(cap, device.open_handles());
+    expect_gpu_error(device.reserve_retire_slot(), Error::OutOfMemory);
+
+    var enc = try device.begin_commands(stdio);
+    testing::expect(device.is_encoder_open());
+
+    var expected_retired: i64 = 0;
+    for 0..extra_buffers |idx| {
+        var b = make_test_buffer<u32>(cast<usize>(0x4000 + idx), device.device_id, 4);
+        b.close(var device);
+        expected_retired = expected_retired + 1;
+    }
+    pipe.close(var device);
+    expected_retired = expected_retired + 1;
+    lib.close(var device);
+    expected_retired = expected_retired + 1;
+
+    testing::expect_equal<i64>(0, device.open_handles());
+    testing::expect_equal<i64>(expected_retired, device.retired_len_for_test());
+
+    var popped: i64 = 0;
+    {
+        let st = std::internal::builtin::sync_borrow_mut<DeviceState>(unsafe control.*);
+        while st.retired.pop() |_| {
+            popped = popped + 1;
+        }
+    }
+    testing::expect_equal<i64>(expected_retired, popped);
+    enc.cancel(var device);
+    testing::expect(!device.is_encoder_open());
+    testing::expect_equal<i64>(0, device.retired_len_for_test());
+    return;
+}
+
+test "reserve_retire_slot rejects OOM upfront and pre-reserved close never allocates or drops handles under OOM" {
+    var one = unsafe BudgetAllocator {
+        header: mem::allocator_header(),
+        storage: [8192]u8{},
+        offset: 0,
+        remaining_allocs: 1,
+        alloc_calls: 0,
+        refused_calls: 0,
+        free_calls: 0,
+    };
+    try run_retire_oom_zero_budget(var one);
+    testing::expect_equal<i64>(2, one.alloc_calls);
+    testing::expect_equal<i64>(1, one.refused_calls);
+    testing::expect_equal<i64>(1, one.free_calls);
+
+    var four = unsafe BudgetAllocator {
+        header: mem::allocator_header(),
+        storage: [8192]u8{},
+        offset: 0,
+        remaining_allocs: 4,
+        alloc_calls: 0,
+        refused_calls: 0,
+        free_calls: 0,
+    };
+    try run_retire_oom_pre_reserved(var four);
+    testing::expect_equal<i64>(5, four.alloc_calls);
+    testing::expect_equal<i64>(1, four.refused_calls);
+    testing::expect_equal<i64>(4, four.free_calls);
 }

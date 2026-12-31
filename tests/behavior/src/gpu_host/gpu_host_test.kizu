@@ -2195,3 +2195,191 @@ test "gpu::open_backend opens only a backend this host has" {
     }
     testing::expect(present == (opened > 0));
 }
+
+fn expect_lifecycle_trap(
+    stdio: Io,
+    allocator: Allocator,
+    var r: mem::Region,
+    binary: []u8,
+    module_path: []u8,
+    case_name: []u8,
+    expected_message: []u8
+) -> void {
+    if process::command(allocator, binary) |cmd| {
+        var command = move cmd;
+        defer command.deinit(allocator);
+        if command.arg(allocator, case_name) {} else |_| {
+            testing::fail("failed to append trap case arg");
+            return;
+        }
+        if command.arg(allocator, module_path) {} else |_| {
+            testing::fail("failed to append trap module arg");
+            return;
+        }
+        command.set_stdin(process::Stdio::Null);
+        command.set_stdout(process::Stdio::Null);
+        command.set_stderr(process::Stdio::Pipe);
+        if command.spawn(stdio) |spawned| {
+            var child = move spawned;
+            defer child.deinit();
+            if child.wait_with_output(stdio, var r) |output| {
+                testing::expect(output.status != 0);
+                testing::expect(contains_bytes(output.stderr.as_bytes(), expected_message));
+            } else |_| {
+                testing::fail("lifecycle trap wait failed");
+            }
+        } else |_| {
+            testing::fail("lifecycle trap spawn failed");
+        }
+    } else |_| {
+        testing::fail("lifecycle trap command creation failed");
+    }
+    return;
+}
+
+test "gpu host lifecycle traps on cross-device close, encoder mismatch, and premature deinit" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    let kizu = process::env("KIZU") orelse "";
+    let tmp = process::env("TMPDIR") orelse "";
+    testing::expect(mem::len(kizu) > 0 and mem::len(tmp) > 0);
+    region r(mem::page_backing()) {
+        var probe = try gpu::open(stdio, allocator);
+        let backend = probe.backend();
+        probe.deinit(allocator);
+        let module_path = build_module(var r, "tests/behavior/fixtures/gpu/kernels.kizu", "lifecycle_kernels", target_of(backend));
+        var bin_path = string::from_bytes(var r, tmp);
+        bin_path.append_bytes(var r, "/gpu_host_lifecycle_trap");
+        var build_argv = array::new<string::String>(var r);
+        push_arg(var r, var build_argv, kizu);
+        push_arg(var r, var build_argv, "build");
+        push_arg(var r, var build_argv, "--target");
+        push_arg(var r, var build_argv, "native");
+        push_arg(var r, var build_argv, "-o");
+        push_arg(var r, var build_argv, bin_path.as_bytes());
+        push_arg(var r, var build_argv, "tests/behavior/fixtures/gpu/lifecycle_trap.kizu");
+        if process::run(stdio, var r, build_argv) |built| {
+            testing::expect_equal<i64>(0, built.status);
+        } else |_| {
+            testing::fail("lifecycle trap fixture failed to build");
+        }
+        let bin = bin_path.as_bytes();
+        let mod_file = module_path.as_bytes();
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "library_close_wrong_device", "std::gpu::Library.close: device mismatch");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "pipeline_close_wrong_device", "std::gpu::Pipeline.close: device mismatch");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "buffer_close_wrong_device", "std::gpu::Buffer.close: device mismatch");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "encoder_submit_wrong_device", "std::gpu::CommandEncoder.submit_and_wait: device mismatch");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "encoder_submit_wrong_device_both_open", "std::gpu::CommandEncoder.submit_and_wait: device mismatch");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "encoder_cancel_wrong_device", "std::gpu::CommandEncoder.cancel: device mismatch");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "encoder_cancel_wrong_device_both_open", "std::gpu::CommandEncoder.cancel: device mismatch");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "encoder_submit_virtual_io_wrong_device", "std::gpu::CommandEncoder.submit_and_wait: device mismatch");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "device_deinit_encoder_open", "std::gpu::Device.deinit: command encoder is still open");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "device_deinit_wrong_allocator", "std::gpu::Device.deinit: deinit requires the construction allocator");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "device_deinit_open_buffer", "std::gpu::Device.deinit: close all libraries, pipelines, and buffers before deinit");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "device_deinit_open_library", "std::gpu::Device.deinit: close all libraries, pipelines, and buffers before deinit");
+        expect_lifecycle_trap(stdio, allocator, var r, bin, mod_file, "device_deinit_open_pipeline", "std::gpu::Device.deinit: close all libraries, pipelines, and buffers before deinit");
+    }
+}
+
+fn drain_fixed_allocator(allocator: Allocator) -> void {
+    var chunk: i64 = 16384;
+    while chunk >= 1 {
+        var keep_going = true;
+        while keep_going {
+            var block = array::new_alloc<u8>(allocator);
+            if block.reserve_alloc(allocator, chunk) {
+                block.deinit(allocator);
+            } else |_| {
+                block.deinit(allocator);
+                keep_going = false;
+            }
+        }
+        chunk = chunk / 2;
+    }
+    return;
+}
+
+test "gpu host retires handles cleanly under OOM after pre-reservation on real device" {
+    let stdio = io::blocking();
+    let page = mem::page_allocator();
+    if !device_present(stdio, page) {
+        return;
+    }
+    var empty_raw = [1]u8{};
+    var empty_all = empty_raw.as_mut_bytes();
+    let zero_alloc = mem::fixed_buffer(var empty_all[0..0]);
+    if gpu::open(stdio, zero_alloc) |unexpected| {
+        unexpected.deinit(zero_alloc);
+        testing::fail("expected gpu::open to report OutOfMemory on zero budget");
+    } else |err| {
+        testing::expect(err == gpu::Error::OutOfMemory);
+    }
+
+    var raw = [65536]u8{};
+    var raw_view = raw.as_mut_bytes();
+    let alloc = mem::fixed_buffer(var raw_view);
+    region r(mem::page_backing()) {
+        var device = try gpu::open(stdio, alloc);
+        defer device.deinit(alloc);
+        let kernels = compile_kernels(var r, device.backend());
+        var library = try device.create_library(stdio, var r, kernels.as_bytes());
+        errdefer library.close(var device);
+        var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
+        errdefer add.close(var device);
+
+        var total = [64]f32{};
+        var part = [64]f32{};
+        for 0..64 |i| {
+            total[i] = cast<f32>(i + 1);
+            part[i] = cast<f32>(i % 7);
+        }
+        var d_total = try device.create_buffer<f32>(stdio, 64);
+        defer d_total.close(var device);
+        var d_part = try device.create_buffer<f32>(stdio, 64);
+        errdefer d_part.close(var device);
+        var d_tmp1 = try device.create_buffer<u32>(stdio, 16);
+        errdefer d_tmp1.close(var device);
+        var d_tmp2 = try device.create_buffer<u32>(stdio, 16);
+        errdefer d_tmp2.close(var device);
+        var d_tmp3 = try device.create_buffer<u32>(stdio, 16);
+        errdefer d_tmp3.close(var device);
+        try device.write_buffer<f32>(stdio, var d_total, 0, total.as_slice());
+        try device.write_buffer<f32>(stdio, var d_part, 0, part.as_slice());
+
+        {
+            var enc = try device.begin_commands(stdio);
+            errdefer enc.cancel(var device);
+            try enc.bind_pipeline(add);
+            try enc.arg_view_mut<f32>(var d_total);
+            try enc.arg_view<f32>(d_part);
+            try enc.arg_val<f32>(2.5);
+            try enc.dispatch(gpu::grid_1d(1));
+
+            drain_fixed_allocator(alloc);
+            var probe = array::new_alloc<u8>(alloc);
+            defer probe.deinit(alloc);
+            if probe.push_alloc(alloc, 1) {
+                testing::fail("expected fixed_buffer allocator to be exhausted");
+            } else |err| {
+                testing::expect(err == mem::Error::OutOfMemory);
+            }
+
+            d_part.close(var device);
+            d_tmp1.close(var device);
+            d_tmp2.close(var device);
+            d_tmp3.close(var device);
+            add.close(var device);
+            library.close(var device);
+            try enc.submit_and_wait(var device, stdio);
+        }
+
+        var got = [64]f32{};
+        try device.read_buffer<f32>(stdio, d_total, 0, var got.as_mut_slice());
+        for 0..64 |i| {
+            testing::expect(got[i] == total[i] + part[i] * 2.5);
+        }
+    }
+}
