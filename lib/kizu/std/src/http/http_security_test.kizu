@@ -50,11 +50,22 @@ test "HTTP/1.1 chunk_size and chunk-ext reject bare LF, CR, NUL, CTL, spaces, ov
     let valid_ext = "3;name=val;flag;q=\"a\\;b\"";
     let parsed_valid = try chunk_size(valid_ext);
     std::testing::expect(parsed_valid == 3);
+    std::testing::expect((try chunk_size("3 ;a=1")) == 3);
+    std::testing::expect((try chunk_size("3\t; a = 1 ; b = \"x\" ; flag")) == 3);
+    std::testing::expect((try chunk_size("3;flag ;b=2")) == 3);
 
     expect_bad_chunk_size("");
     expect_bad_chunk_size(";a=1");
     expect_bad_chunk_size(" 3");
+    expect_bad_chunk_size(" 3;a=1");
     expect_bad_chunk_size("3 ");
+    expect_bad_chunk_size("3\t");
+    expect_bad_chunk_size("3;flag ");
+    expect_bad_chunk_size("3;flag\t");
+    expect_bad_chunk_size("3;a=1 ");
+    expect_bad_chunk_size("3;a=\"x\" ");
+    expect_bad_chunk_size("3 ;");
+    expect_bad_chunk_size("3 ; ");
     expect_bad_chunk_size("+3");
     expect_bad_chunk_size("-3");
     expect_bad_chunk_size("3g");
@@ -472,4 +483,175 @@ test "HTTP/1.1 server Exchange refuses keep-alive reuse after chunk framing erro
     }
     std::testing::expect(!ex.will_persist(Framing::Buffered));
     std::testing::expect(!ex.carries_another());
+}
+
+test "HTTP/1.1 pipelined chunked trailer scan stops at CRLFCRLF and accepts bare LF/CR in second message" {
+    let io = std::io::blocking();
+    let allocator = std::mem::page_allocator();
+    let limits = default_limits();
+
+    let pipelined_reqs = "POST /first HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Sig: ok\r\n\r\nPOST /second HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\na\nb\r";
+
+    var dec1 = http1_decoder(allocator);
+    defer dec1.deinit(allocator);
+    let done1 = try dec1.feed(allocator, pipelined_reqs, limits, 1024);
+    std::testing::expect(done1);
+    var body1 = std::string::new_alloc(allocator);
+    defer body1.deinit(allocator);
+    try dec1.take_body(allocator, var body1);
+    std::testing::expect_equal<[]u8>("hello", body1.as_bytes());
+    if dec1.take_request() |req1| {
+        defer req1.deinit(allocator);
+        std::testing::expect(req1.trailers.has("X-Sig"));
+    } else {
+        std::testing::expect(false);
+    }
+
+    var dec2 = http1_decoder(allocator);
+    defer dec2.deinit(allocator);
+    let done2 = try dec2.feed(allocator, dec1.pending.as_bytes(), limits, 1024);
+    std::testing::expect(done2);
+    var body2 = std::string::new_alloc(allocator);
+    defer body2.deinit(allocator);
+    try dec2.take_body(allocator, var body2);
+    std::testing::expect_equal<[]u8>("a\nb\r", body2.as_bytes());
+    if dec2.take_request() |req2| {
+        defer req2.deinit(allocator);
+        std::testing::expect_equal<[]u8>("/second", req2.target.as_bytes());
+    } else {
+        std::testing::expect(false);
+    }
+
+    var server = try listen_with(io, allocator, "127.0.0.1:0", limits);
+    defer server.deinit(allocator);
+    let srv_port = try server.local_port();
+    let srv_addr = try test_addr_alloc(allocator, srv_port);
+    defer srv_addr.deinit(allocator);
+
+    var raw_client = try std::net::tcp_connect(io, srv_addr.as_bytes());
+    defer raw_client.deinit();
+    try raw_client.write_all(io, pipelined_reqs);
+
+    var ex = try server.accept(io, allocator, 1024);
+    defer ex.deinit(allocator);
+    std::testing::expect_equal<[]u8>("hello", ex.body.as_bytes());
+    std::testing::expect(ex.request.trailers.has("X-Sig"));
+    try ex.respond(io, allocator);
+
+    let has_next = try ex.next(io, allocator, 1024);
+    std::testing::expect(has_next);
+    std::testing::expect_equal<[]u8>("/second", ex.request.target.as_bytes());
+    std::testing::expect_equal<[]u8>("a\nb\r", ex.body.as_bytes());
+    try ex.respond(io, allocator);
+
+    var listener = try std::net::tcp_listen(io, "127.0.0.1:0");
+    defer listener.deinit();
+    let cli_port = try listener.local_port();
+    let cli_addr = try test_addr_alloc(allocator, cli_port);
+    defer cli_addr.deinit(allocator);
+    let url1_text = try test_url_alloc(allocator, cli_port, "/r1");
+    defer url1_text.deinit(allocator);
+    let url1 = try parse_url(allocator, url1_text.as_bytes());
+    defer url1.deinit(allocator);
+    let url2_text = try test_url_alloc(allocator, cli_port, "/r2");
+    defer url2_text.deinit(allocator);
+    let url2 = try parse_url(allocator, url2_text.as_bytes());
+    defer url2.deinit(allocator);
+
+    var conn = try connect(io, allocator, cli_addr.as_bytes(), limits);
+    defer conn.deinit(allocator);
+    var peer = try listener.accept(io);
+    defer peer.deinit();
+
+    var empty_hdrs = headers_new(allocator);
+    defer empty_hdrs.deinit(allocator);
+    try conn.send_with(io, allocator, "GET", url1, empty_hdrs, "", 5000);
+    var req_dump = std::string::new_alloc(allocator);
+    defer req_dump.deinit(allocator);
+    let _ = try peer.read_into(io, allocator, var req_dump, 4096);
+
+    try peer.write_all(
+        io,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Sig: ok\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na\nb\r"
+    );
+
+    var r1 = try conn.receive(io, allocator, "GET", limits);
+    defer r1.deinit(allocator);
+    try conn.read_body(io, allocator, var r1, 1024);
+    std::testing::expect_equal<[]u8>("hello", r1.body.as_bytes());
+    std::testing::expect(r1.trailers.has("X-Sig"));
+
+    try conn.send_with(io, allocator, "GET", url2, empty_hdrs, "", 5000);
+    var r2 = try conn.receive(io, allocator, "GET", limits);
+    defer r2.deinit(allocator);
+    try conn.read_body(io, allocator, var r2, 1024);
+    std::testing::expect_equal<[]u8>("a\nb\r", r2.body.as_bytes());
+}
+
+test "HTTP/1.1 empty chunk trailer enforces max_head_bytes in decoder and reader" {
+    let io = std::io::blocking();
+    let allocator = std::mem::page_allocator();
+    let tight = make_tight_limits(1);
+
+    var dec = http1_decoder(allocator);
+    defer dec.deinit(allocator);
+    let req = request_new(allocator);
+    try dec.requests.push_alloc(allocator, move req);
+    dec.chunked = true;
+    dec.chunks.closing = true;
+    if dec.feed(allocator, "\r\n", tight, 1024) |_| {
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::HeadTooLarge);
+    }
+
+    var listener = try std::net::tcp_listen(io, "127.0.0.1:0");
+    defer listener.deinit();
+    let port = try listener.local_port();
+    let addr = try test_addr_alloc(allocator, port);
+    defer addr.deinit(allocator);
+    var client = try std::net::tcp_connect(io, addr.as_bytes());
+    defer client.deinit();
+    var accepted = try listener.accept(io);
+    var reader = reader_new(allocator, Stream::Plain(move accepted), tight);
+    defer reader.deinit(allocator);
+    try reader.held.append_bytes_alloc(allocator, "\r\n");
+    if reader.find_trailers() |_| {
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::HeadTooLarge);
+    }
+}
+
+test "HTTP/1.1 server Exchange.write_all failure preserves owed count and poisons connection" {
+    let io = std::io::blocking();
+    let allocator = std::mem::page_allocator();
+    let limits = default_limits();
+
+    var server = try listen_with(io, allocator, "127.0.0.1:0", limits);
+    defer server.deinit(allocator);
+    let port = try server.local_port();
+    let addr = try test_addr_alloc(allocator, port);
+    defer addr.deinit(allocator);
+
+    var client = try std::net::tcp_connect(io, addr.as_bytes());
+    defer client.deinit();
+    try client.write_all(io, "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+    var ex = try server.accept(io, allocator, 1024);
+    defer ex.deinit(allocator);
+    try ex.respond_head(io, allocator, Framing::Length(10));
+    std::testing::expect(ex.owes() == 10);
+
+    if ex.write_all(std::testing::failing_io(), allocator, "0123456789") {
+        std::testing::expect(false);
+    } else |_| {}
+    std::testing::expect(ex.owes() == 10);
+    std::testing::expect(ex.poisoned);
+    std::testing::expect(!ex.will_persist(Framing::Length(10)));
+    if ex.finish_body(io, allocator) {
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::ResponseIncomplete);
+    }
 }
