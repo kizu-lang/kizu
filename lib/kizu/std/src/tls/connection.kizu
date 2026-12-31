@@ -10,6 +10,10 @@ fn alert_bad_record_mac() -> u8 {
     return 20;
 }
 
+fn alert_record_overflow() -> u8 {
+    return 22;
+}
+
 fn alert_handshake_failure() -> u8 {
     return 40;
 }
@@ -73,6 +77,8 @@ pub resource struct Connection {
     queued: std::string::String,
     queue_writes: bool,
     queued_at: i64,
+    ccs_seen: bool,
+    empty_records: i64,
 }
 
 fn new_connection(
@@ -102,10 +108,19 @@ fn new_connection(
         queued: std::string::new_alloc(allocator),
         queue_writes: false,
         queued_at: 0,
+        ccs_seen: false,
+        empty_records: 0,
     };
 }
 
 pub fn (move self: Connection) deinit(allocator: Allocator) -> void {
+    wipe_string(var self.plain);
+    wipe_string(var self.read_secret);
+    wipe_string(var self.read_key);
+    wipe_string(var self.read_iv);
+    wipe_string(var self.write_secret);
+    wipe_string(var self.write_key);
+    wipe_string(var self.write_iv);
     self.queued.deinit(allocator);
     self.stream.deinit();
     self.engine.deinit(allocator);
@@ -126,10 +141,12 @@ fn (var self: Connection) rekey_read(allocator: Allocator) -> std::mem::Error!vo
     var iv_buffer = [12]u8{};
     let key = key_buffer.as_mut_bytes();
     let iv = iv_buffer.as_mut_bytes();
+    defer std::crypto::wipe(var key);
+    defer std::crypto::wipe(var iv);
     self.derive_read_keys(var key, var iv);
-    self.read_key.clear();
+    wipe_string(var self.read_key);
     try self.read_key.append_bytes_alloc(allocator, key[0..std::tls::internal::key_length(self.engine.suite)]);
-    self.read_iv.clear();
+    wipe_string(var self.read_iv);
     try self.read_iv.append_bytes_alloc(allocator, iv);
     self.read_sequence = 0;
     return;
@@ -140,10 +157,12 @@ fn (var self: Connection) rekey_write(allocator: Allocator) -> std::mem::Error!v
     var iv_buffer = [12]u8{};
     let key = key_buffer.as_mut_bytes();
     let iv = iv_buffer.as_mut_bytes();
+    defer std::crypto::wipe(var key);
+    defer std::crypto::wipe(var iv);
     self.derive_write_keys(var key, var iv);
-    self.write_key.clear();
+    wipe_string(var self.write_key);
     try self.write_key.append_bytes_alloc(allocator, key[0..std::tls::internal::key_length(self.engine.suite)]);
-    self.write_iv.clear();
+    wipe_string(var self.write_iv);
     try self.write_iv.append_bytes_alloc(allocator, iv);
     self.write_sequence = 0;
     return;
@@ -165,6 +184,7 @@ fn derive_keys(suite: std::tls::CipherSuite, secret: []u8, var key: []u8, var iv
     if std::tls::internal::key_length(suite) == 16 {
         var short_buffer = [16]u8{};
         let short = short_buffer.as_mut_bytes();
+        defer std::crypto::wipe(var short);
         std::tls::internal::traffic_key(secret, var short, var iv);
         for 0..16 |index| {
             key[index] = short[index];
@@ -176,14 +196,14 @@ fn derive_keys(suite: std::tls::CipherSuite, secret: []u8, var key: []u8, var iv
 }
 
 fn (var self: Connection) set_read_secret(allocator: Allocator, secret: []u8) -> std::mem::Error!void {
-    self.read_secret.clear();
+    wipe_string(var self.read_secret);
     try self.read_secret.append_bytes_alloc(allocator, secret);
     try self.rekey_read(allocator);
     return;
 }
 
 fn (var self: Connection) set_write_secret(allocator: Allocator, secret: []u8) -> std::mem::Error!void {
-    self.write_secret.clear();
+    wipe_string(var self.write_secret);
     try self.write_secret.append_bytes_alloc(allocator, secret);
     try self.rekey_write(allocator);
     return;
@@ -196,6 +216,10 @@ fn (var self: Connection) take_key_update(
 ) -> std::tls::Failure!void {
     try self.advance_shared(io, allocator, std::tls::model::Event::KeyUpdate);
     let requested = try self.read_key_update_or_alert(io, allocator, message);
+    if self.handshake.len() != self.handshake_at {
+        try self.fail(io, allocator, alert_unexpected_message());
+        return std::tls::Error::UnexpectedMessage;
+    }
     try self.update_read_secret(allocator);
     if requested {
         var update = std::string::new_alloc(allocator);
@@ -224,6 +248,7 @@ fn (var self: Connection) read_key_update_or_alert(
 fn (var self: Connection) update_read_secret(allocator: Allocator) -> std::mem::Error!void {
     var next_buffer = [32]u8{};
     let next = next_buffer.as_mut_bytes();
+    defer std::crypto::wipe(var next);
     self.next_secret(true, var next);
     try self.set_read_secret(allocator, next);
     return;
@@ -232,6 +257,7 @@ fn (var self: Connection) update_read_secret(allocator: Allocator) -> std::mem::
 fn (var self: Connection) update_write_secret(allocator: Allocator) -> std::mem::Error!void {
     var next_buffer = [32]u8{};
     let next = next_buffer.as_mut_bytes();
+    defer std::crypto::wipe(var next);
     self.next_secret(false, var next);
     try self.set_write_secret(allocator, next);
     return;
@@ -245,6 +271,46 @@ fn (self: Connection) next_secret(read: bool, var out: []u8) -> void {
     }
     let secret = self.write_secret.as_bytes();
     std::tls::internal::hkdf_expand_label(secret, "traffic upd", "", var out);
+    return;
+}
+
+fn (var self: Connection) append_handshake(
+    io: Io,
+    allocator: Allocator,
+    content: []u8
+) -> std::tls::Failure!void {
+    if std::mem::len(content) == 0 {
+        try self.fail(io, allocator, alert_unexpected_message());
+        return std::tls::Error::UnexpectedMessage;
+    }
+    let pending = self.handshake.len() - self.handshake_at;
+    if self.handshake_at > 0 {
+        {
+            let held = self.handshake.as_mut_bytes();
+            for 0..pending |i| {
+                held[i] = held[self.handshake_at + i];
+            }
+        }
+        self.handshake.truncate(pending) catch std::internal::builtin::panic("invalid TLS handshake offset");
+        self.handshake_at = 0;
+    }
+    let max_len = std::tls::internal::max_handshake_message_length();
+    if std::mem::len(content) > max_len - pending {
+        try self.fail(io, allocator, alert_illegal_parameter());
+        return std::tls::Error::IllegalParameter;
+    }
+    try self.handshake.append_bytes_alloc(allocator, content);
+    if self.handshake.len() >= 4 {
+        var body = 0;
+        {
+            let held = self.handshake.as_bytes();
+            body = (cast<i64>(held[1]) << 16) | (cast<i64>(held[2]) << 8) | cast<i64>(held[3]);
+        }
+        if 4 + body > max_len {
+            try self.fail(io, allocator, alert_illegal_parameter());
+            return std::tls::Error::IllegalParameter;
+        }
+    }
     return;
 }
 
@@ -268,7 +334,7 @@ fn (var self: Connection) next_handshake_message(
         let kind = try self.read_record(io, allocator, var content);
         let content_bytes = content.as_bytes();
         if kind == std::tls::internal::content_handshake() {
-            try self.handshake.append_bytes_alloc(allocator, content_bytes);
+            try self.append_handshake(io, allocator, content_bytes);
         } else {
             try self.take_other_record(io, allocator, kind, content_bytes);
         }
@@ -296,7 +362,7 @@ fn (var self: Connection) next_handshake_message_ready(
         let kind = try self.read_record_ready(io, allocator, var content) orelse return false;
         let content_bytes = content.as_bytes();
         if kind == std::tls::internal::content_handshake() {
-            try self.handshake.append_bytes_alloc(allocator, content_bytes);
+            try self.append_handshake(io, allocator, content_bytes);
         } else {
             try self.take_other_record(io, allocator, kind, content_bytes);
         }
@@ -350,7 +416,7 @@ fn (var self: Connection) take_alert(
     allocator: Allocator,
     content: []u8
 ) -> std::tls::Failure!void {
-    if std::mem::len(content) != 2 {
+    if std::mem::len(content) != 2 or (content[0] != 1 and content[0] != 2) {
         try self.fail(io, allocator, alert_illegal_parameter());
         return std::tls::Error::IllegalParameter;
     }
@@ -362,6 +428,10 @@ fn (var self: Connection) take_alert(
     return std::tls::Error::Alert;
 }
 
+fn valid_legacy_record_version(major: u8, minor: u8) -> bool {
+    return major == 3 and (minor == 1 or minor == 3);
+}
+
 fn (var self: Connection) read_record(
     io: Io,
     allocator: Allocator,
@@ -369,26 +439,84 @@ fn (var self: Connection) read_record(
 ) -> std::tls::Failure!u8 {
     try self.fill(io, allocator, 5);
     let kind = self.held_byte(0);
+    let major = self.held_byte(1);
+    let minor = self.held_byte(2);
     let length = (cast<i64>(self.held_byte(3)) << 8) | cast<i64>(self.held_byte(4));
-    if length > 16384 + 256 {
-        try self.fail(io, allocator, alert_bad_record_mac());
-        return std::tls::Error::BadRecord;
-    }
-    try self.fill(io, allocator, 5 + length);
-    if self.read_key.len() == 0 or kind == content_change_cipher_spec() {
-        if kind != std::tls::internal::content_handshake() and kind != content_change_cipher_spec()
-            and kind != std::tls::internal::content_alert() {
+    if self.read_key.len() == 0 {
+        if !valid_legacy_record_version(major, minor) {
+            try self.fail(io, allocator, alert_protocol_version());
+            return std::tls::Error::BadRecord;
+        }
+        if length > 16384 {
+            try self.fail(io, allocator, alert_record_overflow());
+            return std::tls::Error::BadRecord;
+        }
+        if kind != std::tls::internal::content_handshake() and kind != std::tls::internal::content_alert() {
             try self.fail(io, allocator, alert_unexpected_message());
             return std::tls::Error::UnexpectedMessage;
         }
+        if kind == std::tls::internal::content_handshake() and length == 0 {
+            try self.fail(io, allocator, alert_unexpected_message());
+            return std::tls::Error::UnexpectedMessage;
+        }
+        try self.fill(io, allocator, 5 + length);
         try self.copy_held(allocator, var out, 5, 5 + length);
         self.consume(5 + length);
         return kind;
     }
+    if kind == content_change_cipher_spec() {
+        if self.connected() or self.ccs_seen or !valid_legacy_record_version(major, minor) or length != 1 {
+            try self.fail(io, allocator, alert_unexpected_message());
+            return std::tls::Error::UnexpectedMessage;
+        }
+        try self.fill(io, allocator, 6);
+        if self.held_byte(5) != 1 {
+            try self.fail(io, allocator, alert_unexpected_message());
+            return std::tls::Error::UnexpectedMessage;
+        }
+        self.ccs_seen = true;
+        try self.copy_held(allocator, var out, 5, 6);
+        self.consume(6);
+        return kind;
+    }
+    if length > 16384 + 256 {
+        try self.fail(io, allocator, alert_record_overflow());
+        return std::tls::Error::BadRecord;
+    }
+    if self.read_sequence >= std::tls::internal::max_record_sequence() {
+        try self.fail(io, allocator, alert_unexpected_message());
+        return std::tls::Error::BadRecord;
+    }
+    try self.fill(io, allocator, 5 + length);
     if self.open_held(allocator, var out, 5 + length) |opened| {
         self.read_sequence = self.read_sequence + 1;
         self.consume(5 + length);
-        return opened;
+        if opened == std::tls::internal::content_handshake() {
+            if out.len() == 0 {
+                try self.fail(io, allocator, alert_unexpected_message());
+                return std::tls::Error::UnexpectedMessage;
+            }
+            self.empty_records = 0;
+            return opened;
+        }
+        if opened == std::tls::internal::content_application_data() {
+            if out.len() == 0 {
+                self.empty_records = self.empty_records + 1;
+                if self.empty_records > 32 {
+                    try self.fail(io, allocator, alert_unexpected_message());
+                    return std::tls::Error::UnexpectedMessage;
+                }
+            } else {
+                self.empty_records = 0;
+            }
+            return opened;
+        }
+        if opened == std::tls::internal::content_alert() {
+            self.empty_records = 0;
+            return opened;
+        }
+        try self.fail(io, allocator, alert_unexpected_message());
+        return std::tls::Error::UnexpectedMessage;
     } else |err| {
         try self.fail(io, allocator, alert_bad_record_mac());
         return err;
@@ -429,6 +557,18 @@ fn (var self: Connection) consume(count: i64) -> void {
     if self.inbound_at == self.inbound.len() {
         self.inbound.clear();
         self.inbound_at = 0;
+        return;
+    }
+    if self.inbound_at >= 16384 {
+        let remaining = self.inbound.len() - self.inbound_at;
+        {
+            let held = self.inbound.as_mut_bytes();
+            for 0..remaining |i| {
+                held[i] = held[self.inbound_at + i];
+            }
+        }
+        self.inbound.truncate(remaining) catch std::internal::builtin::panic("invalid TLS inbound offset");
+        self.inbound_at = 0;
     }
     return;
 }
@@ -464,8 +604,9 @@ fn (var self: Connection) read_record_ready(
         return null;
     }
     let length = (cast<i64>(self.held_byte(3)) << 8) | cast<i64>(self.held_byte(4));
-    if length > 16384 + 256 {
-        try self.fail(io, allocator, alert_bad_record_mac());
+    let limit = if self.read_key.len() == 0 { 16384 } else { 16384 + 256 };
+    if length > limit {
+        try self.fail(io, allocator, alert_record_overflow());
         return std::tls::Error::BadRecord;
     }
     if !try self.fill_ready(io, allocator, 5 + length) {
@@ -481,9 +622,16 @@ fn (var self: Connection) send(
     content_type: u8,
     content: []u8
 ) -> std::tls::Failure!void {
+    if std::mem::len(content) > 16384 {
+        return std::tls::Error::BadRecord;
+    }
     if self.write_key.len() == 0 {
         try self.send_plain(io, allocator, content_type, content);
         return;
+    }
+    if self.write_sequence >= std::tls::internal::max_record_sequence() {
+        self.engine.set_closed();
+        return std::tls::Error::Closed;
     }
     var record = std::string::new_alloc(allocator);
     defer record.deinit(allocator);
@@ -609,7 +757,7 @@ fn (self: Connection) seal(
     content_type: u8,
     content: []u8,
     var out: std::string::String
-) -> std::mem::Error!void {
+) -> std::tls::Failure!void {
     let key = self.write_key.as_bytes();
     let iv = self.write_iv.as_bytes();
     try std::tls::internal::seal_record(allocator, self.engine.suite, key, iv, self.write_sequence, content_type, content, var out);
@@ -712,11 +860,12 @@ fn (var self: Connection) take_record(
         return false;
     }
     if kind == std::tls::internal::content_handshake() {
-        try self.handshake.append_bytes_alloc(allocator, content);
+        try self.append_handshake(io, allocator, content);
         try self.take_post_handshake(io, allocator);
         return false;
     }
     if kind == std::tls::internal::content_alert() and std::mem::len(content) == 2
+        and (content[0] == 1 or content[0] == 2)
         and content[1] == alert_close_notify() {
         try self.advance_shared(io, allocator, std::tls::model::Event::CloseNotify);
         return true;
@@ -767,7 +916,12 @@ fn (var self: Connection) take_post_handshake(io: Io, allocator: Allocator) -> s
         } else {
             let event = event_of(kind, false) orelse std::tls::model::Event::FatalAlert;
             if kind == std::tls::internal::handshake_new_session_ticket() {
-                try self.advance_shared(io, allocator, event);
+                if std::tls::internal::read_new_session_ticket(message_bytes) {
+                    try self.advance_shared(io, allocator, event);
+                } else |err| {
+                    try self.fail(io, allocator, alert_illegal_parameter());
+                    return err;
+                }
             } else {
                 try self.fail(io, allocator, alert_unexpected_message());
                 return std::tls::Error::UnexpectedMessage;
@@ -892,11 +1046,21 @@ fn (var self: Connection) sync_handshake(io: Io, allocator: Allocator) -> std::t
         try self.send_plain(io, allocator, content_change_cipher_spec(), ccs_bytes);
     }
     if self.write_key.len() == 0 {
-        try self.install_record_secrets(allocator, EncryptionLevel::Handshake);
+        if self.engine.traffic_secrets(EncryptionLevel::Handshake) |_| {
+            if self.handshake.len() != self.handshake_at {
+                try self.fail(io, allocator, alert_unexpected_message());
+                return std::tls::Error::UnexpectedMessage;
+            }
+            try self.install_record_secrets(allocator, EncryptionLevel::Handshake);
+        }
     }
     try self.send_flight(io, allocator, EncryptionLevel::Handshake);
     self.engine.clear_outbound();
     if self.connected() {
+        if self.handshake.len() != self.handshake_at {
+            try self.fail(io, allocator, alert_unexpected_message());
+            return std::tls::Error::UnexpectedMessage;
+        }
         try self.install_record_secrets(allocator, EncryptionLevel::Application);
     }
     return;
@@ -904,13 +1068,15 @@ fn (var self: Connection) sync_handshake(io: Io, allocator: Allocator) -> std::t
 
 fn (var self: Connection) install_record_secrets(allocator: Allocator, level: std::tls::EncryptionLevel) -> std::mem::Error!void {
     if self.engine.traffic_secrets(level) |secrets| {
-        let read_buffer = secrets.read;
-        let write_buffer = secrets.write;
-        let read = read_buffer.as_bytes();
-        let write = write_buffer.as_bytes();
-        self.read_secret.clear();
+        var read_buffer = secrets.read;
+        var write_buffer = secrets.write;
+        let read = read_buffer.as_mut_bytes();
+        let write = write_buffer.as_mut_bytes();
+        defer std::crypto::wipe(var read);
+        defer std::crypto::wipe(var write);
+        wipe_string(var self.read_secret);
         try self.read_secret.append_bytes_alloc(allocator, read);
-        self.write_secret.clear();
+        wipe_string(var self.write_secret);
         try self.write_secret.append_bytes_alloc(allocator, write);
         try self.rekey_read(allocator);
         try self.rekey_write(allocator);

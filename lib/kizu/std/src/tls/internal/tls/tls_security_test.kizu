@@ -1,0 +1,250 @@
+import std::array;
+import std::crypto;
+import std::mem;
+import std::string;
+import std::testing;
+
+test "TLS record layer blocks sequence exhaustion and plaintext or ciphertext size overflows" {
+    let allocator = mem::page_allocator();
+    let key = try bytes_of_hex(allocator, server_ap_key());
+    defer key.deinit(allocator);
+    let iv = try bytes_of_hex(allocator, server_ap_iv());
+    defer iv.deinit(allocator);
+    let max_seq = std::tls::internal::max_record_sequence();
+
+    var sealed = string::new_alloc(allocator);
+    defer sealed.deinit(allocator);
+    if std::tls::internal::seal_record(allocator, std::tls::CipherSuite::Aes128GcmSha256,
+        key.as_bytes(), iv.as_bytes(), max_seq, std::tls::internal::content_application_data(), "a", var sealed) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::BadRecord);
+    }
+    if std::tls::internal::seal_record(allocator, std::tls::CipherSuite::Aes128GcmSha256,
+        key.as_bytes(), iv.as_bytes(), -1, std::tls::internal::content_application_data(), "a", var sealed) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::BadRecord);
+    }
+
+    var big_plain = string::new_alloc(allocator);
+    defer big_plain.deinit(allocator);
+    for 0..16385 |_| {
+        try big_plain.append_byte_alloc(allocator, 65);
+    }
+    if std::tls::internal::seal_record(allocator, std::tls::CipherSuite::Aes128GcmSha256,
+        key.as_bytes(), iv.as_bytes(), 0, std::tls::internal::content_application_data(), big_plain.as_bytes(), var sealed) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::BadRecord);
+    }
+
+    let valid_record = try bytes_of_hex(allocator, server_app_record());
+    defer valid_record.deinit(allocator);
+    var opened = string::new_alloc(allocator);
+    defer opened.deinit(allocator);
+    if std::tls::internal::open_record(allocator, std::tls::CipherSuite::Aes128GcmSha256,
+        key.as_bytes(), iv.as_bytes(), max_seq, valid_record.as_bytes(), var opened) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::BadRecord);
+    }
+    if std::tls::internal::open_record(allocator, std::tls::CipherSuite::Aes128GcmSha256,
+        key.as_bytes(), iv.as_bytes(), -1, valid_record.as_bytes(), var opened) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::BadRecord);
+    }
+
+    var short_rec = [21]u8{};
+    short_rec[0] = 23;
+    short_rec[1] = 3;
+    short_rec[2] = 3;
+    short_rec[3] = 0;
+    short_rec[4] = 16;
+    if std::tls::internal::open_record(allocator, std::tls::CipherSuite::Aes128GcmSha256,
+        key.as_bytes(), iv.as_bytes(), 0, short_rec.as_bytes(), var opened) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::BadRecord);
+    }
+
+    var over_inner = string::new_alloc(allocator);
+    defer over_inner.deinit(allocator);
+    try over_inner.append_bytes_alloc(allocator, big_plain.as_bytes());
+    try over_inner.append_byte_alloc(allocator, 23);
+    let over_sealed_len = over_inner.len() + 16;
+    var over_record = string::new_alloc(allocator);
+    defer over_record.deinit(allocator);
+    var hdr = [5]u8{ 23, 3, 3, cast<u8>((over_sealed_len >> 8) & 255), cast<u8>(over_sealed_len & 255) };
+    try over_record.append_bytes_alloc(allocator, hdr.as_bytes());
+    try crypto::aes_gcm_seal(allocator, key.as_bytes(), iv.as_bytes(), hdr.as_bytes(), over_inner.as_bytes(), var over_record);
+    if std::tls::internal::open_record(allocator, std::tls::CipherSuite::Aes128GcmSha256,
+        key.as_bytes(), iv.as_bytes(), 0, over_record.as_bytes(), var opened) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::BadRecord);
+    }
+}
+
+test "TLS message parsers reject downgrade sentinels, duplicate or unsolicited extensions, and invalid fields" {
+    let allocator = mem::page_allocator();
+
+    let sh_tls12_downgrade = try bytes_of_hex(allocator,
+        "020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434da444f574e4752440100130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304");
+    defer sh_tls12_downgrade.deinit(allocator);
+    if std::tls::internal::read_server_hello(sh_tls12_downgrade.as_bytes(), "") |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let sh_tls11_downgrade = try bytes_of_hex(allocator,
+        "020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434da444f574e4752440000130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304");
+    defer sh_tls11_downgrade.deinit(allocator);
+    if std::tls::internal::read_server_hello(sh_tls11_downgrade.as_bytes(), "") |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let sh_dup_ext = try bytes_of_hex(allocator,
+        "0200005c0303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100003400330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304002b00020304");
+    defer sh_dup_ext.deinit(allocator);
+    if std::tls::internal::read_server_hello(sh_dup_ext.as_bytes(), "") |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let sh_unsolicited = try bytes_of_hex(allocator,
+        "0200005a0303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100003200330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b0002030400000000");
+    defer sh_unsolicited.deinit(allocator);
+    if std::tls::internal::read_server_hello(sh_unsolicited.as_bytes(), "") |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let ee_forbidden_sv = try bytes_of_hex(allocator, "080000080006002b00020304");
+    defer ee_forbidden_sv.deinit(allocator);
+    if std::tls::internal::read_encrypted_extensions(ee_forbidden_sv.as_bytes()) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let ee_unknown = try bytes_of_hex(allocator, "08000006000400630000");
+    defer ee_unknown.deinit(allocator);
+    if std::tls::internal::read_encrypted_extensions(ee_unknown.as_bytes()) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let ee_dup = try bytes_of_hex(allocator, "0800000a00080000000000000000");
+    defer ee_dup.deinit(allocator);
+    if std::tls::internal::read_encrypted_extensions(ee_dup.as_bytes()) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let ee_valid = try bytes_of_hex(allocator, "0800000e000c00000000000a00040002001d");
+    defer ee_valid.deinit(allocator);
+    let _ = try std::tls::internal::read_encrypted_extensions(ee_valid.as_bytes());
+
+    let ch_valid = try bytes_of_hex(allocator,
+        "0100006e0303000000000000000000000000000000000000000000000000000000000000000000000213010100004300000006000400000161000a00040002001d002b0003020304003300260024001d00201111111111111111111111111111111111111111111111111111111111111111");
+    defer ch_valid.deinit(allocator);
+    let _ = try std::tls::internal::read_client_hello(ch_valid.as_bytes());
+
+    let ch_dup_sni = try bytes_of_hex(allocator,
+        "01000040030300000000000000000000000000000000000000000000000000000000000000000000021301010000150000000a00080000016100000162002b0003020304");
+    defer ch_dup_sni.deinit(allocator);
+    if std::tls::internal::read_client_hello(ch_dup_sni.as_bytes()) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let ch_dup_ks = try bytes_of_hex(allocator,
+        "0100004a0303000000000000000000000000000000000000000000000000000000000000000000000213010100001f000a000400020017002b00030203040033000c000a00170001aa00170001bb");
+    defer ch_dup_ks.deinit(allocator);
+    if std::tls::internal::read_client_hello(ch_dup_ks.as_bytes()) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let ch_ks_unlisted = try bytes_of_hex(allocator,
+        "0100006403030000000000000000000000000000000000000000000000000000000000000000000002130101000039000a000400020017002b0003020304003300260024001d00201111111111111111111111111111111111111111111111111111111111111111");
+    defer ch_ks_unlisted.deinit(allocator);
+    if std::tls::internal::read_client_hello(ch_ks_unlisted.as_bytes()) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    var bad_ch = try bytes_of_hex(allocator, client_hello());
+    defer bad_ch.deinit(allocator);
+    {
+        let view = bad_ch.as_mut_bytes();
+        view[48] = 1;
+    }
+    if std::tls::internal::read_client_hello(bad_ch.as_bytes()) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let empty_cert_entry = try bytes_of_hex(allocator, "0b000009000000050000000000");
+    defer empty_cert_entry.deinit(allocator);
+    var chain = array::new_alloc<string::String>(allocator);
+    defer chain.deinit(allocator);
+    if std::tls::internal::read_certificate(allocator, empty_cert_entry.as_bytes(), var chain) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let empty_cv = try bytes_of_hex(allocator, "0f00000404030000");
+    defer empty_cv.deinit(allocator);
+    if std::tls::internal::read_certificate_verify(empty_cv.as_bytes()) |_| {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let valid_cr = try bytes_of_hex(allocator, "0d00000b000008000d000400020403");
+    defer valid_cr.deinit(allocator);
+    try std::tls::internal::read_certificate_request(valid_cr.as_bytes());
+
+    let cr_missing_sig = try bytes_of_hex(allocator, "0d000007000004002f0000");
+    defer cr_missing_sig.deinit(allocator);
+    if std::tls::internal::read_certificate_request(cr_missing_sig.as_bytes()) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let valid_nst = try bytes_of_hex(allocator, "0400001200001c201122334401aa0004010203040000");
+    defer valid_nst.deinit(allocator);
+    try std::tls::internal::read_new_session_ticket(valid_nst.as_bytes());
+
+    let bad_nst_lifetime = try bytes_of_hex(allocator, "04000012000f42401122334401aa0004010203040000");
+    defer bad_nst_lifetime.deinit(allocator);
+    if std::tls::internal::read_new_session_ticket(bad_nst_lifetime.as_bytes()) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+
+    let bad_nst_empty = try bytes_of_hex(allocator, "0400000e00001c201122334401aa00000000");
+    defer bad_nst_empty.deinit(allocator);
+    if std::tls::internal::read_new_session_ticket(bad_nst_empty.as_bytes()) {
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == std::tls::Error::IllegalParameter);
+    }
+}

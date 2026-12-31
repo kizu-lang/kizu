@@ -1,3 +1,11 @@
+pub fn max_handshake_message_length() -> i64 {
+    return 131072;
+}
+
+pub fn max_certificate_chain_length() -> i64 {
+    return 16;
+}
+
 pub fn handshake_client_hello() -> u8 {
     return 1;
 }
@@ -250,13 +258,17 @@ pub struct ServerHello {
 
 pub fn read_server_hello(message: []u8, session_id: []u8) -> std::tls::Error!std::tls::internal::ServerHello {
     let length = std::mem::len(message);
-    if length < 4 + 2 + 32 + 1 or message[0] != handshake_server_hello() or read_u24(message, 1) != length - 4 {
+    if length < 4 + 2 + 32 + 1 or length > max_handshake_message_length()
+        or message[0] != handshake_server_hello() or read_u24(message, 1) != length - 4 {
         return std::tls::Error::IllegalParameter;
     }
     if read_u16(message, 4) != 0x0303 {
         return std::tls::Error::IllegalParameter;
     }
     let random = message[6..38];
+    if is_hex(random[24..32], "444f574e47524401") or is_hex(random[24..32], "444f574e47524400") {
+        return std::tls::Error::IllegalParameter;
+    }
     let retry = is_hex(random, hello_retry_request_random());
     var at = 38;
     let id_length = cast<i64>(message[at]);
@@ -295,6 +307,7 @@ pub fn read_server_hello(message: []u8, session_id: []u8) -> std::tls::Error!std
     var selected = std::tls::NamedGroup::X25519;
     var share_start = 0;
     var share_end = 0;
+    var seen = [8192]u8{};
     while at < length {
         if at + 4 > length {
             return std::tls::Error::IllegalParameter;
@@ -305,13 +318,13 @@ pub fn read_server_hello(message: []u8, session_id: []u8) -> std::tls::Error!std
         if body + size > length {
             return std::tls::Error::IllegalParameter;
         }
+        try mark_extension(var seen, kind);
         if kind == 43 {
             if size != 2 or read_u16(message, body) != 0x0304 {
                 return std::tls::Error::IllegalParameter;
             }
             version_seen = true;
-        }
-        if kind == 51 {
+        } else if kind == 51 {
             if retry {
                 return std::tls::Error::Unsupported;
             }
@@ -326,6 +339,12 @@ pub fn read_server_hello(message: []u8, session_id: []u8) -> std::tls::Error!std
             selected = group;
             share_start = body + 4;
             share_end = share_start + expected;
+        } else if kind == 44 and retry {
+            if size < 3 or read_u16(message, body) != size - 2 {
+                return std::tls::Error::IllegalParameter;
+            }
+        } else {
+            return std::tls::Error::IllegalParameter;
         }
         at = body + size;
     }
@@ -368,7 +387,8 @@ pub fn read_certificate(
     var chain: std::array::Array<std::string::String>
 ) -> std::tls::Failure!void {
     let length = std::mem::len(message);
-    if length < 8 or message[0] != handshake_certificate() or read_u24(message, 1) != length - 4 {
+    if length < 8 or length > max_handshake_message_length()
+        or message[0] != handshake_certificate() or read_u24(message, 1) != length - 4 {
         return std::tls::Error::IllegalParameter;
     }
     if message[4] != 0 {
@@ -380,12 +400,12 @@ pub fn read_certificate(
         return std::tls::Error::IllegalParameter;
     }
     while at < length {
-        if at + 3 > length {
+        if chain.len() >= max_certificate_chain_length() or at + 3 > length {
             return std::tls::Error::IllegalParameter;
         }
         let der_length = read_u24(message, at);
         at = at + 3;
-        if at + der_length + 2 > length {
+        if der_length == 0 or at + der_length + 2 > length {
             return std::tls::Error::IllegalParameter;
         }
         let der = message[at..at + der_length];
@@ -395,10 +415,31 @@ pub fn read_certificate(
         try chain.push_alloc(allocator, move copy);
         at = at + der_length;
         let extensions_length = read_u16(message, at);
-        at = at + 2 + extensions_length;
-        if at > length {
+        at = at + 2;
+        if at + extensions_length > length {
             return std::tls::Error::IllegalParameter;
         }
+        try validate_extension_block(message, at, at + extensions_length);
+        at = at + extensions_length;
+    }
+    return;
+}
+
+fn validate_extension_block(message: []u8, start: i64, end: i64) -> std::tls::Error!void {
+    var seen = [8192]u8{};
+    var at = start;
+    while at < end {
+        if at + 4 > end {
+            return std::tls::Error::IllegalParameter;
+        }
+        let kind = read_u16(message, at);
+        let size = read_u16(message, at + 2);
+        let body = at + 4;
+        if body + size > end {
+            return std::tls::Error::IllegalParameter;
+        }
+        try mark_extension(var seen, kind);
+        at = body + size;
     }
     return;
 }
@@ -411,15 +452,87 @@ pub struct CertificateVerify {
 
 pub fn read_certificate_verify(message: []u8) -> std::tls::Error!std::tls::internal::CertificateVerify {
     let length = std::mem::len(message);
-    if length < 8 or message[0] != handshake_certificate_verify() or read_u24(message, 1) != length - 4 {
+    if length < 8 or length > max_handshake_message_length()
+        or message[0] != handshake_certificate_verify() or read_u24(message, 1) != length - 4 {
         return std::tls::Error::IllegalParameter;
     }
     let scheme = read_u16(message, 4);
     let signature_length = read_u16(message, 6);
-    if 8 + signature_length != length {
+    if signature_length == 0 or 8 + signature_length != length {
         return std::tls::Error::IllegalParameter;
     }
     return CertificateVerify { scheme: scheme, signature_start: 8, signature_end: length };
+}
+
+pub fn read_certificate_request(message: []u8) -> std::tls::Error!void {
+    let length = std::mem::len(message);
+    if length < 7 or length > max_handshake_message_length()
+        or message[0] != handshake_certificate_request() or read_u24(message, 1) != length - 4 {
+        return std::tls::Error::IllegalParameter;
+    }
+    if message[4] != 0 {
+        return std::tls::Error::IllegalParameter;
+    }
+    let extensions_length = read_u16(message, 5);
+    if extensions_length < 2 or 7 + extensions_length != length {
+        return std::tls::Error::IllegalParameter;
+    }
+    var seen = [8192]u8{};
+    var sig_algs_seen = false;
+    var at = 7;
+    while at < length {
+        if at + 4 > length {
+            return std::tls::Error::IllegalParameter;
+        }
+        let kind = read_u16(message, at);
+        let size = read_u16(message, at + 2);
+        let body = at + 4;
+        if body + size > length {
+            return std::tls::Error::IllegalParameter;
+        }
+        try mark_extension(var seen, kind);
+        if kind == 13 {
+            let _ = try read_schemes(message, body, body + size);
+            sig_algs_seen = true;
+        }
+        at = body + size;
+    }
+    if !sig_algs_seen {
+        return std::tls::Error::IllegalParameter;
+    }
+    return;
+}
+
+pub fn read_new_session_ticket(message: []u8) -> std::tls::Error!void {
+    let length = std::mem::len(message);
+    if length < 17 or length > max_handshake_message_length()
+        or message[0] != handshake_new_session_ticket() or read_u24(message, 1) != length - 4 {
+        return std::tls::Error::IllegalParameter;
+    }
+    let lifetime = read_u32(message, 4);
+    if lifetime > 604800 {
+        return std::tls::Error::IllegalParameter;
+    }
+    var at = 12;
+    let nonce_length = cast<i64>(message[at]);
+    at = at + 1;
+    if at + nonce_length + 2 > length {
+        return std::tls::Error::IllegalParameter;
+    }
+    at = at + nonce_length;
+    let ticket_length = read_u16(message, at);
+    at = at + 2;
+    if ticket_length == 0 or at + ticket_length + 2 > length {
+        return std::tls::Error::IllegalParameter;
+    }
+    at = at + ticket_length;
+    let extensions_length = read_u16(message, at);
+    at = at + 2;
+    if at + extensions_length != length {
+        return std::tls::Error::IllegalParameter;
+    }
+    try validate_extension_block(message, at, length);
+    return;
 }
 
 pub struct ClientHello {
@@ -461,7 +574,8 @@ pub fn scheme_bit(scheme: i64) -> i64 {
 
 pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::internal::ClientHello {
     let length = std::mem::len(message);
-    if length < 4 + 2 + 32 + 1 or message[0] != handshake_client_hello() or read_u24(message, 1) != length - 4 {
+    if length < 4 + 2 + 32 + 1 or length > max_handshake_message_length()
+        or message[0] != handshake_client_hello() or read_u24(message, 1) != length - 4 {
         return std::tls::Error::IllegalParameter;
     }
     if read_u16(message, 4) != 0x0303 {
@@ -490,7 +604,7 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::internal::C
     at = at + id_length;
     let suites_length = read_u16(message, at);
     at = at + 2;
-    if suites_length & 1 == 1 or at + suites_length + 1 > length {
+    if suites_length < 2 or suites_length & 1 == 1 or at + suites_length + 1 > length {
         return std::tls::Error::IllegalParameter;
     }
     for 0..suites_length / 2 |index| {
@@ -505,7 +619,7 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::internal::C
     at = at + suites_length;
     let compressions = cast<i64>(message[at]);
     at = at + 1;
-    if compressions == 0 or at + compressions > length {
+    if compressions != 1 or at + compressions > length or message[at] != 0 {
         return std::tls::Error::IllegalParameter;
     }
     at = at + compressions;
@@ -519,6 +633,7 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::internal::C
     }
     var version_seen = false;
     var groups_seen = false;
+    var x25519_supported = false;
     var hybrid_supported = false;
     var shares_seen = false;
     var seen = [8192]u8{};
@@ -543,7 +658,11 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::internal::C
             }
             groups_seen = true;
             for 0..(size - 2) / 2 |index| {
-                if read_u16(message, body + 2 + index * 2) == group_code(std::tls::NamedGroup::X25519MLKEM768) {
+                let code = read_u16(message, body + 2 + index * 2);
+                if code == group_code(std::tls::NamedGroup::X25519) {
+                    x25519_supported = true;
+                }
+                if code == group_code(std::tls::NamedGroup::X25519MLKEM768) {
                     hybrid_supported = true;
                 }
             }
@@ -566,6 +685,9 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::internal::C
     if !version_seen {
         return std::tls::Error::Unsupported;
     }
+    if hello.key_share_end != 0 and !x25519_supported {
+        return std::tls::Error::IllegalParameter;
+    }
     if hello.hybrid_share_end != 0 and !hybrid_supported {
         return std::tls::Error::IllegalParameter;
     }
@@ -576,6 +698,7 @@ fn read_server_name(message: []u8, start: i64, end: i64, var hello: std::tls::in
     if end - start < 2 or start + 2 + read_u16(message, start) != end {
         return std::tls::Error::IllegalParameter;
     }
+    var seen_host = false;
     var at = start + 2;
     while at < end {
         if at + 3 > end {
@@ -588,6 +711,15 @@ fn read_server_name(message: []u8, start: i64, end: i64, var hello: std::tls::in
             return std::tls::Error::IllegalParameter;
         }
         if kind == 0 {
+            if seen_host or size == 0 {
+                return std::tls::Error::IllegalParameter;
+            }
+            for 0..size |index| {
+                if message[at + index] == 0 {
+                    return std::tls::Error::IllegalParameter;
+                }
+            }
+            seen_host = true;
             hello.server_name_start = at;
             hello.server_name_end = at + size;
         }
@@ -597,7 +729,7 @@ fn read_server_name(message: []u8, start: i64, end: i64, var hello: std::tls::in
 }
 
 fn read_schemes(message: []u8, start: i64, end: i64) -> std::tls::Error!i64 {
-    if end - start < 2 or start + 2 + read_u16(message, start) != end or (end - start) & 1 == 1 {
+    if end - start < 4 or start + 2 + read_u16(message, start) != end or (end - start) & 1 == 1 {
         return std::tls::Error::IllegalParameter;
     }
     var bits = 0;
@@ -610,7 +742,7 @@ fn read_schemes(message: []u8, start: i64, end: i64) -> std::tls::Error!i64 {
 }
 
 fn read_versions(message: []u8, start: i64, end: i64) -> std::tls::Error!bool {
-    if end - start < 1 or start + 1 + cast<i64>(message[start]) != end or (end - start - 1) & 1 == 1 {
+    if end - start < 3 or start + 1 + cast<i64>(message[start]) != end or (end - start - 1) & 1 == 1 {
         return std::tls::Error::IllegalParameter;
     }
     var at = start + 1;
@@ -627,6 +759,7 @@ fn read_key_shares(message: []u8, start: i64, end: i64, var hello: std::tls::int
     if end - start < 2 or start + 2 + read_u16(message, start) != end {
         return std::tls::Error::IllegalParameter;
     }
+    var seen_groups = [8192]u8{};
     var at = start + 2;
     while at < end {
         if at + 4 > end {
@@ -638,6 +771,7 @@ fn read_key_shares(message: []u8, start: i64, end: i64, var hello: std::tls::int
         if at + size > end {
             return std::tls::Error::IllegalParameter;
         }
+        try mark_extension(var seen_groups, group);
         if group == group_code(std::tls::NamedGroup::X25519) {
             if size != 32 or hello.key_share_end != 0 {
                 return std::tls::Error::IllegalParameter;
@@ -828,7 +962,8 @@ fn read_negotiation(message: []u8, kind: i64, start: i64, size: i64, var result:
 
 pub fn read_encrypted_extensions(message: []u8) -> std::tls::Error!std::tls::internal::Negotiation {
     let length = std::mem::len(message);
-    if length < 6 or message[0] != handshake_encrypted_extensions() or read_u24(message, 1) != length - 4 or read_u16(message, 4) != length - 6 {
+    if length < 6 or length > max_handshake_message_length()
+        or message[0] != handshake_encrypted_extensions() or read_u24(message, 1) != length - 4 or read_u16(message, 4) != length - 6 {
         return std::tls::Error::IllegalParameter;
     }
     var result = empty_negotiation();
@@ -845,7 +980,19 @@ pub fn read_encrypted_extensions(message: []u8) -> std::tls::Error!std::tls::int
             return std::tls::Error::IllegalParameter;
         }
         try mark_extension(var seen, kind);
-        try read_negotiation(message, kind, body, size, var result);
+        if kind == 0 {
+            if size != 0 {
+                return std::tls::Error::IllegalParameter;
+            }
+        } else if kind == 10 {
+            if size < 4 or size & 1 == 1 or read_u16(message, body) != size - 2 {
+                return std::tls::Error::IllegalParameter;
+            }
+        } else if kind == 16 or kind == 57 {
+            try read_negotiation(message, kind, body, size, var result);
+        } else {
+            return std::tls::Error::IllegalParameter;
+        }
         at = body + size;
     }
     if result.alpn_start != 0 and cast<i64>(message[result.alpn_start]) + 1 != result.alpn_end - result.alpn_start {
@@ -928,6 +1075,11 @@ fn read_u16(bytes: []u8, at: i64) -> i64 {
 
 fn read_u24(bytes: []u8, at: i64) -> i64 {
     return (cast<i64>(bytes[at]) << 16) | (cast<i64>(bytes[at + 1]) << 8) | cast<i64>(bytes[at + 2]);
+}
+
+fn read_u32(bytes: []u8, at: i64) -> i64 {
+    return (cast<i64>(bytes[at]) << 24) | (cast<i64>(bytes[at + 1]) << 16)
+        | (cast<i64>(bytes[at + 2]) << 8) | cast<i64>(bytes[at + 3]);
 }
 
 fn append_u8(allocator: Allocator, var out: std::string::String, value: u8) -> std::mem::Error!void {
