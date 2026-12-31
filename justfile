@@ -202,6 +202,7 @@ spec-ownership: stage1
     "$KOTO" sim spec/ownership/ownership.koto --init initOneMistake --seed 0x1 --max-samples 3000 --max-steps 25 --invariant soundness --witnesses reachedAccept reachedAcceptNested reachedBorrowed reachedLoopConsume reachedDoubleDefer reachedOnlyBorrowed reachedOnlyDoubleDefer reachedOnlyLoopConsume && \
     "$KOTO" sim spec/ownership/ownership.koto --init initFree --seed 0x1 --max-samples 3000 --max-steps 25 --invariant soundness --witnesses reachedAccept reachedAcceptNested reachedBorrowed reachedLoopConsume reachedDoubleDefer reachedOnlyBorrowed reachedOnlyDoubleDefer reachedOnlyLoopConsume && \
     "$KOTO" sim spec/ownership/ownership.koto --init initTargeted --seed 0x1 --max-samples 3000 --max-steps 25 --invariant soundness --witnesses reachedBorrowed reachedLoopConsume reachedDoubleDefer reachedOnlyBorrowed reachedOnlyDoubleDefer reachedOnlyLoopConsume && \
+    "$KOTO" sim spec/ownership/ownership.koto --init initExtended --seed 0x1 --max-samples 3000 --max-steps 25 --invariant soundness --witnesses reachedSelfVarAlias reachedMutBorrowAccept reachedMutBorrowConflict reachedBranchAccept reachedBranchMismatch && \
     {{kizu}} run --opt scripts/ownership-mbt/main.kizu
 
 # Test the unsafe marker model, search it for an unsound acceptance, require
