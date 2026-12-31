@@ -10,6 +10,7 @@ fn expect_select_ready(wait: sync::SelectWait, expected: i64) -> void {
     match wait {
         Ready(token) => testing::expect_equal<i64>(expected, token),
         TimedOut => testing::fail("expected SelectWait::Ready"),
+        Empty => testing::fail("expected SelectWait::Ready"),
     }
 }
 
@@ -17,6 +18,15 @@ fn expect_select_timed_out(wait: sync::SelectWait) -> void {
     match wait {
         Ready(_) => testing::fail("expected SelectWait::TimedOut"),
         TimedOut => {},
+        Empty => testing::fail("expected SelectWait::TimedOut"),
+    }
+}
+
+fn expect_select_empty(wait: sync::SelectWait) -> void {
+    match wait {
+        Ready(_) => testing::fail("expected SelectWait::Empty"),
+        TimedOut => testing::fail("expected SelectWait::Empty"),
+        Empty => {},
     }
 }
 
@@ -426,6 +436,10 @@ fn stress_consumer(ctx: StressCtx, move _id: i64) -> void {
                     testing::fail("unexpected timeout in stress test");
                     break;
                 },
+                Empty => {
+                    testing::fail("unexpected empty in stress test");
+                    break;
+                },
             }
         }
         ctx.sum_a.store(acc_a, sync::Ordering::Release);
@@ -520,6 +534,9 @@ fn multi_select_worker(ctx: MultiSelectCtx, move _id: i64) -> void {
                     }
                 },
                 TimedOut => {},
+                Empty => {
+                    break;
+                },
             }
         }
     } else |_| {
@@ -549,6 +566,10 @@ fn multi_select_producer(ctx: MultiSelectCtx, move _id: i64) -> void {
                 },
                 TimedOut => {
                     testing::fail("unexpected timeout in multi_select_producer");
+                    break;
+                },
+                Empty => {
+                    testing::fail("unexpected empty in multi_select_producer");
                     break;
                 },
             }
@@ -595,6 +616,75 @@ test "select multiple concurrent selects on same channel with watch_send backpre
     }
     testing::expect_equal<i64>(60, ctx.total.load(sync::Ordering::Acquire));
     testing::expect_equal<i64>(1830, ctx.sum.load(sync::Ordering::Acquire));
+}
+
+resource struct EmptyCancelCtx {
+    token: sync::Cancel,
+    armed: sync::AtomicU32,
+}
+
+fn (move self: EmptyCancelCtx) deinit() -> void {
+    self.token.deinit();
+}
+
+fn empty_cancel_trigger(ctx: EmptyCancelCtx, move _id: i64) -> void {
+    while ctx.armed.load(sync::Ordering::Acquire) == 0 {
+        sync::spin_loop_hint();
+    }
+    let _ = time::sleep(io::blocking(), time::millis(10));
+    ctx.token.cancel();
+}
+
+test "empty select wait returns Empty immediately while wait_or_cancel still observes cancel" {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    var sel = try sync::select_new(allocator, 4);
+    defer sel.deinit(allocator);
+
+    expect_select_empty(sel.wait(null));
+    let before = time::now(io);
+    expect_select_empty(sel.wait(time::after(io, time::millis(5000))));
+    testing::expect(time::now(io).since(before).as_millis() < 1000);
+
+    let ch = try sync::channel<i64>(allocator, 1);
+    let tx = move ch.tx;
+    let rx = move ch.rx;
+    defer tx.deinit(allocator);
+    defer rx.deinit(allocator);
+
+    sel.watch_recv<i64>(rx, 10);
+    testing::expect(sel.unwatch(10));
+    expect_select_empty(sel.wait(null));
+
+    sel.watch_recv<i64>(rx, 11);
+    sel.clear();
+    expect_select_empty(sel.wait(null));
+
+    let pre = sync::cancel_new();
+    defer pre.deinit();
+    pre.cancel();
+    expect_select_ready(sel.wait_or_cancel(pre, 77, null), 77);
+
+    let active = EmptyCancelCtx {
+        token: sync::cancel_new(),
+        armed: sync::atomic_u32(0),
+    };
+    defer active.deinit();
+    expect_select_timed_out(sel.wait_or_cancel(active.token, 88, time::instant(0)));
+    {
+        var scope = try thread::scope<EmptyCancelCtx>(io, allocator, active);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(empty_cancel_trigger, 0) {
+            Started => {},
+            Failed(f) => {
+                let _ = f.take_state();
+                testing::fail("failed to spawn empty cancel trigger");
+            },
+        }
+        active.armed.store(1, sync::Ordering::Release);
+        let deadline = time::after(io, time::millis(5000));
+        expect_select_ready(sel.wait_or_cancel(active.token, 88, deadline), 88);
+    }
 }
 
 // test

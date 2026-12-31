@@ -6,6 +6,7 @@ extern "c" fn kizu_rt_machine_atomic_compare(address: usize, expected: i64, valu
 extern "c" fn kizu_rt_machine_spin() -> void
 const context_bytes = cast<usize>(272);
 
+const coro_tag = cast<u64>(0x4b697a75436f726f);
 const stack_min = 16384;
 const stack_max = 64 * 1024 * 1024;
 
@@ -32,6 +33,7 @@ struct Coroutine {
     allocator: usize,
     task_set: usize,
     loop: usize,
+    tag: u64,
     is_task: bool,
     started: bool,
     finished: bool,
@@ -39,9 +41,15 @@ struct Coroutine {
     parked: bool,
     canceled: bool,
     hold_reaping: bool,
+    closed: bool,
 }
 
-const coro_bytes = 680;
+const coro_bytes = 688;
+
+fn coro_trap(summary: ptr<const u8>) -> void {
+    panic_summary(summary, 0, 0);
+    panic_abort();
+}
 
 fn zero_alloc(allocator: usize, bytes: i64) -> usize {
     let address = kizu_rt_alloc(allocator, bytes);
@@ -162,6 +170,7 @@ export "c" fn std__internal__builtin__coro_new(out: ptr<NetResult>, entry: usize
         return;
     }
     let coro = coroutine(handle);
+    unsafe coro.*.tag = coro_tag;
     unsafe coro.*.entry = entry;
     unsafe coro.*.arg = arg;
     unsafe out.* = net_ok(cast<i64>(handle));
@@ -173,11 +182,14 @@ export "c" fn std__internal__builtin__coro_resume(id: i64) -> i64 {
     }
     let handle = cast<usize>(id);
     let coro = coroutine(handle);
+    if unsafe coro.*.tag != coro_tag or unsafe coro.*.closed {
+        coro_trap(c"coro: invalid or closed coroutine");
+    }
     if unsafe coro.*.finished {
         return 0;
     }
-    if unsafe coro.*.running {
-        return 1;
+    if unsafe coro.*.running or current_coroutine() == handle {
+        coro_trap(c"coro: cannot resume running coroutine");
     }
     let previous = current_coroutine();
     set_current_coroutine(handle);
@@ -196,20 +208,45 @@ export "c" fn std__internal__builtin__coro_resume(id: i64) -> i64 {
 export "c" fn std__internal__builtin__coro_suspend() -> void {
     let handle = current_coroutine();
     if handle != 0 {
+        let coro = coroutine(handle);
+        if unsafe coro.*.tag != coro_tag or unsafe coro.*.closed or !unsafe coro.*.running {
+            coro_trap(c"coro: invalid suspend state");
+        }
         unsafe kizu_rt_machine_switch(handle, handle + context_bytes);
     }
 }
 
 export "c" fn std__internal__builtin__coro_finished(id: i64) -> i64 {
-    return if id == 0 or unsafe coroutine(cast<usize>(id)).*.finished { 1 } else { 0 };
+    if id == 0 {
+        return 1;
+    }
+    let coro = coroutine(cast<usize>(id));
+    if unsafe coro.*.tag != coro_tag or unsafe coro.*.closed {
+        coro_trap(c"coro: invalid or closed coroutine");
+    }
+    return if unsafe coro.*.finished { 1 } else { 0 };
 }
 
 export "c" fn std__internal__builtin__coro_close(id: i64) -> void {
-    if id != 0 {
-        let handle = cast<usize>(id);
-        free_standalone_stack(unsafe coroutine(handle).*.stack);
-        kizu_rt_free(0, handle, coro_bytes);
+    if id == 0 {
+        return;
     }
+    let handle = cast<usize>(id);
+    let coro = coroutine(handle);
+    if unsafe coro.*.tag != coro_tag or unsafe coro.*.closed or unsafe coro.*.is_task {
+        coro_trap(c"coro: invalid or double close");
+    }
+    if unsafe coro.*.running or current_coroutine() == handle {
+        coro_trap(c"coro: cannot close running coroutine");
+    }
+    unsafe coro.*.closed = true;
+    unsafe coro.*.tag = 0;
+    let stack = unsafe coro.*.stack;
+    unsafe coro.*.stack = RuntimeStack {
+        base: 0, size: 0, allocation: 0, allocation_size: 0, guard: 0, page: 0,
+    };
+    free_standalone_stack(stack);
+    kizu_rt_free(0, handle, coro_bytes);
 }
 
 fn concurrency_storage() -> usize {

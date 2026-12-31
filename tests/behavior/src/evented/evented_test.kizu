@@ -1,3 +1,4 @@
+import std::array;
 import std::fmt;
 import std::io;
 import std::mem;
@@ -501,4 +502,87 @@ fn dial(handle: Io, address: string::String) -> Failure!net::TcpStream {
     let bytes = address.as_bytes();
     let stream = try net::tcp_connect(handle, bytes);
     return move stream;
+}
+
+fn close_peers(var peers: array::ResourceArray<net::TcpStream>) -> void {
+    while peers.pop() |peer| {
+        peer.deinit();
+    }
+    return;
+}
+
+test "evented loop grows park table beyond initial capacity and reclaims slots across waves" {
+    var loop = try io::loop_new();
+    defer loop.deinit();
+    let handle = io::evented(var loop);
+    var heap = mem::system_heap();
+    let allocator = heap.allocator();
+
+    var door = try net::tcp_listen(handle, "127.0.0.1:0");
+    defer door.deinit();
+    var address = try loopback(allocator, try door.local_port());
+    defer address.deinit(allocator);
+
+    var peers = array::new_resources<net::TcpStream>(var heap);
+    defer peers.close(var heap);
+    defer close_peers(var peers);
+    {
+        var tasks = try io::task_set_new(handle, allocator);
+        defer tasks.deinit(allocator);
+        for 0..20 |_| {
+            let near = try dial(handle, address);
+            errdefer near.deinit();
+            let far = try door.accept(handle);
+            errdefer far.deinit();
+            try peers.push(var heap, move near);
+            let reader = OwnedReader { conn: move far };
+            errdefer reader.deinit();
+            try io::spawn<OwnedReader>(var tasks, read_one, move reader);
+        }
+        testing::expect_equal<i64>(20, tasks.running());
+
+        var counter = Counter { seen: 0 };
+        var tick = try io::async<Counter>(handle, allocator, bump, var counter);
+        tick.await();
+        tick.deinit(allocator);
+
+        for 0..12 |i| {
+            if peers.at_mut(i) |peer| {
+                try peer.write_all(handle, "k");
+            } else {
+                testing::fail("missing peer socket");
+            }
+        }
+        while tasks.running() > 8 {
+            try tasks.wait_one();
+        }
+        testing::expect_equal<i64>(8, tasks.running());
+    }
+
+    var second_peers = array::new_resources<net::TcpStream>(var heap);
+    defer second_peers.close(var heap);
+    defer close_peers(var second_peers);
+    var second_tasks = try io::task_set_new(handle, allocator);
+    defer second_tasks.deinit(allocator);
+    for 0..10 |_| {
+        let near = try dial(handle, address);
+        errdefer near.deinit();
+        let far = try door.accept(handle);
+        errdefer far.deinit();
+        try second_peers.push(var heap, move near);
+        let reader = OwnedReader { conn: move far };
+        errdefer reader.deinit();
+        try io::spawn<OwnedReader>(var second_tasks, read_one, move reader);
+    }
+    for 0..10 |i| {
+        if second_peers.at_mut(i) |peer| {
+            try peer.write_all(handle, "w");
+        } else {
+            testing::fail("missing second wave peer socket");
+        }
+    }
+    while second_tasks.running() > 0 {
+        try second_tasks.wait_one();
+    }
+    testing::expect_equal<i64>(0, second_tasks.running());
 }

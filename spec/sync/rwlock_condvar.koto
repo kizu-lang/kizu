@@ -3,9 +3,11 @@ spec RwlockCondvar
 enum ReaderPc { Idle, Held, Check, Parked, Done }
 enum WriterPc { Idle, Register, Held, Acquired, Registered, Check, Parked, Done }
 enum CvPc { Held, Snapshot, Check, Parked, Relock, Done }
+enum CvPeerPc { Idle, Parked, Woken }
 enum JoinPc { Running, Finished, Joined }
 
 const CondvarSeqAfterUnlock: bool
+const CondvarForwardTimeoutWake: bool
 const RwlockIgnoreWaitingWriter: bool
 
 var readers: [2]ReaderPc
@@ -18,9 +20,11 @@ var writer_seq: int
 var writer_seen: [2]int
 var reader_barged: bool
 var cv: CvPc
+var cv_peer: CvPeerPc
 var cv_seq: int
 var cv_seen: int
 var cv_wake: bool
+var cv_timed_out: bool
 var join_pc: JoinPc
 var published: bool
 var read_result: bool
@@ -49,9 +53,11 @@ init {
     writer_seen[1] == 0
     reader_barged == false
     cv == CvPc::Held
+    cv_peer == CvPeerPc::Idle
     cv_seq == 0
     cv_seen == 0
     cv_wake == false
+    cv_timed_out == false
     join_pc == JoinPc::Running
     published == false
     read_result == false
@@ -197,11 +203,42 @@ action cv_park {
     cv' = if cv_seen == cv_seq then CvPc::Parked else CvPc::Relock
 }
 
+action cv_peer_park {
+    require cv == CvPc::Parked
+    require cv_peer == CvPeerPc::Idle
+    require cv_seq == 0
+    cv_peer' = CvPeerPc::Parked
+}
+
 action cv_deliver {
     require cv_wake
+    require cv == CvPc::Parked or cv_peer == CvPeerPc::Parked or (cv != CvPc::Parked and cv_peer != CvPeerPc::Parked)
     cv_wake' = false
     if cv == CvPc::Parked {
         cv' = CvPc::Relock
+    } else if cv_peer == CvPeerPc::Parked {
+        cv_peer' = CvPeerPc::Woken
+    }
+}
+
+action cv_deliver_peer {
+    require cv_wake
+    require cv == CvPc::Parked and cv_peer == CvPeerPc::Parked
+    cv_wake' = false
+    cv_peer' = CvPeerPc::Woken
+}
+
+action cv_timeout {
+    require cv == CvPc::Parked
+    require cv_peer == CvPeerPc::Parked
+    cv' = CvPc::Done
+    cv_timed_out' = true
+    if cv_wake {
+        if CondvarForwardTimeoutWake and cv_seq == 1 {
+            cv_wake' = true
+        } else {
+            cv_wake' = false
+        }
     }
 }
 
@@ -259,7 +296,11 @@ invariant reader_wake_progress {
 }
 
 invariant no_condvar_lost_signal {
-    !(cv == CvPc::Parked and cv_seq == 1 and !cv_wake)
+    !(cv == CvPc::Parked and cv_seq == 1 and !cv_wake and cv_peer != CvPeerPc::Woken)
+}
+
+invariant no_lost_wakeup_on_timeout {
+    !(cv_timed_out and cv_peer == CvPeerPc::Parked and cv_seq == 1 and !cv_wake)
 }
 
 invariant join_happens_before_read_and_free {
@@ -274,16 +315,26 @@ reach handoffs {
     cv == CvPc::Done and cv_seq == 1 and join_pc == JoinPc::Joined and state == 3
 }
 
+reach condvar_timeout_forwarded {
+    cv_timed_out and cv_peer == CvPeerPc::Woken and cv_seq == 1
+}
+
 explore {
     CondvarSeqAfterUnlock = false
+    CondvarForwardTimeoutWake = true
     RwlockIgnoreWaitingWriter = false
     t in 0..1
-    max_states = 500000
+    max_states = 800000
 }
 
 mutant condvar_seq_after_unlock {
     override const CondvarSeqAfterUnlock = true
     expect_fail no_condvar_lost_signal
+}
+
+mutant condvar_drop_timeout_wake_forward {
+    override const CondvarForwardTimeoutWake = false
+    expect_fail no_lost_wakeup_on_timeout
 }
 
 mutant rwlock_ignore_waiting_writer {

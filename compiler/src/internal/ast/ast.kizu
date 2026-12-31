@@ -359,6 +359,7 @@ struct DerivedNames {
     allocator: Text,
     empty: Text,
     allocator_args: ExpressionList,
+    empty_args: ExpressionList,
 }
 
 enum DerivedMemberKind {
@@ -3415,6 +3416,108 @@ pub fn release_names(names: map::Map<[]u8, bool>, type_name: []u8) -> bool {
     return owner_type(names, type_name);
 }
 
+pub fn all_deinits(
+    var r: mem::Region,
+    ast: Ast,
+    program: Program
+) -> map::Map<[]u8, bool> {
+    var declared = new_owner_map(var r);
+    collect_declared_deinits(var r, ast, program, var declared, true);
+    return move declared;
+}
+
+pub fn has_deinit_type(
+    deinits: map::Map<[]u8, bool>,
+    owners: map::Map<[]u8, bool>,
+    type_name: []u8
+) -> bool {
+    return has_deinit_depth(deinits, owners, type_name, 0);
+}
+
+fn has_deinit_depth(
+    deinits: map::Map<[]u8, bool>,
+    owners: map::Map<[]u8, bool>,
+    type_name: []u8,
+    depth: i64
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let trimmed = mem::trim_ascii(type_name);
+    if mem::len(trimmed) == 0 or is_non_owning_type_prefix(trimmed) {
+        return false;
+    }
+    if typ::optional_elem(trimmed) |elem| {
+        return has_deinit_depth(deinits, owners, elem, depth + 1);
+    }
+    if typ::buffer_element(trimmed) |elem| {
+        return has_deinit_depth(deinits, owners, elem, depth + 1);
+    }
+    if typ::split_apply(trimmed) |parts| {
+        if mem::equal_bytes(parts.base, "std::sync::Mutex") or
+            mem::equal_bytes(parts.base, "std::sync::RwLock") or
+            mem::equal_bytes(parts.base, "std::thread::JoinHandle") {
+            return !owner_type(owners, parts.args);
+        }
+        if mem::equal_bytes(parts.base, "std::sync::Shared") or
+            mem::equal_bytes(parts.base, "std::mem::Box") or
+            mem::equal_bytes(parts.base, "std::array::Array") or
+            mem::equal_bytes(parts.base, "std::arena::Arena") {
+            if owner_type(owners, parts.args) {
+                return has_deinit_depth(deinits, owners, parts.args, depth + 1);
+            }
+            return true;
+        }
+        if mem::equal_bytes(parts.base, "std::map::Map") {
+            return has_deinit_args(deinits, owners, parts.args, depth + 1);
+        }
+    }
+    let base = base_type_name(trimmed);
+    return deinits.get(base) orelse false;
+}
+
+fn has_deinit_args(
+    deinits: map::Map<[]u8, bool>,
+    owners: map::Map<[]u8, bool>,
+    args: []u8,
+    depth: i64
+) -> bool {
+    var angle = 0;
+    var parens = 0;
+    var brackets = 0;
+    var start = 0;
+    var index = 0;
+    let total = mem::len(args);
+    while index < total {
+        let byte = args[index];
+        if byte == '<' {
+            angle = angle + 1;
+        } else if byte == '>' and (index == 0 or args[index - 1] != '-') {
+            angle = angle - 1;
+        } else if byte == '(' {
+            parens = parens + 1;
+        } else if byte == ')' {
+            parens = parens - 1;
+        } else if byte == '[' {
+            brackets = brackets + 1;
+        } else if byte == ']' {
+            brackets = brackets - 1;
+        } else if byte == ',' and angle == 0 and parens == 0 and brackets == 0 {
+            let arg = mem::trim_ascii(args[start..index]);
+            if owner_type(owners, arg) and !has_deinit_depth(deinits, owners, arg, depth) {
+                return false;
+            }
+            start = index + 1;
+        }
+        index = index + 1;
+    }
+    let last = mem::trim_ascii(args[start..total]);
+    if mem::len(last) > 0 and owner_type(owners, last) and !has_deinit_depth(deinits, owners, last, depth) {
+        return false;
+    }
+    return true;
+}
+
 pub fn declared_deinits(
     var r: mem::Region,
     ast: Ast,
@@ -3442,6 +3545,7 @@ pub fn add_derived_deinits(
 ) -> typ::Error!void {
     region scratch(r) {
         let owners = derivable_deinit_owners(var scratch, ast, program);
+        let release_allocs = release_names_allocator(var scratch, ast, program);
         let declared = all_declared_deinits(var scratch, ast, program);
         var derived = array::new<Declaration>(var scratch);
         derived.reserve(var scratch, program.declarations.len());
@@ -3453,9 +3557,10 @@ pub fn add_derived_deinits(
                 declaration
             ) |name| {
                 if !has_declared_deinit(ast, declared, name) {
-                    if try derive_deinit(var r,
+                    if try derive_deinit_with_allocators(var r,
                         var ast,
                         owners,
+                        release_allocs,
                         declaration
                     ) |function| {
                         let retained = ast.add_declaration(
@@ -3502,19 +3607,29 @@ pub fn derive_deinit(
     owners: map::Map<[]u8, bool>,
     declaration: Declaration
 ) -> typ::Error!?FunctionDecl {
+    return derive_deinit_with_allocators(var r, var ast, owners, owners, declaration);
+}
+
+fn derive_deinit_with_allocators(
+    var r: mem::Region,
+    var ast: Ast,
+    owners: map::Map<[]u8, bool>,
+    release_allocs: map::Map<[]u8, bool>,
+    declaration: Declaration
+) -> typ::Error!?FunctionDecl {
     let names = new_derived_names(var r, var ast);
     match ast.declarations.at(declaration.node) {
         Struct(value) => {
             if value.is_resource {
                 return null;
             }
-            return derive_struct_deinit(var r, var ast, owners, value, names);
+            return derive_struct_deinit(var r, var ast, owners, release_allocs, value, names);
         },
         Union(value) => {
             if value.is_resource {
                 return null;
             }
-            return derive_union_deinit(var r, var ast, owners, value, names);
+            return derive_union_deinit(var r, var ast, owners, release_allocs, value, names);
         },
         _ => return null,
     }
@@ -3537,6 +3652,8 @@ fn new_derived_names(
     var allocator_arg_values = array::new<Expression>(var r);
     allocator_arg_values.push(var r, handed);
     let allocator_args = ast.add_expression_list(var r, move allocator_arg_values);
+    let empty_arg_values = array::new<Expression>(var r);
+    let empty_args = ast.add_expression_list(var r, move empty_arg_values);
     return DerivedNames {
         receiver: receiver,
         capture: capture,
@@ -3544,14 +3661,26 @@ fn new_derived_names(
         allocator: allocator_name,
         empty: empty,
         err: err,
-        allocator_args: allocator_args
+        allocator_args: allocator_args,
+        empty_args: empty_args
     };
+}
+
+fn member_takes_allocator(
+    release_allocs: map::Map<[]u8, bool>,
+    text: []u8
+) -> bool {
+    if typ::error_union_success(text) |success| {
+        return release_names(release_allocs, success);
+    }
+    return release_names(release_allocs, text);
 }
 
 fn derive_struct_deinit(
     var r: mem::Region,
     var ast: Ast,
     owners: map::Map<[]u8, bool>,
+    release_allocs: map::Map<[]u8, bool>,
     declaration: StructDecl,
     names: DerivedNames
 ) -> typ::Error!?FunctionDecl {
@@ -3562,6 +3691,7 @@ fn derive_struct_deinit(
         var kind = DerivedMemberKind::Copy;
         var optional_depth = 0;
         var buffer_owner: ?Text = null;
+        var takes_allocator = true;
         region scratch(r) {
             let rendered = stdmeta::resolve_element_type_forms(var scratch,
                 ast.types,
@@ -3570,6 +3700,7 @@ fn derive_struct_deinit(
             kind = derived_member_kind(owners, rendered);
             let bytes = rendered.as_bytes();
             optional_depth = optional_depth_of(bytes);
+            takes_allocator = member_takes_allocator(release_allocs, bytes);
             if kind == DerivedMemberKind::Owner or kind == DerivedMemberKind::OptionalOwner {
                 if contains_buffer_owner(bytes) {
                     buffer_owner = ast.add_text_from_bytes(var r, bytes);
@@ -3591,7 +3722,7 @@ fn derive_struct_deinit(
                     names.receiver,
                     field.name
                 );
-                let cleanup = add_derived_optional_cleanup(var r, var ast, names, read, optional_depth, false);
+                let cleanup = add_derived_optional_cleanup(var r, var ast, names, read, optional_depth, false, takes_allocator);
                 statements.push(var r, cleanup);
             },
             ErrorUnionOwner => {
@@ -3602,7 +3733,7 @@ fn derive_struct_deinit(
                     field.name
                 );
                 let held = add_derived_ident(var r, var ast, names.capture);
-                let cleanup = add_derived_cleanup(var r, var ast, names, held);
+                let cleanup = add_derived_cleanup(var r, var ast, names, held, takes_allocator);
                 let consequence = add_derived_block(var r,
                     var ast,
                     cleanup
@@ -3631,7 +3762,8 @@ fn derive_struct_deinit(
                     var r,
                     var ast,
                     names,
-                    read
+                    read,
+                    takes_allocator
                 );
                 statements.push(var r, cleanup);
             },
@@ -3687,6 +3819,7 @@ fn derive_union_deinit(
     var r: mem::Region,
     var ast: Ast,
     owners: map::Map<[]u8, bool>,
+    release_allocs: map::Map<[]u8, bool>,
     declaration: UnionDecl,
     names: DerivedNames
 ) -> typ::Error!?FunctionDecl {
@@ -3698,6 +3831,7 @@ fn derive_union_deinit(
         var payload_owned = false;
         var optional_depth = 0;
         var buffer_owner: ?Text = null;
+        var takes_allocator = true;
         if variant.payload |payload| {
             region scratch(r) {
                 let rendered = stdmeta::resolve_element_type_forms(var scratch,
@@ -3707,6 +3841,7 @@ fn derive_union_deinit(
                 payload_owned = rendered_owner_type(owners, rendered);
                 let bytes = rendered.as_bytes();
                 optional_depth = optional_depth_of(bytes);
+                takes_allocator = member_takes_allocator(release_allocs, bytes);
                 if payload_owned and contains_buffer_owner(bytes) {
                     buffer_owner = ast.add_text_from_bytes(var r, bytes);
                 }
@@ -3718,9 +3853,9 @@ fn derive_union_deinit(
             let cleanup = if buffer_owner |subject| {
                 add_derived_buffer_cleanup(var r, var ast, names, held, subject)
             } else if optional_depth > 0 {
-                add_derived_optional_cleanup(var r, var ast, names, held, optional_depth, true)
+                add_derived_optional_cleanup(var r, var ast, names, held, optional_depth, true, takes_allocator)
             } else {
-                add_derived_cleanup(var r, var ast, names, held)
+                add_derived_cleanup(var r, var ast, names, held, takes_allocator)
             };
             arms.push(var r, MatchArm {
                 tag: variant.name,
@@ -3965,10 +4100,10 @@ fn add_derived_buffer_cleanup(
 
 fn add_derived_optional_cleanup(
     var r: mem::Region, var ast: Ast, names: DerivedNames, value: Expression,
-    depth: i64, consuming: bool
+    depth: i64, consuming: bool, takes_allocator: bool
 ) -> Statement {
     if depth == 0 {
-        return add_derived_cleanup(var r, var ast, names, value);
+        return add_derived_cleanup(var r, var ast, names, value, takes_allocator);
     }
     let condition = if consuming {
         ast.add_expression(var r, ExpressionNode::Move(MoveExpr { value: value, span: zero_span() }))
@@ -3976,7 +4111,7 @@ fn add_derived_optional_cleanup(
         value
     };
     let held = add_derived_ident(var r, var ast, names.capture);
-    let cleanup = add_derived_optional_cleanup(var r, var ast, names, held, depth - 1, true);
+    let cleanup = add_derived_optional_cleanup(var r, var ast, names, held, depth - 1, true, takes_allocator);
     let consequence = add_derived_block(var r, var ast, cleanup);
     return ast.add_statement(var r, StatementNode::If(IfStmt {
         condition: condition,
@@ -3992,7 +4127,8 @@ fn add_derived_cleanup(
     var r: mem::Region,
     var ast: Ast,
     names: DerivedNames,
-    value: Expression
+    value: Expression,
+    takes_allocator: bool
 ) -> Statement {
     let method = ast.add_expression(var r, ExpressionNode::Field(FieldExpr {
         receiver: value,
@@ -4002,7 +4138,7 @@ fn add_derived_cleanup(
     }));
     let call = ast.add_expression(var r, ExpressionNode::Call(CallExpr {
         callee: method,
-        args: names.allocator_args
+        args: if takes_allocator { names.allocator_args } else { names.empty_args }
     }));
     return ast.add_statement(var r, StatementNode::Expr(ExprStmt {
         expr: call,
