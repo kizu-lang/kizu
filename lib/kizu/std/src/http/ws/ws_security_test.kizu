@@ -1,0 +1,111 @@
+fn make_101_response(allocator: Allocator, accept: []u8) -> Failure!std::http::ClientResponse {
+    var headers = std::http::headers_new(allocator);
+    errdefer headers.deinit(allocator);
+    try headers.add(allocator, "Upgrade", "websocket");
+    try headers.add(allocator, "Connection", "Upgrade");
+    try headers.add(allocator, "Sec-WebSocket-Accept", accept);
+    let reason = try std::string::from_bytes_alloc(allocator, "Switching Protocols");
+    return std::http::ClientResponse {
+        status: 101,
+        version: std::http::Version::Http11,
+        reason: move reason,
+        headers: move headers,
+        body: std::string::new_alloc(allocator),
+        trailers: std::http::headers_new(allocator),
+        connection_info: std::tls::empty_connection_info(allocator),
+    };
+}
+
+test "WebSocket Decoder enforces frame/control/masking rules and poisons after protocol error" {
+    let allocator = std::mem::page_allocator();
+    let limits = default_limits();
+
+    let oversized_ping = [4]u8{ 0x89, 0x7e, 0x00, 0x7e };
+    var dec_ctrl = decoder_new(allocator, Role::Client, limits);
+    defer dec_ctrl.deinit(allocator);
+    try dec_ctrl.feed(allocator, oversized_ping.as_bytes());
+    if dec_ctrl.next_message(allocator) |m| {
+        if move m |msg| { msg.deinit(allocator); }
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::ProtocolError);
+    }
+    if dec_ctrl.next_message(allocator) |m| {
+        if move m |msg| { msg.deinit(allocator); }
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::ProtocolError);
+    }
+
+    let unmasked_client = [4]u8{ 0x81, 0x02, 'h', 'i' };
+    var dec_mask = decoder_new(allocator, Role::Server, limits);
+    defer dec_mask.deinit(allocator);
+    try dec_mask.feed(allocator, unmasked_client.as_bytes());
+    if dec_mask.next_message(allocator) |m| {
+        if move m |msg| { msg.deinit(allocator); }
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::UnmaskedFrame);
+    }
+    if dec_mask.next_message(allocator) |m| {
+        if move m |msg| { msg.deinit(allocator); }
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::ProtocolError);
+    }
+
+    let huge_len = [10]u8{ 0x82, 0x7f, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    var huge_limits = limits;
+    huge_limits.max_frame_size = 9223372036854775807;
+    if decode_frame(allocator, huge_len.as_bytes(), Role::Client, huge_limits) |f| {
+        if move f |frame| { frame.deinit(allocator); }
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::FrameTooLarge);
+    }
+}
+
+test "WebSocket 101 upgrade validation rejects Transfer-Encoding and non-zero/duplicate Content-Length" {
+    let allocator = std::mem::page_allocator();
+    var cfg = default_client_config(allocator);
+    defer cfg.deinit(allocator);
+    let accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+    var clean = try make_101_response(allocator, accept);
+    defer clean.deinit(allocator);
+    try clean.headers.add(allocator, "Content-Length", "0");
+    let proto = try validate_upgrade_response(allocator, clean, accept, cfg);
+    defer proto.deinit(allocator);
+    std::testing::expect(proto.len() == 0);
+
+    var with_te = try make_101_response(allocator, accept);
+    defer with_te.deinit(allocator);
+    try with_te.headers.add(allocator, "Transfer-Encoding", "chunked");
+    if validate_upgrade_response(allocator, with_te, accept, cfg) |p| {
+        p.deinit(allocator);
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::BadHandshake);
+    }
+
+    var with_cl = try make_101_response(allocator, accept);
+    defer with_cl.deinit(allocator);
+    try with_cl.headers.add(allocator, "Content-Length", "5");
+    if validate_upgrade_response(allocator, with_cl, accept, cfg) |p| {
+        p.deinit(allocator);
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::BadHandshake);
+    }
+
+    var dup_cl = try make_101_response(allocator, accept);
+    defer dup_cl.deinit(allocator);
+    try dup_cl.headers.add(allocator, "Content-Length", "0");
+    try dup_cl.headers.add(allocator, "Content-Length", "0");
+    if validate_upgrade_response(allocator, dup_cl, accept, cfg) |p| {
+        p.deinit(allocator);
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::BadHandshake);
+    }
+}

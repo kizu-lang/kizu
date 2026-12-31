@@ -41,6 +41,8 @@ pub resource struct Connection {
     reader: std::http::Reader,
     upload_open: bool,
     upload_remaining: ?i64,
+    poisoned: bool,
+    close_after_body: bool,
 }
 
 /// connect opens one in the clear. `connect_secure` opens one over TLS: the
@@ -57,7 +59,7 @@ pub fn connect(
     var stream = try std::net::tcp_connect_with(io, allocator, address, limits.address_family, limits.connect_address, limits.connect_deadline(io));
     errdefer stream.deinit();
     return Connection {
-        upload_open: false, upload_remaining: 0,
+        upload_open: false, upload_remaining: 0, poisoned: false, close_after_body: false,
         reader: std::http::reader_new(allocator, std::http::Stream::Plain(move stream), limits),
     };
 }
@@ -94,7 +96,7 @@ pub fn connect_secure_with(
     var client = try std::tls::take_client_config_before(io, allocator, move socket, host, roots, now, move source, config, at);
     errdefer client.deinit(allocator);
     return Connection {
-        upload_open: false, upload_remaining: 0,
+        upload_open: false, upload_remaining: 0, poisoned: false, close_after_body: false,
         reader: std::http::reader_new(allocator, std::http::Stream::Secure(move client), limits),
     };
 }
@@ -105,7 +107,7 @@ pub fn take(
     limits: std::http::Limits
 ) -> std::http::Connection {
     return Connection {
-        upload_open: false, upload_remaining: 0,
+        upload_open: false, upload_remaining: 0, poisoned: false, close_after_body: false,
         reader: std::http::reader_new(allocator, std::http::Stream::Plain(move stream), limits),
     };
 }
@@ -161,7 +163,12 @@ fn (var self: Connection) send_request(
     try request.append_bytes_alloc(allocator, body);
     try self.reader.limits.check_deadline(io);
     self.reader.arm_write(io, write_millis);
-    return self.reader.write_all(io, allocator, request.as_bytes());
+    if self.reader.write_all(io, allocator, request.as_bytes()) {
+        return;
+    } else |err| {
+        self.poisoned = true;
+        return err;
+    }
 }
 
 /// Writes a request head; null length selects chunked transfer encoding.
@@ -177,7 +184,10 @@ pub fn (var self: Connection) send_head(
     let write_millis = self.reader.limits.write_millis;
     self.reader.arm_write(io, write_millis);
     try self.reader.limits.check_deadline(io);
-    try self.reader.write_all(io, allocator, head.as_bytes());
+    if self.reader.write_all(io, allocator, head.as_bytes()) {} else |err| {
+        self.poisoned = true;
+        return err;
+    }
     self.upload_open = true;
     self.upload_remaining = content_length;
     return;
@@ -186,20 +196,33 @@ pub fn (var self: Connection) send_head(
 /// Writes one body chunk without retaining its bytes. Empty chunks do not finish the body.
 pub fn (var self: Connection) write_body_chunk(io: Io, allocator: Allocator, bytes: []u8) -> Failure!void {
     if !self.upload_open { return Error::ResponseFinished; }
+    if self.poisoned { return Error::ExchangeUnfinished; }
     try self.reader.limits.check_deadline(io);
     let length = std::mem::len(bytes);
     if self.upload_remaining |remaining| {
         if length > remaining { return Error::ResponseOverrun; }
-        try self.reader.write_all(io, allocator, bytes);
+        if self.reader.write_all(io, allocator, bytes) {} else |err| {
+            self.poisoned = true;
+            return err;
+        }
         self.upload_remaining = remaining - length;
     } else if length > 0 {
         var prefix = std::string::new_alloc(allocator);
         defer prefix.deinit(allocator);
         try append_hex(allocator, var prefix, length);
         try append_crlf(allocator, var prefix);
-        try self.reader.write_all(io, allocator, prefix.as_bytes());
-        try self.reader.write_all(io, allocator, bytes);
-        try self.reader.write_all(io, allocator, "\r\n");
+        if self.reader.write_all(io, allocator, prefix.as_bytes()) {} else |err| {
+            self.poisoned = true;
+            return err;
+        }
+        if self.reader.write_all(io, allocator, bytes) {} else |err| {
+            self.poisoned = true;
+            return err;
+        }
+        if self.reader.write_all(io, allocator, "\r\n") {} else |err| {
+            self.poisoned = true;
+            return err;
+        }
     }
     return;
 }
@@ -207,11 +230,15 @@ pub fn (var self: Connection) write_body_chunk(io: Io, allocator: Allocator, byt
 /// Finishes a chunked upload or verifies that the declared length was written.
 pub fn (var self: Connection) finish_body(io: Io, allocator: Allocator) -> Failure!void {
     if !self.upload_open { return Error::ResponseFinished; }
+    if self.poisoned { return Error::ExchangeUnfinished; }
     try self.reader.limits.check_deadline(io);
     if self.upload_remaining |remaining| {
         if remaining != 0 { return Error::ResponseIncomplete; }
     } else {
-        try self.reader.write_all(io, allocator, "0\r\n\r\n");
+        if self.reader.write_all(io, allocator, "0\r\n\r\n") {} else |err| {
+            self.poisoned = true;
+            return err;
+        }
     }
     self.upload_open = false;
     return;
@@ -261,6 +288,21 @@ fn (var self: Connection) receive_into(
     if !self.finished() {
         return std::http::Error::ExchangeUnfinished;
     }
+    if self.receive_into_inner(io, allocator, method, limits, var response) {
+        return;
+    } else |err| {
+        self.poisoned = true;
+        return err;
+    }
+}
+
+fn (var self: Connection) receive_into_inner(
+    io: Io,
+    allocator: Allocator,
+    method: []u8,
+    limits: std::http::Limits,
+    var response: std::http::ClientResponse
+) -> std::http::Failure!void {
     try self.reader.reopen(allocator);
     self.reader.arm_read(io, limits.read_head_millis);
     let head_length = try self.take_head(io, allocator, limits);
@@ -274,6 +316,12 @@ fn (var self: Connection) receive_into(
 /// finished answers whether the last answer was read to its end. A connection
 /// nothing was received on yet owes nothing, so it is finished too.
 pub fn (self: Connection) finished() -> bool {
+    if self.poisoned or self.close_after_body {
+        return false;
+    }
+    if self.reader.is_until_close() {
+        return false;
+    }
     if self.reader.owes() > 0 {
         return false;
     }
@@ -324,9 +372,29 @@ fn (var self: Connection) bind_body(
     response: std::http::ClientResponse,
     method: []u8
 ) -> std::http::Failure!void {
+    if response.version == std::http::Version::Http10
+        and response.headers.has("Transfer-Encoding") {
+        return std::http::Error::MalformedResponse;
+    }
+    let is_chunked = try std::http::chunked_framing(response.headers);
+    let declared = try content_length(response);
     if response.status == 101 {
+        if is_chunked {
+            return std::http::Error::MalformedResponse;
+        }
+        if declared |length| {
+            if length != 0 {
+                return std::http::Error::MalformedResponse;
+            }
+        }
         self.reader.bind_until_close();
         return;
+    }
+    let closing = std::http::header_has_token(response.headers, "Connection", "close")
+        or (response.version == std::http::Version::Http10
+        and !std::http::header_has_token(response.headers, "Connection", "keep-alive"));
+    if closing {
+        self.close_after_body = true;
     }
     if std::mem::equal_bytes(method, "HEAD") {
         self.reader.bind_length(0);
@@ -336,15 +404,15 @@ fn (var self: Connection) bind_body(
         self.reader.bind_length(0);
         return;
     }
-    if try std::http::chunked_framing(response.headers) {
+    if is_chunked {
         self.reader.bind_chunked(std::mem::Limit::Unlimited);
         return;
     }
-    let declared = try content_length(response);
     if declared |length| {
         self.reader.bind_length(length);
         return;
     }
+    self.close_after_body = true;
     self.reader.bind_until_close();
     return;
 }
@@ -394,8 +462,12 @@ pub fn (var self: Connection) read_into(
     var out: std::string::String,
     max: i64
 ) -> std::http::Failure!i64 {
-    let count = try self.reader.read_into(io, allocator, var out, max);
-    return count;
+    if self.reader.read_into(io, allocator, var out, max) |count| {
+        return count;
+    } else |err| {
+        self.poisoned = true;
+        return err;
+    }
 }
 
 pub fn (var self: Connection) read_ready_into(
@@ -404,8 +476,12 @@ pub fn (var self: Connection) read_ready_into(
     var out: std::string::String,
     max: i64
 ) -> std::http::Failure!?i64 {
-    let count = try self.reader.read_ready_into(io, allocator, var out, max);
-    return count;
+    if self.reader.read_ready_into(io, allocator, var out, max) |count| {
+        return count;
+    } else |err| {
+        self.poisoned = true;
+        return err;
+    }
 }
 
 pub fn (var self: Connection) set_read_deadline(at: ?std::time::Instant) -> void {
@@ -460,19 +536,32 @@ pub fn (var self: Connection) read_body(
     var response: std::http::ClientResponse in self,
     max: i64
 ) -> std::http::Failure!void {
-    if self.reader.owes() > max {
+    if max < 0 {
+        self.poisoned = true;
+        return std::http::Error::BodyTooLarge;
+    }
+    if self.reader.is_chunked() {
+        self.reader.set_chunk_limit(std::mem::Limit::Bytes(max));
+    } else if self.reader.owes() > max {
+        self.poisoned = true;
         return std::http::Error::BodyTooLarge;
     }
     var body = std::string::new_alloc(allocator);
     defer body.deinit(allocator);
-    var got = try self.reader.read_into(io, allocator, var body, 4096);
-    while got > 0 {
+    while true {
+        let remaining = max - body.len();
+        let step = if remaining >= 4095 { 4096 } else { remaining + 1 };
+        let got = try self.read_into(io, allocator, var body, step);
+        if got == 0 {
+            break;
+        }
         if body.len() > max {
+            self.poisoned = true;
             return std::http::Error::BodyTooLarge;
         }
-        got = try self.reader.read_into(io, allocator, var body, 4096);
     }
     if body.len() > max {
+        self.poisoned = true;
         return std::http::Error::BodyTooLarge;
     }
     let bytes = body.as_bytes();
@@ -968,7 +1057,10 @@ fn exchange_h1(
     io: Io, allocator: Allocator, move stream: Stream, method: []u8, url: Url,
     headers: Headers, body: []u8, limits: Limits, max: i64
 ) -> Failure!ClientResponse {
-    var open = Connection { upload_open: false, upload_remaining: 0, reader: reader_new(allocator, move stream, limits) };
+    var open = Connection {
+        upload_open: false, upload_remaining: 0, poisoned: false, close_after_body: false,
+        reader: reader_new(allocator, move stream, limits)
+    };
     defer open.deinit(allocator);
     try open.send_request(io, allocator, method, url, headers, body, limits.write_millis, true);
     var response = try open.receive(io, allocator, method, limits);
@@ -1186,9 +1278,12 @@ fn parse_response_head_into(
     limits: std::http::Limits,
     var response: std::http::ClientResponse
 ) -> std::http::Failure!void {
+    if std::mem::len(head) > limits.max_head_bytes {
+        return std::http::Error::HeadTooLarge;
+    }
     let after_line = try parse_status_line(allocator, var response, head);
-    try std::http::parse_header_fields(
-        allocator, var response.headers, head, after_line, limits);
+    try std::http::parse_header_fields_with(
+        allocator, var response.headers, head, after_line, limits, std::http::Error::MalformedResponse);
     return;
 }
 
@@ -1204,6 +1299,9 @@ fn parse_status_line(
         return std::http::Error::MalformedResponse;
     }
     let line = head[0..line_end];
+    if std::http::index_of(line, '\n', 0) != null {
+        return std::http::Error::MalformedResponse;
+    }
     let first_space = std::http::index_of(line, ' ', 0) orelse
         return std::http::Error::MalformedResponse;
     response.version = try parse_response_version(line[0..first_space]);
@@ -1212,6 +1310,9 @@ fn parse_status_line(
     if std::http::index_of(line, ' ', first_space + 1) |second_space| {
         status_end = second_space;
         reason_start = second_space + 1;
+    }
+    if status_end - (first_space + 1) != 3 {
+        return std::http::Error::MalformedResponse;
     }
     let status = std::http::parse_decimal(line[first_space + 1..status_end]) orelse
         return std::http::Error::MalformedResponse;
@@ -1232,7 +1333,8 @@ fn parse_response_version(text: []u8) -> std::http::Failure!std::http::Version {
     if std::mem::equal_bytes(text, "HTTP/1.0") {
         return std::http::Version::Http10;
     }
-    if std::mem::starts_with(text, "HTTP/") {
+    if std::mem::len(text) == 8 and std::mem::starts_with(text, "HTTP/")
+        and std::http::is_digit(text[5]) and text[6] == '.' and std::http::is_digit(text[7]) {
         return std::http::Error::UnsupportedVersion;
     }
     return std::http::Error::MalformedResponse;
@@ -1241,13 +1343,7 @@ fn parse_response_version(text: []u8) -> std::http::Failure!std::http::Version {
 fn content_length(
     response: std::http::ClientResponse
 ) -> std::http::Failure!?i64 {
-    if response.headers.find("Content-Length") |field| {
-        let text = field.value.as_bytes();
-        let value = std::http::parse_decimal(text) orelse
-            return std::http::Error::MalformedResponse;
-        return value;
-    }
-    return null;
+    return std::http::content_length_headers(response.headers, std::http::Error::MalformedResponse);
 }
 
 /// Makes a one-shot GET with a body limit of `max` bytes. Keep the response

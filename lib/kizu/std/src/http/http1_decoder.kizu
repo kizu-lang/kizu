@@ -7,6 +7,7 @@ pub struct Http1Decoder {
     chunked: bool,
     remaining: i64,
     complete: bool,
+    failed: bool,
 }
 
 /// Creates an empty decoder for a single HTTP/1 exchange.
@@ -16,7 +17,7 @@ pub fn http1_decoder(allocator: Allocator) -> Http1Decoder {
         body: std::string::new_alloc(allocator),
         requests: std::array::new_alloc<Request>(allocator),
         chunks: chunk_state_new(std::mem::Limit::Unlimited), chunked: false,
-        remaining: 0, complete: false
+        remaining: 0, complete: false, failed: false
     };
 }
 
@@ -37,19 +38,27 @@ fn (var self: Http1Decoder) consume(count: i64) -> void {
 }
 
 fn (var self: Http1Decoder) decode_head(allocator: Allocator, limits: Limits, max: i64) -> Failure!bool {
+    if max < 0 { return Error::BodyTooLarge; }
     var consumed = 0;
     {
         let bytes = self.pending.as_bytes();
         let found = head_end(bytes, 0);
-        if found == null and self.pending.len() > limits.max_head_bytes { return Error::HeadTooLarge; }
+        if found == null and self.pending.len() >= limits.max_head_bytes { return Error::HeadTooLarge; }
         let end = found orelse return false;
         if end > limits.max_head_bytes { return Error::HeadTooLarge; }
         let request = try parse_request_head(allocator, bytes[0..end], limits);
         errdefer request.deinit(allocator);
-        self.remaining = (try request.content_length()) orelse 0;
+        if request.version == Version::Http10 and request.headers.has("Transfer-Encoding") {
+            return Error::MalformedRequest;
+        }
         self.chunked = try chunked_framing(request.headers);
-        if self.chunked and request.headers.has("content-length") { return Error::ConflictingFraming; }
-        if self.remaining > max { return Error::BodyTooLarge; }
+        if self.chunked {
+            self.remaining = 0;
+            self.chunks = chunk_state_new(std::mem::Limit::Bytes(max));
+        } else {
+            self.remaining = (try request.content_length()) orelse 0;
+            if self.remaining > max { return Error::BodyTooLarge; }
+        }
         try self.requests.push_alloc(allocator, move request);
         consumed = end;
     }
@@ -67,19 +76,48 @@ fn (var self: Http1Decoder) decode_chunked(allocator: Allocator, limits: Limits,
     }
     self.consume(consumed);
     if self.chunks.at_trailers() {
-        let bytes = self.pending.as_bytes();
-        if self.pending.len() >= 2 and bytes[0] == '\r' and bytes[1] == '\n' {
-            self.complete = true;
-            return;
-        }
-        if head_end(bytes, 0) |end| {
-            if end > limits.max_head_bytes { return Error::HeadTooLarge; }
-            if self.requests.at_mut(0) |var request| {
-                try parse_header_fields(allocator, var request.trailers, bytes[0..end], 0, limits);
+        var trailer_consumed = 0;
+        var done = false;
+        {
+            let bytes = self.pending.as_bytes();
+            let pending_len = self.pending.len();
+            if pending_len >= 1 and bytes[0] == '\n' { return Error::MalformedChunk; }
+            if pending_len >= 2 and bytes[0] == '\r' {
+                if bytes[1] != '\n' { return Error::MalformedChunk; }
+                trailer_consumed = 2;
+                done = true;
+            } else {
+                var probe = 0;
+                while probe < pending_len {
+                    if bytes[probe] == '\n' and (probe == 0 or bytes[probe - 1] != '\r') {
+                        return Error::MalformedChunk;
+                    }
+                    if bytes[probe] == '\r' and probe + 1 < pending_len and bytes[probe + 1] != '\n' {
+                        return Error::MalformedChunk;
+                    }
+                    probe = probe + 1;
+                }
+                if head_end(bytes, 0) |end| {
+                    if end > limits.max_head_bytes { return Error::HeadTooLarge; }
+                    if self.requests.at_mut(0) |var request| {
+                        try parse_header_fields_with(
+                            allocator, var request.trailers, bytes[0..end], 0, limits, Error::MalformedChunk
+                        );
+                        try validate_trailer_fields(request.trailers);
+                    }
+                    trailer_consumed = end;
+                    done = true;
+                }
             }
+        }
+        if done {
+            self.consume(trailer_consumed);
+            self.chunks.finish();
             self.complete = true;
             return;
         }
+        if self.pending.len() >= limits.max_head_bytes { return Error::HeadTooLarge; }
+        return;
     } else if self.body.len() == max and self.chunks.left > 0 {
         return Error::BodyTooLarge;
     }
@@ -91,7 +129,19 @@ fn (var self: Http1Decoder) decode_chunked(allocator: Allocator, limits: Limits,
 pub fn (var self: Http1Decoder) feed(
     allocator: Allocator, input: []u8, limits: Limits, max: i64
 ) -> Failure!bool {
+    if self.failed { return Error::MalformedRequest; }
     if self.complete { return true; }
+    if self.feed_inner(allocator, input, limits, max) |done| {
+        return done;
+    } else |err| {
+        self.failed = true;
+        return err;
+    }
+}
+
+fn (var self: Http1Decoder) feed_inner(
+    allocator: Allocator, input: []u8, limits: Limits, max: i64
+) -> Failure!bool {
     try self.pending.append_bytes_alloc(allocator, input);
     if self.requests.len() == 0 and !try self.decode_head(allocator, limits, max) { return false; }
     if self.chunked {
@@ -144,12 +194,18 @@ pub fn encode_http1_response(
     for 0..trailers.count() |index| {
         if trailers.at(index) |field| {
             let name = field.name.as_bytes();
-            if equal_ascii_fold(name, "content-length") or equal_ascii_fold(name, "transfer-encoding") {
+            let value = field.value.as_bytes();
+            if !valid_field_name(name) or !valid_field_value(value) {
+                return Error::InvalidHeader;
+            }
+            if equal_ascii_fold(name, "content-length")
+                or equal_ascii_fold(name, "transfer-encoding")
+                or equal_ascii_fold(name, "host") {
                 return Error::InvalidHeader;
             }
             try out.append_bytes_alloc(allocator, name);
             try out.append_bytes_alloc(allocator, ": ");
-            try out.append_bytes_alloc(allocator, field.value.as_bytes());
+            try out.append_bytes_alloc(allocator, value);
             try out.append_bytes_alloc(allocator, "\r\n");
         }
     }

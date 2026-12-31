@@ -440,7 +440,7 @@ test "Decimal JSON decode rejects malformed and overflowing inputs" {
 
         expect_decimal_decode_error(allocator, var r, "\"\\uDC00\"", "invalid_escape");
         expect_decimal_decode_error(allocator, var r, "\"\\q\"", "invalid_escape");
-        expect_decimal_decode_error(allocator, var r, "\"\\uD800\"", "unexpected_token");
+        expect_decimal_decode_error(allocator, var r, "\"\\uD800\"", "invalid_escape");
     }
 }
 
@@ -460,4 +460,134 @@ test "Encoder.as_bytes inspects buffered JSON without copying" {
 
     let bytes = enc.as_bytes();
     testing::expect_equal<[]u8>("{\"id\":7,\"ok\":true}", bytes);
+}
+
+pub struct SingleKey {
+    pub a: i64,
+}
+
+fn expect_value_error(allocator: Allocator, input: []u8, expected: Error) -> void {
+    if decode_alloc<Value>(allocator, input) |v| {
+        v.deinit(allocator);
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == expected);
+    }
+}
+
+fn expect_value_error_with(allocator: Allocator, input: []u8, limits: DecodeLimits, expected: Error) -> void {
+    if decode_with_limits_alloc<Value>(allocator, input, limits) |v| {
+        v.deinit(allocator);
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == expected);
+    }
+}
+
+fn expect_dup_key(allocator: Allocator, input: []u8) -> void {
+    expect_value_error(allocator, input, Error::DuplicateField);
+    region r(mem::page_backing()) {
+        if decode<Value>(var r, input) |_| {
+            testing::expect(false);
+        } else |err| {
+            testing::expect(err == Error::DuplicateField);
+        }
+    }
+}
+
+test "JSON duplicate key detection compares decoded UTF-8 keys" {
+    let allocator = mem::page_allocator();
+    expect_dup_key(allocator, "{\"\\u0061\":1,\"a\":2}");
+    expect_dup_key(allocator, "{\"a\":1,\"\\u0061\":2}");
+    expect_dup_key(allocator, "{\"\\/\":1,\"/\":2}");
+    expect_dup_key(allocator, "{\"\\u00e9\":1,\"\xc3\xa9\":2}");
+    expect_dup_key(allocator, "{\"\\uD83D\\uDE00\":1,\"\xf0\x9f\x98\x80\":2}");
+    expect_dup_key(allocator, "{\"\\u0078\":1,\"x\":2,\"a\":3}");
+
+    region r(mem::page_backing()) {
+        if decode<SingleKey>(var r, "{\"\\u0061\":1,\"a\":2}") |_| {
+            testing::expect(false);
+        } else |err| {
+            testing::expect(err == Error::DuplicateField);
+        }
+        if decode_ignore_unknown<SingleKey>(var r, "{\"\\u0078\":1,\"x\":2,\"a\":3}") |_| {
+            testing::expect(false);
+        } else |err| {
+            testing::expect(err == Error::DuplicateField);
+        }
+        let ok = try decode<SingleKey>(var r, "{\"\\u0061\":42}");
+        testing::expect(ok.a == 42);
+    }
+
+    if decode_alloc<map::Map<[]u8, i64>>(allocator, "{\"\\u0061\":1,\"a\":2}") |m| {
+        m.deinit(allocator);
+        testing::expect(false);
+    } else |err| {
+        testing::expect(err == Error::DuplicateField);
+    }
+}
+
+test "JSON rejects lone surrogates, invalid escapes, raw control chars, leading zeros, trailing garbage, and depth overflow" {
+    let allocator = mem::page_allocator();
+    expect_value_error(allocator, "\"\\uD800\"", Error::InvalidEscape);
+    expect_value_error(allocator, "\"\\uDBFF\"", Error::InvalidEscape);
+    expect_value_error(allocator, "\"\\uDC00\"", Error::InvalidEscape);
+    expect_value_error(allocator, "\"\\uDFFF\"", Error::InvalidEscape);
+    expect_value_error(allocator, "\"\\uD800\\u0041\"", Error::InvalidEscape);
+    expect_value_error(allocator, "\"\\uD83D \\uDE00\"", Error::InvalidEscape);
+    expect_value_error(allocator, "\"\\u123\"", Error::InvalidEscape);
+    expect_value_error(allocator, "\"\\u123G\"", Error::InvalidEscape);
+    expect_value_error(allocator, "\"\\u\"", Error::InvalidEscape);
+
+    region r(mem::page_backing()) {
+        if decode_ignore_unknown<SingleKey>(var r, "{\"ignored\":\"\\uD800\",\"a\":1}") |_| {
+            testing::expect(false);
+        } else |err| {
+            testing::expect(err == Error::InvalidEscape);
+        }
+        if decode_ignore_unknown<SingleKey>(var r, "{\"ignored\":\"a\x01b\",\"a\":1}") |_| {
+            testing::expect(false);
+        } else |err| {
+            testing::expect(err == Error::UnexpectedToken);
+        }
+    }
+
+    expect_value_error(allocator, "\"a\x00b\"", Error::UnexpectedToken);
+    expect_value_error(allocator, "\"a\x01b\"", Error::UnexpectedToken);
+    expect_value_error(allocator, "\"a\nb\"", Error::UnexpectedToken);
+    expect_value_error(allocator, "\"a\x1fb\"", Error::UnexpectedToken);
+
+    let zero_limits = DecodeLimits { max_depth: 0, max_bytes: mem::Limit::Unlimited };
+    let scalar = try decode_with_limits_alloc<Value>(allocator, "123", zero_limits);
+    scalar.deinit(allocator);
+    expect_value_error_with(allocator, "{}", zero_limits, Error::DepthExceeded);
+    expect_value_error_with(allocator, "[]", zero_limits, Error::DepthExceeded);
+
+    let depth2 = DecodeLimits { max_depth: 2, max_bytes: mem::Limit::Unlimited };
+    let ok2 = try decode_with_limits_alloc<Value>(allocator, "[[1]]", depth2);
+    ok2.deinit(allocator);
+    expect_value_error_with(allocator, "[[[]]]", depth2, Error::DepthExceeded);
+    expect_value_error_with(allocator, "{\"a\":{\"b\":{\"c\":1}}}", depth2, Error::DepthExceeded);
+
+    expect_value_error(allocator, "00", Error::UnexpectedToken);
+    expect_value_error(allocator, "01", Error::UnexpectedToken);
+    expect_value_error(allocator, "-01", Error::UnexpectedToken);
+    expect_value_error(allocator, "01.5", Error::UnexpectedToken);
+
+    expect_value_error(allocator, "1 2", Error::UnexpectedToken);
+    expect_value_error(allocator, "{} x", Error::UnexpectedToken);
+    expect_value_error(allocator, "\"a\" ,", Error::UnexpectedToken);
+
+    region r2(mem::page_backing()) {
+        if decode<i64>(var r2, "9223372036854775808") |_| {
+            testing::expect(false);
+        } else |err| {
+            testing::expect(err == Error::InvalidNumber);
+        }
+        if decode<f64>(var r2, "1e309") |_| {
+            testing::expect(false);
+        } else |err| {
+            testing::expect(err == Error::InvalidNumber);
+        }
+    }
 }

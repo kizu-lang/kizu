@@ -1,0 +1,121 @@
+test "net rejects embedded NUL in addresses, host resolution, and process env" {
+    let io = std::io::blocking();
+    let allocator = std::mem::page_allocator();
+
+    if parse_address("127.0.0.1\x00:80") |_| {
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::InvalidAddress);
+    }
+    if parse_address("127.0.0.1:8\x000") |_| {
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::InvalidAddress);
+    }
+    if parse_address("[::1\x00]:80") |_| {
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::InvalidAddress);
+    }
+    if tcp_listen(io, "127.0.0.1\x00:0") |l| {
+        l.deinit();
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::InvalidAddress);
+    }
+    if tcp_connect(io, "127.0.0.1\x00:80") |s| {
+        s.deinit();
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::InvalidAddress);
+    }
+    if Port::try_from(80) |port| {
+        if resolve_addrs(io, allocator, "localhost\x00evil", port, AddressFamily::Any) |addrs| {
+            addrs.deinit(allocator);
+            std::testing::expect(false);
+        } else |err| {
+            std::testing::expect(err == Error::InvalidAddress);
+        }
+    } else {
+        std::testing::expect(false);
+    }
+    if std::process::env("PATH\x00EXTRA") |_| {
+        std::testing::expect(false);
+    }
+}
+
+test "net poller handles huge deadline without EINVAL and wakes cleanly" {
+    let io = std::io::blocking();
+    let allocator = std::mem::page_allocator();
+    if Capacity::try_from(8) |cap| {
+        var poller = try poller_new(io, cap);
+        defer poller.deinit();
+
+        var waker = try poller.waker_alloc(io, allocator, 77);
+        defer waker.deinit(allocator);
+
+        try waker.wake(io);
+        let far_future = std::time::now(io).add(std::time::days(365000));
+        let count = try poller.wait(io, far_future);
+        std::testing::expect(count >= 1);
+        if poller.ready(0) |ev| {
+            std::testing::expect(ev.token == 77);
+            std::testing::expect(ev.readable);
+        } else {
+            std::testing::expect(false);
+        }
+    } else {
+        std::testing::expect(false);
+    }
+}
+
+fn loopback_addr_alloc(allocator: Allocator, port: i64) -> std::mem::Error!std::string::String {
+    var out = try std::string::from_bytes_alloc(allocator, "127.0.0.1:");
+    errdefer out.deinit(allocator);
+    var digits = [20]u8{};
+    let buf = digits.as_mut_bytes();
+    var current = port;
+    var at = 20;
+    while true {
+        at = at - 1;
+        buf[at] = cast<u8>(48 + (current % 10));
+        current = current / 10;
+        if current == 0 {
+            break;
+        }
+    }
+    try out.append_bytes_alloc(allocator, buf[at..20]);
+    return move out;
+}
+
+test "net loopback read rejects non-positive length and transfers cleanly" {
+    let io = std::io::blocking();
+    let allocator = std::mem::page_allocator();
+    var listener = try tcp_listen(io, "127.0.0.1:0");
+    defer listener.deinit();
+    let port = try listener.local_port();
+    let addr = try loopback_addr_alloc(allocator, port);
+    defer addr.deinit(allocator);
+
+    var client = try tcp_connect(io, addr.as_bytes());
+    defer client.deinit();
+    var server = try listener.accept(io);
+    defer server.deinit();
+
+    try client.write_all(io, "ping");
+    var buf = std::string::new_alloc(allocator);
+    defer buf.deinit(allocator);
+    if server.read_into(io, allocator, var buf, 0) |_| {
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::InvalidLength);
+    }
+    if server.read_into(io, allocator, var buf, -5) |_| {
+        std::testing::expect(false);
+    } else |err| {
+        std::testing::expect(err == Error::InvalidLength);
+    }
+    let got = try server.read_into(io, allocator, var buf, 16);
+    std::testing::expect(got == 4);
+    std::testing::expect_equal<[]u8>("ping", buf.as_bytes());
+}
