@@ -114,7 +114,9 @@ def is_test(data, at, size, insn):
 
 def restores_saved(data, at, size, insn):
     word = word_at(data, at)
-    return insn.op == "ldstp" and word & (1 << 22) and 19 <= word & 0x1F <= 28 and (word >> 23) & 3 == 2
+    if insn.op == "ldstp" and word & (1 << 22) and 19 <= word & 0x1F <= 28 and (word >> 23) & 3 == 2:
+        return True
+    return (word & 0xFFC003E0) == 0xF94003E0 and 19 <= (word & 0x1F) <= 28
 
 
 def x86_reload(data, at, size, insn):
