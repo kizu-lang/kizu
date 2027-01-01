@@ -745,3 +745,101 @@ test "direct selection emits zero stack slots and zero memcpy for zero-copy slic
         }
     }
 }
+
+fn count_zero_stores(func: MFunction) -> i64 {
+    var count = 0;
+    for 0..func.blocks.len() |bi| {
+        if func.blocks.at(bi) |blk| {
+            for 0..blk.insts.len() |ii| {
+                let inst = blk.insts.get_or_panic(ii);
+                if inst.op == MOp::Store and inst.rd == reg_zr() {
+                    count = count + 1;
+                }
+            }
+        }
+    }
+    return count;
+}
+
+test "mark_dead_buffer_zeros omits zero fill on overwritten local buffer and keeps it on partial init" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |case_i| {
+            let full_init = case_i == 0;
+            var module = ir::new_module(var mem_r);
+            module.optimized = true;
+            let u32_name = module.names.intern(var mem_r, "u32");
+            let i64_name = module.names.intern(var mem_r, "i64");
+            let bool_name = module.names.intern(var mem_r, "bool");
+            let buf_type = module.names.intern(var mem_r, "[16]u32");
+            let slot_type = module.names.intern(var mem_r, "&var [16]u32");
+            let elem_ref = module.names.intern(var mem_r, "&var u32");
+            let void_name = module.names.intern(var mem_r, "void");
+            let entry_name = module.names.intern(var mem_r, "entry");
+            let h_name = module.names.intern(var mem_r, "loop.h");
+            let b_name = module.names.intern(var mem_r, "loop.b");
+            let e_name = module.names.intern(var mem_r, "loop.e");
+            let fn_name = module.names.intern(var mem_r, if full_init { "full_buf" } else { "part_buf" });
+            let seed_name = module.names.intern(var mem_r, "%seed");
+            var params = array::new<ir::Param>(var mem_r);
+            params.push(var mem_r, ir::Param { name: seed_name, type_name: u32_name, passing: ir::Passing::Value });
+            let f = add_test_fn(var mem_r, var module, fn_name, move params, u32_name);
+            let entry = module.add_block(var mem_r, f, entry_name);
+            let h = module.add_block(var mem_r, f, h_name);
+            let b = module.add_block(var mem_r, f, b_name);
+            let e = module.add_block(var mem_r, f, e_name);
+
+            let buf_v = ir::Value { name: module.names.intern(var mem_r, "%buf"), type_name: buf_type };
+            let slot_v = ir::Value { name: module.names.intern(var mem_r, "%slot"), type_name: slot_type };
+            let zero_v = ir::Value { name: module.names.intern(var mem_r, "%z"), type_name: i64_name };
+            let lim_v = ir::Value { name: module.names.intern(var mem_r, "%lim"), type_name: i64_name };
+            let one_v = ir::Value { name: module.names.intern(var mem_r, "%one"), type_name: i64_name };
+            let read_idx = ir::Value { name: module.names.intern(var mem_r, "%ridx"), type_name: i64_name };
+            let lit0 = module.names.intern(var mem_r, "0");
+            let lit_lim = module.names.intern(var mem_r, if full_init { "16" } else { "8" });
+            let lit1 = module.names.intern(var mem_r, "1");
+            let lit12 = module.names.intern(var mem_r, "12");
+            let lt_op = module.names.intern(var mem_r, "<");
+            let plus_op = module.names.intern(var mem_r, "+");
+            let _ = module.emit_instr0(var mem_r, entry, buf_v, ir::Op::BufferNew, ir::empty_name(), ir::empty_name());
+            let _ = module.emit_instr1(var mem_r, entry, slot_v, ir::Op::LocalSlot, ir::empty_name(), ir::empty_name(), buf_v);
+            let _ = module.emit_instr0(var mem_r, entry, zero_v, ir::Op::Const, ir::empty_name(), lit0);
+            let _ = module.emit_instr0(var mem_r, entry, lim_v, ir::Op::Const, ir::empty_name(), lit_lim);
+            let _ = module.emit_instr0(var mem_r, entry, one_v, ir::Op::Const, ir::empty_name(), lit1);
+            let _ = module.emit_instr0(var mem_r, entry, read_idx, ir::Op::Const, ir::empty_name(), lit12);
+            module.set_terminator(entry, ir::jump_terminator(h_name));
+
+            let iv = ir::Value { name: module.names.intern(var mem_r, "%iv"), type_name: i64_name };
+            let iv_next = ir::Value { name: module.names.intern(var mem_r, "%ivn"), type_name: i64_name };
+            let cond = ir::Value { name: module.names.intern(var mem_r, "%cond"), type_name: bool_name };
+            var phi = ir::blank_instr_in(var mem_r, iv, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+            phi.incoming.push(var mem_r, ir::Incoming { block: entry_name, value: zero_v });
+            phi.incoming.push(var mem_r, ir::Incoming { block: b_name, value: iv_next });
+            let _ = module.add_instr(var mem_r, h, move phi);
+            let _ = module.emit_instr2(var mem_r, h, cond, ir::Op::Binary, lt_op, ir::empty_name(), iv, lim_v);
+            module.set_terminator(h, ir::branch_terminator(cond, b_name, e_name));
+
+            let wa = ir::Value { name: module.names.intern(var mem_r, "%wa"), type_name: elem_ref };
+            let _ = module.emit_instr2(var mem_r, b, wa, ir::Op::BufferAddr, ir::empty_name(), ir::empty_name(), slot_v, iv);
+            let _ = module.emit_instr2(var mem_r, b, ir::Value { name: ir::empty_name(), type_name: void_name }, ir::Op::RefStore, ir::empty_name(), ir::empty_name(), wa, ir::Value { name: seed_name, type_name: u32_name });
+            let _ = module.emit_instr2(var mem_r, b, iv_next, ir::Op::Binary, plus_op, ir::empty_name(), iv, one_v);
+            module.set_terminator(b, ir::jump_terminator(h_name));
+
+            let ra = ir::Value { name: module.names.intern(var mem_r, "%ra"), type_name: elem_ref };
+            let rv = ir::Value { name: module.names.intern(var mem_r, "%rv"), type_name: u32_name };
+            let _ = module.emit_instr2(var mem_r, e, ra, ir::Op::BufferAddr, ir::empty_name(), ir::empty_name(), slot_v, read_idx);
+            let _ = module.emit_instr1(var mem_r, e, rv, ir::Op::RefLoad, ir::empty_name(), ir::empty_name(), ra);
+            module.set_terminator(e, ir::return_terminator(rv));
+
+            var sel = new_selector(var mem_r, Arch::Arm64);
+            sel.index_functions(var mem_r, module);
+            if sel.select_function(var mem_r, module, f) |_| {
+                testing::fail("select_function failed on dead buffer zero test");
+            }
+            if full_init {
+                testing::expect_equal<i64>(0, count_zero_stores(sel.func));
+            } else {
+                testing::expect(count_zero_stores(sel.func) > 0);
+            }
+        }
+    }
+}

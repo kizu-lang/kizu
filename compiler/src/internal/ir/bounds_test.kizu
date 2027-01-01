@@ -319,3 +319,89 @@ test "check_from_affine fails closed on span plus const_offset overflow and reje
         }
     }
 }
+
+test "pure loop bounds check hoists to preheader without duplicating large body" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "u64");
+        let function = module.functions.get_or_panic(0);
+        let rc = field_test_value(var r, var module, "%rc", "[]u64");
+        field_test_param(var r, var module, function, rc);
+
+        let entry = entry_block(module);
+        let entry_name = module.block_name(entry);
+        let h_name = module.names.intern(var r, "loop.header");
+        let b_name = module.names.intern(var r, "loop.body");
+        let e_name = module.names.intern(var r, "loop.exit");
+        let h = module.add_block(var r, function, h_name);
+        let body = module.add_block(var r, function, b_name);
+        let exit = module.add_block(var r, function, e_name);
+
+        let zero_i = field_test_value(var r, var module, "%zero_i", "i64");
+        let lim_i = field_test_value(var r, var module, "%lim_i", "i64");
+        let one_i = field_test_value(var r, var module, "%one_i", "i64");
+        let zero_u = field_test_value(var r, var module, "%zero_u", "u64");
+        let lit0 = module.names.intern(var r, "0");
+        let lit1 = module.names.intern(var r, "1");
+        let lit24 = module.names.intern(var r, "24");
+        let plus = module.names.intern(var r, "+");
+        let xor_op = module.names.intern(var r, "^");
+        let lt = module.names.intern(var r, "<");
+        add_new_instr(var r, var module, entry, zero_i, Op::Const, empty_name(), lit0, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, lim_i, Op::Const, empty_name(), lit24, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, one_i, Op::Const, empty_name(), lit1, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, zero_u, Op::Const, empty_name(), lit0, 0, empty_value(), empty_value());
+        module.set_terminator(entry, jump_terminator(h_name));
+
+        let iv = field_test_value(var r, var module, "%iv", "i64");
+        let iv_next = field_test_value(var r, var module, "%iv_next", "i64");
+        let acc = field_test_value(var r, var module, "%acc", "u64");
+        let acc_next = field_test_value(var r, var module, "%acc_next", "u64");
+        var iv_phi = blank_instr_in(var r, iv, Op::Phi, empty_name(), empty_name());
+        iv_phi.incoming.push(var r, Incoming { block: entry_name, value: zero_i });
+        iv_phi.incoming.push(var r, Incoming { block: b_name, value: iv_next });
+        let _ = module.add_instr(var r, h, move iv_phi);
+        var acc_phi = blank_instr_in(var r, acc, Op::Phi, empty_name(), empty_name());
+        acc_phi.incoming.push(var r, Incoming { block: entry_name, value: zero_u });
+        acc_phi.incoming.push(var r, Incoming { block: b_name, value: acc_next });
+        let _ = module.add_instr(var r, h, move acc_phi);
+        let cond = field_test_value(var r, var module, "%cond", "bool");
+        add_new_instr(var r, var module, h, cond, Op::Binary, lt, empty_name(), 2, iv, lim_i);
+        module.set_terminator(h, branch_terminator(cond, b_name, e_name));
+
+        var cur = acc;
+        let t_prefix = module.names.intern(var r, "%t");
+        let u64_ty = module.names.intern(var r, "u64");
+        for 0..270 |k| {
+            let serial = module.names.intern_i64(var r, k);
+            let nm = module.names.joined(var r, t_prefix, "", serial);
+            let nxt = Value { name: nm, type_name: u64_ty };
+            add_new_instr(var r, var module, body, nxt, Op::Binary, xor_op, empty_name(), 2, cur, zero_u);
+            cur = nxt;
+        }
+        let len_v = field_test_value(var r, var module, "%rc_len", "i64");
+        let _ = module.emit_instr1(var r, body, len_v, Op::SliceLen, empty_name(), empty_name(), rc);
+        bounds_test_emit_check(var r, var module, body, iv, len_v, "%chk");
+        let elem = field_test_value(var r, var module, "%elem", "u64");
+        let _ = module.emit_instr2(var r, body, elem, Op::SliceIndex, empty_name(), empty_name(), rc, iv);
+        add_new_instr(var r, var module, body, acc_next, Op::Binary, xor_op, empty_name(), 2, cur, elem);
+        add_new_instr(var r, var module, body, iv_next, Op::Binary, plus, empty_name(), 2, iv, one_i);
+        module.set_terminator(body, jump_terminator(h_name));
+        module.set_terminator(exit, return_terminator(acc));
+
+        version_loops_in(var r, var module, function, false);
+        testing::expect_equal<i64>(4, function_block_count(module, function));
+        testing::expect_equal<i64>(1, bounds_test_count_op(module, function, Op::CondFail));
+        var body_cf = 0;
+        var bi = 0;
+        while block_instr_at(module, body, bi) |inst| {
+            bi = bi + 1;
+            if module.instr_op(inst) == Op::CondFail {
+                body_cf = body_cf + 1;
+            }
+        }
+        testing::expect_equal<i64>(0, body_cf);
+        if verify_in_region(var r, module) |_| {
+            testing::fail("pure loop preheader bounds hoist failed IR verify");
+        }
+    }
+}
