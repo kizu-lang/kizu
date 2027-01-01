@@ -175,19 +175,65 @@ fn other_inputs_disjoint(
     return true;
 }
 
+struct FieldPath {
+    root: Value,
+    fields: [16]i64,
+    len: i64,
+}
+
+fn collect_field_path(module: Module, block: Block, start: Value, leaf: Name, has_leaf: bool) -> FieldPath {
+    var path = FieldPath {
+        root: start,
+        fields: [16]i64{},
+        len: 0,
+    };
+    if has_leaf {
+        path.fields[0] = name_id(leaf);
+        path.len = 1;
+    }
+    var cur = start;
+    while path.len < 16 {
+        let def = block_last_definition(module, block, cur.name) orelse break;
+        let node = module.instrs.at(def.node);
+        if node.op != Op::FieldAddr {
+            break;
+        }
+        let parent = node.args.get(0) orelse break;
+        path.fields[path.len] = name_id(node.operand);
+        path.len = path.len + 1;
+        cur = parent;
+    }
+    path.root = cur;
+    return path;
+}
+
 fn sibling_input_fields(module: Module, block: Block, load: Instr, target: Value) -> bool {
     let source = module.instrs.at(load.node);
-    if source.op != Op::FieldRef {
-        return false;
-    }
-    let address = block_last_definition(module, block, target.name) orelse return false;
-    let dest = module.instrs.at(address.node);
-    if dest.op != Op::FieldAddr or same_name(dest.operand, source.operand) {
+    if source.op != Op::FieldRef and source.op != Op::RefLoad {
         return false;
     }
     let base = source.args.get(0) orelse return false;
-    let parent = dest.args.get(0) orelse return false;
-    return same_value(base, parent);
+    let source_path = collect_field_path(module, block, base, source.operand, source.op == Op::FieldRef);
+    if source_path.len == 0 {
+        return false;
+    }
+    let target_path = collect_field_path(module, block, target, empty_name(), false);
+    if target_path.len == 0 {
+        return false;
+    }
+    if !same_value(source_path.root, target_path.root) {
+        return false;
+    }
+    var si = source_path.len - 1;
+    var ti = target_path.len - 1;
+    while si >= 0 and ti >= 0 {
+        if source_path.fields[si] != target_path.fields[ti] {
+            return true;
+        }
+        si = si - 1;
+        ti = ti - 1;
+    }
+    return false;
 }
 
 fn borrow_body_candidate(module: Module, function: Function) -> bool {
@@ -287,6 +333,21 @@ fn read_before_effects(
     return true;
 }
 
+fn is_plain_read_only_arg(module: Module, type_name: Name) -> bool {
+    if is_empty(type_name) {
+        return false;
+    }
+    let text = name_text(module.names, type_name);
+    let bytes = text.as_bytes();
+    if is_pure_plain_data_bytes(module, bytes, 8) {
+        return true;
+    }
+    if mem::starts_with(bytes, "&") and !mem::starts_with(bytes, "&var ") {
+        return is_pure_plain_data_bytes(module, bytes[1..mem::len(bytes)], 8);
+    }
+    return false;
+}
+
 fn plain_closed_call(module: Module, instr: Instr, safe: map::Map<i64, bool>) -> bool {
     let node = module.instrs.at(instr.node);
     if !is_empty(node.extern_abi) or !is_empty(node.extern_name) or !(safe.get(name_id(node.operand)) orelse false) {
@@ -295,7 +356,7 @@ fn plain_closed_call(module: Module, instr: Instr, safe: map::Map<i64, bool>) ->
     var i = 0;
     while node.args.get(i) |arg| {
         i = i + 1;
-        if !is_pure_plain_data(module, arg.type_name) {
+        if !is_plain_read_only_arg(module, arg.type_name) {
             return false;
         }
     }
