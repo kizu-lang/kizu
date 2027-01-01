@@ -1537,6 +1537,7 @@ fn (self: VersionedLoop) exports_only_on_edges(module: Module, blocks: BlockInde
 }
 
 fn (var self: VersionedLoop) read_definitions(var r: mem::Region, module: Module, raw: RawAccess, blocks: BlockIndex) -> bool {
+    var raw_store = false;
     var position = 0;
     while position < blocks.len() {
         let block = blocks.block_at(position);
@@ -1556,7 +1557,35 @@ fn (var self: VersionedLoop) read_definitions(var r: mem::Region, module: Module
                 let _ = self.defined.put(var r, name_id(result.name), true);
             }
             if !instr_leaves_headers(module, raw, instr) {
+                let op = module.instr_op(instr);
+                if raw.measures_arrays or (op != Op::VectorStore and op != Op::SliceStore) {
+                    return false;
+                }
+                raw_store = true;
+            }
+        }
+    }
+    return !raw_store or self.only_local_view_lengths(module, blocks);
+}
+
+fn (self: VersionedLoop) only_local_view_lengths(module: Module, blocks: BlockIndex) -> bool {
+    var position = 0;
+    while position < blocks.len() {
+        let inside = self.is_inside(blocks.name_at(position));
+        let block = blocks.block_at(position);
+        position = position + 1;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let node = module.instrs.at(instr.node);
+            if inside and (measures_array(node.op) or node.op == Op::Field) {
                 return false;
+            }
+            if node.op == Op::SliceLen {
+                let view = self.defs.get(name_id(node.args.get_or_panic(0).name)) orelse return false;
+                if module.instr_op(view) != Op::SliceFromPtr {
+                    return false;
+                }
             }
         }
     }
@@ -1606,7 +1635,11 @@ fn (var self: VersionedLoop) find_counter(module: Module, blocks: BlockIndex) ->
     let cond = self.defs.get(name_id(header_term.cond.name)) orelse return false;
     let cond_node = module.instrs.at(cond.node);
     let equality = module.names.is(cond_node.operand, "==") or module.names.is(cond_node.operand, "!=");
-    if cond_node.op != Op::Binary or (!equality and !module.names.is(cond_node.operand, "<")) or cond_node.args.len() != 2 {
+    let inclusive = module.names.is(cond_node.operand, "<=");
+    if cond_node.op != Op::Binary or (!equality and !inclusive and !module.names.is(cond_node.operand, "<")) or cond_node.args.len() != 2 {
+        return false;
+    }
+    if inclusive and !block_only_computes(module, blocks.block_at(self.header)) {
         return false;
     }
     let counted = cond_node.args.get_or_panic(0);
@@ -1643,6 +1676,7 @@ fn (var self: VersionedLoop) find_counter(module: Module, blocks: BlockIndex) ->
     self.limit = limit;
     self.step = stride;
     self.equality_stop = equality;
+    self.inclusive_limit = inclusive;
     return !is_empty(self.start.name) and !self.defines(self.start.name);
 }
 
@@ -2497,7 +2531,7 @@ fn (self: VersionedLoop) version(
             self.join_exit(var r, var module, blocks, w, copy_header);
         }
     } else {
-        if self.side_exits {
+        if self.side_exits and !self.inclusive_limit {
             if w.prepare_shifted_views(var r, var module, self, blocks, checks, copy_header) |fast| {
                 copies.push(var r, fast);
                 entry = module.block_name(fast);
@@ -2567,7 +2601,7 @@ struct SliceFillPlan {
 }
 
 fn (self: VersionedLoop) constant_slice_fill(module: Module, blocks: BlockIndex) -> ?SliceFillPlan {
-    if self.has_inner_loop or self.non_affine_counter or self.side_exits or self.equality_stop or self.step != 1 or self.checks.len() != 1 {
+    if self.has_inner_loop or self.non_affine_counter or self.inclusive_limit or self.side_exits or self.equality_stop or self.step != 1 or self.checks.len() != 1 {
         return null;
     }
     let check = self.checks.get_or_panic(0);
@@ -2755,7 +2789,7 @@ fn (var self: VersionWriter) emit_slice_fill(
 }
 
 fn (self: VersionedLoop) fixed_version_extent(module: Module, blocks: BlockIndex) -> ?i64 {
-    if self.has_inner_loop or self.non_affine_counter {
+    if self.has_inner_loop or self.non_affine_counter or self.inclusive_limit {
         return null;
     }
     let limit = self.limit_constant orelse return null;
@@ -3078,8 +3112,9 @@ fn (var self: VersionWriter) write_checks(
             add_new_instr(var r, var module, current, ordered, Op::Binary, at_most, empty_name(), 2, loop.start, limit);
             self.and_ok(var r, var module, current, var ok, ordered);
         }
-        if loop.step > 1 {
-            let max_limit = self.emit_const_i64(var r, var module, current, "smax", 9223372036854775807 - (loop.step - 1));
+        let pad = if loop.inclusive_limit { loop.step } else { loop.step - 1 };
+        if !loop.non_affine_counter and pad > 0 {
+            let max_limit = self.emit_const_i64(var r, var module, current, "smax", 9223372036854775807 - pad);
             let step_ok = self.fresh(var r, var module, "step", "bool");
             let at_most = module.names.intern(var r, "<=");
             add_new_instr(var r, var module, current, step_ok, Op::Binary, at_most, empty_name(), 2, limit, max_limit);
