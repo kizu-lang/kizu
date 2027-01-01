@@ -1,0 +1,290 @@
+spec MemFsAtomic
+
+enum Content {
+    Absent,
+    OldComplete,
+    PartialCorrupt,
+    NewComplete,
+}
+
+enum WritePhase {
+    Idle,
+    TempCreated,
+    ShortWriteRetry,
+    TempWritten,
+    TempSynced,
+    Done,
+    Failed,
+}
+
+const DirectOverwrite: bool
+const PromoteTempOnFault: bool
+const FollowSymlinkOnDelete: bool
+const LeakTempOnFault: bool
+
+var write_phase: WritePhase
+var target_content: Content
+var temp_exists: bool
+var temp_content: Content
+var temp_synced: bool
+var unsynced_promoted: bool
+var dir_exists: bool
+var inner_file_exists: bool
+var inner_symlink_exists: bool
+var top_symlink_exists: bool
+var outside_victim_exists: bool
+var saw_short_write_recovered: bool
+var saw_nospace_abort: bool
+var saw_sync_fault_abort: bool
+var saw_rename_denied_abort: bool
+var saw_committed: bool
+var saw_symlinks_unlinked: bool
+
+init {
+    write_phase == WritePhase::Idle
+    target_content == Content::OldComplete
+    temp_exists == false
+    temp_content == Content::Absent
+    temp_synced == false
+    unsynced_promoted == false
+    dir_exists == true
+    inner_file_exists == true
+    inner_symlink_exists == true
+    top_symlink_exists == true
+    outside_victim_exists == true
+    saw_short_write_recovered == false
+    saw_nospace_abort == false
+    saw_sync_fault_abort == false
+    saw_rename_denied_abort == false
+    saw_committed == false
+    saw_symlinks_unlinked == false
+}
+
+action create_temp_sibling {
+    require write_phase == WritePhase::Idle
+    if DirectOverwrite {
+        target_content' = Content::PartialCorrupt
+    } else {
+        temp_exists' = true
+        temp_content' = Content::Absent
+        temp_synced' = false
+    }
+    write_phase' = WritePhase::TempCreated
+}
+
+action write_temp(fault: int) {
+    require write_phase == WritePhase::TempCreated
+    require fault >= 0 and fault <= 2
+    if fault == 0 {
+        if DirectOverwrite {
+            target_content' = Content::NewComplete
+        } else {
+            temp_content' = Content::NewComplete
+        }
+        write_phase' = WritePhase::TempWritten
+    } else if fault == 1 {
+        if DirectOverwrite {
+            target_content' = Content::PartialCorrupt
+        } else {
+            temp_content' = Content::PartialCorrupt
+        }
+        write_phase' = WritePhase::ShortWriteRetry
+    } else {
+        if DirectOverwrite {
+            target_content' = Content::PartialCorrupt
+            write_phase' = WritePhase::Failed
+        } else if PromoteTempOnFault {
+            target_content' = Content::PartialCorrupt
+            temp_exists' = false
+            temp_content' = Content::Absent
+            write_phase' = WritePhase::Failed
+        } else {
+            if !LeakTempOnFault {
+                temp_exists' = false
+                temp_content' = Content::Absent
+            }
+            saw_nospace_abort' = true
+            write_phase' = WritePhase::Failed
+        }
+    }
+}
+
+action finish_short_write(fail_retry: int) {
+    require write_phase == WritePhase::ShortWriteRetry
+    require fail_retry >= 0 and fail_retry <= 1
+    if fail_retry == 0 {
+        if DirectOverwrite {
+            target_content' = Content::NewComplete
+        } else {
+            temp_content' = Content::NewComplete
+        }
+        saw_short_write_recovered' = true
+        write_phase' = WritePhase::TempWritten
+    } else {
+        if DirectOverwrite {
+            target_content' = Content::PartialCorrupt
+            write_phase' = WritePhase::Failed
+        } else if PromoteTempOnFault {
+            target_content' = Content::PartialCorrupt
+            temp_exists' = false
+            temp_content' = Content::Absent
+            write_phase' = WritePhase::Failed
+        } else {
+            if !LeakTempOnFault {
+                temp_exists' = false
+                temp_content' = Content::Absent
+            }
+            write_phase' = WritePhase::Failed
+        }
+    }
+}
+
+action sync_temp(fault: int) {
+    require write_phase == WritePhase::TempWritten
+    require fault >= 0 and fault <= 1
+    if fault == 0 {
+        temp_synced' = true
+        write_phase' = WritePhase::TempSynced
+    } else {
+        if PromoteTempOnFault {
+            target_content' = temp_content
+            temp_exists' = false
+            temp_content' = Content::Absent
+            unsynced_promoted' = true
+            write_phase' = WritePhase::Failed
+        } else {
+            if !LeakTempOnFault {
+                temp_exists' = false
+                temp_content' = Content::Absent
+            }
+            saw_sync_fault_abort' = true
+            write_phase' = WritePhase::Failed
+        }
+    }
+}
+
+action atomic_rename(fault: int) {
+    require write_phase == WritePhase::TempSynced
+    require fault >= 0 and fault <= 1
+    if fault == 0 {
+        if !DirectOverwrite {
+            target_content' = temp_content
+            temp_exists' = false
+            temp_content' = Content::Absent
+        }
+        saw_committed' = true
+        write_phase' = WritePhase::Done
+    } else {
+        if !LeakTempOnFault {
+            temp_exists' = false
+            temp_content' = Content::Absent
+        }
+        saw_rename_denied_abort' = true
+        write_phase' = WritePhase::Failed
+    }
+}
+
+action remove_dir_all_tree {
+    require dir_exists
+    inner_file_exists' = false
+    inner_symlink_exists' = false
+    dir_exists' = false
+    if FollowSymlinkOnDelete {
+        outside_victim_exists' = false
+    } else if !top_symlink_exists {
+        saw_symlinks_unlinked' = true
+    }
+}
+
+action remove_dir_all_top_symlink {
+    require top_symlink_exists
+    top_symlink_exists' = false
+    if FollowSymlinkOnDelete {
+        outside_victim_exists' = false
+    } else if !dir_exists {
+        saw_symlinks_unlinked' = true
+    }
+}
+
+invariant atomic_rename_crash_consistency {
+    (target_content == Content::OldComplete or target_content == Content::NewComplete)
+    and !unsynced_promoted
+    and ((write_phase == WritePhase::Done or write_phase == WritePhase::Failed) => !temp_exists)
+}
+
+invariant no_symlink_escape_on_delete {
+    outside_victim_exists
+}
+
+reach atomic_update_committed {
+    write_phase == WritePhase::Done
+    and target_content == Content::NewComplete
+    and !temp_exists
+    and saw_committed
+}
+
+reach short_write_recovered_and_committed {
+    write_phase == WritePhase::Done
+    and target_content == Content::NewComplete
+    and saw_short_write_recovered
+    and !temp_exists
+}
+
+reach nospace_preserves_old {
+    write_phase == WritePhase::Failed
+    and target_content == Content::OldComplete
+    and saw_nospace_abort
+    and !temp_exists
+}
+
+reach sync_fault_preserves_old {
+    write_phase == WritePhase::Failed
+    and target_content == Content::OldComplete
+    and saw_sync_fault_abort
+    and !temp_exists
+}
+
+reach rename_denied_preserves_old {
+    write_phase == WritePhase::Failed
+    and target_content == Content::OldComplete
+    and saw_rename_denied_abort
+    and !temp_exists
+}
+
+reach remove_dir_all_unlinks_symlinks_safely {
+    !dir_exists
+    and !inner_symlink_exists
+    and !top_symlink_exists
+    and outside_victim_exists
+    and saw_symlinks_unlinked
+}
+
+explore {
+    DirectOverwrite = false
+    PromoteTempOnFault = false
+    FollowSymlinkOnDelete = false
+    LeakTempOnFault = false
+    fault in 0..2
+    fail_retry in 0..1
+    max_states = 50000
+}
+
+mutant direct_overwrite {
+    override const DirectOverwrite = true
+    expect_fail atomic_rename_crash_consistency
+}
+
+mutant promote_temp_on_fault {
+    override const PromoteTempOnFault = true
+    expect_fail atomic_rename_crash_consistency
+}
+
+mutant follow_symlink_on_delete {
+    override const FollowSymlinkOnDelete = true
+    expect_fail no_symlink_escape_on_delete
+}
+
+mutant leak_temp_on_fault {
+    override const LeakTempOnFault = true
+    expect_fail atomic_rename_crash_consistency
+}

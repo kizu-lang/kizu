@@ -1,0 +1,349 @@
+spec IrEffectsAndAlias
+
+enum Stage {
+    Idle,
+    EffectBuild,
+    EffectPropagate,
+    AliasGuard,
+    BarrierSchedule,
+    CtFlow,
+    Done,
+}
+
+enum EffVal {
+    No,
+    Unknown,
+    Yes,
+}
+
+enum Route {
+    Unset,
+    Scalar,
+    Vector,
+}
+
+enum BarrierKind {
+    Normal,
+    Release,
+    AcqRel,
+    Volatile,
+}
+
+enum CtSink {
+    None,
+    Branch,
+    Div,
+    Addr,
+    Compare,
+}
+
+const DropCleanupEffects: bool
+const IgnoreIndirectUnknown: bool
+const SkipAliasOverflowCheck: bool
+const DropAtomicBarrier: bool
+const SkipCtSinkCheck: bool
+
+var stage: Stage
+var caller_true_eff: EffVal
+var caller_comp_eff: EffVal
+var callee_true_eff: EffVal
+var callee_comp_eff: EffVal
+var effect_has_cleanup: bool
+var effect_checked: bool
+var alias_add_wrap: bool
+var alias_mul_wrap: bool
+var alias_hi_wrap: bool
+var alias_overlap: bool
+var alias_route: Route
+var alias_checked: bool
+var barrier_kind: BarrierKind
+var barrier_hoisted_or_sunk: bool
+var barrier_checked: bool
+var ct_reg_tainted: bool
+var ct_mem_tainted: bool
+var ct_propagated: bool
+var ct_sink: CtSink
+var ct_accepted: bool
+var ct_rejected: bool
+var saw_cleanup_effect: bool
+var saw_indirect_unknown: bool
+var saw_alias_wrap_scalar: bool
+var saw_alias_vector: bool
+var saw_barrier_blocked: bool
+var saw_ct_mem_rejected: bool
+var saw_ct_declassified_ok: bool
+
+def eff_join(a: EffVal, b: EffVal) -> EffVal {
+    if a == EffVal::Yes or b == EffVal::Yes then EffVal::Yes
+    else (if a == EffVal::Unknown or b == EffVal::Unknown then EffVal::Unknown else EffVal::No)
+}
+
+def op_eff(code: int) -> EffVal {
+    if code == 0 then EffVal::No
+    else (if code == 1 then EffVal::Yes else EffVal::Unknown)
+}
+
+def barrier_of(code: int) -> BarrierKind {
+    if code == 0 then BarrierKind::Normal
+    else (if code == 1 then BarrierKind::Release
+    else (if code == 2 then BarrierKind::AcqRel else BarrierKind::Volatile))
+}
+
+def sink_of(code: int) -> CtSink {
+    if code == 0 then CtSink::Branch
+    else (if code == 1 then CtSink::Div
+    else (if code == 2 then CtSink::Addr else CtSink::Compare))
+}
+
+init {
+    stage == Stage::Idle
+    caller_true_eff == EffVal::No
+    caller_comp_eff == EffVal::No
+    callee_true_eff == EffVal::No
+    callee_comp_eff == EffVal::No
+    effect_has_cleanup == false
+    effect_checked == false
+    alias_add_wrap == false
+    alias_mul_wrap == false
+    alias_hi_wrap == false
+    alias_overlap == false
+    alias_route == Route::Unset
+    alias_checked == false
+    barrier_kind == BarrierKind::Normal
+    barrier_hoisted_or_sunk == false
+    barrier_checked == false
+    ct_reg_tainted == false
+    ct_mem_tainted == false
+    ct_propagated == false
+    ct_sink == CtSink::None
+    ct_accepted == false
+    ct_rejected == false
+    saw_cleanup_effect == false
+    saw_indirect_unknown == false
+    saw_alias_wrap_scalar == false
+    saw_alias_vector == false
+    saw_barrier_blocked == false
+    saw_ct_mem_rejected == false
+    saw_ct_declassified_ok == false
+}
+
+action effect_build_callee(main_op: int, cleanup_op: int) {
+    require stage == Stage::Idle
+    require main_op >= 0 and main_op <= 2
+    require cleanup_op >= 0 and cleanup_op <= 2
+    let m_true = op_eff(main_op)
+    let c_true = op_eff(cleanup_op)
+    let m_comp = if IgnoreIndirectUnknown and main_op == 2 then EffVal::No else m_true
+    let c_comp = if DropCleanupEffects then EffVal::No else c_true
+    callee_true_eff' = eff_join(m_true, c_true)
+    callee_comp_eff' = eff_join(m_comp, c_comp)
+    effect_has_cleanup' = cleanup_op != 0
+    if main_op == 0 and cleanup_op != 0 and c_comp != EffVal::No {
+        saw_cleanup_effect' = true
+    }
+    if main_op == 2 and m_comp != EffVal::No {
+        saw_indirect_unknown' = true
+    }
+    stage' = Stage::EffectPropagate
+}
+
+action effect_propagate_to_caller(caller_op: int) {
+    require stage == Stage::EffectPropagate
+    require caller_op >= 0 and caller_op <= 2
+    let l_true = op_eff(caller_op)
+    let l_comp = if IgnoreIndirectUnknown and caller_op == 2 then EffVal::No else l_true
+    caller_true_eff' = eff_join(l_true, callee_true_eff)
+    caller_comp_eff' = eff_join(l_comp, callee_comp_eff)
+    effect_checked' = true
+    stage' = Stage::Done
+}
+
+action alias_prepare(add_wrap: int, mul_wrap: int, hi_wrap: int, overlap: int) {
+    require stage == Stage::Idle
+    require add_wrap >= 0 and add_wrap <= 1
+    require mul_wrap >= 0 and mul_wrap <= 1
+    require hi_wrap >= 0 and hi_wrap <= 1
+    require overlap >= 0 and overlap <= 1
+    alias_add_wrap' = add_wrap == 1
+    alias_mul_wrap' = mul_wrap == 1
+    alias_hi_wrap' = hi_wrap == 1
+    alias_overlap' = overlap == 1
+    stage' = Stage::AliasGuard
+}
+
+action alias_select_route {
+    require stage == Stage::AliasGuard
+    let any_wrap = alias_add_wrap or alias_mul_wrap or alias_hi_wrap
+    let ovf_ok = !any_wrap or SkipAliasOverflowCheck
+    let disj_ok = !alias_overlap or (any_wrap and SkipAliasOverflowCheck)
+    let route = if ovf_ok and disj_ok then Route::Vector else Route::Scalar
+    alias_route' = route
+    alias_checked' = true
+    if any_wrap and route == Route::Scalar {
+        saw_alias_wrap_scalar' = true
+    }
+    if !any_wrap and !alias_overlap and route == Route::Vector {
+        saw_alias_vector' = true
+    }
+    stage' = Stage::Done
+}
+
+action barrier_prepare(bcode: int) {
+    require stage == Stage::Idle
+    require bcode >= 0 and bcode <= 3
+    barrier_kind' = barrier_of(bcode)
+    stage' = Stage::BarrierSchedule
+}
+
+action barrier_try_reorder(dir: int) {
+    require stage == Stage::BarrierSchedule
+    require dir >= 0 and dir <= 1
+    let is_barrier = barrier_kind != BarrierKind::Normal
+    let allow_reorder = !is_barrier or DropAtomicBarrier
+    barrier_hoisted_or_sunk' = allow_reorder
+    barrier_checked' = true
+    if is_barrier and !allow_reorder {
+        saw_barrier_blocked' = true
+    }
+    stage' = Stage::Done
+}
+
+action ct_mark_secret {
+    require stage == Stage::Idle
+    stage' = Stage::CtFlow
+    ct_reg_tainted' = true
+    ct_mem_tainted' = false
+    ct_propagated' = false
+    ct_sink' = CtSink::None
+    ct_accepted' = false
+    ct_rejected' = false
+}
+
+action ct_store_and_reload {
+    require stage == Stage::CtFlow
+    require ct_reg_tainted and !ct_mem_tainted
+    ct_mem_tainted' = true
+    ct_propagated' = true
+}
+
+action ct_declassify {
+    require stage == Stage::CtFlow
+    require ct_reg_tainted
+    ct_reg_tainted' = false
+    ct_mem_tainted' = false
+}
+
+action ct_reach_sink(scode: int) {
+    require stage == Stage::CtFlow
+    require scode >= 0 and scode <= 3
+    let sink = sink_of(scode)
+    let tainted = ct_reg_tainted or ct_mem_tainted
+    ct_sink' = sink
+    if tainted and !SkipCtSinkCheck {
+        ct_rejected' = true
+        ct_accepted' = false
+        if ct_propagated {
+            saw_ct_mem_rejected' = true
+        }
+    } else {
+        ct_accepted' = true
+        ct_rejected' = false
+        if !tainted {
+            saw_ct_declassified_ok' = true
+        }
+    }
+    stage' = Stage::Done
+}
+
+invariant effect_overapprox {
+    effect_checked => (
+        (caller_true_eff == EffVal::Yes => caller_comp_eff == EffVal::Yes)
+        and (caller_true_eff == EffVal::Unknown => caller_comp_eff != EffVal::No)
+        and (callee_true_eff == EffVal::Yes => callee_comp_eff == EffVal::Yes)
+        and (callee_true_eff == EffVal::Unknown => callee_comp_eff != EffVal::No)
+    )
+}
+
+invariant no_alias_wrap_violation {
+    alias_checked => ((alias_add_wrap or alias_mul_wrap or alias_hi_wrap or alias_overlap) => alias_route == Route::Scalar)
+}
+
+invariant atomic_ordering_barrier {
+    barrier_checked => (barrier_kind != BarrierKind::Normal => !barrier_hoisted_or_sunk)
+}
+
+invariant no_secret_to_var_time_sink {
+    ct_accepted => !(ct_sink != CtSink::None and (ct_reg_tainted or ct_mem_tainted))
+}
+
+reach effect_cleanup_captured {
+    stage == Stage::Done and effect_checked and saw_cleanup_effect and caller_comp_eff != EffVal::No
+}
+
+reach effect_indirect_unknown_captured {
+    stage == Stage::Done and effect_checked and saw_indirect_unknown and caller_comp_eff != EffVal::No
+}
+
+reach alias_wrap_uses_scalar {
+    stage == Stage::Done and saw_alias_wrap_scalar
+}
+
+reach alias_disjoint_uses_vector {
+    stage == Stage::Done and saw_alias_vector
+}
+
+reach barrier_prevents_reorder {
+    stage == Stage::Done and saw_barrier_blocked
+}
+
+reach ct_secret_mem_sink_rejected {
+    stage == Stage::Done and saw_ct_mem_rejected
+}
+
+reach ct_declassified_sink_accepted {
+    stage == Stage::Done and saw_ct_declassified_ok
+}
+
+explore {
+    DropCleanupEffects = false
+    IgnoreIndirectUnknown = false
+    SkipAliasOverflowCheck = false
+    DropAtomicBarrier = false
+    SkipCtSinkCheck = false
+    main_op in 0..2
+    cleanup_op in 0..2
+    caller_op in 0..2
+    add_wrap in 0..1
+    mul_wrap in 0..1
+    hi_wrap in 0..1
+    overlap in 0..1
+    bcode in 0..3
+    dir in 0..1
+    scode in 0..3
+    max_states = 50000
+}
+
+mutant drop_cleanup_effects {
+    override const DropCleanupEffects = true
+    expect_fail effect_overapprox
+}
+
+mutant ignore_indirect_unknown {
+    override const IgnoreIndirectUnknown = true
+    expect_fail effect_overapprox
+}
+
+mutant skip_alias_overflow_check {
+    override const SkipAliasOverflowCheck = true
+    expect_fail no_alias_wrap_violation
+}
+
+mutant drop_atomic_barrier {
+    override const DropAtomicBarrier = true
+    expect_fail atomic_ordering_barrier
+}
+
+mutant skip_ct_sink_check {
+    override const SkipCtSinkCheck = true
+    expect_fail no_secret_to_var_time_sink
+}
