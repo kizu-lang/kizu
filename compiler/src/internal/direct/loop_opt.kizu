@@ -34,8 +34,15 @@ fn is_pure_licm_op(op: MOp) -> bool {
     };
 }
 
+fn is_indexed_packed_mem(arch: Arch, inst: MInst) -> bool {
+    return is_x86(arch) and (inst.op == MOp::PackedLoad or inst.op == MOp::PackedStore) and
+        inst.slot < 0 and !is_zr(inst.rm) and inst.rm != reg_none() and inst.disp >= 0 and inst.disp <= 3;
+}
+
 fn is_loop_opt_trigger(inst: MInst) -> bool {
-    return is_pure_licm_op(inst.op) or inst.op == MOp::LoadIdx or inst.op == MOp::StoreIdx or division_candidate(inst);
+    return is_pure_licm_op(inst.op) or inst.op == MOp::LoadIdx or inst.op == MOp::StoreIdx or
+        ((inst.op == MOp::PackedLoad or inst.op == MOp::PackedStore) and inst.slot < 0 and !is_zr(inst.rm) and inst.rm != reg_none()) or
+        division_candidate(inst);
 }
 
 fn has_loop_opt_candidate(func: MFunction) -> bool {
@@ -270,23 +277,158 @@ fn find_or_emit_preheader_mul(var mem_r: mem::Region, var func: MFunction, var p
     return rd;
 }
 
-fn find_or_emit_preheader_addshift(var mem_r: mem::Region, var func: MFunction, var preheader_insts: array::Array<MInst>, base: i64, offset_reg: i64, shift: i64) -> i64 {
+fn has_preheader_shift(preheader_insts: array::Array<MInst>, op: MOp, base: i64, offset_reg: i64, shift: i64) -> i64 {
     var index = 0;
     while preheader_insts.at(index) |existing| {
         index = index + 1;
-        if existing.op == MOp::AddShift and existing.rn == base and existing.rm == offset_reg and existing.imm == shift and
+        if existing.op == op and existing.rn == base and existing.rm == offset_reg and existing.imm == shift and
             existing.disp == 0 {
             return existing.rd;
         }
     }
+    return reg_none();
+}
+
+fn find_or_emit_preheader_shift(var mem_r: mem::Region, var func: MFunction, var preheader_insts: array::Array<MInst>, op: MOp, base: i64, offset_reg: i64, shift: i64) -> i64 {
+    let existing = has_preheader_shift(preheader_insts, op, base, offset_reg, shift);
+    if existing != reg_none() {
+        return existing;
+    }
     let rd = func.new_vreg();
-    var add_shift = blank(MOp::AddShift);
-    add_shift.rd = rd;
-    add_shift.rn = base;
-    add_shift.rm = offset_reg;
-    add_shift.imm = shift;
-    preheader_insts.push(var mem_r, add_shift);
+    var inst = blank(op);
+    inst.rd = rd;
+    inst.rn = base;
+    inst.rm = offset_reg;
+    inst.imm = shift;
+    preheader_insts.push(var mem_r, inst);
     return rd;
+}
+
+fn find_or_emit_preheader_addshift(var mem_r: mem::Region, var func: MFunction, var preheader_insts: array::Array<MInst>, base: i64, offset_reg: i64, shift: i64) -> i64 {
+    return find_or_emit_preheader_shift(var mem_r, var func, var preheader_insts, MOp::AddShift, base, offset_reg, shift);
+}
+
+struct IndexedOffsetSplit {
+    var_reg: i64,
+    inv0: i64,
+    inv1: i64,
+    sub0: bool,
+    const_elems: i64,
+    def_pos: i64,
+}
+
+fn split_add_inv_var(
+    blk: MBlock,
+    dp: i64,
+    old_nv: i64,
+    stamp: i64,
+    non_par_stamp: array::Array<i64>,
+    par_stamp: array::Array<i64>,
+    hoisted_stamp: array::Array<i64>
+) -> ?IndexedOffsetSplit {
+    let def_inst = blk.insts.get_or_panic(dp);
+    if def_inst.op == MOp::Sub and is_vreg(def_inst.rn) and is_vreg(def_inst.rm) {
+        let rn_inv = is_loop_inv_reg(def_inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp);
+        let rm_inv = is_loop_inv_reg(def_inst.rm, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp);
+        if !rn_inv and rm_inv {
+            return IndexedOffsetSplit { var_reg: def_inst.rn, inv0: def_inst.rm, inv1: reg_none(), sub0: true, const_elems: 0, def_pos: dp };
+        }
+        return null;
+    }
+    if (def_inst.op != MOp::Add and !(def_inst.op == MOp::AddShift and def_inst.imm == 0)) or
+        !is_vreg(def_inst.rn) or !is_vreg(def_inst.rm) {
+        return null;
+    }
+    let rn_inv = is_loop_inv_reg(def_inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp);
+    let rm_inv = is_loop_inv_reg(def_inst.rm, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp);
+    if rn_inv == rm_inv {
+        return null;
+    }
+    let inv_op = if rn_inv { def_inst.rn } else { def_inst.rm };
+    let var_op = if rn_inv { def_inst.rm } else { def_inst.rn };
+    let c = if def_inst.op == MOp::AddShift { def_inst.disp } else { 0 };
+    return IndexedOffsetSplit { var_reg: var_op, inv0: inv_op, inv1: reg_none(), sub0: false, const_elems: c, def_pos: dp };
+}
+
+fn split_indexed_offset(
+    blk: MBlock,
+    b: i64,
+    inst_index: i64,
+    idx: i64,
+    old_nv: i64,
+    stamp: i64,
+    def_count: array::Array<i64>,
+    def_block: array::Array<i64>,
+    def_pos: array::Array<i64>,
+    early_read: array::Array<bool>,
+    non_par_stamp: array::Array<i64>,
+    par_stamp: array::Array<i64>,
+    hoisted_stamp: array::Array<i64>
+) -> ?IndexedOffsetSplit {
+    let idx_id = idx - first_vreg();
+    if idx_id < 0 or idx_id >= old_nv or def_count.get_or_panic(idx_id) != 1 or early_read.get_or_panic(idx_id) or
+        def_block.get_or_panic(idx_id) != b or def_pos.get_or_panic(idx_id) >= inst_index {
+        return null;
+    }
+    let dp = def_pos.get_or_panic(idx_id);
+    let def_inst = blk.insts.get_or_panic(dp);
+    if def_inst.op == MOp::AddImm or def_inst.op == MOp::SubImm {
+        if !is_vreg(def_inst.rn) {
+            return null;
+        }
+        let inner_id = def_inst.rn - first_vreg();
+        if inner_id < 0 or inner_id >= old_nv or def_count.get_or_panic(inner_id) != 1 or early_read.get_or_panic(inner_id) or
+            def_block.get_or_panic(inner_id) != b or def_pos.get_or_panic(inner_id) >= dp {
+            return null;
+        }
+        let inner_dp = def_pos.get_or_panic(inner_id);
+        let inner = split_add_inv_var(blk, inner_dp, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) orelse return null;
+        let delta = if def_inst.op == MOp::AddImm { def_inst.imm } else { wrapping_neg(def_inst.imm) };
+        return IndexedOffsetSplit {
+            var_reg: inner.var_reg,
+            inv0: inner.inv0,
+            inv1: inner.inv1,
+            sub0: inner.sub0,
+            const_elems: inner.const_elems + delta,
+            def_pos: inner_dp
+        };
+    }
+    let first = split_add_inv_var(blk, dp, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) orelse return null;
+    if is_vreg(first.var_reg) {
+        let var_id = first.var_reg - first_vreg();
+        if var_id >= 0 and var_id < old_nv and def_count.get_or_panic(var_id) == 1 and !early_read.get_or_panic(var_id) and
+            def_block.get_or_panic(var_id) == b and def_pos.get_or_panic(var_id) < dp {
+            let inner_dp = def_pos.get_or_panic(var_id);
+            let inner_inst = blk.insts.get_or_panic(inner_dp);
+            if (inner_inst.op == MOp::AddImm or inner_inst.op == MOp::SubImm) and is_vreg(inner_inst.rn) and
+                !is_loop_inv_reg(inner_inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) {
+                let delta = if inner_inst.op == MOp::AddImm { inner_inst.imm } else { wrapping_neg(inner_inst.imm) };
+                return IndexedOffsetSplit {
+                    var_reg: inner_inst.rn,
+                    inv0: first.inv0,
+                    inv1: reg_none(),
+                    sub0: first.sub0,
+                    const_elems: first.const_elems + delta,
+                    def_pos: inner_dp
+                };
+            }
+            if !first.sub0 {
+                if split_add_inv_var(blk, inner_dp, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) |inner| {
+                    if !inner.sub0 {
+                        return IndexedOffsetSplit {
+                            var_reg: inner.var_reg,
+                            inv0: inner.inv0,
+                            inv1: first.inv0,
+                            sub0: false,
+                            const_elems: first.const_elems + inner.const_elems,
+                            def_pos: inner_dp
+                        };
+                    }
+                }
+            }
+        }
+    }
+    return first;
 }
 
 fn reg_written_between(block: MBlock, from: i64, to: i64, reg: i64) -> bool {
@@ -473,7 +615,7 @@ fn loop_is_eligible_innermost(func: MFunction, header: i64, nb: i64, entry: i64,
             var ii = 0;
             while block.insts.at(ii) |inst| {
                 ii = ii + 1;
-                if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Trap or is_vector(inst.op) or is_packed_int(inst.op) {
+                if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Trap or is_vector(inst.op) {
                     return false;
                 }
                 if !block.cold and !has_trigger and !block_trigger and is_loop_opt_trigger(inst) {
@@ -692,12 +834,12 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
             end_pos = par_pos;
         }
         var inst_index = 0;
-        while inst_index < end_pos and added < max_added {
+        while inst_index < end_pos {
             var inst = blank(MOp::Trap);
             if func.blocks.at(b) |blk| {
                 inst = blk.insts.get_or_panic(inst_index);
             }
-            if is_pure_licm_op(inst.op) and is_vreg(inst.rd) {
+            if added < max_added and is_pure_licm_op(inst.op) and is_vreg(inst.rd) {
                 let id = inst.rd - first_vreg();
                 if id < old_nv and def_count.get_or_panic(id) == 1 and !early_read.get_or_panic(id) and
                     use_count.get_or_panic(id) > 0 and
@@ -713,21 +855,24 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
                     continue;
                 }
             }
-            if (inst.op == MOp::LoadIdx or inst.op == MOp::StoreIdx) and
-                inst.imm >= 0 and inst.imm <= 3 and is_vreg(inst.rn) and is_vreg(inst.rm) and
+            let is_scalar_idx = (inst.op == MOp::LoadIdx or inst.op == MOp::StoreIdx) and inst.imm >= 0 and inst.imm <= 3;
+            let is_packed_idx = is_indexed_packed_mem(arch, inst);
+            if (is_scalar_idx or is_packed_idx) and is_vreg(inst.rn) and is_vreg(inst.rm) and
                 is_loop_inv_reg(inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) {
                 let idx = inst.rm;
                 let idx_id = idx - first_vreg();
+                let shift = if is_packed_idx { inst.disp } else { inst.imm };
+                let base_disp = if is_packed_idx { inst.imm } else { inst.disp };
+                let max_base_added = if is_x86(arch) { 4 } else { max_added };
                 if idx_id < old_nv and def_count.get_or_panic(idx_id) == 1 and !early_read.get_or_panic(idx_id) and
-                    use_count.get_or_panic(idx_id) == 1 and def_block.get_or_panic(idx_id) == b and
-                    def_pos.get_or_panic(idx_id) < inst_index and
-                    !(inst.op == MOp::StoreIdx and inst.rd == idx) {
+                    def_block.get_or_panic(idx_id) == b and def_pos.get_or_panic(idx_id) < inst_index and
+                    !((inst.op == MOp::StoreIdx or inst.op == MOp::PackedStore) and inst.rd == idx) {
                     let dp = def_pos.get_or_panic(idx_id);
                     var def_inst = blank(MOp::Trap);
                     if func.blocks.at(b) |blk| {
                         def_inst = blk.insts.get_or_panic(dp);
                     }
-                    if def_inst.op == MOp::MAdd and
+                    if added < max_added and use_count.get_or_panic(idx_id) == 1 and def_inst.op == MOp::MAdd and
                         is_vreg(def_inst.rn) and is_vreg(def_inst.rm) and
                         is_loop_inv_reg(def_inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) and
                         is_loop_inv_reg(def_inst.rm, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) and
@@ -738,8 +883,9 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
                             written = reg_written_between(blk, dp + 1, inst_index, def_inst.ra);
                         }
                         if !written {
+                            let before_pre = preheader_insts.len();
                             let t_mul = find_or_emit_preheader_mul(var mem_r, var func, var preheader_insts, def_inst.rn, def_inst.rm);
-                            let base_row = find_or_emit_preheader_addshift(var mem_r, var func, var preheader_insts, inst.rn, t_mul, inst.imm);
+                            let base_row = find_or_emit_preheader_addshift(var mem_r, var func, var preheader_insts, inst.rn, t_mul, shift);
                             var fixed = inst;
                             fixed.rn = base_row;
                             fixed.rm = def_inst.ra;
@@ -751,36 +897,71 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
                             if ra_id >= 0 and ra_id < old_nv {
                                 bump(var use_count, ra_id);
                             }
-                            added = added + 1;
-                        }
-                    } else if def_inst.op == MOp::Add and is_vreg(def_inst.rn) and is_vreg(def_inst.rm) {
-                        let rn_inv = is_loop_inv_reg(def_inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp);
-                        let rm_inv = is_loop_inv_reg(def_inst.rm, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp);
-                        if rn_inv != rm_inv {
-                            var inv_op = def_inst.rn;
-                            var var_op = def_inst.rm;
-                            if rm_inv {
-                                inv_op = def_inst.rm;
-                                var_op = def_inst.rn;
-                            }
-                            var written = true;
-                            if func.blocks.at(b) |blk| {
-                                written = reg_written_between(blk, dp + 1, inst_index, var_op);
-                            }
-                            if !written {
-                                let base_row = find_or_emit_preheader_addshift(var mem_r, var func, var preheader_insts, inst.rn, inv_op, inst.imm);
-                                var fixed = inst;
-                                fixed.rn = base_row;
-                                fixed.rm = var_op;
-                                if func.blocks.at_mut(b) |blk| {
-                                    blk.insts[inst_index] = fixed;
-                                }
-                                use_count[idx_id] = 0;
-                                let var_id = var_op - first_vreg();
-                                if var_id >= 0 and var_id < old_nv {
-                                    bump(var use_count, var_id);
-                                }
+                            if preheader_insts.len() > before_pre {
                                 added = added + 1;
+                            }
+                        }
+                    } else {
+                        var split: ?IndexedOffsetSplit = null;
+                        if func.blocks.at(b) |blk| {
+                            split = split_indexed_offset(
+                                blk, b, inst_index, idx, old_nv, stamp,
+                                def_count, def_block, def_pos, early_read,
+                                non_par_stamp, par_stamp, hoisted_stamp
+                            );
+                        }
+                        if split |parts| {
+                            let disp_ok = if !is_x86(arch) {
+                                parts.const_elems == 0
+                            } else {
+                                parts.const_elems >= 0 - 134217728 and parts.const_elems <= 134217727 and
+                                    fits_i32(base_disp + (parts.const_elems << shift))
+                            };
+                            if disp_ok {
+                                var written = true;
+                                if func.blocks.at(b) |blk| {
+                                    written = reg_written_between(blk, parts.def_pos + 1, inst_index, parts.var_reg);
+                                }
+                                if !written {
+                                    let op0 = if parts.sub0 { MOp::SubShift } else { MOp::AddShift };
+                                    let row0_existing = has_preheader_shift(preheader_insts, op0, inst.rn, parts.inv0, shift);
+                                    var needed = if row0_existing == reg_none() { 1 } else { 0 };
+                                    if parts.inv1 != reg_none() {
+                                        if row0_existing == reg_none() or
+                                            has_preheader_shift(preheader_insts, MOp::AddShift, row0_existing, parts.inv1, shift) == reg_none() {
+                                            needed = needed + 1;
+                                        }
+                                    }
+                                    if needed == 0 or added + needed <= max_base_added {
+                                        let row0 = find_or_emit_preheader_shift(var mem_r, var func, var preheader_insts, op0, inst.rn, parts.inv0, shift);
+                                        let base_row = if parts.inv1 != reg_none() {
+                                            find_or_emit_preheader_shift(var mem_r, var func, var preheader_insts, MOp::AddShift, row0, parts.inv1, shift)
+                                        } else {
+                                            row0
+                                        };
+                                        var fixed = inst;
+                                        fixed.rn = base_row;
+                                        fixed.rm = parts.var_reg;
+                                        if parts.const_elems != 0 {
+                                            if is_packed_idx {
+                                                fixed.imm = base_disp + (parts.const_elems << shift);
+                                            } else {
+                                                fixed.disp = base_disp + (parts.const_elems << shift);
+                                            }
+                                        }
+                                        if func.blocks.at_mut(b) |blk| {
+                                            blk.insts[inst_index] = fixed;
+                                        }
+                                        if use_count.get_or_panic(idx_id) > 0 {
+                                            use_count[idx_id] = use_count.get_or_panic(idx_id) - 1;
+                                        }
+                                        let var_id = parts.var_reg - first_vreg();
+                                        if var_id >= 0 and var_id < old_nv {
+                                            bump(var use_count, var_id);
+                                        }
+                                        added = added + needed;
+                                    }
+                                }
                             }
                         }
                     }
@@ -902,6 +1083,7 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
                         fixed.rn = lsr_lookup(lsr_old, lsr_new, inst.rn);
                         fixed.rm = lsr_lookup(lsr_old, lsr_new, inst.rm);
                         fixed.ra = lsr_lookup(lsr_old, lsr_new, inst.ra);
+                        fixed.rx = lsr_lookup(lsr_old, lsr_new, inst.rx);
                         if inst.op == MOp::Store or inst.op == MOp::StoreIdx {
                             fixed.rd = lsr_lookup(lsr_old, lsr_new, inst.rd);
                         }
