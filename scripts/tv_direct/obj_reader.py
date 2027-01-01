@@ -2,9 +2,8 @@ import struct
 from dataclasses import dataclass, field
 
 IMAGE = 0x40 << 56
-SECTION_STRIDE = 0x100000
-GOT_BASE = IMAGE + 0x3000000
-EXTERN_BASE = IMAGE + 0x4000000
+PAGE_ALIGN = 0x1000
+SECTION_START = IMAGE + 0x10000
 
 
 class ObjectError(Exception):
@@ -61,18 +60,20 @@ class ObjectFile:
     functions: dict = field(default_factory=dict)
     by_address: dict = field(default_factory=dict)
     reloc_sites: dict = field(default_factory=dict)
+    got_base: int = IMAGE + 0x3000000
+    extern_base: int = IMAGE + 0x4000000
 
     def symbol_address(self, name):
         for symbol in self.symbols:
             if symbol.name == name and symbol.section is not None:
                 return self.sections[symbol.section].base + symbol.value
         if name not in self.externs:
-            self.externs[name] = EXTERN_BASE + 16 * len(self.externs)
+            self.externs[name] = self.extern_base + 16 * len(self.externs)
         return self.externs[name]
 
     def got_address(self, name):
         if name not in self.got:
-            self.got[name] = GOT_BASE + 8 * len(self.got)
+            self.got[name] = self.got_base + 8 * len(self.got)
         return self.got[name]
 
     def extern_name(self, address):
@@ -328,9 +329,17 @@ def sign(value, bits):
     return value - (1 << bits) if value >> (bits - 1) & 1 else value
 
 
+def align_up(value, align):
+    return (value + align - 1) & ~(align - 1)
+
+
 def place(obj):
-    for index, section in enumerate(obj.sections):
-        section.base = IMAGE + SECTION_STRIDE * (index + 1)
+    cursor = SECTION_START
+    for section in obj.sections:
+        section.base = cursor
+        cursor = align_up(cursor + max(len(section.data), 1), PAGE_ALIGN)
+    obj.got_base = align_up(cursor + PAGE_ALIGN, 0x10000)
+    obj.extern_base = obj.got_base + 0x100000
 
 
 def target_of(obj, reloc):

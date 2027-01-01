@@ -139,22 +139,26 @@ fn (var self: Obj) end_debug_function() -> void {
 }
 
 fn dwarf_section(kind: SectionKind) -> bool {
-    return kind == SectionKind::DebugLine or kind == SectionKind::DebugAbbrev or kind == SectionKind::DebugInfo;
+    return kind == SectionKind::DebugLine or kind == SectionKind::DebugAbbrev or kind == SectionKind::DebugInfo or kind == SectionKind::DebugRanges;
 }
 
 fn reloc_dwarf_offset() -> i64 { return 23; }
 
 fn reloc_dwarf_address() -> i64 { return 24; }
 
-fn (var self: Obj) dwarf_address(var r: mem::Region, syms: SymTable, symbol: Sym) -> void {
+fn (var self: Obj) dwarf_address_addend(var r: mem::Region, syms: SymTable, symbol: Sym, addend: i64) -> void {
     if self.format == Format::MachO {
         let index = self.symbol_of(var r, syms, symbol);
         let target = self.symbols.get_or_panic(index);
-        self.relocate_addend(var r, syms, symbol, reloc_dwarf_address(), 0);
-        return self.little(var r, target.value, 8);
+        self.relocate_addend(var r, syms, symbol, reloc_dwarf_address(), addend);
+        return self.little(var r, target.value + addend, 8);
     }
-    self.relocate_addend(var r, syms, symbol, reloc_unsigned(), 0);
+    self.relocate_addend(var r, syms, symbol, reloc_unsigned(), addend);
     return self.little(var r, 0, 8);
+}
+
+fn (var self: Obj) dwarf_address(var r: mem::Region, syms: SymTable, symbol: Sym) -> void {
+    return self.dwarf_address_addend(var r, syms, symbol, 0);
 }
 
 fn (var self: Obj) dwarf_offset(var r: mem::Region, section_index: i64) -> void {
@@ -205,9 +209,20 @@ fn (var self: Obj) dwarf_length(offset: i64) -> void {
 fn (var self: Obj) write_dwarf(var r: mem::Region, var syms: SymTable, locations: array::Array<DebugLocation>, sources: source::SourceMap, module: ir::Module, comp_dir: []u8) -> void {
     let first = self.debug_functions.get(0) orelse return;
     let location = locations.get_or_panic(cast<i64>(first.loc_id) - 1);
+    var multi_section = false;
+    let first_sym_idx = self.symbol_of(var r, syms, first.symbol);
+    let first_sec = self.symbols.get_or_panic(first_sym_idx).section;
+    for 1..self.debug_functions.len() |fi| {
+        let fn_sym = self.debug_functions.get_or_panic(fi).symbol;
+        let fn_sym_idx = self.symbol_of(var r, syms, fn_sym);
+        if self.symbols.get_or_panic(fn_sym_idx).section != first_sec {
+            multi_section = true;
+            break;
+        }
+    }
     self.enter(var r, var syms, SectionKind::DebugAbbrev);
     let abbrev = self.current;
-    self.write_abbrev(var r);
+    self.write_abbrev(var r, multi_section);
 
     self.enter(var r, var syms, SectionKind::DebugLine);
     let line = self.current;
@@ -219,6 +234,20 @@ fn (var self: Obj) write_dwarf(var r: mem::Region, var syms: SymTable, locations
         self.line_sequence(var r, syms, function, locations, files);
     }
     self.dwarf_length(0);
+
+    var ranges = 0 - 1;
+    if multi_section {
+        self.enter(var r, var syms, SectionKind::DebugRanges);
+        ranges = self.current;
+        index = 0;
+        while self.debug_functions.get(index) |function| {
+            index = index + 1;
+            self.dwarf_address_addend(var r, syms, function.symbol, 0);
+            self.dwarf_address_addend(var r, syms, function.symbol, function.end - function.start);
+        }
+        self.little(var r, 0, 8);
+        self.little(var r, 0, 8);
+    }
 
     self.enter(var r, var syms, SectionKind::DebugInfo);
     self.little(var r, 0, 4);
@@ -234,11 +263,16 @@ fn (var self: Obj) write_dwarf(var r: mem::Region, var syms: SymTable, locations
         self.byte(var r, 0);
     }
     self.dwarf_string(var r, comp_dir);
-    let first_symbol = self.debug_functions.get_or_panic(0).symbol;
-    let first_start = self.debug_functions.get_or_panic(0).start;
-    let last_end = self.debug_functions.get_or_panic(self.debug_functions.len() - 1).end;
-    self.dwarf_address(var r, syms, first_symbol);
-    self.little(var r, last_end - first_start, 8);
+    if multi_section {
+        self.little(var r, 0, 8);
+        self.dwarf_offset(var r, ranges);
+    } else {
+        let first_symbol = self.debug_functions.get_or_panic(0).symbol;
+        let first_start = self.debug_functions.get_or_panic(0).start;
+        let last_end = self.debug_functions.get_or_panic(self.debug_functions.len() - 1).end;
+        self.dwarf_address(var r, syms, first_symbol);
+        self.little(var r, last_end - first_start, 8);
+    }
     var pending = map::new<[]u8, i64>(var r);
     var types = map::new<[]u8, i64>(var r);
     var offsets = array::new<i64>(var r);
@@ -297,12 +331,18 @@ fn (var self: Obj) write_dwarf(var r: mem::Region, var syms: SymTable, locations
     return self.dwarf_length(0);
 }
 
-fn (var self: Obj) write_abbrev(var r: mem::Region) -> void {
+fn (var self: Obj) write_abbrev(var r: mem::Region, multi_section: bool) -> void {
     let unit_attributes = [10]u8{ 0x10, 0x17, 0x03, 0x08, 0x1b, 0x08, 0x11, 0x01, 0x12, 0x07 };
+    let multi_unit_attributes = [10]u8{ 0x10, 0x17, 0x03, 0x08, 0x1b, 0x08, 0x11, 0x01, 0x55, 0x17 };
     let function_attributes = [10]u8{ 0x03, 0x08, 0x11, 0x01, 0x12, 0x07, 0x3a, 0x0f, 0x3b, 0x0f };
     let unit = unit_attributes.as_bytes();
+    let multi_unit = multi_unit_attributes.as_bytes();
     let function = function_attributes.as_bytes();
-    self.abbreviation(var r, 1, 0x11, true, unit);
+    if multi_section {
+        self.abbreviation(var r, 1, 0x11, true, multi_unit);
+    } else {
+        self.abbreviation(var r, 1, 0x11, true, unit);
+    }
     self.abbreviation(var r, 2, 0x2e, false, function);
     let framed_attributes = [12]u8{ 0x03, 0x08, 0x11, 0x01, 0x12, 0x07, 0x3a, 0x0f, 0x3b, 0x0f, 0x40, 0x18 };
     let binding_attributes = [10]u8{ 0x03, 0x08, 0x3a, 0x0f, 0x3b, 0x0f, 0x49, 0x13, 0x02, 0x18 };

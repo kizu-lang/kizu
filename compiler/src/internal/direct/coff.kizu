@@ -78,10 +78,11 @@ fn coff_section_name(kind: SectionKind) -> []u8 {
     return ".rdata";
 }
 
-fn coff_characteristics(kind: SectionKind, log2: i64) -> i64 {
+fn coff_characteristics(kind: SectionKind, log2: i64, comdat: bool) -> i64 {
     let align = (log2 + 1) << 20;
     if kind == SectionKind::Text {
-        return 0x60000020 | align;
+        let base = if comdat { 0x60001020 } else { 0x60000020 };
+        return base | align;
     }
     if coff_debug_section(kind) {
         return 0x42000040 | align;
@@ -309,7 +310,7 @@ fn put_coff_section(var mem_r: mem::Region, var out: string::String, name: []u8,
     return put(var mem_r, var out, characteristics, 4);
 }
 
-fn put_section_symbol(var mem_r: mem::Region, var out: string::String, name: []u8, number: i64, size: i64, relocs: i64, checksum: i64) -> void {
+fn put_section_symbol(var mem_r: mem::Region, var out: string::String, name: []u8, number: i64, size: i64, relocs: i64, checksum: i64, selection: i64) -> void {
     put_short_name(var mem_r, var out, name, 0);
     put(var mem_r, var out, 0, 4);
     put(var mem_r, var out, number, 2);
@@ -321,7 +322,39 @@ fn put_section_symbol(var mem_r: mem::Region, var out: string::String, name: []u
     put(var mem_r, var out, 0, 2);
     put(var mem_r, var out, checksum, 4);
     put(var mem_r, var out, number, 2);
-    return put(var mem_r, var out, 0, 4);
+    put(var mem_r, var out, selection, 1);
+    return put(var mem_r, var out, 0, 3);
+}
+
+fn put_coff_symbol(
+    var mem_r: mem::Region,
+    var out: string::String,
+    symbol: Symbol,
+    name_bytes: []u8,
+    offsets: array::Array<i64>,
+    var long_position: i64
+) -> void {
+    var offset = 0;
+    if mem::len(name_bytes) > 8 {
+        offset = offsets.get_or_panic(long_position) + 3;
+        long_position = long_position + 1;
+    }
+    put_short_name(var mem_r, var out, name_bytes, offset);
+    var number = 0;
+    var value = 0;
+    var storage = 2;
+    if symbol.section >= 0 {
+        number = coff_number(symbol.section);
+        value = symbol.value;
+        if !symbol.global {
+            storage = 3;
+        }
+    }
+    put(var mem_r, var out, value, 4);
+    put(var mem_r, var out, number, 2);
+    put(var mem_r, var out, 0, 2);
+    put(var mem_r, var out, storage, 1);
+    return put(var mem_r, var out, 0, 1);
 }
 
 fn coff_reloc_count(count: i64) -> i64 {
@@ -349,24 +382,68 @@ pub fn (var self: Obj) write_coff(var mem_r: mem::Region, syms: SymTable, var ou
         return self.fail_message(var mem_r, "the code is not the first COFF section");
     }
     let count = self.sections.len() + 2;
+    var comdat_leader = array::new<i64>(var mem_r);
+    var is_leader = array::new<bool>(var mem_r);
+    for 0..self.symbols.len() |_i| {
+        is_leader.push(var mem_r, false);
+    }
+    var section_index = 0;
+    while self.sections.at(section_index) |section| {
+        var leader = 0 - 1;
+        if section.kind == SectionKind::Text and !is_empty_sym(section.name) and !section.retain {
+            let id = sym_id(section.name);
+            let known = self.by_name.get(id) orelse 0;
+            if known > 0 {
+                let candidate = known - 1;
+                let sym = self.symbols.get_or_panic(candidate);
+                if sym.section == section_index and coff_listed(sym) and !is_leader.get_or_panic(candidate) {
+                    leader = candidate;
+                    is_leader[candidate] = true;
+                }
+            }
+        }
+        comdat_leader.push(var mem_r, leader);
+        section_index = section_index + 1;
+    }
+    var section_sym_index = array::new<i64>(var mem_r);
     var table = array::new<i64>(var mem_r);
     var names = array::new<string::String>(var mem_r);
+    var sym_pos = 0;
+    section_index = 0;
+    while self.sections.at(section_index) |_section| {
+        section_sym_index.push(var mem_r, sym_pos);
+        sym_pos = sym_pos + 2;
+        let leader = comdat_leader.get_or_panic(section_index);
+        if leader >= 0 {
+            if self.symbols.at_mut(leader) |listed| {
+                listed.index = sym_pos;
+            }
+            sym_pos = sym_pos + 1;
+            table.push(var mem_r, leader);
+            var name = string::new(var mem_r);
+            elf_symbol_name(var mem_r, syms, self.symbols.get_or_panic(leader), var name);
+            names.push(var mem_r, move name);
+        }
+        if section_index == 0 {
+            sym_pos = sym_pos + 4;
+        }
+        section_index = section_index + 1;
+    }
+    let leader_count = table.len();
     var symbol_index = 0;
-    while self.symbols.at(symbol_index) |symbol| {
-        if coff_listed(symbol) {
+    while symbol_index < self.symbols.len() {
+        let symbol = self.symbols.get_or_panic(symbol_index);
+        if coff_listed(symbol) and !is_leader.get_or_panic(symbol_index) {
+            if self.symbols.at_mut(symbol_index) |listed| {
+                listed.index = sym_pos;
+            }
+            sym_pos = sym_pos + 1;
             table.push(var mem_r, symbol_index);
             var name = string::new(var mem_r);
             elf_symbol_name(var mem_r, syms, symbol, var name);
             names.push(var mem_r, move name);
         }
         symbol_index = symbol_index + 1;
-    }
-    var position = 0;
-    while table.get(position) |index| {
-        if self.symbols.at_mut(index) |listed| {
-            listed.index = 2 * count + position;
-        }
-        position = position + 1;
     }
     var long_names = array::new<string::String>(var mem_r);
     var name_index = 0;
@@ -384,7 +461,7 @@ pub fn (var self: Obj) write_coff(var mem_r: mem::Region, syms: SymTable, var ou
     var raw_at = array::new<i64>(var mem_r);
     var relocs_at = array::new<i64>(var mem_r);
     var at = 20 + 40 * count;
-    var section_index = 0;
+    section_index = 0;
     while self.sections.at(section_index) |section| {
         raw_at.push(var mem_r, at);
         at = at + section.bytes.len();
@@ -407,13 +484,14 @@ pub fn (var self: Obj) write_coff(var mem_r: mem::Region, syms: SymTable, var ou
     put(var mem_r, var out, count, 2);
     put(var mem_r, var out, 0, 4);
     put(var mem_r, var out, symbols_at, 4);
-    put(var mem_r, var out, 2 * count + table.len(), 4);
+    put(var mem_r, var out, sym_pos, 4);
     put(var mem_r, var out, 0, 4);
     section_index = 0;
     while self.sections.at(section_index) |section| {
         let number = coff_number(section_index);
         let relocs = section.relocs.len();
-        var characteristics = coff_characteristics(section.kind, section.align);
+        let is_comdat = comdat_leader.get_or_panic(section_index) >= 0;
+        var characteristics = coff_characteristics(section.kind, section.align, is_comdat);
         if relocs >= 0xFFFF {
             characteristics = characteristics | 0x01000000;
         }
@@ -438,7 +516,7 @@ pub fn (var self: Obj) write_coff(var mem_r: mem::Region, syms: SymTable, var ou
             reloc_index = reloc_index + 1;
             var index = 0;
             if reloc.symbol < 0 {
-                index = 2 * (coff_number(0 - 1 - reloc.symbol) - 1);
+                index = section_sym_index.get_or_panic(0 - 1 - reloc.symbol);
             } else {
                 let symbol = self.symbols.get_or_panic(reloc.symbol);
                 index = symbol.index;
@@ -449,46 +527,35 @@ pub fn (var self: Obj) write_coff(var mem_r: mem::Region, syms: SymTable, var ou
         }
     }
     var crcs = crc_table(var mem_r);
+    var long_position = 0;
+    var leader_pos = 0;
     section_index = 0;
     while self.sections.at(section_index) |section| {
         let number = coff_number(section_index);
         let contents = section.bytes.as_bytes();
-        put_section_symbol(var mem_r, var out, coff_section_name(section.kind), number, section.bytes.len(), coff_reloc_count(section.relocs.len()), jam_crc(contents, crcs));
+        let leader = comdat_leader.get_or_panic(section_index);
+        let selection = if leader >= 0 { 1 } else { 0 };
+        put_section_symbol(var mem_r, var out, coff_section_name(section.kind), number, section.bytes.len(), coff_reloc_count(section.relocs.len()), jam_crc(contents, crcs), selection);
+        if leader >= 0 {
+            let symbol = self.symbols.get_or_panic(leader);
+            if names.at(leader_pos) |name| {
+                put_coff_symbol(var mem_r, var out, symbol, name.as_bytes(), offsets, var long_position);
+            }
+            leader_pos = leader_pos + 1;
+        }
         if section_index == 0 {
-            put_section_symbol(var mem_r, var out, ".data", 2, 0, 0, 0);
-            put_section_symbol(var mem_r, var out, ".bss", 3, 0, 0, 0);
+            put_section_symbol(var mem_r, var out, ".data", 2, 0, 0, 0, 0);
+            put_section_symbol(var mem_r, var out, ".bss", 3, 0, 0, 0, 0);
         }
         section_index = section_index + 1;
     }
-    position = 0;
-    var long_position = 0;
+    var position = leader_count;
     while table.get(position) |index| {
         let symbol = self.symbols.get_or_panic(index);
         if names.at(position) |name| {
-            let name_bytes = name.as_bytes();
-            var offset = 0;
-            if mem::len(name_bytes) > 8 {
-                offset = offsets.get_or_panic(long_position) + 3;
-                long_position = long_position + 1;
-            }
-            put_short_name(var mem_r, var out, name_bytes, offset);
+            put_coff_symbol(var mem_r, var out, symbol, name.as_bytes(), offsets, var long_position);
         }
         position = position + 1;
-        var number = 0;
-        var value = 0;
-        var storage = 2;
-        if symbol.section >= 0 {
-            number = coff_number(symbol.section);
-            value = symbol.value;
-            if !symbol.global {
-                storage = 3;
-            }
-        }
-        put(var mem_r, var out, value, 4);
-        put(var mem_r, var out, number, 2);
-        put(var mem_r, var out, 0, 2);
-        put(var mem_r, var out, storage, 1);
-        put(var mem_r, var out, 0, 1);
     }
     let strings = merged.as_bytes();
     put(var mem_r, var out, 4 + mem::len(strings) - 1, 4);

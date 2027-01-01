@@ -168,7 +168,7 @@ for mode in unoptimized optimized; do
         Darwin) otool -l "$tmp/no-debug.o" > "$tmp/sections" ;;
         Linux) readelf --sections --wide "$tmp/no-debug.o" > "$tmp/sections" ;;
     esac
-    if grep -E '(__|[.])debug_' "$tmp/sections"; then
+    if grep -E '(^|[[:space:]])(__|[.])debug_' "$tmp/sections"; then
         exit 1
     fi
 done
