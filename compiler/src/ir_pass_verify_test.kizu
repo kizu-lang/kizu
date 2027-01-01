@@ -2519,3 +2519,117 @@ test "zero-copy immutable with and large field passing eliminate copies while pr
         }
     }
 }
+
+fn borrow_call_extended_ir_source() -> []u8 {
+    return
+        \\pub struct BigGrid {
+        \\    pub cells: [256]i64,
+        \\    pub tag: i64,
+        \\}
+        \\
+        \\pub struct NestedShelf {
+        \\    pub grid: BigGrid,
+        \\    pub mark: i64,
+        \\}
+        \\
+        \\pub struct OuterBook {
+        \\    pub shelf: NestedShelf,
+        \\    pub other: BigGrid,
+        \\}
+        \\
+        \\pub fn sum_mat(mat: [9]i64, idx: i64) -> i64 {
+        \\    return mat[0] + mat[idx];
+        \\}
+        \\
+        \\pub fn read_grid(g: BigGrid, idx: i64) -> i64 {
+        \\    return g.cells[idx] + g.tag;
+        \\}
+        \\
+        \\pub fn copy_grid_tag(src: BigGrid, var dst: BigGrid) -> void {
+        \\    dst.tag = src.tag + 1;
+        \\}
+        \\
+        \\pub fn borrow_across_readonly_ref(var g: BigGrid, mat: [9]i64) -> i64 {
+        \\    let a = read_grid(g, sum_mat(mat, 1));
+        \\    let b = read_grid(g, sum_mat(mat, 2));
+        \\    return a + b;
+        \\}
+        \\
+        \\pub fn borrow_nested_disjoint(var book: OuterBook) -> void {
+        \\    copy_grid_tag(book.shelf.grid, var book.other);
+        \\    copy_grid_tag(book.other, var book.shelf.grid);
+        \\}
+        \\
+        \\pub fn evil_mat(mat: [9]i64, addr: usize) -> i64 {
+        \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<BigGrid>>(addr), 1);
+        \\    view[0].tag = 99;
+        \\    return mat[0];
+        \\}
+        \\
+        \\pub fn snapshot_across_unsafe_ref(var g: BigGrid, mat: [9]i64, addr: usize) -> i64 {
+        \\    return read_grid(g, evil_mat(mat, addr));
+        \\}
+        \\
+        \\pub fn overwrite_shelf(g: BigGrid, var shelf: NestedShelf) -> i64 {
+        \\    shelf.grid.tag = 77;
+        \\    return g.tag;
+        \\}
+        \\
+        \\pub fn overwrite_grid(shelf: NestedShelf, var g: BigGrid) -> i64 {
+        \\    g.tag = 88;
+        \\    return shelf.grid.tag;
+        \\}
+        \\
+        \\pub fn snapshot_parent_child_overlap(var book: OuterBook) -> i64 {
+        \\    let snap_grid = book.shelf.grid;
+        \\    let a = overwrite_shelf(snap_grid, var book.shelf);
+        \\    let snap_shelf = book.shelf;
+        \\    let b = overwrite_grid(snap_shelf, var book.shelf.grid);
+        \\    return a + b;
+        \\}
+        \\
+    ;
+}
+
+test "borrow_call_inputs handles readonly ref helpers and multi-level disjoint fields while preserving alias snapshots" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let source = borrow_call_extended_ir_source();
+        let cached = try project::load_std_cache(io, var r, "lib/kizu");
+        match cached {
+            Error(_) => testing::fail("could not load std cache"),
+            Cache(std_cache) => {
+                var tree = ast::new(var r);
+                var loader = project::new_loader(io, var r, "lib/kizu");
+                let loaded = try loader.load_source_cached(var r, var tree, "", source, std_cache);
+                match loaded {
+                    Error(_) => testing::fail("failed to load borrow_call extended source"),
+                    Program(program) => {
+                        if types::check_in_region(var r, var tree, program) |_| {
+                            return testing::fail("type check failed");
+                        }
+                        var checker = ownership::new_checker(var r, tree, program);
+                        if checker.check_program(var r, var tree, program) |_| {
+                            return testing::fail("ownership check failed");
+                        }
+                        var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                        if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                            return testing::fail("ir lower failed");
+                        }
+                        ir::borrow_call_inputs(var r, var lowerer.module);
+                        if ir::verify_in_region(var r, lowerer.module) |failed| {
+                            return testing::fail(failed.message.as_bytes());
+                        }
+                        testing::expect_equal<i64>(0, ir_fn_op_count(lowerer.module, "borrow_across_readonly_ref", ir::Op::RefLoad, "BigGrid"));
+                        testing::expect_equal<i64>(0, ir_fn_op_count(lowerer.module, "borrow_nested_disjoint", ir::Op::FieldRef, "BigGrid"));
+                        testing::expect_equal<i64>(0, ir_fn_op_count(lowerer.module, "borrow_nested_disjoint", ir::Op::RefLoad, "BigGrid"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "snapshot_across_unsafe_ref", ir::Op::RefLoad, "BigGrid"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "snapshot_parent_child_overlap", ir::Op::FieldRef, "BigGrid"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "snapshot_parent_child_overlap", ir::Op::FieldRef, "NestedShelf"));
+                    },
+                }
+            },
+        }
+        try verify_each_pass_on_every_target(io, var r, source);
+    }
+}
