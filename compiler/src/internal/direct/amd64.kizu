@@ -127,11 +127,11 @@ fn amd64_print_prepared(var mem_r: mem::Region, var out: Out, func: MFunction, a
     var wrap = array::new<bool>(var mem_r);
     var reads_buf = array::new<i64>(var mem_r);
     var live_in = array::new<i64>(var mem_r);
-    machine_liveness(var mem_r, func, var live_in, var reads_buf);
+    machine_liveness(var mem_r, func, amd.windows, var live_in, var reads_buf);
     var after = array::new<i64>(var mem_r);
     var byte_branches = array::new<ByteBranch>(var mem_r);
     if out.optimized and !out.obj.debug_active and tables.tables.len() == 0 {
-        plan_byte_branches(var mem_r, func, live_in, var after, var reads_buf, var byte_branches);
+        plan_byte_branches(var mem_r, func, amd.windows, live_in, var after, var reads_buf, var byte_branches);
     }
     var heads = array::new<bool>(var mem_r);
     if out.optimized and !out.obj.debug_active {
@@ -171,7 +171,7 @@ fn amd64_print_prepared(var mem_r: mem::Region, var out: Out, func: MFunction, a
         }
         if func.blocks.at(block_id) |block| {
             let live_out = block_live_out(func, block_id, live_in);
-            live_after(var mem_r, func, block, live_out, var after, var reads_buf);
+            live_after(var mem_r, func, block, amd.windows, live_out, var after, var reads_buf);
             amd.local_call_frame = block_id == call_block;
             let table = tables.at(block_id);
             var byte_test = false;
@@ -510,7 +510,7 @@ fn plan_ymm_vzeroupper(var mem_r: mem::Region, func: MFunction, layout: array::A
     return;
 }
 
-fn plan_byte_branches(var mem_r: mem::Region, func: MFunction, live_in: array::Array<i64>, var after: array::Array<i64>, var reads_buf: array::Array<i64>, var plans: array::Array<ByteBranch>) -> void {
+fn plan_byte_branches(var mem_r: mem::Region, func: MFunction, windows: bool, live_in: array::Array<i64>, var after: array::Array<i64>, var reads_buf: array::Array<i64>, var plans: array::Array<ByteBranch>) -> void {
     for 0..func.blocks.len() |id| {
         if func.blocks.at(id) |block| {
             if block.term != Term::Flags or (block.cond != Cond::Eq and block.cond != Cond::Ne) or block.succ0 == block.succ1 {
@@ -541,7 +541,7 @@ fn plan_byte_branches(var mem_r: mem::Region, func: MFunction, live_in: array::A
                     unique_predecessor(func, update) != id {
                     continue;
                 }
-                live_after(var mem_r, func, target, block_live_out(func, update, live_in), var after, var reads_buf);
+                live_after(var mem_r, func, target, windows, block_live_out(func, update, live_in), var after, var reads_buf);
                 if (after.get_or_panic(0) & usage) != 0 {
                     continue;
                 }
@@ -838,6 +838,16 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
                     }
                     if fold_memory_pair(var mem_r, var self, var out, func, block, index, inst, next, restore, after.get_or_panic(inst_index)) {
                         inst_index = inst_index + 1;
+                        continue;
+                    }
+                }
+                if inst.op == MOp::PackedLoad and self.avx2 and !out.obj.debug_active {
+                    if fold_packed_memory_pair(var mem_r, var self, var out, func, inst, next, after.get_or_panic(inst_index)) {
+                        inst_index = inst_index + 1;
+                        continue;
+                    }
+                    if fold_packed_load_over_load(var mem_r, var self, var out, func, block, index, inst, next, restore, wrap, after, syms) {
+                        inst_index = inst_index + 2;
                         continue;
                     }
                 }
@@ -1315,7 +1325,14 @@ fn call_clobbers() -> i64 {
     return 511 | (1 << 16) | (1 << 17);
 }
 
-fn machine_uses(var mem_r: mem::Region, inst: MInst, copies: array::Array<Copy>, var buf: array::Array<i64>) -> i64 {
+fn float_arg_mask(windows: bool) -> i64 {
+    if windows {
+        return 15 << 50;
+    }
+    return 255 << 45;
+}
+
+fn machine_uses(var mem_r: mem::Region, inst: MInst, copies: array::Array<Copy>, var buf: array::Array<i64>, windows: bool, is_trap_call: bool) -> i64 {
     match inst.op {
         Mov => return reg_bit(inst.rn),
         MovImm => return 0,
@@ -1348,6 +1365,9 @@ fn machine_uses(var mem_r: mem::Region, inst: MInst, copies: array::Array<Copy>,
             mask = mask | reg_bit(arg_register(Arch::Amd64, arg));
         }
         mask = mask | reg_bit(8);
+        if !is_trap_call {
+            mask = mask | float_arg_mask(windows);
+        }
     }
     return mask;
 }
@@ -1362,17 +1382,17 @@ fn machine_defs(inst: MInst) -> i64 {
     return 0;
 }
 
-fn term_uses(func: MFunction, block: MBlock) -> i64 {
+fn term_uses(func: MFunction, block: MBlock, windows: bool) -> i64 {
     if block.term == Term::Zero or block.term == Term::NonZero {
         return reg_bit(block.treg);
     }
     if block.term == Term::Return {
-        return func.gp_return_mask();
+        return func.return_mask(if windows { Arch::Amd64Windows } else { Arch::Amd64 });
     }
     return 0;
 }
 
-fn machine_liveness(var mem_r: mem::Region, func: MFunction, var live_in: array::Array<i64>, var buf: array::Array<i64>) -> void {
+fn machine_liveness(var mem_r: mem::Region, func: MFunction, windows: bool, var live_in: array::Array<i64>, var buf: array::Array<i64>) -> void {
     live_in.clear(mem::page_allocator());
     let count = func.blocks.len();
     var uses = array::new<i64>(var mem_r);
@@ -1383,14 +1403,14 @@ fn machine_liveness(var mem_r: mem::Region, func: MFunction, var live_in: array:
     var b = 0;
     while func.blocks.at(b) |block| {
         b = b + 1;
-        var used = term_uses(func, block);
+        var used = term_uses(func, block, windows);
         var defined = 0;
         var index = block.insts.len() - 1;
         while index >= 0 {
             if block.insts.at(index) |inst| {
                 let written = machine_defs(inst);
                 defined = defined | written;
-                used = (used & ~written) | machine_uses(var mem_r, inst, func.copies, var buf);
+                used = (used & ~written) | machine_uses(var mem_r, inst, func.copies, var buf, windows, block.ends_with_call_trap(index));
             }
             index = index - 1;
         }
@@ -1425,18 +1445,18 @@ fn block_live_out(func: MFunction, b: i64, live_in: array::Array<i64>) -> i64 {
     return 0;
 }
 
-fn live_after(var mem_r: mem::Region, func: MFunction, block: MBlock, live_out: i64, var after: array::Array<i64>, var buf: array::Array<i64>) -> void {
+fn live_after(var mem_r: mem::Region, func: MFunction, block: MBlock, windows: bool, live_out: i64, var after: array::Array<i64>, var buf: array::Array<i64>) -> void {
     let n = block.insts.len();
     after.clear(mem::page_allocator());
     for 0..n + 1 |_index| {
         after.push(var mem_r, 0);
     }
-    var live = live_out | term_uses(func, block);
+    var live = live_out | term_uses(func, block, windows);
     var index = n - 1;
     while index >= 0 {
         after[index] = live;
         if block.insts.at(index) |inst| {
-            live = (live & ~machine_defs(inst)) | machine_uses(var mem_r, inst, func.copies, var buf);
+            live = (live & ~machine_defs(inst)) | machine_uses(var mem_r, inst, func.copies, var buf, windows, block.ends_with_call_trap(index));
         }
         index = index - 1;
     }
@@ -3183,6 +3203,174 @@ fn fold_memory_pair_store(
     return 2;
 }
 
+fn emit_packed_fmadd_mem(var mem_r: mem::Region, amd: Amd, var out: Out, user: MInst, at: Mem, opcode: i64, dst: i64, vvvv: i64, mnemonic: []u8) -> void {
+    let base = amd.number_or_none(at.base);
+    let idx = amd.number_or_none(at.index);
+    let w = user.vec == 8;
+    if user.width == 64 {
+        return out.obj.x86_evex_mx(var mem_r, 2, 1, 2, w, opcode, dst, vvvv, base, idx, at.shift, at.disp, 64, mnemonic);
+    }
+    return out.obj.x86_vex_mx(var mem_r, 2, 1, user.width == 32, w, opcode, dst, vvvv, base, idx, at.shift, at.disp, mnemonic);
+}
+
+fn fold_packed_memory_pair(var mem_r: mem::Region, var amd: Amd, var out: Out, func: MFunction, load: MInst, user: MInst, live_after: i64) -> bool {
+    if !amd.avx2 or load.op != MOp::PackedLoad or load.volatile or !is_float_reg(load.rd) {
+        return false;
+    }
+    if (live_after & reg_bit(load.rd)) != 0 and !(writes_rd(user.op) and user.rd == load.rd) {
+        return false;
+    }
+    if load.width != user.width or (load.width != 16 and load.width != 32 and !(load.width == 64 and amd.avx512)) {
+        return false;
+    }
+    if load.slot < 0 and !is_zr(load.rm) and load.rm != reg_none() and (load.disp < 0 or load.disp > 3) {
+        return false;
+    }
+    let at = amd.packed_mem(func, load);
+    if !fits_i32(at.disp) {
+        return false;
+    }
+    if user.op == MOp::PackedFBin {
+        if (user.vec != 4 and user.vec != 8) or (user.rn == load.rd and user.rm == load.rd) {
+            return false;
+        }
+        let commute = user.imm == float_add() or user.imm == float_mul();
+        if user.rm != load.rd and (!commute or user.rn != load.rd) {
+            return false;
+        }
+        let lhs = if user.rm == load.rd { user.rn } else { user.rm };
+        let base = amd.number_or_none(at.base);
+        let idx = amd.number_or_none(at.index);
+        if user.width == 64 {
+            out.obj.x86_evex_packed_float_mx(
+                var mem_r, float_binary_mnemonic(user.imm), user.vec == 4,
+                amd.xmm_number(amd.xmm_of(lhs)), base, idx, at.shift, at.disp,
+                amd.xmm_number(amd.xmm_of(user.rd))
+            );
+            return true;
+        }
+        out.obj.x86_vex_packed_float_mx(
+            var mem_r, float_binary_mnemonic(user.imm), user.width, user.vec == 4,
+            amd.xmm_number(amd.xmm_of(lhs)), base, idx, at.shift, at.disp,
+            amd.xmm_number(amd.xmm_of(user.rd))
+        );
+        return true;
+    }
+    if user.op == MOp::PackedFSqrt {
+        if (user.vec != 4 and user.vec != 8) or user.rn != load.rd {
+            return false;
+        }
+        let base = amd.number_or_none(at.base);
+        let idx = amd.number_or_none(at.index);
+        if user.width == 64 {
+            out.obj.x86_evex_packed_float_mx(
+                var mem_r, "sqrt", user.vec == 4, 0, base, idx, at.shift, at.disp,
+                amd.xmm_number(amd.xmm_of(user.rd))
+            );
+            return true;
+        }
+        out.obj.x86_vex_packed_float_mx(
+            var mem_r, "sqrt", user.width, user.vec == 4, 0, base, idx, at.shift, at.disp,
+            amd.xmm_number(amd.xmm_of(user.rd))
+        );
+        return true;
+    }
+    if user.op == MOp::PackedFMAdd {
+        if user.rm == reg_frame() or (user.vec != 4 and user.vec != 8) {
+            return false;
+        }
+        let hit_rn = user.rn == load.rd;
+        let hit_rm = user.rm == load.rd;
+        let hit_ra = user.ra == load.rd;
+        var hits = 0;
+        if hit_rn { hits = hits + 1; }
+        if hit_rm { hits = hits + 1; }
+        if hit_ra { hits = hits + 1; }
+        if hits != 1 {
+            return false;
+        }
+        let dst = amd.xmm_number(amd.xmm_of(user.rd));
+        if hit_rn or hit_rm {
+            let other = amd.xmm_number(amd.xmm_of(if hit_rm { user.rn } else { user.rm }));
+            let acc = amd.xmm_number(amd.xmm_of(user.ra));
+            if dst == acc {
+                emit_packed_fmadd_mem(var mem_r, amd, var out, user, at, 0xB8, dst, other, "vfmadd231");
+                return true;
+            }
+            if dst == other {
+                emit_packed_fmadd_mem(var mem_r, amd, var out, user, at, 0x98, dst, acc, "vfmadd132");
+                return true;
+            }
+            if user.width == 64 {
+                out.obj.x86_evex_rr(var mem_r, 1, 1, 2, true, 0x10, dst, 0, acc, "vmovupd");
+            } else {
+                out.obj.x86_vex_rr(var mem_r, 1, 1, user.width == 32, false, 0x28, dst, 0, acc, "vmovapd");
+            }
+            emit_packed_fmadd_mem(var mem_r, amd, var out, user, at, 0xB8, dst, other, "vfmadd231");
+            return true;
+        }
+        let a = amd.xmm_number(amd.xmm_of(user.rn));
+        let b = amd.xmm_number(amd.xmm_of(user.rm));
+        if dst == a {
+            emit_packed_fmadd_mem(var mem_r, amd, var out, user, at, 0xA8, dst, b, "vfmadd213");
+            return true;
+        }
+        if dst == b {
+            emit_packed_fmadd_mem(var mem_r, amd, var out, user, at, 0xA8, dst, a, "vfmadd213");
+            return true;
+        }
+    }
+    return false;
+}
+
+fn fold_packed_load_over_load(
+    var mem_r: mem::Region, var amd: Amd, var out: Out, func: MFunction, block: MBlock, index: i64,
+    load0: MInst, load1: MInst, restore: array::Array<i64>, wrap: array::Array<bool>, after: array::Array<i64>, syms: SymTable
+) -> bool {
+    if !amd.avx2 or load0.op != MOp::PackedLoad or load0.volatile or load1.op != MOp::PackedLoad or load1.volatile or
+        !is_float_reg(load0.rd) or !is_float_reg(load1.rd) or load0.rd == load1.rd or index + 2 >= block.insts.len() {
+        return false;
+    }
+    if restore.get_or_panic(index + 2) >= 0 or wrap.get_or_panic(index + 2) {
+        return false;
+    }
+    let user = block.insts.get_or_panic(index + 2);
+    if user.op != MOp::PackedFMAdd or user.rm == reg_frame() or load0.width != user.width or
+        (load0.width != 16 and load0.width != 32 and !(load0.width == 64 and amd.avx512)) or
+        (user.vec != 4 and user.vec != 8) {
+        return false;
+    }
+    let live_after_user = after.get_or_panic(index + 2);
+    if (live_after_user & reg_bit(load0.rd)) != 0 and user.rd != load0.rd {
+        return false;
+    }
+    if user.ra == load0.rd or (user.rn == load0.rd and user.rm == load0.rd) or (user.rn != load0.rd and user.rm != load0.rd) {
+        return false;
+    }
+    let other_reg = if user.rm == load0.rd { user.rn } else { user.rm };
+    if user.rd != user.ra and user.rd != other_reg {
+        return false;
+    }
+    if load0.slot < 0 and !is_zr(load0.rm) and load0.rm != reg_none() and (load0.disp < 0 or load0.disp > 3) {
+        return false;
+    }
+    let at = amd.packed_mem(func, load0);
+    if !fits_i32(at.disp) {
+        return false;
+    }
+    amd.live = after.get_or_panic(index + 1);
+    amd.inst(var mem_r, var out, func, load1, syms);
+    let dst = amd.xmm_number(amd.xmm_of(user.rd));
+    let other = amd.xmm_number(amd.xmm_of(other_reg));
+    let acc = amd.xmm_number(amd.xmm_of(user.ra));
+    if dst == acc {
+        emit_packed_fmadd_mem(var mem_r, amd, var out, user, at, 0xB8, dst, other, "vfmadd231");
+    } else {
+        emit_packed_fmadd_mem(var mem_r, amd, var out, user, at, 0x98, dst, acc, "vfmadd132");
+    }
+    return true;
+}
+
 fn fold_memory_pair(var mem_r: mem::Region, var amd: Amd, var out: Out, func: MFunction, block: MBlock, index: i64, load: MInst, user: MInst, restore: array::Array<i64>, live_after: i64) -> bool {
     if load.volatile {
         return false;
@@ -3317,7 +3505,7 @@ fn memory_compare_gap(var mem_r: mem::Region, block: MBlock, copies: array::Arra
     for load_index + 1..compare_index |index| {
         let inst = block.insts.get_or_panic(index);
         if inst.volatile or is_mem_barrier(inst) or clobbers_flags(inst) or sets_flags(inst.op) or reads_flags(inst.op) or
-            (machine_defs(inst) & inputs) != 0 or (machine_uses(var mem_r, inst, copies, var reads_buf) & operand) != 0 {
+            (machine_defs(inst) & inputs) != 0 or (machine_uses(var mem_r, inst, copies, var reads_buf, false, block.ends_with_call_trap(index)) & operand) != 0 {
             return false;
         }
     }
