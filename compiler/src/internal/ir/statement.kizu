@@ -479,21 +479,14 @@ fn (var self: Lowerer) lower_with_stmt(var r: mem::Region, var tree: ast::Ast, s
             is_pure_plain_data(self.module, target_type);
         if is_atomic {
             storage = self.place_storage(var r, var tree, statement.target);
-        } else if copy_address and self.readonly_with_slice_block_safe(var r, tree, statement.body, name) {
+        } else if copy_address and self.readonly_with_block_safe(var r, tree, statement.target, target_type, statement.body, name) {
             storage = self.place_storage(var r, var tree, statement.target);
-            if storage |_| {} else {
-                if ownership::index_expr(tree, statement.target) |index| {
-                    if !index.slice {
-                        let container = self.assign_target_type(var r, tree, index.target);
-                        if self.module.names.is_slice_type(container) {
-                            var slice_addr = empty_value();
-                            if self.lower_slice_element_address(var r, var tree, index, false, var slice_addr) {
-                                return true;
-                            }
-                            storage = slice_addr;
-                        }
-                    }
+            if storage |_| {} else if self.can_lower_place_address(var r, tree, statement.target, false) {
+                var place_addr = empty_value();
+                if self.lower_place_address(var r, var tree, statement.target, false, var place_addr) {
+                    return true;
                 }
+                storage = place_addr;
             }
         }
         if storage |address| {
@@ -555,12 +548,24 @@ fn (var self: Lowerer) lower_slice_element_address(
     return false;
 }
 
-fn (var self: Lowerer) readonly_with_slice_block_safe(
-    var r: mem::Region, tree: ast::Ast, block: ast::Block, binding: Name
+struct ReadonlyWithCtx {
+    target: ast::Expression,
+    target_type: Name,
+    binding: Name,
+}
+
+fn (var self: Lowerer) readonly_with_block_safe(
+    var r: mem::Region, tree: ast::Ast, target: ast::Expression, target_type: Name, block: ast::Block, binding: Name
 ) -> bool {
+    let ctx = ReadonlyWithCtx {
+        target: target,
+        target_type: target_type,
+        binding: binding
+    };
     region local_r(r) {
         var locals = array::new<i64>(var local_r);
-        return self.readonly_with_slice_block_safe_in(var r, var local_r, tree, block, binding, var locals);
+        var plain_locals = array::new<i64>(var local_r);
+        return self.readonly_with_block_safe_in(var r, var local_r, tree, ctx, block, var locals, var plain_locals);
     }
 }
 
@@ -570,7 +575,9 @@ fn (var self: Lowerer in r) readonly_with_binding_safe(
     tree: ast::Ast,
     text: ast::Text,
     binding: Name,
-    var locals: array::Array<i64> in local_r
+    is_plain: bool,
+    var locals: array::Array<i64> in local_r,
+    var plain_locals: array::Array<i64> in local_r
 ) -> bool {
     let bname = self.text_name(var r, tree, text);
     if self.name_is(bname, "_") {
@@ -585,25 +592,197 @@ fn (var self: Lowerer in r) readonly_with_binding_safe(
     if self.function_static_value(bname) |_| {
         return false;
     }
-    locals.push(var local_r, name_id(bname));
+    let id = name_id(bname);
+    locals.push(var local_r, id);
+    if is_plain {
+        plain_locals.push(var local_r, id);
+    }
     return true;
 }
 
-fn (var self: Lowerer in r) readonly_with_slice_block_safe_in(
+fn (var self: Lowerer) readonly_with_expr_type(
+    var r: mem::Region,
+    tree: ast::Ast,
+    ctx: ReadonlyWithCtx,
+    expr: ast::Expression,
+    locals: array::Array<i64>
+) -> Name {
+    match tree.expressions.at(expr.node) {
+        Ident(ident) => {
+            let name = self.text_name(var r, tree, ident.name);
+            if same_name(name, ctx.binding) {
+                return ctx.target_type;
+            }
+            if borrow_name_in_list(locals, name) {
+                return empty_name();
+            }
+            let value = self.envs.get(self.env, name) orelse return empty_name();
+            return self.deref_type(var r, value.type_name);
+        },
+        Field(field) => {
+            if field.namespace {
+                return empty_name();
+            }
+            let recv = self.readonly_with_expr_type(var r, tree, ctx, field.receiver, locals);
+            if is_empty(recv) {
+                return empty_name();
+            }
+            let fname = self.text_name(var r, tree, field.name);
+            return self.field_type(recv, fname);
+        },
+        Index(index) => {
+            if index.slice {
+                return empty_name();
+            }
+            let recv = self.readonly_with_expr_type(var r, tree, ctx, index.target, locals);
+            if is_empty(recv) {
+                return empty_name();
+            }
+            if self.module.names.is_buffer_type(recv) {
+                return self.module.names.buffer_elem(var r, recv);
+            }
+            if self.module.names.is_slice_type(recv) {
+                return self.module.names.view_elem(var r, recv);
+            }
+            if self.array_element_type(var r, recv) |elem| {
+                return elem;
+            }
+            return empty_name();
+        },
+        Comptime(node) => return self.readonly_with_expr_type(var r, tree, ctx, node.expr, locals),
+        Move(node) => return self.readonly_with_expr_type(var r, tree, ctx, node.value, locals),
+        _ => return empty_name(),
+    }
+}
+
+fn (var self: Lowerer) readonly_with_let_is_plain(
+    var r: mem::Region,
+    tree: ast::Ast,
+    ctx: ReadonlyWithCtx,
+    node: ast::LetStmt,
+    locals: array::Array<i64>
+) -> bool {
+    if node.type_name |declared| {
+        let resolved = self.resolve_ast_type(var r, tree, declared);
+        return is_pure_plain_data(self.module, resolved);
+    }
+    match tree.expressions.at(node.value.node) {
+        Int(_) => return true,
+        Float(_) => return true,
+        Bool(_) => return true,
+        VectorLiteral(_) => return true,
+        StructLiteral(lit) => {
+            let raw = self.text_name(var r, tree, lit.type_name);
+            let resolved = self.resolve_bound_type(var r, raw);
+            return is_pure_plain_data(self.module, resolved);
+        },
+        BufferLiteral(lit) => {
+            let raw = self.text_name(var r, tree, lit.elem);
+            let resolved = self.resolve_bound_type(var r, raw);
+            return is_pure_plain_data(self.module, resolved);
+        },
+        _ => {},
+    }
+    let inferred = self.readonly_with_expr_type(var r, tree, ctx, node.value, locals);
+    return is_pure_plain_data(self.module, inferred);
+}
+
+fn (var self: Lowerer) readonly_with_mut_target_safe(
+    var r: mem::Region,
+    tree: ast::Ast,
+    ctx: ReadonlyWithCtx,
+    dest: ast::Expression,
+    locals: array::Array<i64>,
+    plain_locals: array::Array<i64>
+) -> bool {
+    var cur = dest;
+    var has_projection = false;
+    while true {
+        if ownership::ident_expr(tree, cur) |ident| {
+            let root_name = self.text_name(var r, tree, ident.name);
+            if same_name(root_name, ctx.binding) {
+                return false;
+            }
+            if borrow_name_in_list(locals, root_name) {
+                if !has_projection {
+                    return true;
+                }
+                return borrow_name_in_list(plain_locals, root_name);
+            }
+            let outer = self.envs.get(self.env, root_name) orelse return false;
+            if !self.is_reference_type(outer.type_name) {
+                if !has_projection {
+                    return true;
+                }
+                return is_pure_plain_data(self.module, outer.type_name);
+            }
+            if !self.is_mutable_reference_type(outer.type_name) {
+                return false;
+            }
+            if self.expr_rooted_at_ident(var r, tree, ctx.target, root_name) {
+                return false;
+            }
+            let held = self.deref_type(var r, outer.type_name);
+            if !is_pure_plain_data(self.module, held) {
+                return false;
+            }
+            let held_text = name_text(self.module.names, held);
+            let target_text = name_text(self.module.names, ctx.target_type);
+            if self.fn_has_unsafe {
+                return self.is_fresh_local_slot_value(outer) and
+                    is_small_scalar_struct(self.module, held) and
+                    !ir_types_may_overlap_bytes(self.module, held_text.as_bytes(), target_text.as_bytes());
+            }
+            if self.is_fresh_local_slot_value(outer) {
+                return !ir_type_bytes_contains(self.module, held_text.as_bytes(), target_text.as_bytes(), 8);
+            }
+            return !ir_types_may_overlap_bytes(self.module, held_text.as_bytes(), target_text.as_bytes());
+        }
+        if ownership::field_expr(tree, cur) |field| {
+            if field.namespace {
+                return false;
+            }
+            has_projection = true;
+            cur = field.receiver;
+            continue;
+        }
+        if ownership::index_expr(tree, cur) |index| {
+            if index.slice {
+                return false;
+            }
+            let idx_expr = index.index orelse return false;
+            if !self.readonly_with_expr_safe(var r, tree, ctx, idx_expr, locals, plain_locals) {
+                return false;
+            }
+            has_projection = true;
+            cur = index.target;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn (var self: Lowerer in r) readonly_with_block_safe_in(
     var r: mem::Region,
     var local_r: mem::Region,
     tree: ast::Ast,
+    ctx: ReadonlyWithCtx,
     block: ast::Block,
-    binding: Name,
-    var locals: array::Array<i64> in local_r
+    var locals: array::Array<i64> in local_r,
+    var plain_locals: array::Array<i64> in local_r
 ) -> bool {
     let saved = locals.len();
+    let saved_plain = plain_locals.len();
     var index = 0;
     while ownership::block_statement_at(tree, block, index) |stmt| {
         index = index + 1;
-        if !self.readonly_with_slice_stmt_safe(var r, var local_r, tree, stmt, binding, var locals) {
+        if !self.readonly_with_stmt_safe(var r, var local_r, tree, ctx, stmt, var locals, var plain_locals) {
             while locals.len() > saved {
                 let _ = locals.pop();
+            }
+            while plain_locals.len() > saved_plain {
+                let _ = plain_locals.pop();
             }
             return false;
         }
@@ -611,26 +790,34 @@ fn (var self: Lowerer in r) readonly_with_slice_block_safe_in(
     while locals.len() > saved {
         let _ = locals.pop();
     }
+    while plain_locals.len() > saved_plain {
+        let _ = plain_locals.pop();
+    }
     return true;
 }
 
-fn (var self: Lowerer in r) readonly_with_slice_stmt_safe(
+fn (var self: Lowerer in r) readonly_with_stmt_safe(
     var r: mem::Region,
     var local_r: mem::Region,
     tree: ast::Ast,
+    ctx: ReadonlyWithCtx,
     stmt: ast::Statement,
-    binding: Name,
-    var locals: array::Array<i64> in local_r
+    var locals: array::Array<i64> in local_r,
+    var plain_locals: array::Array<i64> in local_r
 ) -> bool {
     match tree.statements.at(stmt.node) {
         Block(node) => {
             let saved = locals.len();
+            let saved_plain = plain_locals.len();
             var index = 0;
             while node.statements.get(index) |inner| {
                 index = index + 1;
-                if !self.readonly_with_slice_stmt_safe(var r, var local_r, tree, inner, binding, var locals) {
+                if !self.readonly_with_stmt_safe(var r, var local_r, tree, ctx, inner, var locals, var plain_locals) {
                     while locals.len() > saved {
                         let _ = locals.pop();
+                    }
+                    while plain_locals.len() > saved_plain {
+                        let _ = plain_locals.pop();
                     }
                     return false;
                 }
@@ -638,56 +825,82 @@ fn (var self: Lowerer in r) readonly_with_slice_stmt_safe(
             while locals.len() > saved {
                 let _ = locals.pop();
             }
+            while plain_locals.len() > saved_plain {
+                let _ = plain_locals.pop();
+            }
             return true;
         },
         Let(node) => {
-            if node.mutable {
+            let copied = node;
+            if !self.readonly_with_expr_safe(var r, tree, ctx, copied.value, locals, plain_locals) {
                 return false;
             }
-            if !self.readonly_with_slice_expr_safe(var r, tree, node.value, binding, locals) {
+            let is_plain = self.readonly_with_let_is_plain(var r, tree, ctx, copied, locals);
+            return self.readonly_with_binding_safe(
+                var r, var local_r, tree, copied.name, ctx.binding, is_plain, var locals, var plain_locals
+            );
+        },
+        Assign(node) => {
+            if !self.readonly_with_expr_safe(var r, tree, ctx, node.value, locals, plain_locals) {
                 return false;
             }
-            return self.readonly_with_binding_safe(var r, var local_r, tree, node.name, binding, var locals);
+            return self.readonly_with_mut_target_safe(var r, tree, ctx, node.target, locals, plain_locals);
         },
         Return(node) => {
             if node.value |expr| {
-                return self.readonly_with_slice_expr_safe(var r, tree, expr, binding, locals);
+                return self.readonly_with_expr_safe(var r, tree, ctx, expr, locals, plain_locals);
             }
             return true;
         },
         Expr(node) => {
-            return self.readonly_with_slice_expr_safe(var r, tree, node.expr, binding, locals);
+            return self.readonly_with_expr_safe(var r, tree, ctx, node.expr, locals, plain_locals);
         },
         If(node) => {
             if node.capture_mutable {
                 return false;
             }
-            if !self.readonly_with_slice_expr_safe(var r, tree, node.condition, binding, locals) {
+            if !self.readonly_with_expr_safe(var r, tree, ctx, node.condition, locals, plain_locals) {
                 return false;
             }
             let saved_c = locals.len();
+            let saved_cp = plain_locals.len();
             if !text_empty(tree, node.capture) {
-                if !self.readonly_with_binding_safe(var r, var local_r, tree, node.capture, binding, var locals) {
+                if !self.readonly_with_binding_safe(
+                    var r, var local_r, tree, node.capture, ctx.binding, false, var locals, var plain_locals
+                ) {
                     return false;
                 }
             }
-            let c_ok = self.readonly_with_slice_block_safe_in(var r, var local_r, tree, node.consequence, binding, var locals);
+            let c_ok = self.readonly_with_block_safe_in(
+                var r, var local_r, tree, ctx, node.consequence, var locals, var plain_locals
+            );
             while locals.len() > saved_c {
                 let _ = locals.pop();
+            }
+            while plain_locals.len() > saved_cp {
+                let _ = plain_locals.pop();
             }
             if !c_ok {
                 return false;
             }
             if node.alternative |alt| {
                 let saved_a = locals.len();
+                let saved_ap = plain_locals.len();
                 if !text_empty(tree, node.err_capture) {
-                    if !self.readonly_with_binding_safe(var r, var local_r, tree, node.err_capture, binding, var locals) {
+                    if !self.readonly_with_binding_safe(
+                        var r, var local_r, tree, node.err_capture, ctx.binding, false, var locals, var plain_locals
+                    ) {
                         return false;
                     }
                 }
-                let a_ok = self.readonly_with_slice_block_safe_in(var r, var local_r, tree, alt, binding, var locals);
+                let a_ok = self.readonly_with_block_safe_in(
+                    var r, var local_r, tree, ctx, alt, var locals, var plain_locals
+                );
                 while locals.len() > saved_a {
                     let _ = locals.pop();
+                }
+                while plain_locals.len() > saved_ap {
+                    let _ = plain_locals.pop();
                 }
                 return a_ok;
             }
@@ -697,18 +910,51 @@ fn (var self: Lowerer in r) readonly_with_slice_stmt_safe(
             if node.capture_mutable {
                 return false;
             }
-            if !self.readonly_with_slice_expr_safe(var r, tree, node.condition, binding, locals) {
+            if !self.readonly_with_expr_safe(var r, tree, ctx, node.condition, locals, plain_locals) {
                 return false;
             }
             let saved = locals.len();
+            let saved_p = plain_locals.len();
             if !text_empty(tree, node.capture) {
-                if !self.readonly_with_binding_safe(var r, var local_r, tree, node.capture, binding, var locals) {
+                if !self.readonly_with_binding_safe(
+                    var r, var local_r, tree, node.capture, ctx.binding, false, var locals, var plain_locals
+                ) {
                     return false;
                 }
             }
-            let ok = self.readonly_with_slice_block_safe_in(var r, var local_r, tree, node.body, binding, var locals);
+            let ok = self.readonly_with_block_safe_in(
+                var r, var local_r, tree, ctx, node.body, var locals, var plain_locals
+            );
             while locals.len() > saved {
                 let _ = locals.pop();
+            }
+            while plain_locals.len() > saved_p {
+                let _ = plain_locals.pop();
+            }
+            return ok;
+        },
+        For(node) => {
+            if !self.readonly_with_expr_safe(var r, tree, ctx, node.start, locals, plain_locals) {
+                return false;
+            }
+            if !self.readonly_with_expr_safe(var r, tree, ctx, node.end, locals, plain_locals) {
+                return false;
+            }
+            let saved = locals.len();
+            let saved_p = plain_locals.len();
+            if !self.readonly_with_binding_safe(
+                var r, var local_r, tree, node.name, ctx.binding, true, var locals, var plain_locals
+            ) {
+                return false;
+            }
+            let ok = self.readonly_with_block_safe_in(
+                var r, var local_r, tree, ctx, node.body, var locals, var plain_locals
+            );
+            while locals.len() > saved {
+                let _ = locals.pop();
+            }
+            while plain_locals.len() > saved_p {
+                let _ = plain_locals.pop();
             }
             return ok;
         },
@@ -716,18 +962,57 @@ fn (var self: Lowerer in r) readonly_with_slice_stmt_safe(
             if node.mutable {
                 return false;
             }
-            if !self.readonly_with_slice_expr_safe(var r, tree, node.target, binding, locals) {
+            if !self.readonly_with_expr_safe(var r, tree, ctx, node.target, locals, plain_locals) {
                 return false;
             }
             let saved = locals.len();
-            if !self.readonly_with_binding_safe(var r, var local_r, tree, node.binding, binding, var locals) {
+            let saved_p = plain_locals.len();
+            if !self.readonly_with_binding_safe(
+                var r, var local_r, tree, node.binding, ctx.binding, false, var locals, var plain_locals
+            ) {
                 return false;
             }
-            let ok = self.readonly_with_slice_block_safe_in(var r, var local_r, tree, node.body, binding, var locals);
+            let ok = self.readonly_with_block_safe_in(
+                var r, var local_r, tree, ctx, node.body, var locals, var plain_locals
+            );
             while locals.len() > saved {
                 let _ = locals.pop();
             }
+            while plain_locals.len() > saved_p {
+                let _ = plain_locals.pop();
+            }
             return ok;
+        },
+        Match(node) => {
+            if !self.readonly_with_expr_safe(var r, tree, ctx, node.value, locals, plain_locals) {
+                return false;
+            }
+            var index = 0;
+            while node.arms.get(index) |arm| {
+                index = index + 1;
+                let saved = locals.len();
+                let saved_p = plain_locals.len();
+                if !text_empty(tree, arm.binding) {
+                    if !self.readonly_with_binding_safe(
+                        var r, var local_r, tree, arm.binding, ctx.binding, false, var locals, var plain_locals
+                    ) {
+                        return false;
+                    }
+                }
+                let ok = self.readonly_with_stmt_safe(
+                    var r, var local_r, tree, ctx, arm.body, var locals, var plain_locals
+                );
+                while locals.len() > saved {
+                    let _ = locals.pop();
+                }
+                while plain_locals.len() > saved_p {
+                    let _ = plain_locals.pop();
+                }
+                if !ok {
+                    return false;
+                }
+            }
+            return true;
         },
         Break(_) => return true,
         Continue(_) => return true,
@@ -735,8 +1020,13 @@ fn (var self: Lowerer in r) readonly_with_slice_stmt_safe(
     }
 }
 
-fn (var self: Lowerer) readonly_with_slice_expr_safe(
-    var r: mem::Region, tree: ast::Ast, expr: ast::Expression, binding: Name, locals: array::Array<i64>
+fn (var self: Lowerer) readonly_with_expr_safe(
+    var r: mem::Region,
+    tree: ast::Ast,
+    ctx: ReadonlyWithCtx,
+    expr: ast::Expression,
+    locals: array::Array<i64>,
+    plain_locals: array::Array<i64>
 ) -> bool {
     match tree.expressions.at(expr.node) {
         Int(_) => return true,
@@ -747,66 +1037,198 @@ fn (var self: Lowerer) readonly_with_slice_expr_safe(
         Null(_) => return true,
         Type(_) => return true,
         Ident(_) => return true,
-        Comptime(node) => return self.readonly_with_slice_expr_safe(var r, tree, node.expr, binding, locals),
-        Move(node) => return self.readonly_with_slice_expr_safe(var r, tree, node.value, binding, locals),
+        Comptime(node) => return self.readonly_with_expr_safe(var r, tree, ctx, node.expr, locals, plain_locals),
+        Move(node) => return self.readonly_with_expr_safe(var r, tree, ctx, node.value, locals, plain_locals),
         Prefix(node) => {
             if text_is(tree, node.operator, "var") {
                 return false;
             }
-            return self.readonly_with_slice_expr_safe(var r, tree, node.right, binding, locals);
+            return self.readonly_with_expr_safe(var r, tree, ctx, node.right, locals, plain_locals);
         },
         Binary(node) => {
-            return self.readonly_with_slice_expr_safe(var r, tree, node.left, binding, locals) and
-                self.readonly_with_slice_expr_safe(var r, tree, node.right, binding, locals);
+            return self.readonly_with_expr_safe(var r, tree, ctx, node.left, locals, plain_locals) and
+                self.readonly_with_expr_safe(var r, tree, ctx, node.right, locals, plain_locals);
         },
         Cast(node) => {
             let target = self.resolve_ast_type(var r, tree, node.target_type);
             if !is_pure_non_alias_scalar(self.module, target) {
                 return false;
             }
-            return self.readonly_with_slice_expr_safe(var r, tree, node.value, binding, locals);
+            return self.readonly_with_expr_safe(var r, tree, ctx, node.value, locals, plain_locals);
         },
-        Field(node) => return self.readonly_with_slice_expr_safe(var r, tree, node.receiver, binding, locals),
+        Field(node) => return self.readonly_with_expr_safe(var r, tree, ctx, node.receiver, locals, plain_locals),
         Index(node) => {
-            if !self.readonly_with_slice_expr_safe(var r, tree, node.target, binding, locals) {
+            if !self.readonly_with_expr_safe(var r, tree, ctx, node.target, locals, plain_locals) {
                 return false;
             }
             if node.index |idx| {
-                if !self.readonly_with_slice_expr_safe(var r, tree, idx, binding, locals) {
+                if !self.readonly_with_expr_safe(var r, tree, ctx, idx, locals, plain_locals) {
                     return false;
                 }
             }
             if node.start |start| {
-                if !self.readonly_with_slice_expr_safe(var r, tree, start, binding, locals) {
+                if !self.readonly_with_expr_safe(var r, tree, ctx, start, locals, plain_locals) {
                     return false;
                 }
             }
             if node.end |end| {
-                if !self.readonly_with_slice_expr_safe(var r, tree, end, binding, locals) {
+                if !self.readonly_with_expr_safe(var r, tree, ctx, end, locals, plain_locals) {
                     return false;
                 }
             }
             return true;
         },
-        Call(node) => {
-            if !self.readonly_with_call_callee_safe(var r, tree, node.callee, binding, locals) {
-                return false;
-            }
-            var index = 0;
-            while ownership::arg_at(tree, node.args, index) |arg| {
-                index = index + 1;
-                if !self.readonly_with_slice_call_arg_safe(var r, tree, arg, binding, locals) {
+        StructLiteral(node) => {
+            var idx = 0;
+            while node.fields.get(idx) |field| {
+                idx = idx + 1;
+                if !self.readonly_with_expr_safe(var r, tree, ctx, field.value, locals, plain_locals) {
                     return false;
                 }
             }
             return true;
+        },
+        BufferLiteral(node) => {
+            var idx = 0;
+            while node.elements.get(idx) |elem| {
+                idx = idx + 1;
+                if !self.readonly_with_expr_safe(var r, tree, ctx, elem, locals, plain_locals) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        VectorLiteral(node) => {
+            var idx = 0;
+            while node.lanes.get(idx) |lane| {
+                idx = idx + 1;
+                if !self.readonly_with_expr_safe(var r, tree, ctx, lane, locals, plain_locals) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        If(node) => {
+            if node.capture_mutable {
+                return false;
+            }
+            if !self.readonly_with_expr_safe(var r, tree, ctx, node.condition, locals, plain_locals) {
+                return false;
+            }
+            region local_r(r) {
+                var sub_locals = locals.clone(var local_r);
+                var sub_plain = plain_locals.clone(var local_r);
+                let saved_c = sub_locals.len();
+                let saved_cp = sub_plain.len();
+                if !text_empty(tree, node.capture) {
+                    if !self.readonly_with_binding_safe(
+                        var r, var local_r, tree, node.capture, ctx.binding, false, var sub_locals, var sub_plain
+                    ) {
+                        return false;
+                    }
+                }
+                let c_ok = self.readonly_with_block_safe_in(
+                    var r, var local_r, tree, ctx, node.consequence, var sub_locals, var sub_plain
+                );
+                while sub_locals.len() > saved_c {
+                    let _ = sub_locals.pop();
+                }
+                while sub_plain.len() > saved_cp {
+                    let _ = sub_plain.pop();
+                }
+                if !c_ok {
+                    return false;
+                }
+                if node.alternative |alt| {
+                    if !text_empty(tree, node.err_capture) {
+                        if !self.readonly_with_binding_safe(
+                            var r, var local_r, tree, node.err_capture, ctx.binding, false, var sub_locals, var sub_plain
+                        ) {
+                            return false;
+                        }
+                    }
+                    return self.readonly_with_block_safe_in(
+                        var r, var local_r, tree, ctx, alt, var sub_locals, var sub_plain
+                    );
+                }
+                return true;
+            }
+        },
+        Match(node) => {
+            if !self.readonly_with_expr_safe(var r, tree, ctx, node.value, locals, plain_locals) {
+                return false;
+            }
+            region local_r(r) {
+                var sub_locals = locals.clone(var local_r);
+                var sub_plain = plain_locals.clone(var local_r);
+                var index = 0;
+                while node.arms.get(index) |arm| {
+                    index = index + 1;
+                    let saved = sub_locals.len();
+                    let saved_p = sub_plain.len();
+                    if !text_empty(tree, arm.binding) {
+                        if !self.readonly_with_binding_safe(
+                            var r, var local_r, tree, arm.binding, ctx.binding, false, var sub_locals, var sub_plain
+                        ) {
+                            return false;
+                        }
+                    }
+                    let ok = self.readonly_with_stmt_safe(
+                        var r, var local_r, tree, ctx, arm.body, var sub_locals, var sub_plain
+                    );
+                    while sub_locals.len() > saved {
+                        let _ = sub_locals.pop();
+                    }
+                    while sub_plain.len() > saved_p {
+                        let _ = sub_plain.pop();
+                    }
+                    if !ok {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        },
+        Call(node) => {
+            return self.readonly_with_call_safe(var r, tree, ctx, node.callee, node.args, locals, plain_locals);
         },
         _ => return false,
     }
 }
 
-fn (var self: Lowerer) readonly_with_call_callee_safe(
-    var r: mem::Region, tree: ast::Ast, callee: ast::Expression, binding: Name, locals: array::Array<i64>
+fn (var self: Lowerer) readonly_with_call_args_for_sig(
+    var r: mem::Region,
+    tree: ast::Ast,
+    ctx: ReadonlyWithCtx,
+    params: ParamsView,
+    args: ast::ExpressionList,
+    locals: array::Array<i64>,
+    plain_locals: array::Array<i64>
+) -> bool {
+    var index = 0;
+    while ownership::arg_at(tree, args, index) |arg| {
+        let param = self.view_param(params, index) orelse return false;
+        index = index + 1;
+        if param.passing == Passing::CallerStorage {
+            let dest = borrow_target_expr(tree, arg);
+            if !self.readonly_with_mut_target_safe(var r, tree, ctx, dest, locals, plain_locals) {
+                return false;
+            }
+        } else if !self.readonly_with_expr_safe(var r, tree, ctx, arg, locals, plain_locals) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn (var self: Lowerer) readonly_with_call_safe(
+    var r: mem::Region,
+    tree: ast::Ast,
+    ctx: ReadonlyWithCtx,
+    callee: ast::Expression,
+    args: ast::ExpressionList,
+    locals: array::Array<i64>,
+    plain_locals: array::Array<i64>
 ) -> bool {
     match tree.expressions.at(callee.node) {
         Ident(ident) => {
@@ -821,129 +1243,83 @@ fn (var self: Lowerer) readonly_with_call_callee_safe(
                 return false;
             }
             let sub = self.signature_named(cname) orelse return false;
-            return self.ast_callee_is_safe_for_borrow(var r, tree, sub, false, shared_borrow_depth_limit());
+            if !self.ast_callee_is_safe_for_borrow(var r, tree, sub, true, shared_borrow_depth_limit()) {
+                return false;
+            }
+            return self.readonly_with_call_args_for_sig(var r, tree, ctx, params_of(sub), args, locals, plain_locals);
         },
         Field(field) => {
             if field.namespace {
                 let qname = self.expression_name(var r, tree, callee);
                 if self.name_is(qname, "std::testing::expect") or
                     self.name_is(qname, "std::testing::expect_equal") {
+                    var index = 0;
+                    while ownership::arg_at(tree, args, index) |arg| {
+                        index = index + 1;
+                        if !self.readonly_with_expr_safe(var r, tree, ctx, arg, locals, plain_locals) {
+                            return false;
+                        }
+                    }
                     return true;
                 }
                 let sub = self.signature_named(qname) orelse return false;
-                return self.ast_callee_is_safe_for_borrow(var r, tree, sub, false, shared_borrow_depth_limit());
-            }
-            if !self.readonly_with_slice_call_arg_safe(var r, tree, field.receiver, binding, locals) {
-                return false;
-            }
-            let key = ownership::method_call_key(tree, callee);
-            if !self.resolved_method_call(callee, key) {
-                return false;
-            }
-            var position = 0;
-            var matched = false;
-            while self.resolved_method_signature_at(callee, key, position) |sub| {
-                position = position + 1;
-                matched = true;
-                if !self.ast_callee_is_safe_for_borrow(var r, tree, sub, false, shared_borrow_depth_limit()) {
+                if !self.ast_callee_is_safe_for_borrow(var r, tree, sub, true, shared_borrow_depth_limit()) {
                     return false;
                 }
-            }
-            return matched;
-        },
-        TypeApply(ta) => {
-            let tname = self.expression_name(var r, tree, ta.callee);
-            return self.name_is(tname, "std::testing::expect_equal");
-        },
-        _ => return false,
-    }
-}
-
-fn (var self: Lowerer) readonly_with_call_return_type(
-    var r: mem::Region, tree: ast::Ast, callee: ast::Expression, locals: array::Array<i64>
-) -> ?Name {
-    match tree.expressions.at(callee.node) {
-        Ident(ident) => {
-            let cname = self.text_name(var r, tree, ident.name);
-            if self.envs.get(self.env, cname) |_| {
-                return null;
-            }
-            if self.function_static_value(cname) |_| {
-                return null;
-            }
-            if borrow_name_in_list(locals, cname) {
-                return null;
-            }
-            let sub = self.signature_named(cname) orelse return null;
-            return self.signature_return(sub);
-        },
-        Field(field) => {
-            if field.namespace {
-                let qname = self.expression_name(var r, tree, callee);
-                let sub = self.signature_named(qname) orelse return null;
-                return self.signature_return(sub);
+                return self.readonly_with_call_args_for_sig(var r, tree, ctx, params_of(sub), args, locals, plain_locals);
             }
             let key = ownership::method_call_key(tree, callee);
-            if self.resolved_method_signature_at(callee, key, 0) |sub| {
-                if self.resolved_method_signature_at(callee, key, 1) |_| {
-                    return null;
+            if self.resolved_method_call(callee, key) {
+                var position = 0;
+                var matched = false;
+                while self.resolved_method_signature_at(callee, key, position) |sub| {
+                    position = position + 1;
+                    matched = true;
+                    if !self.ast_callee_is_safe_for_borrow(var r, tree, sub, true, shared_borrow_depth_limit()) {
+                        return false;
+                    }
+                    let first = self.signature_param(sub, 0) orelse return false;
+                    if first.passing == Passing::CallerStorage {
+                        if !self.readonly_with_mut_target_safe(var r, tree, ctx, field.receiver, locals, plain_locals) {
+                            return false;
+                        }
+                    } else if !self.readonly_with_expr_safe(var r, tree, ctx, field.receiver, locals, plain_locals) {
+                        return false;
+                    }
+                    if !self.readonly_with_call_args_for_sig(
+                        var r, tree, ctx, params_after_self(sub), args, locals, plain_locals
+                    ) {
+                        return false;
+                    }
                 }
-                return self.signature_return(sub);
+                return matched;
             }
-            return null;
-        },
-        _ => return null,
-    }
-}
-
-fn (var self: Lowerer) readonly_with_slice_call_arg_safe(
-    var r: mem::Region, tree: ast::Ast, arg: ast::Expression, binding: Name, locals: array::Array<i64>
-) -> bool {
-    if !self.readonly_with_slice_expr_safe(var r, tree, arg, binding, locals) {
-        return false;
-    }
-    if self.expr_rooted_at_ident(var r, tree, arg, binding) {
-        return true;
-    }
-    match tree.expressions.at(arg.node) {
-        Int(_) => return true,
-        Float(_) => return true,
-        Bool(_) => return true,
-        String(_) => return true,
-        CString(_) => return true,
-        Null(_) => return true,
-        Prefix(node) => {
-            if text_is(tree, node.operator, "var") {
-                return false;
-            }
-            return self.readonly_with_slice_call_arg_safe(var r, tree, node.right, binding, locals);
-        },
-        Binary(node) => {
-            let kind = binary_op_kind(tree, node.operator);
-            if kind == 2 or kind == 3 {
-                return false;
-            }
-            return self.readonly_with_slice_call_arg_safe(var r, tree, node.left, binding, locals) and
-                self.readonly_with_slice_call_arg_safe(var r, tree, node.right, binding, locals);
-        },
-        Cast(node) => {
-            let target = self.resolve_ast_type(var r, tree, node.target_type);
-            return is_pure_non_alias_scalar(self.module, target);
-        },
-        Call(node) => {
-            if self.readonly_with_call_return_type(var r, tree, node.callee, locals) |ret_type| {
-                var resolved = ret_type;
-                if self.has_type_bindings or self.module.names.has_any_meta {
-                    resolved = self.resolve_bound_type(var r, ret_type);
+            if (text_is(tree, field.name, "as_slice") or text_is(tree, field.name, "as_bytes")) and
+                ownership::arg_count(tree, args) == 0 {
+                if !self.readonly_with_expr_safe(var r, tree, ctx, field.receiver, locals, plain_locals) {
+                    return false;
                 }
-                return is_pure_plain_data(self.module, resolved);
+                let recv_type = self.readonly_with_expr_type(var r, tree, ctx, field.receiver, locals);
+                return self.module.names.is_buffer_type(recv_type);
             }
             return false;
         },
-        _ => {},
+        TypeApply(ta) => {
+            let tname = self.expression_name(var r, tree, ta.callee);
+            if !self.name_is(tname, "std::testing::expect_equal") {
+                return false;
+            }
+            var index = 0;
+            while ownership::arg_at(tree, args, index) |arg| {
+                index = index + 1;
+                if !self.readonly_with_expr_safe(var r, tree, ctx, arg, locals, plain_locals) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => return false,
     }
-    let arg_type = self.assign_target_type(var r, tree, arg);
-    return is_pure_non_alias_scalar(self.module, arg_type);
 }
 
 fn (var self: Lowerer) expr_rooted_at_ident(

@@ -835,3 +835,163 @@ test "R2-C1 through R2-M2 soundness counterexamples preserve snapshots and preve
         testing::expect_equal<i64>(99, s[0].x);
     }
 }
+
+struct BigPayload {
+    data: [262144]i64,
+    tag: i64,
+}
+
+struct BigRow {
+    id: i64,
+    payload: BigPayload,
+}
+
+struct Chunk64 {
+    a0: i64, a1: i64, a2: i64, a3: i64,
+    b0: i64, b1: i64, b2: i64, b3: i64,
+}
+
+struct Chunk512 {
+    c0: Chunk64, c1: Chunk64, c2: Chunk64, c3: Chunk64,
+    c4: Chunk64, c5: Chunk64, c6: Chunk64, c7: Chunk64,
+}
+
+struct NestedTable {
+    id: i64,
+    body: Chunk512,
+}
+
+fn read_big_payload(p: BigPayload) -> i64 {
+    return p.tag + p.data[0] + p.data[262143];
+}
+
+fn read_big_buf(b: [262144]i64) -> i64 {
+    return b[0] + b[262143];
+}
+
+fn read_chunk512(c: Chunk512) -> i64 {
+    return c.c0.a0 + c.c7.b3;
+}
+
+fn write_tag_out(p: BigPayload, var out: i64) -> void {
+    out = p.tag + p.data[0];
+}
+
+fn mutate_id_and_read(rows: []MedStruct, var alias_x: i64) -> i64 {
+    with rows[0] |v| {
+        alias_x = 99;
+        return v.x + v.data[0];
+    }
+}
+
+fn overwrite_med_and_read_field(var dst: MedStruct, m: MedStruct) -> i64 {
+    dst.x = 99;
+    return m.x + m.data[0];
+}
+
+fn make_chunk64(v: i64) -> Chunk64 {
+    return Chunk64 { a0: v, a1: v + 1, a2: v + 2, a3: v + 3, b0: v + 4, b1: v + 5, b2: v + 6, b3: v + 7 };
+}
+
+test "zero-copy immutable with and large field passing work across slices, arrays, buffers, and nested structs" {
+    region r(mem::page_backing()) {
+        let row_bytes = cast<i64>(mem::size_of<BigRow>());
+        let raw = r.alloc_bytes(row_bytes * 2);
+        let typed = unsafe cast<ptr<BigRow>>(raw);
+        var slice = unsafe mut_view_from_ptr(typed, 2);
+        with slice[0] |var row| {
+            row.id = 10;
+            row.payload.tag = 20;
+            row.payload.data[0] = 30;
+            row.payload.data[262143] = 40;
+        }
+        with slice[1] |var row| {
+            row.id = 1;
+            row.payload.tag = 2;
+            row.payload.data[0] = 3;
+            row.payload.data[262143] = 4;
+        }
+        let ro_slice = unsafe view_from_ptr(unsafe cast<ptr<const BigRow>>(raw), 2);
+        var total: i64 = 0;
+        for 0..2 |i| {
+            with ro_slice[i] |v| {
+                var sum: i64 = 0;
+                for 0..1 |j| {
+                    sum = sum + v.payload.data[j];
+                }
+                total = total + v.id + v.payload.tag + sum;
+            }
+        }
+        testing::expect_equal<i64>(66, total);
+        testing::expect_equal<i64>(90, read_big_payload(ro_slice[0].payload));
+        testing::expect_equal<i64>(70, read_big_buf(ro_slice[0].payload.data));
+
+        with slice[0] |var row| {
+            write_tag_out(row.payload, var row.id);
+        }
+        testing::expect_equal<i64>(50, ro_slice[0].id);
+
+        var c = make_chunk64(3);
+        var tables = [2]NestedTable{
+            NestedTable { id: 7, body: Chunk512 { c0: c, c1: c, c2: c, c3: c, c4: c, c5: c, c6: c, c7: c } },
+            NestedTable { id: 8, body: Chunk512 { c0: c, c1: c, c2: c, c3: c, c4: c, c5: c, c6: c, c7: c } },
+        };
+        let tslice = tables.as_slice();
+        var n_acc: i64 = 0;
+        with tslice[0] |v| {
+            n_acc = v.id + v.body.c0.a0 + v.body.c7.b3;
+        }
+        testing::expect_equal<i64>(20, n_acc);
+        testing::expect_equal<i64>(13, read_chunk512(tslice[0].body));
+    }
+}
+
+test "immutable with and field passing preserve snapshots across array reallocation, buffer writes, and aliased vars" {
+    region r(mem::page_backing()) {
+        var items = array::new<MedStruct>(var r);
+        items.push(var r, make_med(11));
+        with items[0] |v| {
+            for 0..32 |i| {
+                items.push(var r, make_med(100 + i));
+            }
+            items[0].x = 99;
+            testing::expect_equal<i64>(11, v.x);
+            testing::expect_equal<i64>(13, v.data[0]);
+        }
+        testing::expect_equal<i64>(99, items[0].x);
+
+        var buf = [2]MedStruct{ make_med(21), make_med(22) };
+        with buf[0] |v| {
+            buf[0].x = 99;
+            testing::expect_equal<i64>(21, v.x);
+            testing::expect_equal<i64>(23, v.data[0]);
+        }
+        testing::expect_equal<i64>(99, buf[0].x);
+
+        let raw = r.alloc_bytes(cast<i64>(mem::size_of<MedStruct>()));
+        let p = unsafe cast<ptr<MedStruct>>(raw);
+        var s = unsafe mut_view_from_ptr(p, 1);
+        s[0] = make_med(31);
+        let ro = unsafe view_from_ptr(unsafe cast<ptr<const MedStruct>>(raw), 1);
+        with s[0] |var elem| {
+            testing::expect_equal<i64>(31 + 33, mutate_id_and_read(ro, var elem.x));
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        s[0] = make_med(41);
+        with s[0] |var elem| {
+            testing::expect_equal<i64>(41 + 43, overwrite_med_and_read_field(var elem, ro[0]));
+        }
+        testing::expect_equal<i64>(99, s[0].x);
+
+        var holders = array::new<Holder>(var r);
+        holders.push(var r, Holder { med: make_med(51), tag: 1 });
+        var hslice = holders.as_mut_slice();
+        let h_raw = unsafe cast<ptr<Holder>>(mut_ptr_of(hslice));
+        var h_alias = unsafe mut_view_from_ptr(h_raw, 1);
+        with h_alias[0] |var alias_h| {
+            testing::expect_equal<i64>(51 + 53, overwrite_med_and_read_field(var alias_h.med, hslice[0].med));
+        }
+        testing::expect_equal<i64>(99, hslice[0].med.x);
+    }
+}
