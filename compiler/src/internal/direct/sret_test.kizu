@@ -656,3 +656,92 @@ test "closed non-escaping callee resolves ICF alias callees" {
         testing::expect(sel.is_closed_non_escaping_callee(module, wrap_name, f_w));
     }
 }
+
+fn count_memcpy_calls(func: MFunction, syms: SymTable) -> i64 {
+    var count = 0;
+    var bi = 0;
+    while func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block.insts.get(ii) |inst| {
+            ii = ii + 1;
+            if inst.op == MOp::Call {
+                let bytes = sym_text(syms, inst.sym);
+                if mem::equal_bytes(bytes, "_memcpy") or mem::equal_bytes(bytes, "memcpy") {
+                    count = count + 1;
+                }
+            }
+        }
+    }
+    return count;
+}
+
+test "direct selection emits zero stack slots and zero memcpy for zero-copy slice field address passing" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |arch_i| {
+            let arch = if arch_i == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            var module = ir::new_module(var mem_r);
+            module.optimized = true;
+            let payload_name = module.names.intern(var mem_r, "BigPayload");
+            let row_name = module.names.intern(var mem_r, "BigRow");
+            let data_type = module.names.intern(var mem_r, "[1024]i64");
+            let i64_name = module.names.intern(var mem_r, "i64");
+            let data_field = module.names.intern(var mem_r, "data");
+            let tag_field = module.names.intern(var mem_r, "tag");
+            let id_field = module.names.intern(var mem_r, "id");
+            let payload_field = module.names.intern(var mem_r, "payload");
+            var pfields = array::new<ir::Field>(var mem_r);
+            pfields.push(var mem_r, ir::Field { name: data_field, type_name: data_type });
+            pfields.push(var mem_r, ir::Field { name: tag_field, type_name: i64_name });
+            let _ = module.structs.put(var mem_r, "BigPayload", ir::Struct { name: payload_name, fields: move pfields });
+            var rfields = array::new<ir::Field>(var mem_r);
+            rfields.push(var mem_r, ir::Field { name: id_field, type_name: i64_name });
+            rfields.push(var mem_r, ir::Field { name: payload_field, type_name: payload_name });
+            let _ = module.structs.put(var mem_r, "BigRow", ir::Struct { name: row_name, fields: move rfields });
+
+            let slice_row = module.names.intern(var mem_r, "[]BigRow");
+            let ptr_row = module.names.intern(var mem_r, "ptr<const BigRow>");
+            let ref_row = module.names.intern(var mem_r, "&BigRow");
+            let ref_payload = module.names.intern(var mem_r, "&BigPayload");
+            let entry_name = module.names.intern(var mem_r, "entry");
+
+            let callee_name = module.names.intern(var mem_r, "read_payload");
+            let cp = module.names.intern(var mem_r, "%p");
+            var cparams = array::new<ir::Param>(var mem_r);
+            cparams.push(var mem_r, ir::Param { name: cp, type_name: ref_payload, passing: ir::Passing::CopyAddress });
+            let f_callee = add_test_fn(var mem_r, var module, callee_name, move cparams, i64_name);
+            let b_callee = module.add_block(var mem_r, f_callee, entry_name);
+            let tag_v = ir::Value { name: module.names.intern(var mem_r, "%tag"), type_name: i64_name };
+            let _ = module.emit_instr1(var mem_r, b_callee, tag_v, ir::Op::FieldRef, tag_field, ir::empty_name(), ir::Value { name: cp, type_name: ref_payload });
+            module.set_terminator(b_callee, ir::return_terminator(tag_v));
+
+            let caller_name = module.names.intern(var mem_r, "pass_slice_field");
+            let rows_name = module.names.intern(var mem_r, "%rows");
+            let idx_name = module.names.intern(var mem_r, "%idx");
+            var params = array::new<ir::Param>(var mem_r);
+            params.push(var mem_r, ir::Param { name: rows_name, type_name: slice_row, passing: ir::Passing::Value });
+            params.push(var mem_r, ir::Param { name: idx_name, type_name: i64_name, passing: ir::Passing::Value });
+            let f_caller = add_test_fn(var mem_r, var module, caller_name, move params, i64_name);
+            let b_caller = module.add_block(var mem_r, f_caller, entry_name);
+            let base = ir::Value { name: module.names.intern(var mem_r, "%base"), type_name: ptr_row };
+            let elem_ptr = ir::Value { name: module.names.intern(var mem_r, "%ep"), type_name: ptr_row };
+            let elem_ref = ir::Value { name: module.names.intern(var mem_r, "%er"), type_name: ref_row };
+            let field_ref = ir::Value { name: module.names.intern(var mem_r, "%fr"), type_name: ref_payload };
+            let res = ir::Value { name: module.names.intern(var mem_r, "%res"), type_name: i64_name };
+            let _ = module.emit_instr1(var mem_r, b_caller, base, ir::Op::SlicePtr, ir::empty_name(), ir::empty_name(), ir::Value { name: rows_name, type_name: slice_row });
+            let _ = module.emit_instr2(var mem_r, b_caller, elem_ptr, ir::Op::PtrOffset, ir::empty_name(), ir::empty_name(), base, ir::Value { name: idx_name, type_name: i64_name });
+            let _ = module.emit_instr1(var mem_r, b_caller, elem_ref, ir::Op::Cast, ir::empty_name(), ref_row, elem_ptr);
+            let _ = module.emit_instr1(var mem_r, b_caller, field_ref, ir::Op::FieldAddr, payload_field, ir::empty_name(), elem_ref);
+            let _ = module.emit_instr1(var mem_r, b_caller, res, ir::Op::Call, callee_name, ir::empty_name(), field_ref);
+            module.set_terminator(b_caller, ir::return_terminator(res));
+
+            var sel = new_selector(var mem_r, arch);
+            sel.index_functions(var mem_r, module);
+            if sel.select_function(var mem_r, module, f_caller) |_| {
+                testing::fail("select_function failed on zero-copy slice field caller");
+            }
+            testing::expect_equal<i64>(0, total_slot_bytes(sel.func));
+            testing::expect_equal<i64>(0, count_memcpy_calls(sel.func, sel.syms));
+        }
+    }
+}

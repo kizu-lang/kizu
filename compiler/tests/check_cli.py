@@ -1935,8 +1935,39 @@ def exercise(kizu, root):
     argv_tests = root / "argv_tests.kizu"
     argv_tests.write_text('import std::process;\ntest "forward arguments" {\n' + argv_body + '    return;\n}\n', encoding="utf-8")
     invoke("test", argv_tests, "--", *child_args, expected=expected_args + "\ntest: ok")
+    exercise_test_failure_clean_exit(kizu, root)
     exercise_facts(kizu, root)
     print("CLI: ok")
+
+
+def exercise_test_failure_clean_exit(kizu, root):
+    fail_root = root / "test_clean_exit"
+    fail_root.mkdir()
+    env = dict(os.environ, KIZU_JOBS="2")
+    cases = (
+        ("expect", 'import std::testing;\ntest "expect_case" { testing::expect(false); }\n', "expected condition to be true"),
+        ("fail", 'import std::testing;\ntest "fail_case" { testing::fail("clean failure"); }\n', "clean failure"),
+        ("eq_int", 'import std::testing;\ntest "eq_int_case" { testing::expect_equal<i64>(1, 2); }\n', "expected 1, got 2"),
+        ("eq_bool", 'import std::testing;\ntest "eq_bool_case" { testing::expect_equal<bool>(true, false); }\n', "expected true, got false"),
+        ("eq_bytes", 'import std::testing;\ntest "eq_bytes_case" { testing::expect_equal<[]u8>("left", "right"); }\n', 'expected "left", got "right"'),
+        ("eq_f64", 'import std::testing;\ntest "eq_f64_case" { testing::expect_equal<f64>(1.5, 2.5); }\n', "expected 1.5, got 2.5"),
+    )
+    for name, source, expected_err in cases:
+        file = fail_root / f"{name}.kizu"
+        file.write_text(source, encoding="utf-8")
+        res = subprocess.run([kizu, "test", "--no-cache", file], capture_output=True, text=True, env=env, timeout=30)
+        assert res.returncode == 1, (name, res.returncode, res.stdout, res.stderr)
+        assert expected_err in res.stderr, (name, res.stderr)
+        assert f'note: in test "{name}_case" at ' in res.stderr, (name, res.stderr)
+
+    standalone = fail_root / "standalone_fail.kizu"
+    standalone.write_text('import std::testing;\nfn main() { testing::expect_equal<i64>(3, 4); }\n', encoding="utf-8")
+    exe = fail_root / ("standalone_fail.exe" if os.name == "nt" else "standalone_fail")
+    build = subprocess.run([kizu, "build", "--target", "native", "-o", exe, standalone], capture_output=True, text=True, env=env, timeout=30)
+    assert build.returncode == 0, build.stderr
+    ran = subprocess.run([exe], capture_output=True, text=True, timeout=10)
+    assert ran.returncode == 1, (ran.returncode, ran.stdout, ran.stderr)
+    assert "expected 3, got 4" in ran.stderr, ran.stderr
 
 
 def exercise_facts(kizu, root):
