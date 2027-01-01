@@ -6,6 +6,7 @@ import compiler::internal::ir;
 import compiler::internal::stdtarget;
 import compiler::internal::typ;
 import std::array;
+import std::map;
 import std::mem;
 import std::string;
 
@@ -1497,6 +1498,9 @@ fn select_function_core<collect: bool>(var self: Selector, var mem_r: mem::Regio
     region rpo_r(mem_r) {
         var order = array::new<i64>(var rpo_r);
         self.reverse_postorder(var rpo_r, module, node, var order);
+        if module.optimized {
+            self.mark_dead_buffer_zeros(var mem_r, module, node, order);
+        }
         if self.divides {
             self.find_ranges(var mem_r, module, node, order);
         }
@@ -3212,6 +3216,564 @@ fn takes_address_of(module: ir::Module, param: ir::Param, arg_type: ir::Name) ->
     let arg_bytes = arg_text.as_bytes();
     let target = deref_bytes(param_bytes);
     return mem::equal_bytes(target, arg_bytes);
+}
+
+struct DeadZeroLoop {
+    valid: bool,
+    pre: i64,
+    latch: i64,
+    exit: i64,
+    start_c: i64,
+    end_c: i64,
+    max_const_read: i64,
+    in_loop: array::Array<bool>,
+}
+
+fn (self: Selector) const_i64_of(module: ir::Module, name: ir::Name) -> ?i64 {
+    let def = self.def_of(name) orelse return null;
+    let node = module.instrs.at(def.node);
+    if node.op != ir::Op::Const or !module.names.is(node.result.type_name, "i64") {
+        return null;
+    }
+    let text = ir::name_text(module.names, node.immediate);
+    let bytes = text.as_bytes();
+    return parse_integer(bytes);
+}
+
+fn (self: Selector) is_iv_step_one(module: ir::Module, next_name: ir::Name, iv_name: ir::Name) -> bool {
+    let def = self.def_of(next_name) orelse return false;
+    let node = module.instrs.at(def.node);
+    if node.op != ir::Op::Binary or node.args.len() != 2 or !module.names.is(node.operand, "+") {
+        return false;
+    }
+    let a = node.args.get_or_panic(0).name;
+    let b = node.args.get_or_panic(1).name;
+    if ir::same_name(a, iv_name) {
+        if self.const_i64_of(module, b) |c| {
+            return c == 1;
+        }
+    }
+    if ir::same_name(b, iv_name) {
+        if self.const_i64_of(module, a) |c| {
+            return c == 1;
+        }
+    }
+    return false;
+}
+
+fn (self: Selector) is_iv_minus_pos(module: ir::Module, idx_name: ir::Name, iv_name: ir::Name, start_c: i64) -> bool {
+    let def = self.def_of(idx_name) orelse return false;
+    let node = module.instrs.at(def.node);
+    if node.op != ir::Op::Binary or node.args.len() != 2 {
+        return false;
+    }
+    let a = node.args.get_or_panic(0).name;
+    let b = node.args.get_or_panic(1).name;
+    if module.names.is(node.operand, "-") and ir::same_name(a, iv_name) {
+        if self.const_i64_of(module, b) |k| {
+            return k >= 1 and start_c - k >= 0;
+        }
+    }
+    if module.names.is(node.operand, "+") and ir::same_name(a, iv_name) {
+        if self.const_i64_of(module, b) |k| {
+            return k <= -1 and start_c + k >= 0;
+        }
+    }
+    return false;
+}
+
+fn (self: Selector) block_is_pure_trap(module: ir::Module, block: ir::Block, addr_idx: map::Map<i64, ir::Name>) -> bool {
+    let bnode = module.blocks.at(block.node);
+    let term = bnode.terminator;
+    if term.op != ir::TermOp::Unreachable {
+        return false;
+    }
+    var ii = 0;
+    while bnode.instrs.get(ii) |instr| {
+        ii = ii + 1;
+        let inode = module.instrs.at(instr.node);
+        if inode.op == ir::Op::RefLoad and inode.args.len() >= 1 {
+            if addr_idx.contains(ir::name_id(inode.args.get_or_panic(0).name)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn (var self: Selector) mark_dead_buffer_zeros(
+    var mem_r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode,
+    order: array::Array<i64>
+) -> void {
+    let nb = node.blocks.len();
+    if nb == 0 {
+        return;
+    }
+    region r(mem_r) {
+        var cand_buf = array::new<ir::Name>(var r);
+        var cand_slot = array::new<ir::Name>(var r);
+        var cand_blk = array::new<i64>(var r);
+        var cand_pos = array::new<i64>(var r);
+        var cand_len = array::new<i64>(var r);
+        for 0..nb |b| {
+            let bnode = module.blocks.at(node.blocks.get_or_panic(b).node);
+            var ii = 0;
+            while bnode.instrs.get(ii) |instr| {
+                let pos = ii;
+                ii = ii + 1;
+                let inode = module.instrs.at(instr.node);
+                if inode.op != ir::Op::LocalSlot or ir::is_debug_slot(inode) or inode.args.len() != 1 {
+                    continue;
+                }
+                let buf_val = inode.args.get_or_panic(0);
+                if self.uses(buf_val.name) != 1 {
+                    continue;
+                }
+                let bdef = self.def_of(buf_val.name) orelse continue;
+                let bdef_node = module.instrs.at(bdef.node);
+                if bdef_node.op != ir::Op::BufferNew or bdef_node.args.len() != 0 {
+                    continue;
+                }
+                let held = self.build(buf_val.name) orelse continue;
+                if !held.zero or !ir::is_empty(held.into) or held.to_sret {
+                    continue;
+                }
+                let storage_text = ir::name_text(module.names, buf_val.type_name);
+                let elem_count = buffer_count(storage_text.as_bytes()) orelse continue;
+                if elem_count <= 0 {
+                    continue;
+                }
+                cand_buf.push(var r, buf_val.name);
+                cand_slot.push(var r, inode.result.name);
+                cand_blk.push(var r, b);
+                cand_pos.push(var r, pos);
+                cand_len.push(var r, elem_count);
+            }
+        }
+        if cand_buf.len() == 0 {
+            return;
+        }
+        var pred_lists = array::with_capacity<array::Array<i64>>(var r, nb);
+        for 0..nb |_b| {
+            var pl = array::new<i64>(var r);
+            pred_lists.push(var r, move pl);
+        }
+        for 0..nb |b| {
+            let term = module.blocks.at(node.blocks.get_or_panic(b).node).terminator;
+            var si = 0;
+            while term.successor(si) |sname| {
+                si = si + 1;
+                let succ = self.block(sname);
+                if succ >= 0 and succ < nb {
+                    if pred_lists.at_mut(succ) |pl| {
+                        pl.push(var r, b);
+                    }
+                }
+            }
+        }
+        for 0..cand_buf.len() |ci| {
+            region cr(r) {
+                let buf_name = cand_buf.get_or_panic(ci);
+                let slot_name = cand_slot.get_or_panic(ci);
+                let slot_blk = cand_blk.get_or_panic(ci);
+                let slot_pos = cand_pos.get_or_panic(ci);
+                let elem_count = cand_len.get_or_panic(ci);
+                if self.buffer_zero_is_dead(var cr, module, node, order, pred_lists, slot_name, slot_blk, slot_pos, elem_count) {
+                    let id = ir::name_id(buf_name);
+                    if self.build(buf_name) |held| {
+                        var updated = held;
+                        updated.zero = false;
+                        self.builds[id] = updated;
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn (self: Selector) buffer_zero_is_dead(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode,
+    order: array::Array<i64>,
+    pred_lists: array::Array<array::Array<i64>>,
+    slot_name: ir::Name,
+    slot_blk: i64,
+    slot_pos: i64,
+    elem_count: i64
+) -> bool {
+    let nb = node.blocks.len();
+    var addr_idx = map::new<i64, ir::Name>(var r);
+    var slot_addr_uses = 0;
+    var expected_addr_uses = 0;
+    for 0..nb |b| {
+        let bnode = module.blocks.at(node.blocks.get_or_panic(b).node);
+        var ii = 0;
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let inode = module.instrs.at(instr.node);
+            if inode.op == ir::Op::BufferAddr and inode.args.len() == 2 and
+                ir::same_name(inode.args.get_or_panic(0).name, slot_name) {
+                slot_addr_uses = slot_addr_uses + 1;
+                let _ = addr_idx.put(var r, ir::name_id(inode.result.name), inode.args.get_or_panic(1).name);
+                expected_addr_uses = expected_addr_uses + self.uses(inode.result.name);
+            }
+        }
+    }
+    if slot_addr_uses != self.uses(slot_name) {
+        return false;
+    }
+    var actual_addr_uses = 0;
+    var load_count = 0;
+    for 0..nb |b| {
+        let bnode = module.blocks.at(node.blocks.get_or_panic(b).node);
+        var ii = 0;
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let inode = module.instrs.at(instr.node);
+            if inode.op == ir::Op::RefLoad and inode.args.len() == 1 {
+                if addr_idx.contains(ir::name_id(inode.args.get_or_panic(0).name)) {
+                    actual_addr_uses = actual_addr_uses + 1;
+                    load_count = load_count + 1;
+                }
+            } else if inode.op == ir::Op::RefStore and inode.args.len() == 2 {
+                let dst = inode.args.get_or_panic(0).name;
+                let val = inode.args.get_or_panic(1).name;
+                if addr_idx.contains(ir::name_id(dst)) and !ir::same_name(dst, val) {
+                    actual_addr_uses = actual_addr_uses + 1;
+                }
+            }
+        }
+    }
+    if actual_addr_uses != expected_addr_uses {
+        return false;
+    }
+    if load_count == 0 {
+        return true;
+    }
+    var loops = array::with_capacity<DeadZeroLoop>(var r, nb);
+    for 0..nb |h| {
+        if self.detect_dead_zero_loop(var r, module, node, pred_lists, addr_idx, h, elem_count) |found| {
+            loops.push(var r, move found);
+        } else {
+            var empty_in = array::new<bool>(var r);
+            loops.push(var r, DeadZeroLoop {
+                valid: false,
+                pre: 0 - 1,
+                latch: 0 - 1,
+                exit: 0 - 1,
+                start_c: 0,
+                end_c: 0,
+                max_const_read: 0 - 1,
+                in_loop: move empty_in
+            });
+        }
+    }
+    let unreached = elem_count + 1;
+    var init_in = array::with_capacity<i64>(var r, nb);
+    for 0..nb |_b| {
+        init_in.push(var r, unreached);
+    }
+    init_in[slot_blk] = 0;
+    var changed = true;
+    var iter = 0;
+    while changed and iter <= nb + 4 {
+        changed = false;
+        iter = iter + 1;
+        var oi = 0;
+        while order.get(oi) |b| {
+            oi = oi + 1;
+            let start_init = init_in.get_or_panic(b);
+            if start_init > elem_count {
+                continue;
+            }
+            var cur = start_init;
+            let bnode = module.blocks.at(node.blocks.get_or_panic(b).node);
+            var ii = if b == slot_blk { slot_pos + 1 } else { 0 };
+            while bnode.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let inode = module.instrs.at(instr.node);
+                if inode.op == ir::Op::RefStore and inode.args.len() == 2 and cur < elem_count {
+                    if addr_idx.get(ir::name_id(inode.args.get_or_panic(0).name)) |idx_name| {
+                        if self.const_i64_of(module, idx_name) |c| {
+                            if c == cur {
+                                cur = cur + 1;
+                            }
+                        }
+                    }
+                }
+            }
+            var handled_loop = false;
+            if loops.at(b) |lp| {
+                if lp.valid and cur >= lp.start_c and lp.max_const_read < cur {
+                    let after = if lp.end_c > cur { lp.end_c } else { cur };
+                    if lp.exit >= 0 and lp.exit < nb and lp.exit != slot_blk {
+                        if after < init_in.get_or_panic(lp.exit) {
+                            init_in[lp.exit] = after;
+                            changed = true;
+                        }
+                    }
+                    handled_loop = true;
+                }
+            }
+            if !handled_loop {
+                let term = bnode.terminator;
+                var si = 0;
+                while term.successor(si) |sname| {
+                    si = si + 1;
+                    let succ = self.block(sname);
+                    if succ >= 0 and succ < nb and succ != slot_blk {
+                        if cur < init_in.get_or_panic(succ) {
+                            init_in[succ] = cur;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var covered = array::with_capacity<bool>(var r, nb);
+    for 0..nb |_b| {
+        covered.push(var r, false);
+    }
+    for 0..nb |h| {
+        if loops.at(h) |lp| {
+            let cur = init_in.get_or_panic(h);
+            if lp.valid and cur <= elem_count and cur >= lp.start_c and lp.max_const_read < cur {
+                for 0..nb |b| {
+                    if lp.in_loop.get_or_panic(b) {
+                        covered[b] = true;
+                    }
+                }
+            }
+        }
+    }
+    for 0..nb |b| {
+        let start_init = init_in.get_or_panic(b);
+        if start_init > elem_count or covered.get_or_panic(b) {
+            continue;
+        }
+        var cur = start_init;
+        let bnode = module.blocks.at(node.blocks.get_or_panic(b).node);
+        var ii = if b == slot_blk { slot_pos + 1 } else { 0 };
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let inode = module.instrs.at(instr.node);
+            if inode.op == ir::Op::RefLoad and inode.args.len() == 1 {
+                if addr_idx.get(ir::name_id(inode.args.get_or_panic(0).name)) |idx_name| {
+                    if cur < elem_count {
+                        let c = self.const_i64_of(module, idx_name) orelse return false;
+                        if c < 0 or c >= cur {
+                            return false;
+                        }
+                    }
+                }
+            } else if inode.op == ir::Op::RefStore and inode.args.len() == 2 and cur < elem_count {
+                if addr_idx.get(ir::name_id(inode.args.get_or_panic(0).name)) |idx_name| {
+                    if self.const_i64_of(module, idx_name) |c| {
+                        if c == cur {
+                            cur = cur + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn (self: Selector) detect_dead_zero_loop(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode,
+    pred_lists: array::Array<array::Array<i64>>,
+    addr_idx: map::Map<i64, ir::Name>,
+    h: i64,
+    elem_count: i64
+) -> ?DeadZeroLoop {
+    let nb = node.blocks.len();
+    let hblock = node.blocks.get_or_panic(h);
+    let hnode = module.blocks.at(hblock.node);
+    let hterm = hnode.terminator;
+    if hterm.op != ir::TermOp::Branch {
+        return null;
+    }
+    let body = self.block(hterm.target);
+    let exit = self.block(hterm.else_target);
+    if body < 0 or exit < 0 or body == h or exit == h or body == exit {
+        return null;
+    }
+    var hpred_len = 0;
+    if pred_lists.at(h) |hpreds| {
+        hpred_len = hpreds.len();
+    }
+    if hpred_len != 2 {
+        return null;
+    }
+    let cond_def = self.def_of(hterm.cond.name) orelse return null;
+    let cond_node = module.instrs.at(cond_def.node);
+    if cond_node.op != ir::Op::Binary or cond_node.args.len() != 2 or !module.names.is(cond_node.operand, "<") {
+        return null;
+    }
+    let iv_name = cond_node.args.get_or_panic(0).name;
+    let end_c = self.const_i64_of(module, cond_node.args.get_or_panic(1).name) orelse return null;
+    if end_c <= 0 or end_c > elem_count {
+        return null;
+    }
+    var iv_found = false;
+    var pre = 0 - 1;
+    var latch = 0 - 1;
+    var start_c = 0 - 1;
+    var ii = 0;
+    while hnode.instrs.get(ii) |instr| {
+        ii = ii + 1;
+        let inode = module.instrs.at(instr.node);
+        if inode.op != ir::Op::Phi or !ir::same_name(inode.result.name, iv_name) or inode.incoming.len() != 2 {
+            continue;
+        }
+        let e0 = inode.incoming.get_or_panic(0);
+        let e1 = inode.incoming.get_or_panic(1);
+        let b0 = self.block(e0.block);
+        let b1 = self.block(e1.block);
+        if self.is_iv_step_one(module, e1.value.name, iv_name) {
+            if self.const_i64_of(module, e0.value.name) |sc| {
+                pre = b0;
+                latch = b1;
+                start_c = sc;
+                iv_found = true;
+            }
+        } else if self.is_iv_step_one(module, e0.value.name, iv_name) {
+            if self.const_i64_of(module, e1.value.name) |sc| {
+                pre = b1;
+                latch = b0;
+                start_c = sc;
+                iv_found = true;
+            }
+        }
+    }
+    if !iv_found or pre < 0 or latch < 0 or start_c < 0 or start_c >= end_c {
+        return null;
+    }
+    var in_loop = array::with_capacity<bool>(var r, nb);
+    for 0..nb |_i| {
+        in_loop.push(var r, false);
+    }
+    in_loop[h] = true;
+    var work = array::new<i64>(var r);
+    if !in_loop.get_or_panic(latch) {
+        in_loop[latch] = true;
+        work.push(var r, latch);
+    }
+    while work.pop() |cur_b| {
+        if pred_lists.at(cur_b) |pl| {
+            for 0..pl.len() |pi| {
+                let p = pl.get_or_panic(pi);
+                if p >= 0 and p < nb and !in_loop.get_or_panic(p) {
+                    in_loop[p] = true;
+                    work.push(var r, p);
+                }
+            }
+        }
+    }
+    if !in_loop.get_or_panic(body) or in_loop.get_or_panic(pre) or in_loop.get_or_panic(exit) {
+        return null;
+    }
+    var max_const_read = 0 - 1;
+    var store_blk = 0 - 1;
+    for 0..nb |b| {
+        if !in_loop.get_or_panic(b) {
+            continue;
+        }
+        if b != h {
+            if pred_lists.at(b) |pl| {
+                for 0..pl.len() |pi| {
+                    if !in_loop.get_or_panic(pl.get_or_panic(pi)) {
+                        return null;
+                    }
+                }
+            }
+            let term = module.blocks.at(node.blocks.get_or_panic(b).node).terminator;
+            var si = 0;
+            while term.successor(si) |sname| {
+                si = si + 1;
+                let succ = self.block(sname);
+                if succ < 0 or succ >= nb {
+                    return null;
+                }
+                if !in_loop.get_or_panic(succ) {
+                    if !self.block_is_pure_trap(module, node.blocks.get_or_panic(succ), addr_idx) {
+                        return null;
+                    }
+                }
+            }
+        }
+        let bnode = module.blocks.at(node.blocks.get_or_panic(b).node);
+        var bi = 0;
+        while bnode.instrs.get(bi) |instr| {
+            bi = bi + 1;
+            let inode = module.instrs.at(instr.node);
+            if inode.op == ir::Op::RefLoad and inode.args.len() == 1 {
+                if addr_idx.get(ir::name_id(inode.args.get_or_panic(0).name)) |idx_name| {
+                    if self.const_i64_of(module, idx_name) |c| {
+                        if c < 0 {
+                            return null;
+                        }
+                        if c > max_const_read {
+                            max_const_read = c;
+                        }
+                    } else if !self.is_iv_minus_pos(module, idx_name, iv_name, start_c) {
+                        return null;
+                    }
+                }
+            } else if inode.op == ir::Op::RefStore and inode.args.len() == 2 {
+                if addr_idx.get(ir::name_id(inode.args.get_or_panic(0).name)) |idx_name| {
+                    if ir::same_name(idx_name, iv_name) and b != h {
+                        store_blk = b;
+                    }
+                }
+            }
+        }
+    }
+    if store_blk < 0 {
+        return null;
+    }
+    var visited = array::with_capacity<bool>(var r, nb);
+    for 0..nb |_i| {
+        visited.push(var r, false);
+    }
+    var q = array::new<i64>(var r);
+    if body != store_blk {
+        visited[body] = true;
+        q.push(var r, body);
+    }
+    while q.pop() |cur_b| {
+        if cur_b == latch {
+            return null;
+        }
+        let term = module.blocks.at(node.blocks.get_or_panic(cur_b).node).terminator;
+        var si = 0;
+        while term.successor(si) |sname| {
+            si = si + 1;
+            let succ = self.block(sname);
+            if succ >= 0 and succ < nb and in_loop.get_or_panic(succ) and succ != h and succ != store_blk and !visited.get_or_panic(succ) {
+                visited[succ] = true;
+                q.push(var r, succ);
+            }
+        }
+    }
+    return DeadZeroLoop {
+        valid: true,
+        pre: pre,
+        latch: latch,
+        exit: exit,
+        start_c: start_c,
+        end_c: end_c,
+        max_const_read: max_const_read,
+        in_loop: move in_loop
+    };
 }
 
 pub fn deref_bytes(bytes: []u8) -> []u8 {
