@@ -277,11 +277,11 @@ fn find_or_emit_preheader_mul(var mem_r: mem::Region, var func: MFunction, var p
     return rd;
 }
 
-fn has_preheader_addshift(preheader_insts: array::Array<MInst>, base: i64, offset_reg: i64, shift: i64) -> i64 {
+fn has_preheader_shift(preheader_insts: array::Array<MInst>, op: MOp, base: i64, offset_reg: i64, shift: i64) -> i64 {
     var index = 0;
     while preheader_insts.at(index) |existing| {
         index = index + 1;
-        if existing.op == MOp::AddShift and existing.rn == base and existing.rm == offset_reg and existing.imm == shift and
+        if existing.op == op and existing.rn == base and existing.rm == offset_reg and existing.imm == shift and
             existing.disp == 0 {
             return existing.rd;
         }
@@ -289,25 +289,30 @@ fn has_preheader_addshift(preheader_insts: array::Array<MInst>, base: i64, offse
     return reg_none();
 }
 
-fn find_or_emit_preheader_addshift(var mem_r: mem::Region, var func: MFunction, var preheader_insts: array::Array<MInst>, base: i64, offset_reg: i64, shift: i64) -> i64 {
-    let existing = has_preheader_addshift(preheader_insts, base, offset_reg, shift);
+fn find_or_emit_preheader_shift(var mem_r: mem::Region, var func: MFunction, var preheader_insts: array::Array<MInst>, op: MOp, base: i64, offset_reg: i64, shift: i64) -> i64 {
+    let existing = has_preheader_shift(preheader_insts, op, base, offset_reg, shift);
     if existing != reg_none() {
         return existing;
     }
     let rd = func.new_vreg();
-    var add_shift = blank(MOp::AddShift);
-    add_shift.rd = rd;
-    add_shift.rn = base;
-    add_shift.rm = offset_reg;
-    add_shift.imm = shift;
-    preheader_insts.push(var mem_r, add_shift);
+    var inst = blank(op);
+    inst.rd = rd;
+    inst.rn = base;
+    inst.rm = offset_reg;
+    inst.imm = shift;
+    preheader_insts.push(var mem_r, inst);
     return rd;
+}
+
+fn find_or_emit_preheader_addshift(var mem_r: mem::Region, var func: MFunction, var preheader_insts: array::Array<MInst>, base: i64, offset_reg: i64, shift: i64) -> i64 {
+    return find_or_emit_preheader_shift(var mem_r, var func, var preheader_insts, MOp::AddShift, base, offset_reg, shift);
 }
 
 struct IndexedOffsetSplit {
     var_reg: i64,
     inv0: i64,
     inv1: i64,
+    sub0: bool,
     const_elems: i64,
     def_pos: i64,
 }
@@ -322,6 +327,14 @@ fn split_add_inv_var(
     hoisted_stamp: array::Array<i64>
 ) -> ?IndexedOffsetSplit {
     let def_inst = blk.insts.get_or_panic(dp);
+    if def_inst.op == MOp::Sub and is_vreg(def_inst.rn) and is_vreg(def_inst.rm) {
+        let rn_inv = is_loop_inv_reg(def_inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp);
+        let rm_inv = is_loop_inv_reg(def_inst.rm, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp);
+        if !rn_inv and rm_inv {
+            return IndexedOffsetSplit { var_reg: def_inst.rn, inv0: def_inst.rm, inv1: reg_none(), sub0: true, const_elems: 0, def_pos: dp };
+        }
+        return null;
+    }
     if (def_inst.op != MOp::Add and !(def_inst.op == MOp::AddShift and def_inst.imm == 0)) or
         !is_vreg(def_inst.rn) or !is_vreg(def_inst.rm) {
         return null;
@@ -334,7 +347,7 @@ fn split_add_inv_var(
     let inv_op = if rn_inv { def_inst.rn } else { def_inst.rm };
     let var_op = if rn_inv { def_inst.rm } else { def_inst.rn };
     let c = if def_inst.op == MOp::AddShift { def_inst.disp } else { 0 };
-    return IndexedOffsetSplit { var_reg: var_op, inv0: inv_op, inv1: reg_none(), const_elems: c, def_pos: dp };
+    return IndexedOffsetSplit { var_reg: var_op, inv0: inv_op, inv1: reg_none(), sub0: false, const_elems: c, def_pos: dp };
 }
 
 fn split_indexed_offset(
@@ -375,6 +388,7 @@ fn split_indexed_offset(
             var_reg: inner.var_reg,
             inv0: inner.inv0,
             inv1: inner.inv1,
+            sub0: inner.sub0,
             const_elems: inner.const_elems + delta,
             def_pos: inner_dp
         };
@@ -385,14 +399,32 @@ fn split_indexed_offset(
         if var_id >= 0 and var_id < old_nv and def_count.get_or_panic(var_id) == 1 and !early_read.get_or_panic(var_id) and
             def_block.get_or_panic(var_id) == b and def_pos.get_or_panic(var_id) < dp {
             let inner_dp = def_pos.get_or_panic(var_id);
-            if split_add_inv_var(blk, inner_dp, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) |inner| {
+            let inner_inst = blk.insts.get_or_panic(inner_dp);
+            if (inner_inst.op == MOp::AddImm or inner_inst.op == MOp::SubImm) and is_vreg(inner_inst.rn) and
+                !is_loop_inv_reg(inner_inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) {
+                let delta = if inner_inst.op == MOp::AddImm { inner_inst.imm } else { wrapping_neg(inner_inst.imm) };
                 return IndexedOffsetSplit {
-                    var_reg: inner.var_reg,
-                    inv0: inner.inv0,
-                    inv1: first.inv0,
-                    const_elems: first.const_elems + inner.const_elems,
+                    var_reg: inner_inst.rn,
+                    inv0: first.inv0,
+                    inv1: reg_none(),
+                    sub0: first.sub0,
+                    const_elems: first.const_elems + delta,
                     def_pos: inner_dp
                 };
+            }
+            if !first.sub0 {
+                if split_add_inv_var(blk, inner_dp, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) |inner| {
+                    if !inner.sub0 {
+                        return IndexedOffsetSplit {
+                            var_reg: inner.var_reg,
+                            inv0: inner.inv0,
+                            inv1: first.inv0,
+                            sub0: false,
+                            const_elems: first.const_elems + inner.const_elems,
+                            def_pos: inner_dp
+                        };
+                    }
+                }
             }
         }
     }
@@ -891,18 +923,19 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
                                     written = reg_written_between(blk, parts.def_pos + 1, inst_index, parts.var_reg);
                                 }
                                 if !written {
-                                    let row0_existing = has_preheader_addshift(preheader_insts, inst.rn, parts.inv0, shift);
+                                    let op0 = if parts.sub0 { MOp::SubShift } else { MOp::AddShift };
+                                    let row0_existing = has_preheader_shift(preheader_insts, op0, inst.rn, parts.inv0, shift);
                                     var needed = if row0_existing == reg_none() { 1 } else { 0 };
                                     if parts.inv1 != reg_none() {
                                         if row0_existing == reg_none() or
-                                            has_preheader_addshift(preheader_insts, row0_existing, parts.inv1, shift) == reg_none() {
+                                            has_preheader_shift(preheader_insts, MOp::AddShift, row0_existing, parts.inv1, shift) == reg_none() {
                                             needed = needed + 1;
                                         }
                                     }
                                     if needed == 0 or added + needed <= max_base_added {
-                                        let row0 = find_or_emit_preheader_addshift(var mem_r, var func, var preheader_insts, inst.rn, parts.inv0, shift);
+                                        let row0 = find_or_emit_preheader_shift(var mem_r, var func, var preheader_insts, op0, inst.rn, parts.inv0, shift);
                                         let base_row = if parts.inv1 != reg_none() {
-                                            find_or_emit_preheader_addshift(var mem_r, var func, var preheader_insts, row0, parts.inv1, shift)
+                                            find_or_emit_preheader_shift(var mem_r, var func, var preheader_insts, MOp::AddShift, row0, parts.inv1, shift)
                                         } else {
                                             row0
                                         };
