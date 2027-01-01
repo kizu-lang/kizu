@@ -70,7 +70,7 @@ fn is_cold_saved(reg: i64, arch: Arch) -> bool {
         if reg >= 0 and reg < arg_regs(arch) {
             return true;
         }
-    } else if reg == 8 or (reg >= caller_saved_first() and reg <= caller_saved_last(arch)) {
+    } else if reg == 8 or reg == 15 or (reg >= caller_saved_first() and reg <= caller_saved_last(arch)) {
         return true;
     }
     return (reg >= float_caller_saved_first(arch) and reg < float_caller_saved_end(arch)) or
@@ -8947,6 +8947,7 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
     }
     let last_saved = if use_x86_bp { 24 } else { callee_saved_last(arch) };
     let allow_x8 = can_use_arm64_x8(func, arch);
+    let allow_x15 = can_use_arm64_x15(var mem_r, func, arch, float);
     var order = move order_in;
     let nv = func.vregs;
     let nb = func.blocks.len();
@@ -9722,6 +9723,9 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
                 if allow_x8 {
                     candidates.push(var mem_r, 8);
                 }
+                if allow_x15 {
+                    candidates.push(var mem_r, 15);
+                }
                 for caller_saved_first()..caller_saved_last(arch) + 1 |r| {
                     candidates.push(var mem_r, r);
                 }
@@ -9746,7 +9750,7 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
         var candidate_index = 0;
         while candidates.get(candidate_index) |r| {
             candidate_index = candidate_index + 1;
-            if !may_take(ranges, marks, v, r, crosses, wants_float, is_zmm, arch, last_saved, allow_x8) {
+            if !may_take(ranges, marks, v, r, crosses, wants_float, is_zmm, arch, last_saved, allow_x8, allow_x15) {
                 continue;
             }
             if register_free(ranges, holders, cursor, copy_of, write_at, write_next, write_first, v, r) {
@@ -9778,7 +9782,7 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
         candidate_index = 0;
         while candidates.get(candidate_index) |r| {
             candidate_index = candidate_index + 1;
-            if !may_take(ranges, marks, v, r, crosses, wants_float, is_zmm, arch, last_saved, allow_x8) {
+            if !may_take(ranges, marks, v, r, crosses, wants_float, is_zmm, arch, last_saved, allow_x8, allow_x15) {
                 continue;
             }
             let cost = holders_weight(ranges, holders, cursor, weight, v, r);
@@ -9927,6 +9931,9 @@ fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: arr
     }
     if optimized and func.slots.len() > first_spill_slot {
         eliminate_dead_spill_stores(var mem_r, var func, first_spill_slot);
+        if func.slots.len() - first_spill_slot >= 2 {
+            pack_nonoverlapping_spills(var mem_r, var func, first_spill_slot);
+        }
     }
     var saved = array::new<i64>(var mem_r);
     for callee_saved_first()..last_saved + 1 |reg| {
@@ -9983,6 +9990,14 @@ fn eliminate_dead_spill_stores(var mem_r: mem::Region, var func: MFunction, firs
             }
             if write < block.insts.len() {
                 if block.insts.truncate(mem::page_allocator(), write) {} else |_| {}
+            }
+        }
+    }
+    for 0..spill_count |si| {
+        if !slot_read.get_or_panic(si) {
+            if func.slots.at_mut(first_spill_slot + si) |dead_slot| {
+                dead_slot.size = 0;
+                dead_slot.align = 1;
             }
         }
     }
@@ -10427,6 +10442,252 @@ fn closes_cycle(avoid_first: array::Array<i64>, avoid_next: array::Array<i64>, a
     return false;
 }
 
+fn is_packable_spill_write(inst: MInst) -> bool {
+    return (inst.op == MOp::Store or inst.op == MOp::PackedStore) and inst.rn == reg_frame() and inst.imm == 0;
+}
+
+fn is_packable_spill_read(inst: MInst) -> bool {
+    if (inst.op == MOp::Load or inst.op == MOp::PackedLoad) and inst.rn == reg_frame() and inst.imm == 0 {
+        return true;
+    }
+    return (inst.op == MOp::FBinMem or inst.op == MOp::PackF64) and inst.rm == reg_frame() and inst.disp == 0;
+}
+
+fn pack_nonoverlapping_spills(
+    var mem_r: mem::Region,
+    var func: MFunction,
+    first_spill_slot: i64
+) -> void {
+    let ns = func.slots.len();
+    let k = ns - first_spill_slot;
+    let nb = func.blocks.len();
+    if k < 2 or k > 512 or nb == 0 {
+        return;
+    }
+    let words = (k + 63) / 64;
+    var pinned = array::with_capacity<bool>(var mem_r, k);
+    var seen = array::with_capacity<bool>(var mem_r, k);
+    var remap = array::with_capacity<i64>(var mem_r, k);
+    for 0..k |si| {
+        let info = func.slots.get_or_panic(first_spill_slot + si);
+        pinned.push(var mem_r, info.size <= 0);
+        seen.push(var mem_r, false);
+        remap.push(var mem_r, first_spill_slot + si);
+    }
+    let bwords = nb * words;
+    var use_bits = array::with_capacity<i64>(var mem_r, bwords);
+    var def_bits = array::with_capacity<i64>(var mem_r, bwords);
+    var live_in = array::with_capacity<i64>(var mem_r, bwords);
+    var live_out = array::with_capacity<i64>(var mem_r, bwords);
+    for 0..bwords |_i| {
+        use_bits.push(var mem_r, 0);
+        def_bits.push(var mem_r, 0);
+        live_in.push(var mem_r, 0);
+        live_out.push(var mem_r, 0);
+    }
+    for 0..nb |b| {
+        if func.blocks.at(b) |block| {
+            let base = b * words;
+            for 0..block.insts.len() |i| {
+                let inst = block.insts.get_or_panic(i);
+                if inst.op == MOp::ParCopy or inst.slot < first_spill_slot or inst.slot >= ns {
+                    continue;
+                }
+                let si = inst.slot - first_spill_slot;
+                seen[si] = true;
+                let w = si / 64;
+                let bit = 1 << (si % 64);
+                if is_packable_spill_write(inst) {
+                    def_bits[base + w] = def_bits.get_or_panic(base + w) | bit;
+                } else {
+                    if !is_packable_spill_read(inst) {
+                        pinned[si] = true;
+                    }
+                    if (def_bits.get_or_panic(base + w) & bit) == 0 {
+                        use_bits[base + w] = use_bits.get_or_panic(base + w) | bit;
+                    }
+                }
+            }
+        }
+    }
+    var packable_count = 0;
+    for 0..k |si| {
+        if !seen.get_or_panic(si) {
+            if func.slots.at_mut(first_spill_slot + si) |dead_slot| {
+                dead_slot.size = 0;
+                dead_slot.align = 1;
+            }
+            pinned[si] = true;
+        } else if !pinned.get_or_panic(si) {
+            packable_count = packable_count + 1;
+        }
+    }
+    if packable_count < 2 {
+        return;
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        var b = nb - 1;
+        while b >= 0 {
+            let base = b * words;
+            let s0 = func.successor(b, 0);
+            let s1 = func.successor(b, 1);
+            for 0..words |w| {
+                var out_w = 0;
+                if s0 >= 0 and s0 < nb {
+                    out_w = out_w | live_in.get_or_panic(s0 * words + w);
+                }
+                if s1 >= 0 and s1 < nb {
+                    out_w = out_w | live_in.get_or_panic(s1 * words + w);
+                }
+                let in_w = use_bits.get_or_panic(base + w) | (out_w & (~def_bits.get_or_panic(base + w)));
+                if out_w != live_out.get_or_panic(base + w) or in_w != live_in.get_or_panic(base + w) {
+                    live_out[base + w] = out_w;
+                    live_in[base + w] = in_w;
+                    changed = true;
+                }
+            }
+            b = b - 1;
+        }
+    }
+    var conflict = array::with_capacity<i64>(var mem_r, k * words);
+    for 0..k * words |_i| {
+        conflict.push(var mem_r, 0);
+    }
+    var live = array::with_capacity<i64>(var mem_r, words);
+    for 0..words |_w| {
+        live.push(var mem_r, 0);
+    }
+    for 0..nb |b| {
+        if func.blocks.at(b) |block| {
+            let base = b * words;
+            for 0..words |w| {
+                live[w] = live_out.get_or_panic(base + w);
+            }
+            var i = block.insts.len() - 1;
+            while i >= 0 {
+                let inst = block.insts.get_or_panic(i);
+                i = i - 1;
+                if inst.op == MOp::ParCopy or inst.slot < first_spill_slot or inst.slot >= ns {
+                    continue;
+                }
+                let si = inst.slot - first_spill_slot;
+                let w = si / 64;
+                let bit = 1 << (si % 64);
+                if is_packable_spill_write(inst) {
+                    for 0..words |cw| {
+                        conflict[si * words + cw] = conflict.get_or_panic(si * words + cw) | live.get_or_panic(cw);
+                    }
+                    live[w] = live.get_or_panic(w) & (~bit);
+                } else {
+                    live[w] = live.get_or_panic(w) | bit;
+                }
+            }
+            for 0..words |w| {
+                var mask = live.get_or_panic(w);
+                if mask == 0 {
+                    continue;
+                }
+                for 0..64 |bit_i| {
+                    if (mask & (1 << bit_i)) != 0 {
+                        let a = w * 64 + bit_i;
+                        if a < k {
+                            for 0..words |cw| {
+                                conflict[a * words + cw] = conflict.get_or_panic(a * words + cw) | live.get_or_panic(cw);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for 0..k |a| {
+        let aw = a / 64;
+        let abit = 1 << (a % 64);
+        for 0..words |w| {
+            let mask = conflict.get_or_panic(a * words + w);
+            if mask == 0 {
+                continue;
+            }
+            for 0..64 |bit_i| {
+                if (mask & (1 << bit_i)) != 0 {
+                    let b = w * 64 + bit_i;
+                    if b < k {
+                        conflict[b * words + aw] = conflict.get_or_panic(b * words + aw) | abit;
+                    }
+                }
+            }
+        }
+    }
+    var group_slot = array::new<i64>(var mem_r);
+    var group_size = array::new<i64>(var mem_r);
+    var group_align = array::new<i64>(var mem_r);
+    var group_members = array::new<i64>(var mem_r);
+    var remapped = false;
+    for 0..k |si| {
+        if pinned.get_or_panic(si) {
+            continue;
+        }
+        let info = func.slots.get_or_panic(first_spill_slot + si);
+        var target = 0 - 1;
+        for 0..group_slot.len() |g| {
+            if group_size.get_or_panic(g) != info.size or group_align.get_or_panic(g) != info.align {
+                continue;
+            }
+            var has_conflict = false;
+            for 0..words |w| {
+                if (group_members.get_or_panic(g * words + w) & conflict.get_or_panic(si * words + w)) != 0 {
+                    has_conflict = true;
+                    break;
+                }
+            }
+            if !has_conflict {
+                target = g;
+                break;
+            }
+        }
+        let sw = si / 64;
+        let sbit = 1 << (si % 64);
+        if target < 0 {
+            group_slot.push(var mem_r, first_spill_slot + si);
+            group_size.push(var mem_r, info.size);
+            group_align.push(var mem_r, info.align);
+            for 0..words |w| {
+                group_members.push(var mem_r, if w == sw { sbit } else { 0 });
+            }
+        } else {
+            let keep = group_slot.get_or_panic(target);
+            remap[si] = keep;
+            remapped = true;
+            group_members[target * words + sw] = group_members.get_or_panic(target * words + sw) | sbit;
+            if func.slots.at_mut(first_spill_slot + si) |drop_slot| {
+                drop_slot.size = 0;
+                drop_slot.align = 1;
+            }
+        }
+    }
+    if !remapped {
+        return;
+    }
+    for 0..nb |b| {
+        if func.blocks.at_mut(b) |block| {
+            for 0..block.insts.len() |i| {
+                var inst = block.insts.get_or_panic(i);
+                if inst.op == MOp::ParCopy or inst.slot < first_spill_slot or inst.slot >= ns {
+                    continue;
+                }
+                let mapped = remap.get_or_panic(inst.slot - first_spill_slot);
+                if mapped != inst.slot {
+                    inst.slot = mapped;
+                    block.insts[i] = inst;
+                }
+            }
+        }
+    }
+    return;
+}
+
 fn can_use_arm64_x8(func: MFunction, arch: Arch) -> bool {
     if arch != Arch::Arm64 or func.extended_args {
         return false;
@@ -10459,7 +10720,112 @@ fn can_use_arm64_x8(func: MFunction, arch: Arch) -> bool {
     return true;
 }
 
-fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float: bool, is_zmm: bool, arch: Arch, last_saved: i64, allow_x8: bool) -> bool {
+fn can_use_arm64_x15(var mem_r: mem::Region, func: MFunction, arch: Arch, float: array::Array<bool>) -> bool {
+    if arch != Arch::Arm64 or func.extended_args or func.wide_regs.len() > 0 {
+        return false;
+    }
+    for 0..float.len() |v| {
+        if float.get_or_panic(v) {
+            return false;
+        }
+    }
+    var frame_est = func.vregs * 8 + 512;
+    for 0..func.slots.len() |si| {
+        let sl = func.slots.get_or_panic(si);
+        if sl.size > 0 {
+            frame_est = frame_est + sl.size + sl.align;
+        }
+    }
+    if frame_est > 30000 {
+        return false;
+    }
+    var rbuf = array::new<i64>(var mem_r);
+    var bi = 0;
+    while func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        if block.treg == 15 or is_float_reg(block.treg) {
+            return false;
+        }
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            ii = ii + 1;
+            if inst.rd == 15 or inst.rn == 15 or inst.rm == 15 or inst.ra == 15 or inst.rx == 15 {
+                return false;
+            }
+            if is_float_reg(inst.rd) or is_float_reg(inst.rn) or is_float_reg(inst.rm) or
+                is_float_reg(inst.ra) or is_float_reg(inst.rx) {
+                return false;
+            }
+            if is_vector(inst.op) or is_packed_int(inst.op) {
+                return false;
+            }
+            if inst.op == MOp::Atomic or inst.op == MOp::Rol or inst.op == MOp::Blsi or inst.op == MOp::Blsr or
+                inst.op == MOp::StoreIdx or inst.op == MOp::MAdd or inst.op == MOp::MSub or inst.op == MOp::CopyToFrame or
+                inst.op == MOp::FSelect or inst.op == MOp::FBin or inst.op == MOp::FBinMem or inst.op == MOp::FBinMemIdx or
+                inst.op == MOp::FUn or inst.op == MOp::FMAdd or inst.op == MOp::FCmp or inst.op == MOp::FCvt or
+                inst.op == MOp::FToInt or inst.op == MOp::IntToF or inst.op == MOp::FArg or inst.op == MOp::FRet or
+                inst.op == MOp::PackF64 or inst.op == MOp::ExtractF64 {
+                return false;
+            }
+            if inst.op == MOp::ParCopy {
+                for 0..inst.imm |ci| {
+                    let copy = func.copies.get_or_panic(inst.slot + ci);
+                    if copy.dst == 15 or (!copy.src_imm and copy.src == 15) {
+                        return false;
+                    }
+                    if is_float_reg(copy.dst) or (!copy.src_imm and is_float_reg(copy.src)) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            if inst.op == MOp::Load or inst.op == MOp::Store {
+                let w = if inst.width > 0 { inst.width } else { 8 };
+                if inst.rn == reg_frame() {
+                    if inst.imm != 0 or inst.slot < 0 or inst.slot >= func.slots.len() {
+                        return false;
+                    }
+                    let sl = func.slots.get_or_panic(inst.slot);
+                    if sl.align < w or sl.align % w != 0 or frame_est >= w * 4096 - 256 {
+                        return false;
+                    }
+                } else {
+                    let scaled = inst.imm >= 0 and inst.imm % w == 0 and inst.imm / w < 4096;
+                    let unscaled = inst.imm >= 0 - 256 and inst.imm < 256;
+                    if !scaled and !unscaled {
+                        return false;
+                    }
+                }
+            } else if inst.op == MOp::FrameAddr {
+                if inst.imm < 0 or frame_est + inst.imm >= 4096 {
+                    return false;
+                }
+            } else if inst.op == MOp::AddImm or inst.op == MOp::SubImm {
+                if inst.imm <= 0 - 4096 or inst.imm >= 4096 {
+                    return false;
+                }
+            } else if inst.op == MOp::CmpImm or inst.op == MOp::CmnImm {
+                if inst.rn == reg_zr() or inst.imm < 0 or inst.imm >= 4096 {
+                    return false;
+                }
+            }
+            reads(inst, var rbuf, var mem_r, func.copies);
+            var gpr_vregs = 0;
+            for 0..rbuf.len() |ri| {
+                let r = rbuf.get_or_panic(ri);
+                if is_vreg(r) {
+                    gpr_vregs = gpr_vregs + 1;
+                }
+            }
+            if gpr_vregs > 2 {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float: bool, is_zmm: bool, arch: Arch, last_saved: i64, allow_x8: bool, allow_x15: bool) -> bool {
     if float or is_float_reg(reg) {
         if !float or !is_float_reg(reg) {
             return false;
@@ -10482,6 +10848,9 @@ fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float
         return false;
     }
     if allow_x8 and reg == 8 {
+        return true;
+    }
+    if allow_x15 and reg == 15 {
         return true;
     }
     if reg < arg_regs(arch) {
@@ -11046,6 +11415,20 @@ fn scratch_preserving_inst(arch: Arch, inst: MInst, reg: i64) -> bool {
         AsrImm => true,
         RorImm => true,
         EorShift => true,
+        Neg => true,
+        Mvn => true,
+        AndNot => !x86,
+        Bswap => !x86,
+        Clz => !x86,
+        Ror => !x86,
+        AddShift => !x86,
+        SubShift => !x86,
+        AddLsr => !x86,
+        MAdd => !x86,
+        MSub => !x86,
+        SMulH => !x86,
+        UMulH => !x86,
+        AndImm => !x86 or fits_i32(inst.imm),
         FrameAddr => if x86 { fits_i32(inst.imm) } else { inst.imm >= 0 and inst.imm <= 4095 },
         _ => false,
     };
@@ -11056,7 +11439,7 @@ fn has_recent_spill_load(out: array::Array<MInst>, arch: Arch, reg: i64, slot: i
         return false;
     }
     var at = out.len() - 1;
-    let limit = at - 12;
+    let limit = at - 24;
     while at >= 0 and at >= limit {
         let inst = out.get_or_panic(at);
         if inst.op == MOp::Load and inst.rd == reg {
