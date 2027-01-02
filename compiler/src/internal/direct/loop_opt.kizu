@@ -536,6 +536,12 @@ fn affine_delta(inst: MInst, arch: Arch, old_nv: i64, stamp: i64, non_par_stamp:
         }
         return 0;
     }
+    if inst.op == MOp::LslImm and inst.imm > 0 and inst.imm < 63 {
+        if is_biv_reg(inst.rn, old_nv, stamp, biv_stamp) {
+            return wrapping_mul(biv_step.get_or_panic(inst.rn - first_vreg()), 1 << inst.imm);
+        }
+        return 0;
+    }
     if inst.op == MOp::AddShift and is_x86(arch) and inst.imm > 3 and inst.imm < 63 and inst.disp == 0 {
         if is_loop_inv_reg(inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) and
             is_biv_reg(inst.rm, old_nv, stamp, biv_stamp) {
@@ -1147,12 +1153,52 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
                 end_pos = block.insts.len();
                 is_cold = block.cold;
             }
-            if is_cold {
+            if is_cold or end_pos <= 0 {
                 continue;
             }
             let par_pos = latch_parcopy.get_or_panic(b);
             if par_pos >= 0 and par_pos < end_pos {
                 end_pos = par_pos;
+            }
+            var pos_delta = array::with_capacity<i64>(var mem_r, end_pos);
+            var pos_parent = array::with_capacity<i64>(var mem_r, end_pos);
+            var pos_depth = array::with_capacity<i64>(var mem_r, end_pos);
+            var pos_child_uses = array::with_capacity<i64>(var mem_r, end_pos);
+            for 0..end_pos |_z| {
+                pos_delta.push(var mem_r, 0);
+                pos_parent.push(var mem_r, 0 - 1);
+                pos_depth.push(var mem_r, 0);
+                pos_child_uses.push(var mem_r, 0);
+            }
+            var scan_i = 0;
+            while scan_i < end_pos {
+                var inst = blank(MOp::Trap);
+                if func.blocks.at(b) |blk| {
+                    inst = blk.insts.get_or_panic(scan_i);
+                }
+                if is_vreg(inst.rd) and !is_hoisted_pos(hoisted_blocks, hoisted_pos, b, scan_i) {
+                    let id = inst.rd - first_vreg();
+                    if id < old_nv and def_count.get_or_panic(id) == 1 and !early_read.get_or_panic(id) and
+                        use_count.get_or_panic(id) > 0 and hoisted_stamp.get_or_panic(id) != stamp {
+                        let d0 = affine_delta(inst, arch, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp, const_valid, const_val, biv_stamp, biv_step);
+                        if d0 != 0 {
+                            pos_delta[scan_i] = d0;
+                            pos_depth[scan_i] = 1;
+                        } else {
+                            let ext = chained_affine_step(
+                                inst, b, scan_i, old_nv, stamp, def_count, def_block, def_pos,
+                                early_read, non_par_stamp, par_stamp, hoisted_stamp, pos_delta, pos_depth
+                            );
+                            if ext.delta != 0 and ext.parent >= 0 {
+                                pos_delta[scan_i] = ext.delta;
+                                pos_parent[scan_i] = ext.parent;
+                                pos_depth[scan_i] = pos_depth.get_or_panic(ext.parent) + 1;
+                                pos_child_uses[ext.parent] = pos_child_uses.get_or_panic(ext.parent) + 1;
+                            }
+                        }
+                    }
+                }
+                scan_i = scan_i + 1;
             }
             var inst_index = 0;
             while inst_index < end_pos and added < max_added {
@@ -1164,10 +1210,24 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
                     let id = inst.rd - first_vreg();
                     if id < old_nv and def_count.get_or_panic(id) == 1 and !early_read.get_or_panic(id) and
                         use_count.get_or_panic(id) > 0 and hoisted_stamp.get_or_panic(id) != stamp {
-                        var delta = affine_delta(inst, arch, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp, const_valid, const_val, biv_stamp, biv_step);
+                        var delta = pos_delta.get_or_panic(inst_index);
+                        let depth = pos_depth.get_or_panic(inst_index);
                         var delta_reg = reg_none();
-                        var ok_delta = delta_fits_imm(arch, delta);
-                        if !ok_delta and delta == 0 {
+                        var ok_delta = false;
+                        var extra_cost = 1;
+                        if delta != 0 {
+                            let absorbed = pos_child_uses.get_or_panic(inst_index) > 0 and
+                                use_count.get_or_panic(id) == pos_child_uses.get_or_panic(inst_index);
+                            let trivial_shift = depth == 1 and inst.op == MOp::LslImm;
+                            if !absorbed and !trivial_shift {
+                                if delta_fits_imm(arch, delta) {
+                                    ok_delta = true;
+                                } else if depth >= 2 and added + 2 <= max_added {
+                                    ok_delta = true;
+                                    extra_cost = 2;
+                                }
+                            }
+                        } else {
                             let reg_d = affine_delta_reg(inst, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp, biv_stamp, biv_step);
                             if reg_d.reg != reg_none() {
                                 delta = reg_d.imm;
@@ -1178,15 +1238,16 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
                         if ok_delta {
                             let safe = uses_safe_for_lsr(var mem_r, func, inst.rd, b, inst_index, loop_blocks_list, latch_parcopy, idom, entry, use_count.get_or_panic(id), var reads_buf);
                             if safe {
-                                let x_iv = func.new_vreg();
-                                var init_inst = inst;
-                                init_inst.rd = x_iv;
-                                preheader_insts.push(var mem_r, init_inst);
+                                let x_iv = emit_affine_chain_preheader(var mem_r, var func, b, inst_index, pos_parent, var preheader_insts);
+                                if extra_cost == 2 {
+                                    delta_reg = find_or_emit_preheader_const(var mem_r, var func, var preheader_insts, delta);
+                                    delta = 1;
+                                }
                                 lsr_old.push(var mem_r, inst.rd);
                                 lsr_new.push(var mem_r, x_iv);
                                 lsr_deltas.push(var mem_r, delta);
                                 lsr_delta_regs.push(var mem_r, delta_reg);
-                                added = added + 1;
+                                added = added + extra_cost;
                             }
                         }
                     }
@@ -1371,6 +1432,162 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
         rewrite_loop_divisions_core<collect>(var mem_r, var func, header, loop_blocks_list, dom_latches, def_count, old_nv, stamp, biv_stamp, var divisors, var div_events);
     }
     return true;
+}
+
+struct ChainedAffine {
+    delta: i64,
+    parent: i64,
+}
+
+fn affine_parent_pos(
+    reg: i64,
+    b: i64,
+    cur_pos: i64,
+    old_nv: i64,
+    def_count: array::Array<i64>,
+    def_block: array::Array<i64>,
+    def_pos: array::Array<i64>,
+    early_read: array::Array<bool>,
+    pos_delta: array::Array<i64>,
+    pos_depth: array::Array<i64>
+) -> i64 {
+    if !is_vreg(reg) {
+        return 0 - 1;
+    }
+    let id = reg - first_vreg();
+    if id < 0 or id >= old_nv or def_count.get_or_panic(id) != 1 or early_read.get_or_panic(id) or
+        def_block.get_or_panic(id) != b {
+        return 0 - 1;
+    }
+    let p = def_pos.get_or_panic(id);
+    if p < 0 or p >= cur_pos or pos_delta.get_or_panic(p) == 0 or pos_depth.get_or_panic(p) >= 4 {
+        return 0 - 1;
+    }
+    return p;
+}
+
+fn chained_affine_step(
+    inst: MInst,
+    b: i64,
+    cur_pos: i64,
+    old_nv: i64,
+    stamp: i64,
+    def_count: array::Array<i64>,
+    def_block: array::Array<i64>,
+    def_pos: array::Array<i64>,
+    early_read: array::Array<bool>,
+    non_par_stamp: array::Array<i64>,
+    par_stamp: array::Array<i64>,
+    hoisted_stamp: array::Array<i64>,
+    pos_delta: array::Array<i64>,
+    pos_depth: array::Array<i64>
+) -> ChainedAffine {
+    let none = ChainedAffine { delta: 0, parent: 0 - 1 };
+    if inst.op == MOp::Add and inst.rn != inst.rm {
+        let p0 = affine_parent_pos(inst.rn, b, cur_pos, old_nv, def_count, def_block, def_pos, early_read, pos_delta, pos_depth);
+        if p0 >= 0 and is_loop_inv_reg(inst.rm, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) {
+            return ChainedAffine { delta: pos_delta.get_or_panic(p0), parent: p0 };
+        }
+        let p1 = affine_parent_pos(inst.rm, b, cur_pos, old_nv, def_count, def_block, def_pos, early_read, pos_delta, pos_depth);
+        if p1 >= 0 and is_loop_inv_reg(inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) {
+            return ChainedAffine { delta: pos_delta.get_or_panic(p1), parent: p1 };
+        }
+        return none;
+    }
+    if inst.op == MOp::Sub and inst.rn != inst.rm {
+        let p0 = affine_parent_pos(inst.rn, b, cur_pos, old_nv, def_count, def_block, def_pos, early_read, pos_delta, pos_depth);
+        if p0 >= 0 and is_loop_inv_reg(inst.rm, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) {
+            return ChainedAffine { delta: pos_delta.get_or_panic(p0), parent: p0 };
+        }
+        return none;
+    }
+    if inst.op == MOp::AddImm or inst.op == MOp::SubImm {
+        let p0 = affine_parent_pos(inst.rn, b, cur_pos, old_nv, def_count, def_block, def_pos, early_read, pos_delta, pos_depth);
+        if p0 >= 0 {
+            return ChainedAffine { delta: pos_delta.get_or_panic(p0), parent: p0 };
+        }
+        return none;
+    }
+    if inst.op == MOp::LslImm and inst.imm > 0 and inst.imm < 63 {
+        let p0 = affine_parent_pos(inst.rn, b, cur_pos, old_nv, def_count, def_block, def_pos, early_read, pos_delta, pos_depth);
+        if p0 >= 0 {
+            return ChainedAffine { delta: wrapping_mul(pos_delta.get_or_panic(p0), 1 << inst.imm), parent: p0 };
+        }
+        return none;
+    }
+    if (inst.op == MOp::AddShift or inst.op == MOp::SubShift) and inst.imm >= 0 and inst.imm < 63 and inst.disp == 0 {
+        let p1 = affine_parent_pos(inst.rm, b, cur_pos, old_nv, def_count, def_block, def_pos, early_read, pos_delta, pos_depth);
+        if p1 >= 0 and is_loop_inv_reg(inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) {
+            let scaled = wrapping_mul(pos_delta.get_or_panic(p1), 1 << inst.imm);
+            let d = if inst.op == MOp::SubShift { wrapping_neg(scaled) } else { scaled };
+            return ChainedAffine { delta: d, parent: p1 };
+        }
+        return none;
+    }
+    return none;
+}
+
+fn find_or_emit_preheader_const(var mem_r: mem::Region, var func: MFunction, var preheader_insts: array::Array<MInst>, value: i64) -> i64 {
+    var index = 0;
+    while preheader_insts.at(index) |existing| {
+        index = index + 1;
+        if existing.op == MOp::MovImm and existing.imm == value {
+            return existing.rd;
+        }
+    }
+    let rd = func.new_vreg();
+    var mv = blank(MOp::MovImm);
+    mv.rd = rd;
+    mv.imm = value;
+    preheader_insts.push(var mem_r, mv);
+    return rd;
+}
+
+fn emit_affine_chain_preheader(
+    var mem_r: mem::Region,
+    var func: MFunction,
+    b: i64,
+    leaf_pos: i64,
+    pos_parent: array::Array<i64>,
+    var preheader_insts: array::Array<MInst>
+) -> i64 {
+    var chain = [4]i64{ 0, 0, 0, 0 };
+    var count = 0;
+    var cur = leaf_pos;
+    while cur >= 0 and count < 4 {
+        chain[count] = cur;
+        count = count + 1;
+        cur = pos_parent.get_or_panic(cur);
+    }
+    var prev_old = reg_none();
+    var prev_new = reg_none();
+    var idx = count - 1;
+    while idx >= 0 {
+        let pos = chain[idx];
+        var cloned = blank(MOp::Trap);
+        if func.blocks.at(b) |blk| {
+            cloned = blk.insts.get_or_panic(pos);
+        }
+        let orig_rd = cloned.rd;
+        if prev_old != reg_none() {
+            if cloned.rn == prev_old {
+                cloned.rn = prev_new;
+            }
+            if cloned.rm == prev_old {
+                cloned.rm = prev_new;
+            }
+            if cloned.ra == prev_old {
+                cloned.ra = prev_new;
+            }
+        }
+        let next_reg = func.new_vreg();
+        cloned.rd = next_reg;
+        preheader_insts.push(var mem_r, cloned);
+        prev_old = orig_rd;
+        prev_new = next_reg;
+        idx = idx - 1;
+    }
+    return prev_new;
 }
 
 fn loop_contains_any_div(func: MFunction, nb: i64, in_loop: array::Array<bool>) -> bool {

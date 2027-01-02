@@ -1658,3 +1658,276 @@ test "is_version_check_block recognizes unswitched .ver<digits>.check blocks and
         testing::expect(!has_ver2);
     }
 }
+
+test "unroll_short_loops folds zero-identity additions" {
+    region r(mem::page_backing()) {
+        var module = build_gemm_double_loop(var r, 16, stdtarget::Cpu::Baseline);
+        let function = module.functions.get_or_panic(0);
+        unroll_short_loops_in(var r, var module, function, stdtarget::Target::NativeDarwinArm64, true, false);
+        if verify_in_region(var r, module) |_| {
+            testing::fail("verified IR failed after unroll_short_loops_in zero-identity fold");
+        }
+        var has_zero_add = false;
+        var bi = 0;
+        while function_block_at(module, function, bi) |blk| {
+            bi = bi + 1;
+            var ii = 0;
+            while block_instr_at(module, blk, ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                if node.op == Op::Binary and module.names.is(node.operand, "+") and node.args.len() == 2 {
+                    let rhs = node.args.get_or_panic(1);
+                    if module.names.is(rhs.name, "%j_zero") {
+                        has_zero_add = true;
+                    }
+                }
+            }
+        }
+        testing::expect(!has_zero_add);
+    }
+}
+
+test "promote_vector_accumulators reuses existing invariant base and hoists alias check out of outer loop" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "void");
+        let function = module.functions.get_or_panic(0);
+        let a = vp_test_val(var r, var module, "%a", "[]f64");
+        let b = vp_test_val(var r, var module, "%b", "[]f64");
+        let c = vp_test_val(var r, var module, "%c", "[]f64");
+        let jj = vp_test_val(var r, var module, "%jj", "i64");
+        let kk = vp_test_val(var r, var module, "%kk", "i64");
+        vp_test_param(var r, var module, function, a);
+        vp_test_param(var r, var module, function, b);
+        vp_test_param(var r, var module, function, c);
+        vp_test_param(var r, var module, function, jj);
+        vp_test_param(var r, var module, function, kk);
+
+        let entry = entry_block(module);
+        let e_name = module.block_name(entry);
+        let oh_name = module.names.intern(var r, "outer.hdr");
+        let ob_name = module.names.intern(var r, "outer.body");
+        let kh_name = module.names.intern(var r, "k.hdr");
+        let kb_name = module.names.intern(var r, "k.body");
+        let ke_name = module.names.intern(var r, "k.exit");
+        let oe_name = module.names.intern(var r, "outer.exit");
+        let oh = module.add_block(var r, function, oh_name);
+        let ob = module.add_block(var r, function, ob_name);
+        let kh = module.add_block(var r, function, kh_name);
+        let kb = module.add_block(var r, function, kb_name);
+        let ke = module.add_block(var r, function, ke_name);
+        let oe = module.add_block(var r, function, oe_name);
+
+        let zero = vp_test_val(var r, var module, "%zero", "i64");
+        let one = vp_test_val(var r, var module, "%one", "i64");
+        let four = vp_test_val(var r, var module, "%four", "i64");
+        let eight = vp_test_val(var r, var module, "%eight", "i64");
+        let n512 = vp_test_val(var r, var module, "%n512", "i64");
+        let lit0 = module.names.intern_i64(var r, 0);
+        let lit1 = module.names.intern_i64(var r, 1);
+        let lit4 = module.names.intern_i64(var r, 4);
+        let lit8 = module.names.intern_i64(var r, 8);
+        let lit512 = module.names.intern_i64(var r, 512);
+        add_new_instr(var r, var module, entry, zero, Op::Const, empty_name(), lit0, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, one, Op::Const, empty_name(), lit1, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, four, Op::Const, empty_name(), lit4, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, eight, Op::Const, empty_name(), lit8, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, n512, Op::Const, empty_name(), lit512, 0, empty_value(), empty_value());
+        module.set_terminator(entry, jump_terminator(oh_name));
+
+        let plus = module.names.intern(var r, "+");
+        let mul = module.names.intern(var r, "*");
+        let lt = module.names.intern(var r, "<");
+
+        let i_val = vp_test_val(var r, var module, "%i", "i64");
+        let i_next = vp_test_val(var r, var module, "%i_next", "i64");
+        var i_phi = blank_instr_in(var r, i_val, Op::Phi, empty_name(), empty_name());
+        i_phi.incoming.push(var r, Incoming { block: e_name, value: zero });
+        i_phi.incoming.push(var r, Incoming { block: ke_name, value: i_next });
+        let _ = module.add_instr(var r, oh, move i_phi);
+        let o_cond = vp_test_val(var r, var module, "%ocond", "bool");
+        add_new_instr(var r, var module, oh, o_cond, Op::Binary, lt, empty_name(), 2, i_val, four);
+        module.set_terminator(oh, branch_terminator(o_cond, ob_name, oe_name));
+
+        let i_row = vp_test_val(var r, var module, "%i_row", "i64");
+        let c_base = vp_test_val(var r, var module, "%c_base", "i64");
+        let k_end = vp_test_val(var r, var module, "%k_end", "i64");
+        add_new_instr(var r, var module, ob, i_row, Op::Binary, mul, empty_name(), 2, i_val, n512);
+        add_new_instr(var r, var module, ob, c_base, Op::Binary, plus, empty_name(), 2, i_row, jj);
+        add_new_instr(var r, var module, ob, k_end, Op::Binary, plus, empty_name(), 2, kk, four);
+        module.set_terminator(ob, jump_terminator(kh_name));
+
+        let k_val = vp_test_val(var r, var module, "%k", "i64");
+        let k_next = vp_test_val(var r, var module, "%k_next", "i64");
+        var k_phi = blank_instr_in(var r, k_val, Op::Phi, empty_name(), empty_name());
+        k_phi.incoming.push(var r, Incoming { block: ob_name, value: kk });
+        k_phi.incoming.push(var r, Incoming { block: kb_name, value: k_next });
+        let _ = module.add_instr(var r, kh, move k_phi);
+        let k_cond = vp_test_val(var r, var module, "%kcond", "bool");
+        add_new_instr(var r, var module, kh, k_cond, Op::Binary, lt, empty_name(), 2, k_val, k_end);
+        module.set_terminator(kh, branch_terminator(k_cond, kb_name, ke_name));
+
+        let c_addr1 = vp_test_val(var r, var module, "%c_addr1", "i64");
+        let a_idx = vp_test_val(var r, var module, "%a_idx", "i64");
+        let a_s = vp_test_val(var r, var module, "%a_s", "f64");
+        let va = vp_test_val(var r, var module, "%va", "f64x8");
+        let b_row = vp_test_val(var r, var module, "%b_row", "i64");
+        let b_base = vp_test_val(var r, var module, "%b_base", "i64");
+        let b_addr1 = vp_test_val(var r, var module, "%b_addr1", "i64");
+        let vc0 = vp_test_val(var r, var module, "%vc0", "f64x8");
+        let vb0 = vp_test_val(var r, var module, "%vb0", "f64x8");
+        let vr0 = vp_test_val(var r, var module, "%vr0", "f64x8");
+        let vc1 = vp_test_val(var r, var module, "%vc1", "f64x8");
+        let vb1 = vp_test_val(var r, var module, "%vb1", "f64x8");
+        let vr1 = vp_test_val(var r, var module, "%vr1", "f64x8");
+        add_new_instr(var r, var module, kb, a_idx, Op::Binary, plus, empty_name(), 2, i_row, k_val);
+        add_new_instr(var r, var module, kb, a_s, Op::SliceIndex, empty_name(), empty_name(), 2, a, a_idx);
+        var splat = blank_instr_in(var r, va, Op::VectorNew, empty_name(), empty_name());
+        for 0..8 |_| {
+            splat.args.push(var r, a_s);
+        }
+        let _ = module.add_instr(var r, kb, move splat);
+        add_new_instr(var r, var module, kb, b_row, Op::Binary, mul, empty_name(), 2, k_val, n512);
+        add_new_instr(var r, var module, kb, b_base, Op::Binary, plus, empty_name(), 2, b_row, jj);
+        add_new_instr(var r, var module, kb, vc0, Op::VectorLoad, empty_name(), empty_name(), 2, c, c_base);
+        add_new_instr(var r, var module, kb, vb0, Op::VectorLoad, empty_name(), empty_name(), 2, b, b_base);
+        var fma0 = blank_instr_in(var r, vr0, Op::FloatFma, empty_name(), empty_name());
+        fma0.args.push(var r, va);
+        fma0.args.push(var r, vb0);
+        fma0.args.push(var r, vc0);
+        let _ = module.add_instr(var r, kb, move fma0);
+        var st0 = blank_instr_in(var r, empty_value(), Op::VectorStore, empty_name(), empty_name());
+        st0.args.push(var r, c);
+        st0.args.push(var r, c_base);
+        st0.args.push(var r, vr0);
+        let _ = module.add_instr(var r, kb, move st0);
+        add_new_instr(var r, var module, kb, c_addr1, Op::Binary, plus, empty_name(), 2, c_base, eight);
+        add_new_instr(var r, var module, kb, b_addr1, Op::Binary, plus, empty_name(), 2, b_base, eight);
+        add_new_instr(var r, var module, kb, vc1, Op::VectorLoad, empty_name(), empty_name(), 2, c, c_addr1);
+        add_new_instr(var r, var module, kb, vb1, Op::VectorLoad, empty_name(), empty_name(), 2, b, b_addr1);
+        var fma1 = blank_instr_in(var r, vr1, Op::FloatFma, empty_name(), empty_name());
+        fma1.args.push(var r, va);
+        fma1.args.push(var r, vb1);
+        fma1.args.push(var r, vc1);
+        let _ = module.add_instr(var r, kb, move fma1);
+        var st1 = blank_instr_in(var r, empty_value(), Op::VectorStore, empty_name(), empty_name());
+        st1.args.push(var r, c);
+        st1.args.push(var r, c_addr1);
+        st1.args.push(var r, vr1);
+        let _ = module.add_instr(var r, kb, move st1);
+        add_new_instr(var r, var module, kb, k_next, Op::Binary, plus, empty_name(), 2, k_val, one);
+        module.set_terminator(kb, jump_terminator(kh_name));
+
+        add_new_instr(var r, var module, ke, i_next, Op::Binary, plus, empty_name(), 2, i_val, one);
+        module.set_terminator(ke, jump_terminator(oh_name));
+        module.set_terminator(oe, return_terminator(empty_value()));
+
+        region scratch(r) {
+            testing::expect(promote_vector_accumulators_in(var r, var scratch, var module, function, stdtarget::Target::NativeDarwinArm64, true));
+        }
+        if verify_in_region(var r, module) |_| {
+            testing::fail("verified IR failed after promote_vector_accumulators_in");
+        }
+        var entry_slice_ptrs = 0;
+        var alias_slice_ptrs = 0;
+        var load_reuses_c_base = false;
+        var load_has_bbase = false;
+        var bi = 0;
+        while function_block_at(module, function, bi) |blk| {
+            bi = bi + 1;
+            let bname = module.block_name(blk);
+            var ii = 0;
+            while block_instr_at(module, blk, ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                if same_name(bname, e_name) and node.op == Op::SlicePtr {
+                    entry_slice_ptrs = entry_slice_ptrs + 1;
+                }
+                if module.names.is(bname, "vp1.alias") and node.op == Op::SlicePtr {
+                    alias_slice_ptrs = alias_slice_ptrs + 1;
+                }
+                if module.names.is(bname, "vp1.load") {
+                    if node.op == Op::VectorLoad and node.args.len() == 2 and same_name(node.args.get_or_panic(1).name, c_base.name) {
+                        load_reuses_c_base = true;
+                    }
+                    if node.op == Op::Binary {
+                        let rtext = name_text(module.names, node.result.name);
+                        if mem::starts_with(rtext.as_bytes(), "%vp1.bbase") {
+                            load_has_bbase = true;
+                        }
+                    }
+                }
+            }
+        }
+        testing::expect_equal<i64>(3, entry_slice_ptrs);
+        testing::expect_equal<i64>(0, alias_slice_ptrs);
+        testing::expect(load_reuses_c_base);
+        testing::expect(!load_has_bbase);
+    }
+}
+
+test "store_scalar scalarizes struct literal slice store containing nested scalar structs" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "void");
+        let i64_ty = module.names.intern(var r, "i64");
+        let u64_ty = module.names.intern(var r, "u64");
+        let span_ty = module.names.intern(var r, "Span");
+        let slot_ty = module.names.intern(var r, "Slot");
+        let f_start = module.names.intern(var r, "start");
+        let f_len = module.names.intern(var r, "len");
+        let f_a = module.names.intern(var r, "a");
+        let f_b = module.names.intern(var r, "b");
+        let f_hash = module.names.intern(var r, "hash");
+        let f_count = module.names.intern(var r, "count");
+        var span_fields = array::new<Field>(var r);
+        span_fields.push(var r, Field { name: f_start, type_name: i64_ty });
+        span_fields.push(var r, Field { name: f_len, type_name: i64_ty });
+        let _ = module.structs.put(var r, "Span", Struct { name: span_ty, fields: move span_fields });
+        var slot_fields = array::new<Field>(var r);
+        slot_fields.push(var r, Field { name: f_a, type_name: span_ty });
+        slot_fields.push(var r, Field { name: f_b, type_name: span_ty });
+        slot_fields.push(var r, Field { name: f_hash, type_name: u64_ty });
+        slot_fields.push(var r, Field { name: f_count, type_name: i64_ty });
+        let _ = module.structs.put(var r, "Slot", Struct { name: slot_ty, fields: move slot_fields });
+
+        let function = module.functions.get_or_panic(0);
+        let slots = vp_test_val(var r, var module, "%slots", "[]Slot");
+        let idx = vp_test_val(var r, var module, "%idx", "i64");
+        let sa = vp_test_val(var r, var module, "%sa", "Span");
+        let sb = vp_test_val(var r, var module, "%sb", "Span");
+        let h = vp_test_val(var r, var module, "%h", "u64");
+        let c = vp_test_val(var r, var module, "%c", "i64");
+        vp_test_param(var r, var module, function, slots);
+        vp_test_param(var r, var module, function, idx);
+        vp_test_param(var r, var module, function, sa);
+        vp_test_param(var r, var module, function, sb);
+        vp_test_param(var r, var module, function, h);
+        vp_test_param(var r, var module, function, c);
+
+        let entry = entry_block(module);
+        let lit = vp_test_val(var r, var module, "%lit", "Slot");
+        var snew = blank_instr_in(var r, lit, Op::StructNew, empty_name(), empty_name());
+        snew.fields.push(var r, FieldArg { name: f_a, value: sa });
+        snew.fields.push(var r, FieldArg { name: f_b, value: sb });
+        snew.fields.push(var r, FieldArg { name: f_hash, value: h });
+        snew.fields.push(var r, FieldArg { name: f_count, value: c });
+        let _ = module.add_instr(var r, entry, move snew);
+        var sst = blank_instr_in(var r, empty_value(), Op::SliceStore, empty_name(), empty_name());
+        sst.args.push(var r, slots);
+        sst.args.push(var r, idx);
+        sst.args.push(var r, lit);
+        let _ = module.add_instr(var r, entry, move sst);
+        module.set_terminator(entry, return_terminator(empty_value()));
+
+        region pass_r(r) {
+            region scratch(pass_r) {
+                var used = empty_live_values(var pass_r);
+                let _ = scalarize_slice_store_updates(var r, var scratch, var pass_r, var module, function, var used);
+            }
+        }
+        if verify_in_region(var r, module) |_| {
+            testing::fail("verified IR failed after store_scalar nested struct literal rewrite");
+        }
+        testing::expect_equal<i64>(0, bounds_test_count_op(module, function, Op::SliceStore));
+        testing::expect_equal<i64>(4, bounds_test_count_op(module, function, Op::FieldRefSet));
+    }
+}

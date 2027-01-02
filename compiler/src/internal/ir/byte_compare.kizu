@@ -389,7 +389,11 @@ fn next_prefix_site(module: Module, function: Function) -> i64 {
 }
 
 fn rewrite_prefix_match_loops_in(var r: mem::Region, var module: Module, function: Function) -> void {
-    if function_block_count(module, function) < 4 or !has_two_byte_slice_indexes(module, function) {
+    if function_block_count(module, function) < 4 {
+        return;
+    }
+    extend_short_byte_compares_in(var r, var module, function);
+    if !has_two_byte_slice_indexes(module, function) {
         return;
     }
     var site = next_prefix_site(module, function);
@@ -1400,5 +1404,346 @@ fn emit_prefix_match_swar(
         pos = pos + 1;
     }
     set_function_blocks(var r, var module, function, ordered);
+    return;
+}
+
+struct ShortByteCompareSite {
+    entry_pos: i64,
+    wordcmp_pos: i64,
+    fallback_pos: i64,
+    equal_pos: i64,
+    mismatch_pos: i64,
+    limit: Value,
+    left_slice: Value,
+    right_slice: Value,
+}
+
+fn next_short_compare_site(module: Module, function: Function) -> i64 {
+    var next = 1;
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        let text = name_text(module.names, module.block_name(block));
+        let bytes = text.as_bytes();
+        if mem::starts_with(bytes, "sc") {
+            var pos = 2;
+            while pos < mem::len(bytes) and bytes[pos] >= '0' and bytes[pos] <= '9' {
+                pos = pos + 1;
+            }
+            if pos > 2 and pos < mem::len(bytes) and bytes[pos] == '.' {
+                if parse_i64(bytes[2..pos]) |site| {
+                    if site >= next {
+                        next = site + 1;
+                    }
+                }
+            }
+        }
+    }
+    return next;
+}
+
+fn match_short_byte_compare_site(
+    var scratch: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    defs: map::Map<i64, Instr>,
+    entry_pos: i64
+) -> ?ShortByteCompareSite {
+    let entry_block = blocks.block_at(entry_pos);
+    let term = module.block_terminator(entry_block);
+    if term.op != TermOp::Branch or is_empty(term.cond.name) or same_name(term.target, term.else_target) {
+        return null;
+    }
+    let wname_text = name_text(module.names, term.target);
+    if !bytes_contain(wname_text.as_bytes(), "wordcompare") {
+        return null;
+    }
+    let fname_text = name_text(module.names, term.else_target);
+    if mem::starts_with(fname_text.as_bytes(), "sc") and bytes_contain(fname_text.as_bytes(), ".check4") {
+        return null;
+    }
+    let wordcmp_pos = blocks.position_of(term.target) orelse return null;
+    let fallback_pos = blocks.position_of(term.else_target) orelse return null;
+    let fits_instr = defs.get(name_id(term.cond.name)) orelse return null;
+    let fits_node = module.instrs.at(fits_instr.node);
+    if fits_node.op != Op::Binary or !module.names.is(fits_node.operand, "<=") or fits_node.args.len() != 2 {
+        return null;
+    }
+    let dist_val = fits_node.args.get_or_panic(0);
+    let max_val = fits_node.args.get_or_panic(1);
+    let max_instr = defs.get(name_id(max_val.name)) orelse return null;
+    let max_node = module.instrs.at(max_instr.node);
+    if max_node.op != Op::Const or !module.names.is(max_node.result.type_name, "u64") or !module.names.is(max_node.immediate, "8") {
+        return null;
+    }
+    let dist_instr = defs.get(name_id(dist_val.name)) orelse return null;
+    let dist_node = module.instrs.at(dist_instr.node);
+    if dist_node.op != Op::Cast or dist_node.args.len() != 1 or !module.names.is(dist_node.result.type_name, "u64") {
+        return null;
+    }
+    let tail_val = dist_node.args.get_or_panic(0);
+    let tail_instr = defs.get(name_id(tail_val.name)) orelse return null;
+    let tail_node = module.instrs.at(tail_instr.node);
+    if tail_node.op != Op::Binary or !module.names.is(tail_node.operand, "-") or tail_node.args.len() != 2 {
+        return null;
+    }
+    let limit = tail_node.args.get_or_panic(0);
+    let width_val = tail_node.args.get_or_panic(1);
+    if !module.names.is(limit.type_name, "i64") {
+        return null;
+    }
+    let width_instr = defs.get(name_id(width_val.name)) orelse return null;
+    let width_node = module.instrs.at(width_instr.node);
+    if width_node.op != Op::Const or !module.names.is(width_node.result.type_name, "i64") or !module.names.is(width_node.immediate, "8") {
+        return null;
+    }
+    let wordcmp_block = blocks.block_at(wordcmp_pos);
+    let wterm = module.block_terminator(wordcmp_block);
+    if wterm.op != TermOp::Branch or same_name(wterm.target, wterm.else_target) {
+        return null;
+    }
+    let equal_pos = blocks.position_of(wterm.target) orelse return null;
+    let mismatch_pos = blocks.position_of(wterm.else_target) orelse return null;
+    var wordcmp_defs = map::new<i64, bool>(var scratch);
+    var left_slice = empty_value();
+    var right_slice = empty_value();
+    var ptr_count = 0;
+    var ii = 0;
+    while block_instr_at(module, wordcmp_block, ii) |instr| {
+        ii = ii + 1;
+        let node = module.instrs.at(instr.node);
+        if !is_empty(node.result.name) {
+            let _ = wordcmp_defs.put(var scratch, name_id(node.result.name), true);
+        }
+        if node.op == Op::SlicePtr and node.args.len() == 1 {
+            let sl = node.args.get_or_panic(0);
+            if !module.names.is(sl.type_name, "[]u8") {
+                return null;
+            }
+            if ptr_count == 0 {
+                left_slice = sl;
+            } else if ptr_count == 1 {
+                right_slice = sl;
+            }
+            ptr_count = ptr_count + 1;
+        }
+    }
+    if ptr_count != 2 or is_empty(left_slice.name) or is_empty(right_slice.name) {
+        return null;
+    }
+    if wordcmp_defs.contains(name_id(left_slice.name)) or wordcmp_defs.contains(name_id(right_slice.name)) {
+        return null;
+    }
+    let wordcmp_name = blocks.name_at(wordcmp_pos);
+    let eq_blk = blocks.block_at(equal_pos);
+    ii = 0;
+    while block_instr_at(module, eq_blk, ii) |instr| {
+        ii = ii + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        if loop_phi_input(module, instr, wordcmp_name) |inc_v| {
+            if !is_empty(inc_v.name) and wordcmp_defs.contains(name_id(inc_v.name)) {
+                return null;
+            }
+        }
+    }
+    let mis_blk = blocks.block_at(mismatch_pos);
+    ii = 0;
+    while block_instr_at(module, mis_blk, ii) |instr| {
+        ii = ii + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        if loop_phi_input(module, instr, wordcmp_name) |inc_v| {
+            if !is_empty(inc_v.name) and wordcmp_defs.contains(name_id(inc_v.name)) {
+                return null;
+            }
+        }
+    }
+    return ShortByteCompareSite {
+        entry_pos: entry_pos,
+        wordcmp_pos: wordcmp_pos,
+        fallback_pos: fallback_pos,
+        equal_pos: equal_pos,
+        mismatch_pos: mismatch_pos,
+        limit: limit,
+        left_slice: left_slice,
+        right_slice: right_slice,
+    };
+}
+
+fn emit_short_word_compare_block(
+    var r: mem::Region,
+    var module: Module,
+    var w: VersionWriter,
+    block: Block,
+    left_slice: Value,
+    right_slice: Value,
+    tail: Value,
+    word: []u8,
+    pointer: []u8,
+    equal_name: Name,
+    mismatch_name: Name
+) -> void {
+    let left = w.fresh(var r, var module, "left", "ptr<const u8>");
+    let right = w.fresh(var r, var module, "right", "ptr<const u8>");
+    add_new_instr(var r, var module, block, left, Op::SlicePtr, empty_name(), empty_name(), 1, left_slice, empty_value());
+    add_new_instr(var r, var module, block, right, Op::SlicePtr, empty_name(), empty_name(), 1, right_slice, empty_value());
+    let left_tail = w.fresh(var r, var module, "lefttail", "ptr<const u8>");
+    let right_tail = w.fresh(var r, var module, "righttail", "ptr<const u8>");
+    add_new_instr(var r, var module, block, left_tail, Op::PtrOffset, empty_name(), empty_name(), 2, left, tail);
+    add_new_instr(var r, var module, block, right_tail, Op::PtrOffset, empty_name(), empty_name(), 2, right, tail);
+    let first = w.compare_word(var r, var module, block, left, right, word, pointer);
+    let last = w.compare_word(var r, var module, block, left_tail, right_tail, word, pointer);
+    let different = w.scan_binary(var r, var module, block, "different", "|", word, first, last);
+    let zero = w.fresh(var r, var module, "zero", word);
+    let zero_lit = module.names.intern(var r, "0");
+    add_new_instr(var r, var module, block, zero, Op::Const, empty_name(), zero_lit, 0, empty_value(), empty_value());
+    let equal = w.scan_binary(var r, var module, block, "same", "==", "bool", different, zero);
+    module.set_terminator(block, branch_terminator(equal, equal_name, mismatch_name));
+    return;
+}
+
+fn add_short_compare_exit_phis(
+    var r: mem::Region,
+    var module: Module,
+    exit_block: Block,
+    wordcmp_name: Name,
+    cmp4_name: Name,
+    cmp2_name: Name
+) -> void {
+    var ii = 0;
+    while block_instr_at(module, exit_block, ii) |instr| {
+        ii = ii + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        if loop_phi_input(module, instr, wordcmp_name) |inc_v| {
+            module.add_incoming(var r, instr, cmp4_name, inc_v);
+            module.add_incoming(var r, instr, cmp2_name, inc_v);
+        }
+    }
+    return;
+}
+
+fn extend_short_byte_compares_in(var r: mem::Region, var module: Module, function: Function) -> void {
+    var site = next_short_compare_site(module, function);
+    var rounds = 0;
+    while rounds < 8 {
+        rounds = rounds + 1;
+        var rewrote = false;
+        region round_r(r) {
+            let blocks = block_index(var round_r, module, function);
+            let defs = instr_definitions(var round_r, module, function);
+            var pos = 0;
+            while pos < blocks.len() {
+                let cur = pos;
+                pos = pos + 1;
+                region try_r(round_r) {
+                    if match_short_byte_compare_site(var try_r, module, blocks, defs, cur) |found| {
+                        var spelled = string::from_bytes(var try_r, "sc");
+                        append_i64(var try_r, var spelled, site);
+                        spelled.append_byte(var try_r, '.');
+                        let prefix = module.names.intern(var r, spelled.as_bytes());
+                        var w = VersionWriter {
+                            prefix: prefix,
+                            hoisted: map::new<i64, Value>(var r),
+                            shifted: map::new<i64, Value>(var r),
+                            next: 0
+                        };
+                        let entry_blk = blocks.block_at(found.entry_pos);
+                        let entry_name = blocks.name_at(found.entry_pos);
+                        let wordcmp_name = blocks.name_at(found.wordcmp_pos);
+                        let fallback_blk = blocks.block_at(found.fallback_pos);
+                        let fallback_name = blocks.name_at(found.fallback_pos);
+                        let equal_blk = blocks.block_at(found.equal_pos);
+                        let equal_name = blocks.name_at(found.equal_pos);
+                        let mismatch_blk = blocks.block_at(found.mismatch_pos);
+                        let mismatch_name = blocks.name_at(found.mismatch_pos);
+
+                        let check4_name = prefix_block_name(var r, var module, prefix, "check4");
+                        let cmp4_name = prefix_block_name(var r, var module, prefix, "cmp4");
+                        let check2_name = prefix_block_name(var r, var module, prefix, "check2");
+                        let cmp2_name = prefix_block_name(var r, var module, prefix, "cmp2");
+                        let check4 = new_detached_block(var r, var module, check4_name);
+                        let cmp4 = new_detached_block(var r, var module, cmp4_name);
+                        let check2 = new_detached_block(var r, var module, check2_name);
+                        let cmp2 = new_detached_block(var r, var module, cmp2_name);
+
+                        let w4 = w.emit_const_i64(var r, var module, check4, "w4", 4);
+                        let tail4 = w.scan_binary(var r, var module, check4, "tail4", "-", "i64", found.limit, w4);
+                        let dist4 = w.emit_cast_u64(var r, var module, check4, "dist4", tail4);
+                        let max4 = w.emit_const_u64(var r, var module, check4, "max4", 3);
+                        let fits4 = w.scan_binary(var r, var module, check4, "fits4", "<=", "bool", dist4, max4);
+                        module.set_terminator(check4, branch_terminator(fits4, cmp4_name, check2_name));
+
+                        emit_short_word_compare_block(
+                            var r, var module, var w, cmp4, found.left_slice, found.right_slice,
+                            tail4, "u32", "ptr<const u32>", equal_name, mismatch_name
+                        );
+
+                        let w2 = w.emit_const_i64(var r, var module, check2, "w2", 2);
+                        let tail2 = w.scan_binary(var r, var module, check2, "tail2", "-", "i64", found.limit, w2);
+                        let dist2 = w.emit_cast_u64(var r, var module, check2, "dist2", tail2);
+                        let max2 = w.emit_const_u64(var r, var module, check2, "max2", 1);
+                        let fits2 = w.scan_binary(var r, var module, check2, "fits2", "<=", "bool", dist2, max2);
+                        module.set_terminator(check2, branch_terminator(fits2, cmp2_name, fallback_name));
+
+                        emit_short_word_compare_block(
+                            var r, var module, var w, cmp2, found.left_slice, found.right_slice,
+                            tail2, "u16", "ptr<const u16>", equal_name, mismatch_name
+                        );
+
+                        var entry_term = module.block_terminator(entry_blk);
+                        entry_term.else_target = check4_name;
+                        module.set_terminator(entry_blk, entry_term);
+
+                        var fi = 0;
+                        while block_instr_at(module, fallback_blk, fi) |finstr| {
+                            fi = fi + 1;
+                            if module.instr_op(finstr) != Op::Phi {
+                                break;
+                            }
+                            if module.instrs.at_mut(finstr.node) |pnode| {
+                                var inc_i = 0;
+                                while inc_i < pnode.incoming.len() {
+                                    var inc = pnode.incoming.get_or_panic(inc_i);
+                                    if same_name(inc.block, entry_name) {
+                                        inc.block = check2_name;
+                                        pnode.incoming[inc_i] = inc;
+                                    }
+                                    inc_i = inc_i + 1;
+                                }
+                            }
+                        }
+
+                        add_short_compare_exit_phis(var r, var module, equal_blk, wordcmp_name, cmp4_name, cmp2_name);
+                        add_short_compare_exit_phis(var r, var module, mismatch_blk, wordcmp_name, cmp4_name, cmp2_name);
+
+                        var ordered = array::new<Block>(var try_r);
+                        var oi = 0;
+                        while oi < blocks.len() {
+                            ordered.push(var try_r, blocks.block_at(oi));
+                            if oi == found.entry_pos {
+                                ordered.push(var try_r, check4);
+                                ordered.push(var try_r, cmp4);
+                                ordered.push(var try_r, check2);
+                                ordered.push(var try_r, cmp2);
+                            }
+                            oi = oi + 1;
+                        }
+                        set_function_blocks(var r, var module, function, ordered);
+                        site = site + 1;
+                        rewrote = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !rewrote {
+            break;
+        }
+    }
     return;
 }
