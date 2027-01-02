@@ -135,6 +135,15 @@ pub struct SharedIrMeta {
     unions: array::Array<FlatUnion>,
     union_variants: array::Array<UnionVariant>,
     union_by_name: map::Map<[]u8, i64>,
+    type_slot_by_gid: array::Array<i64>,
+    type_slot_count: i64,
+    struct_by_type_slot: array::Array<i64>,
+    enum_by_type_slot: array::Array<i64>,
+    error_set_by_type_slot: array::Array<i64>,
+    union_by_type_slot: array::Array<i64>,
+    type_edge_starts: array::Array<i64>,
+    type_edge_lens: array::Array<i64>,
+    type_edges: array::Array<Name>,
     headers: array::Array<FlatFuncHeader>,
     func_by_name_id: array::Array<i64>,
     header_params: array::Array<Param>,
@@ -398,6 +407,110 @@ fn flatten_enum_map(
     return;
 }
 
+fn push_parsed_type_edge(
+    var r: mem::Region,
+    type_name_by_text: map::Map<[]u8, Name>,
+    bytes: []u8,
+    var edges: array::Array<Name>
+) -> void {
+    if mem::len(bytes) == 0 {
+        return;
+    }
+    if type_name_by_text.get(bytes) |gname| {
+        edges.push(var r, gname);
+    }
+    return;
+}
+
+fn collect_parsed_type_edges(
+    var r: mem::Region,
+    type_name_by_text: map::Map<[]u8, Name>,
+    bytes: []u8,
+    var edges: array::Array<Name>
+) -> void {
+    let blen = mem::len(bytes);
+    if blen == 0 {
+        return;
+    }
+    if mem::starts_with(bytes, "&var ") {
+        push_parsed_type_edge(var r, type_name_by_text, bytes[5..blen], var edges);
+    } else if mem::starts_with(bytes, "const ") {
+        push_parsed_type_edge(var r, type_name_by_text, bytes[6..blen], var edges);
+    } else if bytes[0] == '&' {
+        push_parsed_type_edge(var r, type_name_by_text, bytes[1..blen], var edges);
+    } else if mem::starts_with(bytes, "?ptr<const ") and bytes[blen - 1] == '>' {
+        push_parsed_type_edge(var r, type_name_by_text, bytes[1..blen], var edges);
+        push_parsed_type_edge(var r, type_name_by_text, bytes[11..blen - 1], var edges);
+    } else if mem::starts_with(bytes, "?ptr<") and bytes[blen - 1] == '>' {
+        push_parsed_type_edge(var r, type_name_by_text, bytes[1..blen], var edges);
+        push_parsed_type_edge(var r, type_name_by_text, bytes[5..blen - 1], var edges);
+    } else if bytes[0] == '?' {
+        push_parsed_type_edge(var r, type_name_by_text, bytes[1..blen], var edges);
+    } else if mem::starts_with(bytes, "ptr<const ") and bytes[blen - 1] == '>' {
+        push_parsed_type_edge(var r, type_name_by_text, bytes[10..blen - 1], var edges);
+    } else if mem::starts_with(bytes, "ptr<") and bytes[blen - 1] == '>' {
+        push_parsed_type_edge(var r, type_name_by_text, bytes[4..blen - 1], var edges);
+    } else if mem::starts_with(bytes, "[]") {
+        push_parsed_type_edge(var r, type_name_by_text, bytes[2..blen], var edges);
+    } else if bytes[0] == '[' {
+        for 1..blen |ci| {
+            if bytes[ci] == ']' {
+                push_parsed_type_edge(var r, type_name_by_text, bytes[ci + 1..blen], var edges);
+                break;
+            }
+        }
+    }
+    for 0..blen |bi| {
+        if bytes[bi] == '!' {
+            push_parsed_type_edge(var r, type_name_by_text, bytes[0..bi], var edges);
+            push_parsed_type_edge(var r, type_name_by_text, bytes[bi + 1..blen], var edges);
+            break;
+        }
+    }
+    if bytes[blen - 1] == '>' {
+        var open = 0 - 1;
+        for 0..blen |bi| {
+            if bytes[bi] == '<' {
+                open = bi;
+                break;
+            }
+        }
+        if open >= 0 and open + 1 < blen - 1 {
+            var depth = 0;
+            var seg_start = open + 1;
+            var bi = open + 1;
+            while bi < blen - 1 {
+                let ch = bytes[bi];
+                if ch == '<' or ch == '(' or ch == '[' {
+                    depth = depth + 1;
+                } else if ch == '>' or ch == ')' or ch == ']' {
+                    if depth > 0 {
+                        depth = depth - 1;
+                    }
+                } else if ch == ',' and depth == 0 {
+                    var trim_s = seg_start;
+                    while trim_s < bi and bytes[trim_s] == ' ' {
+                        trim_s = trim_s + 1;
+                    }
+                    if trim_s < bi {
+                        push_parsed_type_edge(var r, type_name_by_text, bytes[trim_s..bi], var edges);
+                    }
+                    seg_start = bi + 1;
+                }
+                bi = bi + 1;
+            }
+            var trim_s = seg_start;
+            while trim_s < blen - 1 and bytes[trim_s] == ' ' {
+                trim_s = trim_s + 1;
+            }
+            if trim_s < blen - 1 {
+                push_parsed_type_edge(var r, type_name_by_text, bytes[trim_s..blen - 1], var edges);
+            }
+        }
+    }
+    return;
+}
+
 fn build_ir_meta(
     var r: mem::Region,
     module: Module,
@@ -566,6 +679,54 @@ fn build_ir_meta(
         let entry = module.const_data.get_or_panic(ci);
         let _ = const_data_ids.put(var r, name_id(entry.name), true);
     }
+    var type_slot_by_gid = array::with_capacity<i64>(var r, limit);
+    for 0..limit |_id| {
+        type_slot_by_gid.push(var r, 0 - 1);
+    }
+    var struct_by_type_slot = array::new<i64>(var r);
+    var enum_by_type_slot = array::new<i64>(var r);
+    var error_set_by_type_slot = array::new<i64>(var r);
+    var union_by_type_slot = array::new<i64>(var r);
+    var type_edge_starts = array::new<i64>(var r);
+    var type_edge_lens = array::new<i64>(var r);
+    var type_edges = array::new<Name>(var r);
+    {
+        let all_nbytes = name_bytes.as_bytes();
+        for 1..limit |id| {
+            let ns = name_starts.get_or_panic(id);
+            let nl = name_lens.get_or_panic(id);
+            let bytes = all_nbytes[ns..ns + nl];
+            if !is_candidate_type_name(bytes) {
+                continue;
+            }
+            let sidx = struct_by_name.get(bytes) orelse (0 - 1);
+            let eidx = enum_by_name.get(bytes) orelse (0 - 1);
+            let esidx = error_set_by_name.get(bytes) orelse (0 - 1);
+            let uidx = union_by_name.get(bytes) orelse (0 - 1);
+            var has_c = false;
+            if module.has_constrained_types {
+                if module.constraint_by_id.get(id) |cidx| {
+                    if cidx >= 0 {
+                        has_c = true;
+                    }
+                }
+            }
+            let estart = type_edges.len();
+            collect_parsed_type_edges(var r, type_name_by_text, bytes, var type_edges);
+            let elen = type_edges.len() - estart;
+            if sidx >= 0 or eidx >= 0 or esidx >= 0 or uidx >= 0 or has_c or elen > 0 {
+                let slot = struct_by_type_slot.len();
+                type_slot_by_gid[id] = slot;
+                struct_by_type_slot.push(var r, sidx);
+                enum_by_type_slot.push(var r, eidx);
+                error_set_by_type_slot.push(var r, esidx);
+                union_by_type_slot.push(var r, uidx);
+                type_edge_starts.push(var r, estart);
+                type_edge_lens.push(var r, elen);
+            }
+        }
+    }
+    let type_slot_count = struct_by_type_slot.len();
     return SharedIrMeta {
         name_bytes: move name_bytes,
         name_starts: move name_starts,
@@ -595,6 +756,15 @@ fn build_ir_meta(
         unions: move unions,
         union_variants: move union_variants,
         union_by_name: move union_by_name,
+        type_slot_by_gid: move type_slot_by_gid,
+        type_slot_count: type_slot_count,
+        struct_by_type_slot: move struct_by_type_slot,
+        enum_by_type_slot: move enum_by_type_slot,
+        error_set_by_type_slot: move error_set_by_type_slot,
+        union_by_type_slot: move union_by_type_slot,
+        type_edge_starts: move type_edge_starts,
+        type_edge_lens: move type_edge_lens,
+        type_edges: move type_edges,
         headers: move headers,
         func_by_name_id: move func_by_name_id,
         header_params: move header_params,
@@ -782,19 +952,66 @@ pub fn fill_batch_ir_ctx_order(
     return;
 }
 
+fn g2l_get(g2l_map: map::Map<i64, Name>, g2l_vec: array::Array<Name>, gid: i64) -> ?Name {
+    if gid <= 0 {
+        return null;
+    }
+    if gid < g2l_vec.len() {
+        let existing = g2l_vec.get_or_panic(gid);
+        if !is_empty(existing) {
+            return existing;
+        }
+        return null;
+    }
+    return g2l_map.get(gid);
+}
+
+fn g2l_put(
+    var r: mem::Region,
+    var g2l_map: map::Map<i64, Name>,
+    var g2l_vec: array::Array<Name>,
+    gid: i64,
+    loc: Name
+) -> void {
+    if gid > 0 and gid < g2l_vec.len() {
+        g2l_vec[gid] = loc;
+        return;
+    }
+    let _ = g2l_map.put(var r, gid, loc);
+    return;
+}
+
+fn enqueue_type_if_interesting(
+    var r: mem::Region,
+    meta: SharedIrMeta,
+    gname: Name,
+    visited_types: array::Array<bool>,
+    var type_queue: array::Array<Name>
+) -> void {
+    let gid = name_id(gname);
+    if gid > 0 and gid < meta.type_slot_by_gid.len() {
+        let slot = meta.type_slot_by_gid.get_or_panic(gid);
+        if slot >= 0 and !visited_types.get_or_panic(slot) {
+            type_queue.push(var r, gname);
+        }
+    }
+    return;
+}
+
 fn map_snap_name(
     var r: mem::Region,
     meta: SharedIrMeta,
     global_name: Name,
     var local_module: Module,
     var global_to_local: map::Map<i64, Name>,
+    var global_to_local_vec: array::Array<Name>,
     var local_to_global: array::Array<Name>
 ) -> Name {
     let gid = name_id(global_name);
     if gid <= 0 {
         return empty_name();
     }
-    if global_to_local.get(gid) |existing| {
+    if g2l_get(global_to_local, global_to_local_vec, gid) |existing| {
         return existing;
     }
     let bytes = meta_name_bytes(meta, global_name);
@@ -804,7 +1021,7 @@ fn map_snap_name(
         local_to_global.push(var r, empty_name());
     }
     local_to_global[lid] = global_name;
-    let _ = global_to_local.put(var r, gid, loc);
+    g2l_put(var r, var global_to_local, var global_to_local_vec, gid, loc);
     return loc;
 }
 
@@ -814,15 +1031,15 @@ fn map_snap_value(
     val: Value,
     var local_module: Module,
     var global_to_local: map::Map<i64, Name>,
+    var global_to_local_vec: array::Array<Name>,
     var local_to_global: array::Array<Name>,
+    visited_types: array::Array<bool>,
     var type_queue: array::Array<Name>
 ) -> Value {
-    if !is_empty(val.type_name) {
-        type_queue.push(var r, val.type_name);
-    }
+    enqueue_type_if_interesting(var r, meta, val.type_name, visited_types, var type_queue);
     return Value {
-        name: map_snap_name(var r, meta, val.name, var local_module, var global_to_local, var local_to_global),
-        type_name: map_snap_name(var r, meta, val.type_name, var local_module, var global_to_local, var local_to_global)
+        name: map_snap_name(var r, meta, val.name, var local_module, var global_to_local, var global_to_local_vec, var local_to_global),
+        type_name: map_snap_name(var r, meta, val.type_name, var local_module, var global_to_local, var global_to_local_vec, var local_to_global)
     };
 }
 
@@ -832,36 +1049,17 @@ fn map_snap_param(
     param: Param,
     var local_module: Module,
     var global_to_local: map::Map<i64, Name>,
+    var global_to_local_vec: array::Array<Name>,
     var local_to_global: array::Array<Name>,
+    visited_types: array::Array<bool>,
     var type_queue: array::Array<Name>
 ) -> Param {
-    if !is_empty(param.type_name) {
-        type_queue.push(var r, param.type_name);
-    }
+    enqueue_type_if_interesting(var r, meta, param.type_name, visited_types, var type_queue);
     return Param {
-        name: map_snap_name(var r, meta, param.name, var local_module, var global_to_local, var local_to_global),
-        type_name: map_snap_name(var r, meta, param.type_name, var local_module, var global_to_local, var local_to_global),
+        name: map_snap_name(var r, meta, param.name, var local_module, var global_to_local, var global_to_local_vec, var local_to_global),
+        type_name: map_snap_name(var r, meta, param.type_name, var local_module, var global_to_local, var global_to_local_vec, var local_to_global),
         passing: param.passing
     };
-}
-
-fn enqueue_type_bytes(
-    var r: mem::Region,
-    meta: SharedIrMeta,
-    bytes: []u8,
-    var local_module: Module,
-    var global_to_local: map::Map<i64, Name>,
-    var local_to_global: array::Array<Name>,
-    var type_queue: array::Array<Name>
-) -> void {
-    if mem::len(bytes) == 0 {
-        return;
-    }
-    if meta.type_name_by_text.get(bytes) |gname| {
-        let _ = map_snap_name(var r, meta, gname, var local_module, var global_to_local, var local_to_global);
-        type_queue.push(var r, gname);
-    }
-    return;
 }
 
 fn hydrate_enum_into(
@@ -871,6 +1069,7 @@ fn hydrate_enum_into(
     key: []u8,
     var local_module: Module,
     var global_to_local: map::Map<i64, Name>,
+    var global_to_local_vec: array::Array<Name>,
     var local_to_global: array::Array<Name>,
     is_error_set: bool
 ) -> void {
@@ -886,10 +1085,10 @@ fn hydrate_enum_into(
     var origins = array::with_capacity<Name>(var r, flat.origins_len);
     for 0..flat.origins_len |i| {
         let orig = meta.enum_origins.get_or_panic(flat.origins_start + i);
-        let mapped_orig = map_snap_name(var r, meta, orig, var local_module, var global_to_local, var local_to_global);
+        let mapped_orig = map_snap_name(var r, meta, orig, var local_module, var global_to_local, var global_to_local_vec, var local_to_global);
         origins.push(var r, mapped_orig);
     }
-    let mapped_name = map_snap_name(var r, meta, flat.name, var local_module, var global_to_local, var local_to_global);
+    let mapped_name = map_snap_name(var r, meta, flat.name, var local_module, var global_to_local, var global_to_local_vec, var local_to_global);
     let item = Enum { name: mapped_name, tags: move tags, origins: move origins };
     if is_error_set {
         let _ = local_module.error_sets.put(var r, key, move item);
@@ -904,139 +1103,78 @@ fn hydrate_type_closure(
     meta: SharedIrMeta,
     var local_module: Module,
     var global_to_local: map::Map<i64, Name>,
+    var global_to_local_vec: array::Array<Name>,
     var local_to_global: array::Array<Name>,
-    var visited: map::Map<i64, bool>,
+    var visited: array::Array<bool>,
     var type_queue: array::Array<Name>
 ) -> void {
     while type_queue.pop() |gname| {
         let gid = name_id(gname);
-        if gid <= 0 or visited.contains(gid) {
+        if gid <= 0 or gid >= meta.type_slot_by_gid.len() {
             continue;
         }
-        let _ = visited.put(var r, gid, true);
-        let bytes = meta_name_bytes(meta, gname);
-        let blen = mem::len(bytes);
-        if blen == 0 {
+        let slot = meta.type_slot_by_gid.get_or_panic(gid);
+        if slot < 0 or visited.get_or_panic(slot) {
             continue;
         }
-        if mem::starts_with(bytes, "&var ") {
-            enqueue_type_bytes(var r, meta, bytes[5..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
-        } else if mem::starts_with(bytes, "const ") {
-            enqueue_type_bytes(var r, meta, bytes[6..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
-        } else if bytes[0] == '&' {
-            enqueue_type_bytes(var r, meta, bytes[1..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
-        } else if mem::starts_with(bytes, "?ptr<const ") and bytes[blen - 1] == '>' {
-            enqueue_type_bytes(var r, meta, bytes[1..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
-            enqueue_type_bytes(var r, meta, bytes[11..blen - 1], var local_module, var global_to_local, var local_to_global, var type_queue);
-        } else if mem::starts_with(bytes, "?ptr<") and bytes[blen - 1] == '>' {
-            enqueue_type_bytes(var r, meta, bytes[1..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
-            enqueue_type_bytes(var r, meta, bytes[5..blen - 1], var local_module, var global_to_local, var local_to_global, var type_queue);
-        } else if bytes[0] == '?' {
-            enqueue_type_bytes(var r, meta, bytes[1..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
-        } else if mem::starts_with(bytes, "ptr<const ") and bytes[blen - 1] == '>' {
-            enqueue_type_bytes(var r, meta, bytes[10..blen - 1], var local_module, var global_to_local, var local_to_global, var type_queue);
-        } else if mem::starts_with(bytes, "ptr<") and bytes[blen - 1] == '>' {
-            enqueue_type_bytes(var r, meta, bytes[4..blen - 1], var local_module, var global_to_local, var local_to_global, var type_queue);
-        } else if mem::starts_with(bytes, "[]") {
-            enqueue_type_bytes(var r, meta, bytes[2..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
-        } else if bytes[0] == '[' {
-            for 1..blen |ci| {
-                if bytes[ci] == ']' {
-                    enqueue_type_bytes(var r, meta, bytes[ci + 1..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
-                    break;
-                }
-            }
+        visited[slot] = true;
+        let estart = meta.type_edge_starts.get_or_panic(slot);
+        let elen = meta.type_edge_lens.get_or_panic(slot);
+        for 0..elen |ei| {
+            let child = meta.type_edges.get_or_panic(estart + ei);
+            let _ = map_snap_name(var r, meta, child, var local_module, var global_to_local, var global_to_local_vec, var local_to_global);
+            enqueue_type_if_interesting(var r, meta, child, visited, var type_queue);
         }
-        for 0..blen |bi| {
-            if bytes[bi] == '!' {
-                enqueue_type_bytes(var r, meta, bytes[0..bi], var local_module, var global_to_local, var local_to_global, var type_queue);
-                enqueue_type_bytes(var r, meta, bytes[bi + 1..blen], var local_module, var global_to_local, var local_to_global, var type_queue);
-                break;
-            }
-        }
-        if bytes[blen - 1] == '>' {
-            var open = 0 - 1;
-            for 0..blen |bi| {
-                if bytes[bi] == '<' {
-                    open = bi;
-                    break;
-                }
-            }
-            if open >= 0 and open + 1 < blen - 1 {
-                var depth = 0;
-                var seg_start = open + 1;
-                var bi = open + 1;
-                while bi < blen - 1 {
-                    let ch = bytes[bi];
-                    if ch == '<' or ch == '(' or ch == '[' {
-                        depth = depth + 1;
-                    } else if ch == '>' or ch == ')' or ch == ']' {
-                        if depth > 0 {
-                            depth = depth - 1;
-                        }
-                    } else if ch == ',' and depth == 0 {
-                        var trim_s = seg_start;
-                        while trim_s < bi and bytes[trim_s] == ' ' {
-                            trim_s = trim_s + 1;
-                        }
-                        if trim_s < bi {
-                            enqueue_type_bytes(var r, meta, bytes[trim_s..bi], var local_module, var global_to_local, var local_to_global, var type_queue);
-                        }
-                        seg_start = bi + 1;
-                    }
-                    bi = bi + 1;
-                }
-                var trim_s = seg_start;
-                while trim_s < blen - 1 and bytes[trim_s] == ' ' {
-                    trim_s = trim_s + 1;
-                }
-                if trim_s < blen - 1 {
-                    enqueue_type_bytes(var r, meta, bytes[trim_s..blen - 1], var local_module, var global_to_local, var local_to_global, var type_queue);
-                }
-            }
-        }
-        if meta.struct_by_name.get(bytes) |sidx| {
+        let sidx = meta.struct_by_type_slot.get_or_panic(slot);
+        if sidx >= 0 {
+            let bytes = meta_name_bytes(meta, gname);
             if !local_module.structs.contains(bytes) {
                 let flat = meta.structs.get_or_panic(sidx);
                 var fields = array::with_capacity<Field>(var r, flat.fields_len);
                 for 0..flat.fields_len |fi| {
                     let fld = meta.struct_fields.get_or_panic(flat.fields_start + fi);
-                    type_queue.push(var r, fld.type_name);
-                    let fn_m = map_snap_name(var r, meta, fld.name, var local_module, var global_to_local, var local_to_global);
-                    let ft_m = map_snap_name(var r, meta, fld.type_name, var local_module, var global_to_local, var local_to_global);
+                    enqueue_type_if_interesting(var r, meta, fld.type_name, visited, var type_queue);
+                    let fn_m = map_snap_name(var r, meta, fld.name, var local_module, var global_to_local, var global_to_local_vec, var local_to_global);
+                    let ft_m = map_snap_name(var r, meta, fld.type_name, var local_module, var global_to_local, var global_to_local_vec, var local_to_global);
                     fields.push(var r, Field { name: fn_m, type_name: ft_m });
                 }
-                let mapped_name = map_snap_name(var r, meta, flat.name, var local_module, var global_to_local, var local_to_global);
+                let mapped_name = map_snap_name(var r, meta, flat.name, var local_module, var global_to_local, var global_to_local_vec, var local_to_global);
                 let _ = local_module.structs.put(var r, bytes, Struct { name: mapped_name, fields: move fields });
             }
         }
-        if meta.enum_by_name.get(bytes) |eidx| {
+        let eidx = meta.enum_by_type_slot.get_or_panic(slot);
+        if eidx >= 0 {
+            let bytes = meta_name_bytes(meta, gname);
             if !local_module.enums.contains(bytes) {
                 let flat = meta.enums.get_or_panic(eidx);
-                hydrate_enum_into(var r, meta, flat, bytes, var local_module, var global_to_local, var local_to_global, false);
+                hydrate_enum_into(var r, meta, flat, bytes, var local_module, var global_to_local, var global_to_local_vec, var local_to_global, false);
             }
         }
-        if meta.error_set_by_name.get(bytes) |eidx| {
+        let esidx = meta.error_set_by_type_slot.get_or_panic(slot);
+        if esidx >= 0 {
+            let bytes = meta_name_bytes(meta, gname);
             if !local_module.error_sets.contains(bytes) {
-                let flat = meta.enums.get_or_panic(eidx);
-                hydrate_enum_into(var r, meta, flat, bytes, var local_module, var global_to_local, var local_to_global, true);
+                let flat = meta.enums.get_or_panic(esidx);
+                hydrate_enum_into(var r, meta, flat, bytes, var local_module, var global_to_local, var global_to_local_vec, var local_to_global, true);
             }
         }
-        if meta.union_by_name.get(bytes) |uidx| {
+        let uidx = meta.union_by_type_slot.get_or_panic(slot);
+        if uidx >= 0 {
+            let bytes = meta_name_bytes(meta, gname);
             if !local_module.unions.contains(bytes) {
                 let flat = meta.unions.get_or_panic(uidx);
                 var variants = map::new<[]u8, UnionVariant>(var r);
                 for 0..flat.variants_len |vi| {
                     let v = meta.union_variants.get_or_panic(flat.variants_start + vi);
                     if !is_empty(v.payload) {
-                        type_queue.push(var r, v.payload);
+                        enqueue_type_if_interesting(var r, meta, v.payload, visited, var type_queue);
                     }
-                    let vname = map_snap_name(var r, meta, v.name, var local_module, var global_to_local, var local_to_global);
-                    let vpayload = map_snap_name(var r, meta, v.payload, var local_module, var global_to_local, var local_to_global);
+                    let vname = map_snap_name(var r, meta, v.name, var local_module, var global_to_local, var global_to_local_vec, var local_to_global);
+                    let vpayload = map_snap_name(var r, meta, v.payload, var local_module, var global_to_local, var global_to_local_vec, var local_to_global);
                     let vbytes = meta_name_bytes(meta, v.name);
                     let _ = variants.put(var r, vbytes, UnionVariant { name: vname, index: v.index, payload: vpayload });
                 }
-                let mapped_name = map_snap_name(var r, meta, flat.name, var local_module, var global_to_local, var local_to_global);
+                let mapped_name = map_snap_name(var r, meta, flat.name, var local_module, var global_to_local, var global_to_local_vec, var local_to_global);
                 let _ = local_module.unions.put(var r, bytes, Union { name: mapped_name, variants: move variants });
             }
         }
@@ -1044,17 +1182,17 @@ fn hydrate_type_closure(
             if meta.constraint_by_id.get(gid) |cidx| {
                 if cidx >= 0 {
                     let info = meta.constraints.get_or_panic(cidx);
-                    type_queue.push(var r, info.direct_base);
-                    type_queue.push(var r, info.scalar_base);
+                    enqueue_type_if_interesting(var r, meta, info.direct_base, visited, var type_queue);
+                    enqueue_type_if_interesting(var r, meta, info.scalar_base, visited, var type_queue);
                     let mapped_c = ConstrainedType {
-                        name: map_snap_name(var r, meta, info.name, var local_module, var global_to_local, var local_to_global),
-                        direct_base: map_snap_name(var r, meta, info.direct_base, var local_module, var global_to_local, var local_to_global),
-                        scalar_base: map_snap_name(var r, meta, info.scalar_base, var local_module, var global_to_local, var local_to_global),
+                        name: map_snap_name(var r, meta, info.name, var local_module, var global_to_local, var global_to_local_vec, var local_to_global),
+                        direct_base: map_snap_name(var r, meta, info.direct_base, var local_module, var global_to_local, var global_to_local_vec, var local_to_global),
+                        scalar_base: map_snap_name(var r, meta, info.scalar_base, var local_module, var global_to_local, var global_to_local_vec, var local_to_global),
                         domain: info.domain,
                         intervals: info.intervals,
                         has_where: info.has_where,
                         admits_nan: info.admits_nan,
-                        predicate: map_snap_name(var r, meta, info.predicate, var local_module, var global_to_local, var local_to_global),
+                        predicate: map_snap_name(var r, meta, info.predicate, var local_module, var global_to_local, var global_to_local_vec, var local_to_global),
                         has_interval: info.has_interval,
                         has_zero_niche: info.has_zero_niche
                     };
@@ -1069,14 +1207,15 @@ fn hydrate_type_closure(
 pub struct MiniBatchHydrator {
     pub module: Module,
     global_to_local: map::Map<i64, Name>,
+    global_to_local_vec: array::Array<Name>,
     pub local_to_global: array::Array<Name>,
-    visited_types: map::Map<i64, bool>,
+    visited_types: array::Array<bool>,
     local_pure: map::Map<i64, bool>,
     local_return_fields: array::Array<ReturnFieldFact>,
     verifier: Verifier,
 }
 
-pub fn new_mini_hydrator(var r: mem::Region, meta: SharedIrMeta) -> MiniBatchHydrator {
+fn new_mini_hydrator_mode(var r: mem::Region, meta: SharedIrMeta, use_flat_g2l: bool) -> MiniBatchHydrator {
     var local_module = new_module(var r);
     local_module.has_atomic_cells = meta.has_atomic_cells;
     local_module.has_ct_secrets = meta.has_ct_secrets;
@@ -1084,28 +1223,45 @@ pub fn new_mini_hydrator(var r: mem::Region, meta: SharedIrMeta) -> MiniBatchHyd
     local_module.optimize_for_speed = meta.optimize_for_speed;
     local_module.debug_info = meta.debug_info;
     var global_to_local = map::new<i64, Name>(var r);
+    var global_to_local_vec = array::new<Name>(var r);
+    if use_flat_g2l {
+        let limit = meta.name_starts.len();
+        global_to_local_vec = array::with_capacity<Name>(var r, limit);
+        for 0..limit |_i| {
+            global_to_local_vec.push(var r, empty_name());
+        }
+    }
     var local_to_global = array::new<Name>(var r);
     local_to_global.push(var r, empty_name());
     local_to_global.push(var r, empty_name());
     if meta.type_name_by_text.get("usize") |usize_g| {
         local_to_global[1] = usize_g;
-        let _ = global_to_local.put(var r, name_id(usize_g), Name { id: 1 });
+        g2l_put(var r, var global_to_local, var global_to_local_vec, name_id(usize_g), Name { id: 1 });
     }
     for 0..meta.base_primitives.len() |pi| {
         let gprim = meta.base_primitives.get_or_panic(pi);
-        let _ = map_snap_name(var r, meta, gprim, var local_module, var global_to_local, var local_to_global);
+        let _ = map_snap_name(var r, meta, gprim, var local_module, var global_to_local, var global_to_local_vec, var local_to_global);
+    }
+    var visited_types = array::with_capacity<bool>(var r, meta.type_slot_count);
+    for 0..meta.type_slot_count |_i| {
+        visited_types.push(var r, false);
     }
     var verifier = new_verifier(var r, local_module, local_module.names.id_limit(), false);
     verifier.check_types = false;
     return MiniBatchHydrator {
         module: move local_module,
         global_to_local: move global_to_local,
+        global_to_local_vec: move global_to_local_vec,
         local_to_global: move local_to_global,
-        visited_types: map::new<i64, bool>(var r),
+        visited_types: move visited_types,
         local_pure: map::new<i64, bool>(var r),
         local_return_fields: array::new<ReturnFieldFact>(var r),
         verifier: move verifier
     };
+}
+
+pub fn new_mini_hydrator(var r: mem::Region, meta: SharedIrMeta) -> MiniBatchHydrator {
+    return new_mini_hydrator_mode(var r, meta, false);
 }
 
 fn hydrate_step_into(
@@ -1129,19 +1285,17 @@ fn hydrate_step_into(
     var fn_params = array::with_capacity<Param>(var r, hdr.params_len);
     for 0..hdr.params_len |pi| {
         let p = ctx.meta.header_params.get_or_panic(hdr.params_start + pi);
-        let mp = map_snap_param(var r, ctx.meta, p, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
+        let mp = map_snap_param(var r, ctx.meta, p, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, h.visited_types, var type_queue);
         fn_params.push(var r, mp);
     }
-    if !is_empty(hdr.return_type) {
-        type_queue.push(var r, hdr.return_type);
-    }
+    enqueue_type_if_interesting(var r, ctx.meta, hdr.return_type, h.visited_types, var type_queue);
     var fn_blocks = array::with_capacity<Block>(var r, body.blocks_len);
     for 0..body.blocks_len |bi| {
         let fb = ctx.blocks.get_or_panic(body.blocks_start + bi);
         var b_instrs = array::with_capacity<Instr>(var r, fb.instrs_len);
         for 0..fb.instrs_len |ii| {
             let fi = ctx.instrs.get_or_panic(fb.instrs_start + ii);
-            let mapped_res = map_snap_value(var r, ctx.meta, fi.result, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
+            let mapped_res = map_snap_value(var r, ctx.meta, fi.result, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, h.visited_types, var type_queue);
             if (fi.op == Op::Call or fi.op == Op::FuncAddr) and is_empty(fi.extern_abi) {
                 let cgid = name_id(fi.operand);
                 if cgid > 0 and !callee_seen.contains(cgid) {
@@ -1149,37 +1303,35 @@ fn hydrate_step_into(
                     callee_gids.push(var r, cgid);
                 }
             }
-            if !is_empty(fi.operand) {
-                type_queue.push(var r, fi.operand);
+            enqueue_type_if_interesting(var r, ctx.meta, fi.operand, h.visited_types, var type_queue);
+            if fi.op != Op::Const and fi.op != Op::ConstAddr {
+                enqueue_type_if_interesting(var r, ctx.meta, fi.immediate, h.visited_types, var type_queue);
             }
-            if !is_empty(fi.immediate) and fi.op != Op::Const and fi.op != Op::ConstAddr {
-                type_queue.push(var r, fi.immediate);
-            }
-            let mapped_op = map_snap_name(var r, ctx.meta, fi.operand, var h.module, var h.global_to_local, var h.local_to_global);
+            let mapped_op = map_snap_name(var r, ctx.meta, fi.operand, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global);
             var i_args = array::with_capacity<Value>(var r, fi.args_len);
             for 0..fi.args_len |ai| {
                 let a = ctx.args.get_or_panic(fi.args_start + ai);
-                let ma = map_snap_value(var r, ctx.meta, a, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
+                let ma = map_snap_value(var r, ctx.meta, a, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, h.visited_types, var type_queue);
                 i_args.push(var r, ma);
             }
             var i_cp = array::with_capacity<Param>(var r, fi.call_params_len);
             for 0..fi.call_params_len |ci| {
                 let cp = ctx.call_params.get_or_panic(fi.call_params_start + ci);
-                let mcp = map_snap_param(var r, ctx.meta, cp, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
+                let mcp = map_snap_param(var r, ctx.meta, cp, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, h.visited_types, var type_queue);
                 i_cp.push(var r, mcp);
             }
             var i_fields = array::with_capacity<FieldArg>(var r, fi.fields_len);
             for 0..fi.fields_len |fli| {
                 let fl = ctx.fields.get_or_panic(fi.fields_start + fli);
-                let mfl_name = map_snap_name(var r, ctx.meta, fl.name, var h.module, var h.global_to_local, var h.local_to_global);
-                let mfl_val = map_snap_value(var r, ctx.meta, fl.value, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
+                let mfl_name = map_snap_name(var r, ctx.meta, fl.name, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global);
+                let mfl_val = map_snap_value(var r, ctx.meta, fl.value, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, h.visited_types, var type_queue);
                 i_fields.push(var r, FieldArg { name: mfl_name, value: mfl_val });
             }
             var i_inc = array::with_capacity<Incoming>(var r, fi.incoming_len);
             for 0..fi.incoming_len |ini| {
                 let inc = ctx.incoming.get_or_panic(fi.incoming_start + ini);
-                let minc_blk = map_snap_name(var r, ctx.meta, inc.block, var h.module, var h.global_to_local, var h.local_to_global);
-                let minc_val = map_snap_value(var r, ctx.meta, inc.value, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
+                let minc_blk = map_snap_name(var r, ctx.meta, inc.block, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global);
+                let minc_val = map_snap_value(var r, ctx.meta, inc.value, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, h.visited_types, var type_queue);
                 i_inc.push(var r, Incoming { block: minc_blk, value: minc_val });
             }
             var i_cleanups = array::with_capacity<Cleanup>(var r, fi.cleanups_len);
@@ -1195,18 +1347,18 @@ fn hydrate_step_into(
                 let local_args_start = h.module.cleanup_args.len();
                 for 0..cl.args_len |cai| {
                     let ca = ctx.cleanup_args.get_or_panic(cl.args_start + cai);
-                    let mca = map_snap_value(var r, ctx.meta, ca, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
+                    let mca = map_snap_value(var r, ctx.meta, ca, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, h.visited_types, var type_queue);
                     h.module.cleanup_args.push(var r, mca);
                 }
                 let local_params_start = h.module.cleanup_params.len();
                 for 0..cl.params_len |cpi| {
                     let cp = ctx.cleanup_params.get_or_panic(cl.params_start + cpi);
-                    let mcp = map_snap_param(var r, ctx.meta, cp, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
+                    let mcp = map_snap_param(var r, ctx.meta, cp, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, h.visited_types, var type_queue);
                     h.module.cleanup_params.push(var r, mcp);
                 }
-                let mcl_op = map_snap_name(var r, ctx.meta, cl.operand, var h.module, var h.global_to_local, var h.local_to_global);
-                let mcl_abi = map_snap_name(var r, ctx.meta, cl.extern_abi, var h.module, var h.global_to_local, var h.local_to_global);
-                let mcl_ext = map_snap_name(var r, ctx.meta, cl.extern_name, var h.module, var h.global_to_local, var h.local_to_global);
+                let mcl_op = map_snap_name(var r, ctx.meta, cl.operand, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global);
+                let mcl_abi = map_snap_name(var r, ctx.meta, cl.extern_abi, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global);
+                let mcl_ext = map_snap_name(var r, ctx.meta, cl.extern_name, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global);
                 i_cleanups.push(var r, Cleanup {
                     op: cl.op,
                     operand: mcl_op,
@@ -1222,7 +1374,7 @@ fn hydrate_step_into(
                     receiver: null
                 });
             }
-            let mapped_imm = map_snap_name(var r, ctx.meta, fi.immediate, var h.module, var h.global_to_local, var h.local_to_global);
+            let mapped_imm = map_snap_name(var r, ctx.meta, fi.immediate, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global);
             if fi.op == Op::ConstAddr and ctx.meta.const_data_ids.contains(name_id(fi.immediate)) {
                 let _ = h.module.intern_const_data_named(var r, mapped_imm, 1, "");
             }
@@ -1231,8 +1383,8 @@ fn hydrate_step_into(
                 op: fi.op,
                 operand: mapped_op,
                 args: move i_args,
-                extern_abi: map_snap_name(var r, ctx.meta, fi.extern_abi, var h.module, var h.global_to_local, var h.local_to_global),
-                extern_name: map_snap_name(var r, ctx.meta, fi.extern_name, var h.module, var h.global_to_local, var h.local_to_global),
+                extern_abi: map_snap_name(var r, ctx.meta, fi.extern_abi, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
+                extern_name: map_snap_name(var r, ctx.meta, fi.extern_name, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
                 call_params: move i_cp,
                 variadic_fixed: fi.variadic_fixed,
                 immediate: mapped_imm,
@@ -1248,13 +1400,13 @@ fn hydrate_step_into(
         let mapped_term = Terminator {
             span: fb.terminator.span,
             op: fb.terminator.op,
-            value: map_snap_value(var r, ctx.meta, fb.terminator.value, var h.module, var h.global_to_local, var h.local_to_global, var type_queue),
-            cond: map_snap_value(var r, ctx.meta, fb.terminator.cond, var h.module, var h.global_to_local, var h.local_to_global, var type_queue),
-            target: map_snap_name(var r, ctx.meta, fb.terminator.target, var h.module, var h.global_to_local, var h.local_to_global),
-            else_target: map_snap_name(var r, ctx.meta, fb.terminator.else_target, var h.module, var h.global_to_local, var h.local_to_global)
+            value: map_snap_value(var r, ctx.meta, fb.terminator.value, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, h.visited_types, var type_queue),
+            cond: map_snap_value(var r, ctx.meta, fb.terminator.cond, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, h.visited_types, var type_queue),
+            target: map_snap_name(var r, ctx.meta, fb.terminator.target, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
+            else_target: map_snap_name(var r, ctx.meta, fb.terminator.else_target, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global)
         };
         let bnode = BlockNode {
-            name: map_snap_name(var r, ctx.meta, fb.name, var h.module, var h.global_to_local, var h.local_to_global),
+            name: map_snap_name(var r, ctx.meta, fb.name, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
             instrs: move b_instrs,
             terminator: mapped_term
         };
@@ -1262,17 +1414,17 @@ fn hydrate_step_into(
         fn_blocks.push(var r, Block { node: bhandle });
     }
     let fnode = FunctionNode {
-        name: map_snap_name(var r, ctx.meta, hdr.name, var h.module, var h.global_to_local, var h.local_to_global),
+        name: map_snap_name(var r, ctx.meta, hdr.name, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
         params: move fn_params,
-        return_type: map_snap_name(var r, ctx.meta, hdr.return_type, var h.module, var h.global_to_local, var h.local_to_global),
+        return_type: map_snap_name(var r, ctx.meta, hdr.return_type, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
         blocks: move fn_blocks,
-        export_abi: map_snap_name(var r, ctx.meta, hdr.export_abi, var h.module, var h.global_to_local, var h.local_to_global),
-        export_name: map_snap_name(var r, ctx.meta, hdr.export_name, var h.module, var h.global_to_local, var h.local_to_global),
+        export_abi: map_snap_name(var r, ctx.meta, hdr.export_abi, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
+        export_name: map_snap_name(var r, ctx.meta, hdr.export_name, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
         workgroup_x: hdr.workgroup_x,
         workgroup_y: hdr.workgroup_y,
         workgroup_z: hdr.workgroup_z,
         var_params: hdr.var_params,
-        module: map_snap_name(var r, ctx.meta, hdr.module, var h.module, var h.global_to_local, var h.local_to_global),
+        module: map_snap_name(var r, ctx.meta, hdr.module, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
         instance: hdr.instance,
         cpu: hdr.cpu
     };
@@ -1281,21 +1433,21 @@ fn hydrate_step_into(
     h.module.functions.push(var r, main_fn);
     let self_gid = name_id(hdr.name);
     if self_gid > 0 and self_gid < ctx.meta.unsafe_flags.len() and ctx.meta.unsafe_flags.get_or_panic(self_gid) {
-        if h.global_to_local.get(self_gid) |loc_self| {
+        if g2l_get(h.global_to_local, h.global_to_local_vec, self_gid) |loc_self| {
             let _ = h.module.unsafe_functions.put(var r, name_id(loc_self), true);
         }
     }
     if include_pure {
         if self_gid > 0 and self_gid < ctx.meta.pure_flags.len() and ctx.meta.pure_flags.get_or_panic(self_gid) {
-            if h.global_to_local.get(self_gid) |loc_self| {
+            if g2l_get(h.global_to_local, h.global_to_local_vec, self_gid) |loc_self| {
                 let _ = h.local_pure.put(var r, name_id(loc_self), true);
             }
         }
         for 0..hdr.rf_len |rfi| {
             let rf = ctx.meta.return_fields.get_or_panic(hdr.rf_start + rfi);
-            if h.global_to_local.get(name_id(rf.callee)) |loc_c| {
-                if h.global_to_local.get(name_id(rf.field)) |loc_f| {
-                    if h.global_to_local.get(name_id(rf.field_type)) |loc_t| {
+            if g2l_get(h.global_to_local, h.global_to_local_vec, name_id(rf.callee)) |loc_c| {
+                if g2l_get(h.global_to_local, h.global_to_local_vec, name_id(rf.field)) |loc_f| {
+                    if g2l_get(h.global_to_local, h.global_to_local_vec, name_id(rf.field_type)) |loc_t| {
                         h.local_return_fields.push(var r, ReturnFieldFact {
                             callee: loc_c,
                             field: loc_f,
@@ -1316,12 +1468,10 @@ fn hydrate_step_into(
                 var cparams = array::with_capacity<Param>(var r, callee.params_len);
                 for 0..callee.params_len |pi| {
                     let cp = ctx.meta.header_params.get_or_panic(callee.params_start + pi);
-                    let mcp = map_snap_param(var r, ctx.meta, cp, var h.module, var h.global_to_local, var h.local_to_global, var type_queue);
+                    let mcp = map_snap_param(var r, ctx.meta, cp, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, h.visited_types, var type_queue);
                     cparams.push(var r, mcp);
                 }
-                if !is_empty(callee.return_type) {
-                    type_queue.push(var r, callee.return_type);
-                }
+                enqueue_type_if_interesting(var r, ctx.meta, callee.return_type, h.visited_types, var type_queue);
                 var cblocks = array::new<Block>(var r);
                 if include_ro_stub and callee.read_only {
                     let stub_block = BlockNode {
@@ -1339,11 +1489,11 @@ fn hydrate_step_into(
                     let sbhandle = h.module.blocks.add(var r, move stub_block);
                     cblocks.push(var r, Block { node: sbhandle });
                 }
-                let loc_cname = map_snap_name(var r, ctx.meta, callee.name, var h.module, var h.global_to_local, var h.local_to_global);
+                let loc_cname = map_snap_name(var r, ctx.meta, callee.name, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global);
                 if cgid < ctx.meta.icf_canonical.len() {
                     let rep_gname = ctx.meta.icf_canonical.get_or_panic(cgid);
                     if !is_empty(rep_gname) {
-                        let loc_rep = map_snap_name(var r, ctx.meta, rep_gname, var h.module, var h.global_to_local, var h.local_to_global);
+                        let loc_rep = map_snap_name(var r, ctx.meta, rep_gname, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global);
                         let _ = h.module.icf_aliases.put(var r, name_id(loc_cname), loc_rep);
                     }
                 }
@@ -1368,8 +1518,8 @@ fn hydrate_step_into(
                     for 0..rf_hdr.rf_len |rfi| {
                         let rf = ctx.meta.return_fields.get_or_panic(rf_hdr.rf_start + rfi);
                         let mapped_field = remap_meta_struct_field(ctx.meta, rf_hdr.return_type, callee.return_type, rf.field) orelse continue;
-                        if h.global_to_local.get(name_id(mapped_field)) |loc_f| {
-                            if h.global_to_local.get(name_id(rf.field_type)) |loc_t| {
+                        if g2l_get(h.global_to_local, h.global_to_local_vec, name_id(mapped_field)) |loc_f| {
+                            if g2l_get(h.global_to_local, h.global_to_local_vec, name_id(rf.field_type)) |loc_t| {
                                 h.local_return_fields.push(var r, ReturnFieldFact {
                                     callee: loc_cname,
                                     field: loc_f,
@@ -1383,15 +1533,15 @@ fn hydrate_step_into(
                 let cnode = FunctionNode {
                     name: loc_cname,
                     params: move cparams,
-                    return_type: map_snap_name(var r, ctx.meta, callee.return_type, var h.module, var h.global_to_local, var h.local_to_global),
+                    return_type: map_snap_name(var r, ctx.meta, callee.return_type, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
                     blocks: move cblocks,
-                    export_abi: map_snap_name(var r, ctx.meta, callee.export_abi, var h.module, var h.global_to_local, var h.local_to_global),
-                    export_name: map_snap_name(var r, ctx.meta, callee.export_name, var h.module, var h.global_to_local, var h.local_to_global),
+                    export_abi: map_snap_name(var r, ctx.meta, callee.export_abi, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
+                    export_name: map_snap_name(var r, ctx.meta, callee.export_name, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
                     workgroup_x: callee.workgroup_x,
                     workgroup_y: callee.workgroup_y,
                     workgroup_z: callee.workgroup_z,
                     var_params: callee.var_params,
-                    module: map_snap_name(var r, ctx.meta, callee.module, var h.module, var h.global_to_local, var h.local_to_global),
+                    module: map_snap_name(var r, ctx.meta, callee.module, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global),
                     instance: callee.instance,
                     cpu: callee.cpu
                 };
@@ -1400,7 +1550,7 @@ fn hydrate_step_into(
             }
         }
     }
-    hydrate_type_closure(var r, ctx.meta, var h.module, var h.global_to_local, var h.local_to_global, var h.visited_types, var type_queue);
+    hydrate_type_closure(var r, ctx.meta, var h.module, var h.global_to_local, var h.global_to_local_vec, var h.local_to_global, var h.visited_types, var type_queue);
     return main_fn;
 }
 
@@ -1791,7 +1941,7 @@ fn run_ir_opt_with_hydrator_core<collect: bool>(
     let function = hydrate_step_into(var r, ctx, batch_pos, true, false, var h);
     let was_threaded = ctx.meta.threaded_flags.get(fn_index) orelse false;
     if optimize_function_stage_b_verified_core<collect>(
-        var r, var h.module, function, ctx.meta.target, ctx.meta.arm64, h.local_pure, h.local_return_fields, was_threaded,
+        var r, var h.module, function, ctx.meta.target, ctx.meta.level, ctx.meta.arm64, h.local_pure, h.local_return_fields, was_threaded,
         var h.verifier, var fn_log
     ) |failed| {
         record_worker_verify_error(batch_pos, failed, var state);
@@ -1822,11 +1972,6 @@ fn run_ir_opt_with_hydrator_core<collect: bool>(
     return dehydrate_fn_into_state_core<collect>(batch_pos, fn_index, was_threaded, dig_start, dig_len, h.module, function, h.local_to_global, fn_log, var state);
 }
 
-fn is_small_batch_ir_fn(ctx: BatchIrCtx, batch_pos: i64) -> bool {
-    let b = ctx.bodies.get_or_panic(batch_pos);
-    return b.blocks_len <= 64 and b.weight <= 1024;
-}
-
 fn ir_opt_worker_core<collect: bool>(
     ctx: BatchIrCtx,
     var state: WorkerIrState,
@@ -1836,27 +1981,15 @@ fn ir_opt_worker_core<collect: bool>(
     var i = 0;
     let count = mem::count<i64>(chunk);
     while i < count {
-        let batch_pos = chunk[i];
-        if is_small_batch_ir_fn(ctx, batch_pos) {
-            region mini_r(mem::page_backing()) {
-                var h = new_mini_hydrator(var mini_r, ctx.meta);
-                var batch_done = 0;
-                while i < count and batch_done < 64 and mini_r.bytes_reserved() <= 8388608 {
-                    let next_pos = chunk[i];
-                    if !is_small_batch_ir_fn(ctx, next_pos) {
-                        break;
-                    }
-                    try run_ir_opt_with_hydrator_core<collect>(var mini_r, ctx, next_pos, var h, var state);
-                    i = i + 1;
-                    batch_done = batch_done + 1;
-                }
+        region mini_r(mem::page_backing()) {
+            var h = new_mini_hydrator_mode(var mini_r, ctx.meta, true);
+            var batch_done = 0;
+            while i < count and (batch_done == 0 or (batch_done < 256 and mini_r.bytes_reserved() <= 16777216)) {
+                let next_pos = chunk[i];
+                try run_ir_opt_with_hydrator_core<collect>(var mini_r, ctx, next_pos, var h, var state);
+                i = i + 1;
+                batch_done = batch_done + 1;
             }
-        } else {
-            region fn_r(mem::page_backing()) {
-                var h = new_mini_hydrator(var fn_r, ctx.meta);
-                try run_ir_opt_with_hydrator_core<collect>(var fn_r, ctx, batch_pos, var h, var state);
-            }
-            i = i + 1;
         }
     }
     return;
