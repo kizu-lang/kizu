@@ -6348,3 +6348,231 @@ test "fold_indexed_addresses folds single-use LslImm into LoadIdx shift" {
         }
     }
 }
+
+test "entry_partner preserves pre-loop ParCopy register hints when backedge partner is unallocated" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let pre = func.add_block(var mem_r);
+        let body = func.add_block(var mem_r);
+        let exit = func.add_block(var mem_r);
+        var srcs = array::new<i64>(var mem_r);
+        var phis = array::new<i64>(var mem_r);
+        var nexts = array::new<i64>(var mem_r);
+        for 0..4 |i| {
+            let s = func.new_vreg();
+            var mv = blank(MOp::Mov);
+            mv.rd = s;
+            mv.rn = i;
+            func.emit(var mem_r, pre, mv);
+            srcs.push(var mem_r, s);
+            phis.push(var mem_r, func.new_vreg());
+            nexts.push(var mem_r, func.new_vreg());
+        }
+        let cnt = func.new_vreg();
+        let cnt_init = func.new_vreg();
+        func.emit(var mem_r, pre, mov_imm_inst(cnt_init, 0));
+        let pre_slot = func.copies.len();
+        for 0..4 |i| {
+            func.copies.push(var mem_r, Copy { dst: phis.get_or_panic(i), src: srcs.get_or_panic(i), imm: 0, src_imm: false });
+        }
+        func.copies.push(var mem_r, Copy { dst: cnt, src: cnt_init, imm: 0, src_imm: false });
+        var pre_pc = blank(MOp::ParCopy);
+        pre_pc.slot = pre_slot;
+        pre_pc.imm = 5;
+        func.emit(var mem_r, pre, pre_pc);
+        func.end(pre, Term::Jump, Cond::Eq, reg_none(), body, 0 - 1);
+        for 0..4 |i| {
+            let p_cur = phis.get_or_panic(i);
+            let p_other = phis.get_or_panic((i + 1) % 4);
+            var xr = blank(MOp::Eor);
+            xr.rd = nexts.get_or_panic(i);
+            xr.rn = p_cur;
+            xr.rm = p_other;
+            func.emit(var mem_r, body, xr);
+        }
+        let cnt_next = func.new_vreg();
+        var inc = blank(MOp::AddImm);
+        inc.rd = cnt_next;
+        inc.rn = cnt;
+        inc.imm = 1;
+        func.emit(var mem_r, body, inc);
+        let back_slot = func.copies.len();
+        for 0..4 |i| {
+            func.copies.push(var mem_r, Copy { dst: phis.get_or_panic(i), src: nexts.get_or_panic(i), imm: 0, src_imm: false });
+        }
+        func.copies.push(var mem_r, Copy { dst: cnt, src: cnt_next, imm: 0, src_imm: false });
+        var back_pc = blank(MOp::ParCopy);
+        back_pc.slot = back_slot;
+        back_pc.imm = 5;
+        func.emit(var mem_r, body, back_pc);
+        var cmp = blank(MOp::CmpImm);
+        cmp.rn = cnt;
+        cmp.imm = 10;
+        func.emit(var mem_r, body, cmp);
+        func.end(body, Term::Flags, Cond::Lt, reg_none(), body, exit);
+        let acc = func.new_vreg();
+        func.emit(var mem_r, exit, add_inst(acc, phis.get_or_panic(0), phis.get_or_panic(1)));
+        let acc2 = func.new_vreg();
+        func.emit(var mem_r, exit, add_inst(acc2, phis.get_or_panic(2), phis.get_or_panic(3)));
+        let ret = func.new_vreg();
+        func.emit(var mem_r, exit, add_inst(ret, acc, acc2));
+        var ret_mv = blank(MOp::Mov);
+        ret_mv.rd = 0;
+        ret_mv.rn = ret;
+        func.emit(var mem_r, exit, ret_mv);
+        func.end(exit, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        let _ = allocate_for_frame(var mem_r, var func, Arch::Arm64, empty_sym(), false, false, true, false);
+        var pre_movs = 0;
+        if func.blocks.at(pre) |blk| {
+            for 0..blk.insts.len() |ii| {
+                if blk.insts.get_or_panic(ii).op == MOp::Mov {
+                    pre_movs = pre_movs + 1;
+                }
+            }
+        }
+        testing::expect_equal<i64>(0, pre_movs);
+    }
+}
+
+test "direct spill-to-sink-slot preserves distinct non-zero slots in high-pressure loop" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let pre = func.add_block(var mem_r);
+        let body = func.add_block(var mem_r);
+        let exit = func.add_block(var mem_r);
+        let n = 30;
+        let base = func.new_vreg();
+        var base_mv = blank(MOp::Mov);
+        base_mv.rd = base;
+        base_mv.rn = 0;
+        func.emit(var mem_r, pre, base_mv);
+        let limit = func.new_vreg();
+        var limit_mv = blank(MOp::Mov);
+        limit_mv.rd = limit;
+        limit_mv.rn = 1;
+        func.emit(var mem_r, pre, limit_mv);
+        var srcs = array::new<i64>(var mem_r);
+        var phis = array::new<i64>(var mem_r);
+        var nexts = array::new<i64>(var mem_r);
+        for 0..n |i| {
+            let s = func.new_vreg();
+            func.emit(var mem_r, pre, load_inst(s, base, i * 8, 8, false));
+            srcs.push(var mem_r, s);
+            phis.push(var mem_r, func.new_vreg());
+            nexts.push(var mem_r, func.new_vreg());
+        }
+        let cnt = func.new_vreg();
+        let cnt_init = func.new_vreg();
+        func.emit(var mem_r, pre, mov_imm_inst(cnt_init, 0));
+        let pre_slot = func.copies.len();
+        for 0..n |i| {
+            func.copies.push(var mem_r, Copy { dst: phis.get_or_panic(i), src: srcs.get_or_panic(i), imm: 0, src_imm: false });
+        }
+        func.copies.push(var mem_r, Copy { dst: cnt, src: cnt_init, imm: 0, src_imm: false });
+        var pre_pc = blank(MOp::ParCopy);
+        pre_pc.slot = pre_slot;
+        pre_pc.imm = n + 1;
+        func.emit(var mem_r, pre, pre_pc);
+        func.end(pre, Term::Jump, Cond::Eq, reg_none(), body, 0 - 1);
+        var temps = array::new<i64>(var mem_r);
+        for 0..n |i| {
+            let t = func.new_vreg();
+            var xr = blank(MOp::Eor);
+            xr.rd = t;
+            xr.rn = phis.get_or_panic(i);
+            xr.rm = phis.get_or_panic((i + 1) % n);
+            func.emit(var mem_r, body, xr);
+            temps.push(var mem_r, t);
+        }
+        for 0..n |i| {
+            var ad = blank(MOp::Add);
+            ad.rd = nexts.get_or_panic(i);
+            ad.rn = temps.get_or_panic(i);
+            ad.rm = temps.get_or_panic((i + 2) % n);
+            func.emit(var mem_r, body, ad);
+        }
+        let cnt_next = func.new_vreg();
+        var inc = blank(MOp::AddImm);
+        inc.rd = cnt_next;
+        inc.rn = cnt;
+        inc.imm = 1;
+        func.emit(var mem_r, body, inc);
+        let back_slot = func.copies.len();
+        for 0..n |i| {
+            func.copies.push(var mem_r, Copy { dst: phis.get_or_panic(i), src: nexts.get_or_panic(i), imm: 0, src_imm: false });
+        }
+        func.copies.push(var mem_r, Copy { dst: cnt, src: cnt_next, imm: 0, src_imm: false });
+        var back_pc = blank(MOp::ParCopy);
+        back_pc.slot = back_slot;
+        back_pc.imm = n + 1;
+        func.emit(var mem_r, body, back_pc);
+        var cmp = blank(MOp::Cmp);
+        cmp.rn = cnt;
+        cmp.rm = limit;
+        func.emit(var mem_r, body, cmp);
+        func.end(body, Term::Flags, Cond::Lt, reg_none(), body, exit);
+        var acc = phis.get_or_panic(0);
+        for 1..n |i| {
+            let next_acc = func.new_vreg();
+            func.emit(var mem_r, exit, add_inst(next_acc, acc, phis.get_or_panic(i)));
+            acc = next_acc;
+        }
+        var ret_mv = blank(MOp::Mov);
+        ret_mv.rd = 0;
+        ret_mv.rn = acc;
+        func.emit(var mem_r, exit, ret_mv);
+        func.end(exit, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        let _ = allocate_for_frame(var mem_r, var func, Arch::Arm64, empty_sym(), false, false, true, false);
+        var live_slots = 0;
+        for 0..func.slots.len() |si| {
+            let sl = func.slots.get_or_panic(si);
+            if sl.size > 0 {
+                testing::expect_equal<i64>(8, sl.size);
+                live_slots = live_slots + 1;
+            }
+        }
+        testing::expect(live_slots >= 3);
+        var exit_loaded_slots = array::new<i64>(var mem_r);
+        if func.blocks.at(exit) |blk| {
+            for 0..blk.insts.len() |ii| {
+                let ins = blk.insts.get_or_panic(ii);
+                if ins.op == MOp::Load and ins.rn == reg_frame() and ins.slot >= 0 {
+                    testing::expect_equal<i64>(8, func.slots.get_or_panic(ins.slot).size);
+                    exit_loaded_slots.push(var mem_r, ins.slot);
+                }
+            }
+        }
+        testing::expect(exit_loaded_slots.len() >= 3);
+        for 0..exit_loaded_slots.len() |a| {
+            for a + 1..exit_loaded_slots.len() |b| {
+                testing::expect(exit_loaded_slots.get_or_panic(a) != exit_loaded_slots.get_or_panic(b));
+            }
+        }
+    }
+}
+
+test "closes_cycle_mask avoids destination registers across large ParCopy" {
+    region mem_r(mem::page_backing()) {
+        let n = 12;
+        var pc_dst_mask = array::new<u64>(var mem_r);
+        pc_dst_mask.push(var mem_r, (cast<u64>(1) << cast<u64>(9)) | (cast<u64>(1) << cast<u64>(10)));
+        var src_pc_first = array::new<i64>(var mem_r);
+        var src_pc_next = array::new<i64>(var mem_r);
+        var src_pc_id = array::new<i64>(var mem_r);
+        var src_pc_dst = array::new<i64>(var mem_r);
+        var phys = array::new<i64>(var mem_r);
+        for 0..n * 2 |_i| {
+            src_pc_first.push(var mem_r, 0 - 1);
+            phys.push(var mem_r, 0 - 1);
+        }
+        phys[0] = 9;
+        phys[1] = 10;
+        src_pc_first[12] = 0;
+        src_pc_next.push(var mem_r, 0 - 1);
+        src_pc_id.push(var mem_r, 0);
+        src_pc_dst.push(var mem_r, 0);
+        testing::expect(!closes_cycle_mask(src_pc_first, src_pc_next, src_pc_id, src_pc_dst, pc_dst_mask, phys, 12, 9));
+        testing::expect(closes_cycle_mask(src_pc_first, src_pc_next, src_pc_id, src_pc_dst, pc_dst_mask, phys, 12, 10));
+        testing::expect(!closes_cycle_mask(src_pc_first, src_pc_next, src_pc_id, src_pc_dst, pc_dst_mask, phys, 12, 11));
+    }
+}

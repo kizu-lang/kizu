@@ -390,6 +390,23 @@ fn (self: Selector) ivec_const_i64(module: ir::Module, body_instrs: map::Map<i64
     return null;
 }
 
+fn (self: Selector) ivec_const_int(module: ir::Module, body_instrs: map::Map<i64, ir::Instr>, name: ir::Name) -> ?i64 {
+    let held = self.val(name);
+    if held.kind == ValKind::Const {
+        return held.imm;
+    }
+    if body_instrs.get(ir::name_id(name)) |instr| {
+        let node = module.instrs.at(instr.node);
+        if node.op == ir::Op::Const and
+            (module.names.is(node.result.type_name, "i64") or module.names.is(node.result.type_name, "u64")) {
+            let text = ir::name_text(module.names, node.immediate);
+            let bytes = text.as_bytes();
+            return parse_integer(bytes);
+        }
+    }
+    return null;
+}
+
 fn (self: Selector) collect_ivec_index(
     module: ir::Module,
     body_defs: map::Map<i64, bool>,
@@ -1656,12 +1673,16 @@ fn (self: Selector) try_match_le_u64(
         var cast_name = leaf_name;
         if leaf_node.op == ir::Op::Binary and module.names.is(leaf_node.operand, "<<") and leaf_node.args.len() == 2 {
             let sh_arg = leaf_node.args.get_or_panic(1);
-            let sh_val = self.ivec_const_i64(module, body_instrs, sh_arg.name) orelse return false;
+            let sh_val = self.ivec_const_int(module, body_instrs, sh_arg.name) orelse return false;
             if sh_val < 0 or sh_val > 56 or sh_val % 8 != 0 {
                 return false;
             }
             shift = sh_val;
             dead_ids.push(var mem_r, leaf_id);
+            let sh_id = ir::name_id(sh_arg.name);
+            if body_instrs.contains(sh_id) and self.uses(sh_arg.name) == 1 {
+                dead_ids.push(var mem_r, sh_id);
+            }
             cast_name = leaf_node.args.get_or_panic(0).name;
             if self.uses(cast_name) != 1 {
                 return false;
@@ -3329,20 +3350,27 @@ fn (var self: Selector) emit_ivec_group_guards(var mem_r: mem::Region, module: i
     let k = self.val(plan.k).reg;
     let n_held = self.val(plan.n.name);
     let n = if n_held.kind == ValKind::Const { self.imm_reg_nz(var mem_r, n_held.imm) } else { n_held.reg };
-    self.cmp_imm_or_reg(var mem_r, k, 0);
-    var next = self.new_vector_block(var mem_r);
-    self.func.end(self.current, Term::Flags, Cond::Lt, reg_none(), plan.header, next);
-    self.start_block(next);
-    self.op3(var mem_r, MOp::Cmp, reg_none(), k, n);
-    next = self.new_vector_block(var mem_r);
-    self.func.end(self.current, Term::Flags, Cond::Ge, reg_none(), plan.header, next);
-    self.start_block(next);
-    let rest = self.func.new_vreg();
-    self.op3(var mem_r, MOp::Sub, rest, n, k);
-    self.cmp_imm_or_reg(var mem_r, rest, step);
-    next = self.new_vector_block(var mem_r);
-    self.func.end(self.current, Term::Flags, Cond::Lt, reg_none(), plan.header, next);
-    self.start_block(next);
+    var next = 0 - 1;
+    var rest = reg_none();
+    let const_trips = if plan.has_const_bounds { plan.const_n - plan.const_k0 } else { 0 };
+    if plan.has_const_bounds and plan.const_k0 >= 0 and const_trips >= step {
+        rest = self.imm_reg_nz(var mem_r, const_trips);
+    } else {
+        self.cmp_imm_or_reg(var mem_r, k, 0);
+        next = self.new_vector_block(var mem_r);
+        self.func.end(self.current, Term::Flags, Cond::Lt, reg_none(), plan.header, next);
+        self.start_block(next);
+        self.op3(var mem_r, MOp::Cmp, reg_none(), k, n);
+        next = self.new_vector_block(var mem_r);
+        self.func.end(self.current, Term::Flags, Cond::Ge, reg_none(), plan.header, next);
+        self.start_block(next);
+        rest = self.func.new_vreg();
+        self.op3(var mem_r, MOp::Sub, rest, n, k);
+        self.cmp_imm_or_reg(var mem_r, rest, step);
+        next = self.new_vector_block(var mem_r);
+        self.func.end(self.current, Term::Flags, Cond::Lt, reg_none(), plan.header, next);
+        self.start_block(next);
+    }
     for 0..groups.len() |i| {
         let g = groups.get_or_panic(i);
         let dummy = ISource {
@@ -3449,7 +3477,7 @@ fn (var self: Selector) emit_ivec_group_guards(var mem_r: mem::Region, module: i
     return rest;
 }
 
-fn (var self: Selector) emit_ivec_group_ptrs(var mem_r: mem::Region, groups: array::Array<IPtrGroup>, pairs: array::Array<Val>, k: i64, var ptrs: array::Array<i64>) -> void {
+fn (var self: Selector) emit_ivec_group_ptrs(var mem_r: mem::Region, groups: array::Array<IPtrGroup>, pairs: array::Array<Val>, k: i64, k_is_zero: bool, var ptrs: array::Array<i64>) -> void {
     for 0..groups.len() |gi| {
         let g = groups.get_or_panic(gi);
         if g.byte_packed {
@@ -3465,22 +3493,36 @@ fn (var self: Selector) emit_ivec_group_ptrs(var mem_r: mem::Region, groups: arr
                 p0 = self.add_offset(var mem_r, p0, g.byte_off);
             }
             let ptr = self.func.new_vreg();
-            var at = blank(MOp::AddShift);
-            at.rd = ptr;
-            at.rn = p0;
-            at.rm = k;
-            at.imm = 3;
-            self.inst(var mem_r, at);
+            if k_is_zero {
+                self.mov(var mem_r, ptr, p0);
+            } else {
+                var at = blank(MOp::AddShift);
+                at.rd = ptr;
+                at.rn = p0;
+                at.rm = k;
+                at.imm = 3;
+                self.inst(var mem_r, at);
+            }
             ptrs.push(var mem_r, ptr);
             continue;
         }
         let shift = power_of_two(g.elem);
+        if k_is_zero and ir::is_empty(g.base) {
+            let ptr = self.func.new_vreg();
+            self.mov(var mem_r, ptr, pairs.get_or_panic(gi).reg);
+            ptrs.push(var mem_r, ptr);
+            continue;
+        }
         var idx0 = k;
         if !ir::is_empty(g.base) {
             let bheld = self.val(g.base);
             let breg = if bheld.kind == ValKind::Const { self.imm_reg(var mem_r, bheld.imm) } else { bheld.reg };
-            idx0 = self.func.new_vreg();
-            self.op3(var mem_r, MOp::Add, idx0, breg, k);
+            if k_is_zero {
+                idx0 = breg;
+            } else {
+                idx0 = self.func.new_vreg();
+                self.op3(var mem_r, MOp::Add, idx0, breg, k);
+            }
         }
         let ptr = self.func.new_vreg();
         if shift == 0 {
@@ -3731,6 +3773,261 @@ fn compute_ivec_mem_folds(
     return;
 }
 
+fn (var self: Selector) emit_ivec_const16(var mem_r: mem::Region, lo64: i64, hi64: i64) -> i64 {
+    let lo_reg = self.imm_reg(var mem_r, lo64);
+    let hi_reg = self.imm_reg(var mem_r, hi64);
+    let dst = self.new_ivec_reg(var mem_r, 16);
+    var pack = blank(MOp::PackF64);
+    pack.rd = dst;
+    pack.rn = lo_reg;
+    pack.rm = hi_reg;
+    pack.width = 16;
+    pack.vec = 8;
+    self.inst(var mem_r, pack);
+    return dst;
+}
+
+fn (var self: Selector) emit_packed_shuffleb(var mem_r: mem::Region, tbl: i64, idx: i64) -> i64 {
+    let dst = self.new_ivec_reg(var mem_r, 16);
+    var shuf = blank(MOp::PackedShuffleB);
+    shuf.rd = dst;
+    shuf.rn = tbl;
+    shuf.rm = idx;
+    self.inst(var mem_r, shuf);
+    return dst;
+}
+
+fn (self: Selector) compute_ivec_i16_subdag(
+    var mem_r: mem::Region,
+    tables: IVecTables,
+    plan: IMapPlan,
+    var op_i16: array::Array<bool>,
+    var needs_widen: array::Array<bool>,
+    var op_nonneg: array::Array<bool>
+) -> bool {
+    op_i16.clear(mem::page_allocator());
+    needs_widen.clear(mem::page_allocator());
+    op_nonneg.clear(mem::page_allocator());
+    let n = tables.ops.len();
+    var op_lo = array::with_capacity<i64>(var mem_r, n);
+    var op_hi = array::with_capacity<i64>(var mem_r, n);
+    for 0..n |_i| {
+        op_i16.push(var mem_r, false);
+        needs_widen.push(var mem_r, false);
+        op_nonneg.push(var mem_r, false);
+        op_lo.push(var mem_r, 0);
+        op_hi.push(var mem_r, 0);
+    }
+    var n_loads = 0;
+    var n_i16_alu = 0;
+    for 0..n |oi| {
+        let op = tables.ops.get_or_panic(oi);
+        match op.kind {
+            LoadWiden => {
+                let src = tables.sources.get_or_panic(op.sub);
+                if src.elem != 1 or src.signed or src.is_float {
+                    return false;
+                }
+                op_lo[oi] = 0;
+                op_hi[oi] = 255;
+                op_i16[oi] = true;
+                op_nonneg[oi] = true;
+                n_loads = n_loads + 1;
+            },
+            Uniform => {
+                if !op.is_float {
+                    let held = self.val(op.name);
+                    if held.kind == ValKind::Const and held.imm >= 0 - 32768 and held.imm <= 32767 {
+                        op_lo[oi] = held.imm;
+                        op_hi[oi] = held.imm;
+                        op_i16[oi] = true;
+                        op_nonneg[oi] = held.imm >= 0;
+                    }
+                }
+            },
+            Neg => {
+                if !op.is_float and op.a >= 0 and op_i16.get_or_panic(op.a) {
+                    let lo = 0 - op_hi.get_or_panic(op.a);
+                    let hi = 0 - op_lo.get_or_panic(op.a);
+                    if lo >= 0 - 32768 and hi <= 32767 {
+                        op_lo[oi] = lo;
+                        op_hi[oi] = hi;
+                        op_i16[oi] = true;
+                        op_nonneg[oi] = lo >= 0;
+                        n_i16_alu = n_i16_alu + 1;
+                    }
+                }
+            },
+            Bin => {
+                if !op.is_float and op.a >= 0 and op.b >= 0 and
+                    op_i16.get_or_panic(op.a) and op_i16.get_or_panic(op.b) {
+                    let al = op_lo.get_or_panic(op.a);
+                    let ah = op_hi.get_or_panic(op.a);
+                    let bl = op_lo.get_or_panic(op.b);
+                    let bh = op_hi.get_or_panic(op.b);
+                    var ok = false;
+                    var lo = 0;
+                    var hi = 0;
+                    if op.sub == packed_add() {
+                        lo = al + bl;
+                        hi = ah + bh;
+                        ok = lo >= 0 - 32768 and hi <= 32767;
+                    } else if op.sub == packed_sub() {
+                        lo = al - bh;
+                        hi = ah - bl;
+                        ok = lo >= 0 - 32768 and hi <= 32767;
+                    } else if op.sub == packed_mul() {
+                        let p0 = al * bl;
+                        let p1 = al * bh;
+                        let p2 = ah * bl;
+                        let p3 = ah * bh;
+                        lo = min(min(p0, p1), min(p2, p3));
+                        hi = max(max(p0, p1), max(p2, p3));
+                        ok = lo >= 0 - 32768 and hi <= 32767;
+                    } else if op.sub == packed_smin() {
+                        lo = min(al, bl);
+                        hi = min(ah, bh);
+                        ok = true;
+                    } else if op.sub == packed_smax() {
+                        lo = max(al, bl);
+                        hi = max(ah, bh);
+                        ok = true;
+                    } else if (op.sub == packed_umin() or op.sub == packed_umax()) and al >= 0 and bl >= 0 {
+                        lo = if op.sub == packed_umin() { min(al, bl) } else { max(al, bl) };
+                        hi = if op.sub == packed_umin() { min(ah, bh) } else { max(ah, bh) };
+                        ok = true;
+                    } else if (op.sub == packed_and() or op.sub == packed_or() or op.sub == packed_xor()) and
+                        al >= 0 and bl >= 0 and ah <= 32767 and bh <= 32767 {
+                        lo = 0;
+                        hi = 32767;
+                        ok = true;
+                    }
+                    if ok {
+                        op_lo[oi] = lo;
+                        op_hi[oi] = hi;
+                        op_i16[oi] = true;
+                        op_nonneg[oi] = lo >= 0;
+                        n_i16_alu = n_i16_alu + 1;
+                    }
+                }
+            },
+            Shift => {
+                if !op.is_float and op.a >= 0 and op_i16.get_or_panic(op.a) and op.aux >= 0 and op.aux < 16 {
+                    let al = op_lo.get_or_panic(op.a);
+                    let ah = op_hi.get_or_panic(op.a);
+                    if op.sub == 0 {
+                        let lo = al << op.aux;
+                        let hi = ah << op.aux;
+                        if lo >= 0 - 32768 and hi <= 32767 {
+                            op_lo[oi] = lo;
+                            op_hi[oi] = hi;
+                            op_i16[oi] = true;
+                            op_nonneg[oi] = lo >= 0;
+                            n_i16_alu = n_i16_alu + 1;
+                        }
+                    } else if op.sub == 2 or (op.sub == 1 and al >= 0) {
+                        let lo = al >> op.aux;
+                        let hi = ah >> op.aux;
+                        op_lo[oi] = lo;
+                        op_hi[oi] = hi;
+                        op_i16[oi] = true;
+                        op_nonneg[oi] = lo >= 0;
+                        n_i16_alu = n_i16_alu + 1;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if n_loads == 0 or n_i16_alu < 2 or op_i16.get_or_panic(plan.store_val) {
+        return false;
+    }
+    var n_cross = 0;
+    for 0..n |oi| {
+        if op_i16.get_or_panic(oi) {
+            continue;
+        }
+        let op = tables.ops.get_or_panic(oi);
+        if op.a >= 0 and op_i16.get_or_panic(op.a) and tables.ops.get_or_panic(op.a).kind != IVecOpKind::Uniform {
+            if !needs_widen.get_or_panic(op.a) {
+                needs_widen[op.a] = true;
+                n_cross = n_cross + 1;
+            }
+        }
+        if op.b >= 0 and op_i16.get_or_panic(op.b) and tables.ops.get_or_panic(op.b).kind != IVecOpKind::Uniform {
+            if !needs_widen.get_or_panic(op.b) {
+                needs_widen[op.b] = true;
+                n_cross = n_cross + 1;
+            }
+        }
+        if op.c >= 0 and op_i16.get_or_panic(op.c) and tables.ops.get_or_panic(op.c).kind != IVecOpKind::Uniform {
+            if !needs_widen.get_or_panic(op.c) {
+                needs_widen[op.c] = true;
+                n_cross = n_cross + 1;
+            }
+        }
+    }
+    return n_cross > 0 and n_cross <= n_loads;
+}
+
+fn (var self: Selector) emit_ivec_i16_chunk(
+    var mem_r: mem::Region,
+    tables: IVecTables,
+    op_i16: array::Array<bool>,
+    raw_loads: array::Array<i64>,
+    u8_mask: i64,
+    uniforms_i16: array::Array<i64>,
+    int_zero_vec: i64,
+    var vals16: array::Array<i64>
+) -> void {
+    vals16.clear(mem::page_allocator());
+    for 0..tables.ops.len() |oi| {
+        if !op_i16.get_or_panic(oi) {
+            vals16.push(var mem_r, reg_none());
+            continue;
+        }
+        let op = tables.ops.get_or_panic(oi);
+        match op.kind {
+            LoadWiden => {
+                let reg = self.emit_packed_shuffleb(var mem_r, raw_loads.get_or_panic(oi), u8_mask);
+                vals16.push(var mem_r, reg);
+            },
+            Uniform => {
+                vals16.push(var mem_r, uniforms_i16.get_or_panic(oi));
+            },
+            Bin => {
+                let rd = self.new_ivec_reg(var mem_r, 16);
+                self.emit_packed_ibin(var mem_r, op.sub, 2, 16, rd, vals16.get_or_panic(op.a), vals16.get_or_panic(op.b));
+                vals16.push(var mem_r, rd);
+            },
+            Shift => {
+                let rd = self.new_ivec_reg(var mem_r, 16);
+                if op.aux == 0 {
+                    self.mov(var mem_r, rd, vals16.get_or_panic(op.a));
+                } else {
+                    var inst = blank(MOp::PackedIShift);
+                    inst.rd = rd;
+                    inst.rn = vals16.get_or_panic(op.a);
+                    inst.width = 2;
+                    inst.disp = op.sub;
+                    inst.imm = op.aux;
+                    self.inst(var mem_r, inst);
+                }
+                vals16.push(var mem_r, rd);
+            },
+            Neg => {
+                let rd = self.new_ivec_reg(var mem_r, 16);
+                self.emit_packed_ibin(var mem_r, packed_sub(), 2, 16, rd, int_zero_vec, vals16.get_or_panic(op.a));
+                vals16.push(var mem_r, rd);
+            },
+            _ => {
+                vals16.push(var mem_r, reg_none());
+            },
+        }
+    }
+    return;
+}
+
 fn (var self: Selector) emit_ivec_dag(
     var mem_r: mem::Region,
     tables: IVecTables,
@@ -3747,6 +4044,8 @@ fn (var self: Selector) emit_ivec_dag(
     f_sign_vec: i64,
     f_abs_vec: i64,
     ones_vec: i64,
+    pre_vals: array::Array<i64>,
+    pre_base: i64,
     var vals: array::Array<i64>,
     var vals_hi: array::Array<i64>
 ) -> void {
@@ -3755,7 +4054,16 @@ fn (var self: Selector) emit_ivec_dag(
     let width = plan.width;
     let flt_width = if plan.widening { 8 } else { width };
     let use_select = stdtarget::is_x86_64_v3(self.cpu) or !is_x86(self.arch);
+    let has_pre = pre_base >= 0 and pre_base + tables.ops.len() <= pre_vals.len();
     for 0..tables.ops.len() |oi| {
+        if has_pre {
+            let pv = pre_vals.get_or_panic(pre_base + oi);
+            if pv != reg_none() {
+                vals.push(var mem_r, pv);
+                vals_hi.push(var mem_r, reg_none());
+                continue;
+            }
+        }
         let op = tables.ops.get_or_panic(oi);
         match op.kind {
             Uniform => {
@@ -4083,14 +4391,25 @@ fn (var self: Selector) emit_int_map(var mem_r: mem::Region, module: ir::Module,
     let dst_shift = power_of_two(dst_elem);
     let chunk_bytes = lanes * dst_elem;
     let const_trips = if plan.has_const_bounds { plan.const_n - plan.const_k0 } else { 0 };
-    var unroll = if plan.widening { 1 } else if tables.ops.len() <= 6 and tables.groups.len() <= 2 { 4 } else { 2 };
-    while unroll > 1 and const_trips > 0 and const_trips < lanes * unroll {
+    var op_i16 = array::new<bool>(var mem_r);
+    var needs_widen = array::new<bool>(var mem_r);
+    var op_nonneg = array::new<bool>(var mem_r);
+    var use_i16_widen = false;
+    if !is_x86(self.arch) and vbytes == 16 and plan.widening and width == 4 and plan.elem_width == 1 and
+        (const_trips == 0 or const_trips >= 16) {
+        use_i16_widen = self.compute_ivec_i16_subdag(var mem_r, tables, plan, var op_i16, var needs_widen, var op_nonneg);
+    }
+    var unroll = if use_i16_widen { 4 } else if plan.widening { 1 } else if tables.ops.len() <= 6 and tables.groups.len() <= 2 { 4 } else { 2 };
+    while !use_i16_widen and unroll > 1 and const_trips > 0 and const_trips < lanes * unroll {
         unroll = unroll / 2;
     }
     let step = lanes * unroll;
     let min_step = if plan.widening or vbytes == 32 or unroll > 2 or width == 8 { lanes } else { step };
     let exact_step = const_trips > 0 and const_trips % step == 0;
     let exact_min = const_trips > 0 and const_trips % min_step == 0;
+    let const_known_count = plan.has_const_bounds and const_trips >= min_step;
+    let const_count = if const_known_count { const_trips & (0 - min_step) } else { 0 };
+    let const_main_count = if const_known_count { const_trips & (0 - step) } else { 0 };
     let can_bypass_exit = exact_min and plan.loop_exit >= 0 and !self.has_phis_mir(module, plan.loop_exit);
     let static_safe = can_bypass_exit and self.ivec_groups_statically_safe(plan, tables.groups, min_step, true);
     let k = self.val(plan.k).reg;
@@ -4112,19 +4431,26 @@ fn (var self: Selector) emit_int_map(var mem_r: mem::Region, module: ir::Module,
         rest = self.emit_ivec_group_guards(var mem_r, module, plan, tables.groups, min_step, var pairs);
     }
     var count = rest;
-    if !exact_min {
+    if const_known_count {
+        count = self.imm_reg_nz(var mem_r, const_count);
+    } else if !exact_min {
         count = self.func.new_vreg();
         self.op_imm(var mem_r, MOp::AndImm, count, rest, 0 - min_step);
     }
     var group_ptrs = array::new<i64>(var mem_r);
-    self.emit_ivec_group_ptrs(var mem_r, tables.groups, pairs, k, var group_ptrs);
+    self.emit_ivec_group_ptrs(var mem_r, tables.groups, pairs, k, plan.has_const_bounds and plan.const_k0 == 0, var group_ptrs);
     let dst_ptr = group_ptrs.get_or_panic(0);
     let dst_g = tables.groups.get_or_panic(0);
-    let dst_byte_len = self.func.new_vreg();
-    if dst_shift == 0 {
-        self.mov(var mem_r, dst_byte_len, count);
+    var dst_byte_len = reg_none();
+    if const_known_count {
+        dst_byte_len = self.imm_reg_nz(var mem_r, const_count << dst_shift);
     } else {
-        self.op_imm(var mem_r, MOp::LslImm, dst_byte_len, count, dst_shift);
+        dst_byte_len = self.func.new_vreg();
+        if dst_shift == 0 {
+            self.mov(var mem_r, dst_byte_len, count);
+        } else {
+            self.op_imm(var mem_r, MOp::LslImm, dst_byte_len, count, dst_shift);
+        }
     }
     var dst_lo = dst_ptr;
     if dst_g.min_off != 0 {
@@ -4192,50 +4518,204 @@ fn (var self: Selector) emit_int_map(var mem_r: mem::Region, module: ir::Module,
     let flt_width = if plan.widening { 8 } else { width };
     let store_flt = if plan.is_float { width } else { 0 };
     self.emit_ivec_uniforms(var mem_r, tables, op_uses, width, flt_width, vbytes, var uniforms, var int_zero_vec, var f_sign_vec, var f_abs_vec, var ones_vec);
-    let has_tail = !exact_step and min_step < step;
+    var uniforms_i16 = array::new<i64>(var mem_r);
+    var u8_lo_mask = reg_none();
+    var u8_hi_mask = reg_none();
+    var i16_s_lo_mask = reg_none();
+    var i16_s_hi_mask = reg_none();
+    var pack_u8_lo_mask = reg_none();
+    var pack_u8_hi_mask = reg_none();
+    if use_i16_widen {
+        for 0..tables.ops.len() |oi| {
+            let op = tables.ops.get_or_panic(oi);
+            if op.kind == IVecOpKind::Uniform and op_i16.get_or_panic(oi) and op_uses.get_or_panic(oi) > 0 {
+                let held = self.val(op.name);
+                if held.kind == ValKind::Const and held.imm == 0 {
+                    let z = self.emit_packed_zero(var mem_r, 16);
+                    uniforms_i16.push(var mem_r, z);
+                } else {
+                    let ureg = self.imm_reg(var mem_r, held.imm);
+                    let sp = self.emit_packed_splat(var mem_r, ureg, 2, 16);
+                    uniforms_i16.push(var mem_r, sp);
+                }
+            } else {
+                uniforms_i16.push(var mem_r, reg_none());
+            }
+        }
+        u8_lo_mask = self.emit_ivec_const16(var mem_r, cast<i64>(0x8003800280018000), cast<i64>(0x8007800680058004));
+        u8_hi_mask = self.emit_ivec_const16(var mem_r, cast<i64>(0x800B800A80098008), cast<i64>(0x800F800E800D800C));
+        i16_s_lo_mask = self.emit_ivec_const16(var mem_r, cast<i64>(0x0302808001008080), cast<i64>(0x0706808005048080));
+        i16_s_hi_mask = self.emit_ivec_const16(var mem_r, cast<i64>(0x0B0A808009088080), cast<i64>(0x0F0E80800D0C8080));
+        if plan.narrow_store {
+            pack_u8_lo_mask = self.emit_ivec_const16(var mem_r, cast<i64>(0x808080800C080400), cast<i64>(0x8080808080808080));
+            pack_u8_hi_mask = self.emit_ivec_const16(var mem_r, cast<i64>(0x0C08040080808080), cast<i64>(0x8080808080808080));
+        }
+    }
+    let has_tail = !exact_step and min_step < step and !(const_known_count and const_main_count == const_count);
     var end_main = end_ptr;
     let body = self.new_vector_block(var mem_r);
     let tail_check = if has_tail { self.new_vector_block(var mem_r) } else { 0 - 1 };
     let tail_body = if has_tail { self.new_vector_block(var mem_r) } else { 0 - 1 };
     let done = self.new_vector_block(var mem_r);
     if has_tail {
-        let count_main = self.func.new_vreg();
-        self.op_imm(var mem_r, MOp::AndImm, count_main, rest, 0 - step);
-        let main_bytes = self.func.new_vreg();
-        if dst_shift == 0 {
-            self.mov(var mem_r, main_bytes, count_main);
+        var main_bytes = reg_none();
+        if const_known_count {
+            main_bytes = self.imm_reg_nz(var mem_r, const_main_count << dst_shift);
         } else {
-            self.op_imm(var mem_r, MOp::LslImm, main_bytes, count_main, dst_shift);
+            let count_main = self.func.new_vreg();
+            self.op_imm(var mem_r, MOp::AndImm, count_main, rest, 0 - step);
+            main_bytes = self.func.new_vreg();
+            if dst_shift == 0 {
+                self.mov(var mem_r, main_bytes, count_main);
+            } else {
+                self.op_imm(var mem_r, MOp::LslImm, main_bytes, count_main, dst_shift);
+            }
         }
         end_main = self.func.new_vreg();
         self.op3(var mem_r, MOp::Add, end_main, dst_ptr, main_bytes);
-        self.op3(var mem_r, MOp::Cmp, reg_none(), dst_ptr, end_main);
-        self.func.end(self.current, Term::Flags, Cond::Lo, reg_none(), body, tail_check);
+        if const_known_count and const_main_count > 0 {
+            self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), body, 0 - 1);
+        } else {
+            self.op3(var mem_r, MOp::Cmp, reg_none(), dst_ptr, end_main);
+            self.func.end(self.current, Term::Flags, Cond::Lo, reg_none(), body, tail_check);
+        }
     } else {
         self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), body, 0 - 1);
     }
     self.start_block(body);
     var vals = array::new<i64>(var mem_r);
     var vals_hi = array::new<i64>(var mem_r);
-    for 0..unroll |u| {
-        self.emit_ivec_dag(
-            var mem_r, tables, plan, vbytes, lanes, group_ptrs, uniforms,
-            folded_load, fold_src, fold_swap, u, int_zero_vec, f_sign_vec, f_abs_vec, ones_vec, var vals, var vals_hi
-        );
-        let sdisp = u * chunk_bytes + plan.dst.offset * dst_elem;
-        if plan.narrow_store {
-            var st = blank(MOp::PackedStoreNarrow);
-            st.rd = vals.get_or_panic(plan.store_val);
-            st.rn = dst_ptr;
-            st.imm = sdisp;
-            st.width = 1;
-            if width == 2 {
-                st.disp = 2;
+    var empty_pre = array::new<i64>(var mem_r);
+    if use_i16_widen {
+        let n_ops = tables.ops.len();
+        var raw_loads = array::with_capacity<i64>(var mem_r, n_ops);
+        for 0..n_ops |oi| {
+            let op = tables.ops.get_or_panic(oi);
+            if op.kind == IVecOpKind::LoadWiden {
+                let src = tables.sources.get_or_panic(op.sub);
+                let ptr = group_ptrs.get_or_panic(src.ptr_group);
+                let ld = self.emit_packed_load(var mem_r, ptr, src.offset, 16);
+                raw_loads.push(var mem_r, ld);
+            } else {
+                raw_loads.push(var mem_r, reg_none());
             }
-            st.vec = vbytes;
-            self.inst(var mem_r, st);
-        } else {
-            self.emit_packed_store_typed(var mem_r, vals.get_or_panic(plan.store_val), dst_ptr, sdisp, vbytes, store_flt);
+        }
+        var q_all = array::with_capacity<i64>(var mem_r, 4 * n_ops);
+        for 0..4 |_q| {
+            for 0..n_ops |oi| {
+                let skip = op_i16.get_or_panic(oi) and !needs_widen.get_or_panic(oi) and
+                    tables.ops.get_or_panic(oi).kind != IVecOpKind::Uniform;
+                q_all.push(var mem_r, if skip { reg_zr() } else { reg_none() });
+            }
+        }
+        var vals16 = array::new<i64>(var mem_r);
+        self.emit_ivec_i16_chunk(var mem_r, tables, op_i16, raw_loads, u8_lo_mask, uniforms_i16, int_zero_vec, var vals16);
+        for 0..n_ops |oi| {
+            if needs_widen.get_or_panic(oi) {
+                let v16 = vals16.get_or_panic(oi);
+                let t0 = self.emit_packed_shuffleb(var mem_r, v16, i16_s_lo_mask);
+                let w0 = self.new_ivec_reg(var mem_r, 16);
+                var s0 = blank(MOp::PackedIShift);
+                s0.rd = w0;
+                s0.rn = t0;
+                s0.width = 4;
+                s0.disp = 2;
+                s0.imm = 16;
+                self.inst(var mem_r, s0);
+                q_all[oi] = w0;
+                let t1 = self.emit_packed_shuffleb(var mem_r, v16, i16_s_hi_mask);
+                let w1 = self.new_ivec_reg(var mem_r, 16);
+                var s1 = blank(MOp::PackedIShift);
+                s1.rd = w1;
+                s1.rn = t1;
+                s1.width = 4;
+                s1.disp = 2;
+                s1.imm = 16;
+                self.inst(var mem_r, s1);
+                q_all[n_ops + oi] = w1;
+            }
+        }
+        self.emit_ivec_i16_chunk(var mem_r, tables, op_i16, raw_loads, u8_hi_mask, uniforms_i16, int_zero_vec, var vals16);
+        for 0..n_ops |oi| {
+            if needs_widen.get_or_panic(oi) {
+                let v16 = vals16.get_or_panic(oi);
+                let t2 = self.emit_packed_shuffleb(var mem_r, v16, i16_s_lo_mask);
+                let w2 = self.new_ivec_reg(var mem_r, 16);
+                var s2 = blank(MOp::PackedIShift);
+                s2.rd = w2;
+                s2.rn = t2;
+                s2.width = 4;
+                s2.disp = 2;
+                s2.imm = 16;
+                self.inst(var mem_r, s2);
+                q_all[2 * n_ops + oi] = w2;
+                let t3 = self.emit_packed_shuffleb(var mem_r, v16, i16_s_hi_mask);
+                let w3 = self.new_ivec_reg(var mem_r, 16);
+                var s3 = blank(MOp::PackedIShift);
+                s3.rd = w3;
+                s3.rn = t3;
+                s3.width = 4;
+                s3.disp = 2;
+                s3.imm = 16;
+                self.inst(var mem_r, s3);
+                q_all[3 * n_ops + oi] = w3;
+            }
+        }
+        var pair_lo = reg_none();
+        var sh_prev = reg_none();
+        for 0..4 |u| {
+            self.emit_ivec_dag(
+                var mem_r, tables, plan, vbytes, lanes, group_ptrs, uniforms,
+                folded_load, fold_src, fold_swap, u, int_zero_vec, f_sign_vec, f_abs_vec, ones_vec, q_all, u * n_ops, var vals, var vals_hi
+            );
+            let sv = vals.get_or_panic(plan.store_val);
+            if plan.narrow_store {
+                if u == 0 or u == 2 {
+                    sh_prev = self.emit_packed_shuffleb(var mem_r, sv, pack_u8_lo_mask);
+                } else {
+                    let sh_hi = self.emit_packed_shuffleb(var mem_r, sv, pack_u8_hi_mask);
+                    let p = self.new_ivec_reg(var mem_r, 16);
+                    self.emit_packed_ibin(var mem_r, packed_or(), 1, 16, p, sh_prev, sh_hi);
+                    if u == 1 {
+                        pair_lo = p;
+                    } else {
+                        let all16 = self.new_ivec_reg(var mem_r, 16);
+                        var zip = blank(MOp::PackF64);
+                        zip.rd = all16;
+                        zip.rn = pair_lo;
+                        zip.rm = p;
+                        zip.width = 16;
+                        zip.imm = 1;
+                        self.inst(var mem_r, zip);
+                        self.emit_packed_store(var mem_r, all16, dst_ptr, plan.dst.offset * dst_elem, 16);
+                    }
+                }
+            } else {
+                let sdisp = u * chunk_bytes + plan.dst.offset * dst_elem;
+                self.emit_packed_store_typed(var mem_r, sv, dst_ptr, sdisp, vbytes, store_flt);
+            }
+        }
+    } else {
+        for 0..unroll |u| {
+            self.emit_ivec_dag(
+                var mem_r, tables, plan, vbytes, lanes, group_ptrs, uniforms,
+                folded_load, fold_src, fold_swap, u, int_zero_vec, f_sign_vec, f_abs_vec, ones_vec, empty_pre, 0 - 1, var vals, var vals_hi
+            );
+            let sdisp = u * chunk_bytes + plan.dst.offset * dst_elem;
+            if plan.narrow_store {
+                var st = blank(MOp::PackedStoreNarrow);
+                st.rd = vals.get_or_panic(plan.store_val);
+                st.rn = dst_ptr;
+                st.imm = sdisp;
+                st.width = 1;
+                if width == 2 {
+                    st.disp = 2;
+                }
+                st.vec = vbytes;
+                self.inst(var mem_r, st);
+            } else {
+                self.emit_packed_store_typed(var mem_r, vals.get_or_panic(plan.store_val), dst_ptr, sdisp, vbytes, store_flt);
+            }
         }
     }
     for 0..group_ptrs.len() |gi| {
@@ -4252,7 +4732,7 @@ fn (var self: Selector) emit_int_map(var mem_r: mem::Region, module: ir::Module,
         self.start_block(tail_body);
         self.emit_ivec_dag(
             var mem_r, tables, plan, vbytes, lanes, group_ptrs, uniforms,
-            folded_load, fold_src, fold_swap, 0, int_zero_vec, f_sign_vec, f_abs_vec, ones_vec, var vals, var vals_hi
+            folded_load, fold_src, fold_swap, 0, int_zero_vec, f_sign_vec, f_abs_vec, ones_vec, empty_pre, 0 - 1, var vals, var vals_hi
         );
         let sdisp = plan.dst.offset * dst_elem;
         if plan.narrow_store {
@@ -4352,7 +4832,7 @@ fn (var self: Selector) emit_int_reduce(var mem_r: mem::Region, module: ir::Modu
         self.op_imm(var mem_r, MOp::AndImm, count, rest, 0 - min_step);
     }
     var ptrs = array::new<i64>(var mem_r);
-    self.emit_ivec_group_ptrs(var mem_r, tables.groups, pairs, k, var ptrs);
+    self.emit_ivec_group_ptrs(var mem_r, tables.groups, pairs, k, plan.has_const_bounds and plan.const_k0 == 0, var ptrs);
     let end_ptr = self.func.new_vreg();
     var past = blank(MOp::AddShift);
     past.rd = end_ptr;
@@ -4502,10 +4982,11 @@ fn (var self: Selector) emit_int_reduce(var mem_r: mem::Region, module: ir::Modu
     } else {
         var vals = array::new<i64>(var mem_r);
         var vals_hi = array::new<i64>(var mem_r);
+        var empty_pre = array::new<i64>(var mem_r);
         for 0..unroll |u| {
             self.emit_ivec_dag(
                 var mem_r, tables, plan, vbytes, lanes, ptrs, uniforms,
-                folded_load, fold_src, fold_swap, u, int_zero_vec, f_sign_vec, f_abs_vec, ones_vec, var vals, var vals_hi
+                folded_load, fold_src, fold_swap, u, int_zero_vec, f_sign_vec, f_abs_vec, ones_vec, empty_pre, 0 - 1, var vals, var vals_hi
             );
             for 0..tables.accs.len() |ai| {
                 let acc = tables.accs.get_or_panic(ai);
@@ -4603,9 +5084,10 @@ fn (var self: Selector) emit_int_reduce(var mem_r: mem::Region, module: ir::Modu
         } else {
             var vals = array::new<i64>(var mem_r);
             var vals_hi = array::new<i64>(var mem_r);
+            var empty_pre = array::new<i64>(var mem_r);
             self.emit_ivec_dag(
                 var mem_r, tables, plan, vbytes, lanes, ptrs, uniforms,
-                folded_load, fold_src, fold_swap, 0, int_zero_vec, f_sign_vec, f_abs_vec, ones_vec, var vals, var vals_hi
+                folded_load, fold_src, fold_swap, 0, int_zero_vec, f_sign_vec, f_abs_vec, ones_vec, empty_pre, 0 - 1, var vals, var vals_hi
             );
             for 0..tables.accs.len() |ai| {
                 let acc = tables.accs.get_or_panic(ai);
