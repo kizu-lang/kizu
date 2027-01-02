@@ -2111,3 +2111,223 @@ test "Wasm zero-copy immutable with and large field passing avoid stack copies f
         try check_browser_program(var r, source, script);
     }
 }
+
+test "Wasm borrow elision handles usize fields, readonly unsafe callees, and non-escaping locals soundly" {
+    region r(mem::page_backing()) {
+        let source =
+            \\struct Page {
+            \\    value: i64,
+            \\    tag: i64,
+            \\}
+            \\
+            \\struct Store {
+            \\    pages: usize,
+            \\    count: i64,
+            \\    pad: [196608]i64,
+            \\}
+            \\
+            \\struct Big {
+            \\    cells: [196608]i64,
+            \\    tag: i64,
+            \\}
+            \\
+            \\struct Holder {
+            \\    big: Big,
+            \\    store: Store,
+            \\}
+            \\
+            \\struct SmallStore {
+            \\    pages: usize,
+            \\    count: i64,
+            \\}
+            \\
+            \\struct LocalTable {
+            \\    cells: [64]i64,
+            \\    tag: i64,
+            \\}
+            \\
+            \\fn read_store_safe(s: Store, idx: i64) -> i64 {
+            \\    return s.count + s.pad[idx] + (if s.pages > 0 { 1 } else { 0 });
+            \\}
+            \\
+            \\fn copy_big_into_store(b: Big, var s: Store) -> i64 {
+            \\    s.count = b.tag + b.cells[0];
+            \\    return s.count + s.pad[0];
+            \\}
+            \\
+            \\fn read_paged_unsafe(s: Store, idx: i64) -> i64 {
+            \\    let p = unsafe ptr_from_int<ptr<const Page>>(s.pages);
+            \\    let view = unsafe view_from_ptr(p, s.count);
+            \\    return view[idx].value + view[idx].tag + s.pad[0];
+            \\}
+            \\
+            \\fn peek_page_unsafe(s: Store) -> Page {
+            \\    let p = unsafe ptr_from_int<ptr<const Page>>(s.pages);
+            \\    let view = unsafe view_from_ptr(p, s.count);
+            \\    return view[0];
+            \\}
+            \\
+            \\fn write_page_from_table(t: LocalTable, var s: SmallStore) -> i64 {
+            \\    let p = unsafe ptr_from_int<ptr<Page>>(s.pages);
+            \\    let view = unsafe mut_view_from_ptr(p, 1);
+            \\    view[0].value = t.cells[0] + t.tag;
+            \\    s.count = s.count + 1;
+            \\    return t.cells[0] + t.tag + s.count;
+            \\}
+            \\
+            \\fn overwrite_via_addr(t: LocalTable, addr: usize) -> i64 {
+            \\    let p = unsafe ptr_from_int<ptr<i64>>(addr);
+            \\    unsafe ptr_write(p, 999);
+            \\    return t.cells[0] + t.tag;
+            \\}
+            \\
+            \\export "browser" fn run_usize_and_readonly(holder_addr: usize, page_addr: usize) -> i64 {
+            \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Holder>>(holder_addr), 1);
+            \\    var total: i64 = 0;
+            \\    with view[0] |var h| {
+            \\        h.store.pages = page_addr;
+            \\        total = total + read_store_safe(h.store, 0);
+            \\        total = total + copy_big_into_store(h.big, var h.store);
+            \\        h.store.count = 1;
+            \\        total = total + read_paged_unsafe(h.store, 0);
+            \\        let pv = peek_page_unsafe(h.store);
+            \\        total = total + pv.value;
+            \\    }
+            \\    return total;
+            \\}
+            \\
+            \\export "browser" fn run_local_escape_check(page_addr: usize) -> i64 {
+            \\    var clean = LocalTable { cells: [64]i64{}, tag: 10 };
+            \\    clean.cells[0] = 5;
+            \\    var s = SmallStore { pages: page_addr, count: 2 };
+            \\    let r1 = write_page_from_table(clean, var s);
+            \\    var escaped = LocalTable { cells: [64]i64{}, tag: 20 };
+            \\    escaped.cells[0] = 7;
+            \\    var raw_addr: usize = 0;
+            \\    {
+            \\        let sl = escaped.cells.as_mut_slice();
+            \\        raw_addr = unsafe int_from_ptr<usize>(mut_ptr_of(sl));
+            \\    }
+            \\    let r2 = overwrite_via_addr(escaped, raw_addr);
+            \\    return r1 * 10000 + r2 * 100 + (if escaped.cells[0] == 999 { 1 } else { 0 });
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\const cells = 196608;
+            \\assert.ok(ex.memory.buffer.byteLength < cells * 8);
+            \\const holderAddr = ex.memory.grow(50) * 65536;
+            \\const pageAddr = ex.memory.grow(1) * 65536;
+            \\const pageMem = new BigInt64Array(ex.memory.buffer, pageAddr, 2);
+            \\pageMem[0] = 40n;
+            \\pageMem[1] = 2n;
+            \\const holderMem = new BigInt64Array(ex.memory.buffer, holderAddr, 2 * cells + 3);
+            \\holderMem[0] = 11n;
+            \\holderMem[cells] = 7n;
+            \\holderMem[cells + 1] = 0n;
+            \\holderMem[cells + 2] = 3n;
+            \\holderMem[cells + 3] = 5n;
+            \\assert.equal(ex.run_usize_and_readonly(holderAddr, pageAddr), (3n + 5n + 1n) + (18n + 5n) + (40n + 2n + 5n) + 40n);
+            \\assert.equal(ex.run_local_escape_check(pageAddr), 18n * 10000n + 27n * 100n + 1n);
+            \\assert.equal(pageMem[0], 15n);
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}
+
+test "Wasm @confined_writes enables zero-copy borrow across unsafe heap edits while preserving aliasing snapshots" {
+    region r(mem::page_backing()) {
+        let source =
+            \\struct Page {
+            \\    value: i64,
+            \\    tag: i64,
+            \\}
+            \\
+            \\struct PagedStore {
+            \\    pages: usize,
+            \\    count: i64,
+            \\}
+            \\
+            \\struct Big {
+            \\    cells: [196608]i64,
+            \\    tag: i64,
+            \\}
+            \\
+            \\struct Holder {
+            \\    big: Big,
+            \\    store: PagedStore,
+            \\}
+            \\
+            \\@confined_writes
+            \\fn edit_page(var store: PagedStore, delta: i64) -> void {
+            \\    let p = unsafe ptr_from_int<ptr<Page>>(store.pages);
+            \\    let view = unsafe mut_view_from_ptr(p, 1);
+            \\    view[0].value = view[0].value + delta;
+            \\    store.count = store.count + 1;
+            \\    return;
+            \\}
+            \\
+            \\fn draw(big: Big, var store: PagedStore) -> i64 {
+            \\    edit_page(var store, big.cells[0] + big.tag);
+            \\    return big.cells[0] + store.count;
+            \\}
+            \\
+            \\fn overwrite_store_alias(snap: PagedStore, var store: PagedStore) -> i64 {
+            \\    edit_page(var store, 100);
+            \\    store.count = 777;
+            \\    return snap.count;
+            \\}
+            \\
+            \\export "browser" fn run_confined(holder_addr: usize, page_addr: usize) -> i64 {
+            \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Holder>>(holder_addr), 1);
+            \\    var total: i64 = 0;
+            \\    with view[0] |var holder| {
+            \\        holder.store.pages = page_addr;
+            \\        total = draw(holder.big, var holder.store);
+            \\    }
+            \\    return total;
+            \\}
+            \\
+            \\export "browser" fn run_confined_alias(holder_addr: usize, page_addr: usize) -> i64 {
+            \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Holder>>(holder_addr), 1);
+            \\    var old_count: i64 = 0;
+            \\    with view[0] |var holder| {
+            \\        holder.store.pages = page_addr;
+            \\        let snap = holder.store;
+            \\        old_count = overwrite_store_alias(snap, var holder.store);
+            \\    }
+            \\    return old_count;
+            \\}
+            \\
+            \\fn main() {}
+        ;
+        let script =
+            \\const assert = require('node:assert/strict');
+            \\const wasm = new WebAssembly.Module(Buffer.from(process.argv[1], 'hex'));
+            \\const ex = new WebAssembly.Instance(wasm, {kizu: {write() { return 0; }}}).exports;
+            \\const cells = 196608;
+            \\assert.ok(ex.memory.buffer.byteLength < cells * 8);
+            \\const holderAddr = ex.memory.grow(25) * 65536;
+            \\const pageAddr = ex.memory.grow(1) * 65536;
+            \\const pageMem = new BigInt64Array(ex.memory.buffer, pageAddr, 2);
+            \\pageMem[0] = 10n;
+            \\pageMem[1] = 0n;
+            \\const holderMem = new BigInt64Array(ex.memory.buffer, holderAddr, cells + 3);
+            \\holderMem[0] = 12n;
+            \\holderMem[cells] = 8n;
+            \\holderMem[cells + 1] = 0n;
+            \\holderMem[cells + 2] = 5n;
+            \\assert.equal(ex.run_confined(holderAddr, pageAddr), 18n);
+            \\assert.equal(pageMem[0], 30n);
+            \\assert.equal(holderMem[cells + 2], 6n);
+            \\assert.equal(ex.run_confined_alias(holderAddr, pageAddr), 6n);
+            \\assert.equal(pageMem[0], 130n);
+            \\assert.equal(holderMem[cells + 2], 777n);
+        ;
+        try check_browser_program(var r, source, script);
+    }
+}

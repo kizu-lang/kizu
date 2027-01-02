@@ -389,6 +389,37 @@ fn is_pure_non_alias_scalar_bytes(module: Module, bytes: []u8, depth: i64) -> bo
     return module.enums.contains(bytes) or module.error_sets.contains(bytes);
 }
 
+pub fn is_safe_non_alias_scalar(module: Module, type_name: Name) -> bool {
+    if is_empty(type_name) {
+        return false;
+    }
+    let resolved = module.scalar_type(type_name);
+    let text = name_text(module.names, resolved);
+    return is_safe_non_alias_scalar_bytes(module, text.as_bytes(), 8);
+}
+
+fn is_safe_non_alias_scalar_bytes(module: Module, bytes: []u8, depth: i64) -> bool {
+    if depth <= 0 or mem::len(bytes) == 0 {
+        return false;
+    }
+    if mem::equal_bytes(bytes, "usize") or mem::equal_bytes(bytes, "isize") {
+        return true;
+    }
+    if is_pure_non_alias_scalar_bytes(module, bytes, depth) {
+        return true;
+    }
+    if module.has_constrained_types {
+        if module.names.lookup(bytes) |nominal| {
+            let base = module.scalar_type(nominal);
+            if !same_name(nominal, base) {
+                let base_text = name_text(module.names, base);
+                return is_safe_non_alias_scalar_bytes(module, base_text.as_bytes(), depth - 1);
+            }
+        }
+    }
+    return false;
+}
+
 pub fn is_pure_plain_data(module: Module, type_name: Name) -> bool {
     if is_empty(type_name) {
         return false;
@@ -398,14 +429,26 @@ pub fn is_pure_plain_data(module: Module, type_name: Name) -> bool {
 }
 
 fn is_pure_plain_data_bytes(module: Module, bytes: []u8, depth: i64) -> bool {
-    return is_plain_data_bytes(module, bytes, false, depth);
+    return is_plain_data_bytes(module, bytes, false, false, depth);
+}
+
+pub fn is_safe_plain_data(module: Module, type_name: Name) -> bool {
+    if is_empty(type_name) {
+        return false;
+    }
+    let text = name_text(module.names, type_name);
+    return is_safe_plain_data_bytes(module, text.as_bytes(), 8);
+}
+
+fn is_safe_plain_data_bytes(module: Module, bytes: []u8, depth: i64) -> bool {
+    return is_plain_data_bytes(module, bytes, false, true, depth);
 }
 
 fn holds_container(module: Module, bytes: []u8) -> bool {
-    return !is_plain_data_bytes(module, bytes, true, 8);
+    return !is_plain_data_bytes(module, bytes, true, true, 8);
 }
 
-fn is_plain_data_bytes(module: Module, bytes: []u8, addresses: bool, depth: i64) -> bool {
+fn is_plain_data_bytes(module: Module, bytes: []u8, addresses: bool, allow_size: bool, depth: i64) -> bool {
     if depth <= 0 or mem::len(bytes) == 0 {
         return false;
     }
@@ -414,11 +457,17 @@ fn is_plain_data_bytes(module: Module, bytes: []u8, addresses: bool, depth: i64)
     }
     if typ::is_func_spelling(bytes) or mem::starts_with(bytes, "&") or
         mem::starts_with(bytes, "[]") or mem::starts_with(bytes, "ptr<") or
-        mem::starts_with(bytes, "?ptr<") or mem::equal_bytes(bytes, "usize") or
-        mem::equal_bytes(bytes, "isize") {
+        mem::starts_with(bytes, "?ptr<") {
         return addresses;
     }
-    if is_pure_non_alias_scalar_bytes(module, bytes, depth) {
+    if mem::equal_bytes(bytes, "usize") or mem::equal_bytes(bytes, "isize") {
+        return addresses or allow_size;
+    }
+    if allow_size {
+        if is_safe_non_alias_scalar_bytes(module, bytes, depth) {
+            return true;
+        }
+    } else if is_pure_non_alias_scalar_bytes(module, bytes, depth) {
         return true;
     }
     if typ::is_vector(bytes) {
@@ -430,7 +479,7 @@ fn is_plain_data_bytes(module: Module, bytes: []u8, addresses: bool, depth: i64)
             close = close + 1;
         }
         if close < mem::len(bytes) and bytes[close] == ']' and close + 1 < mem::len(bytes) {
-            return is_plain_data_bytes(module, bytes[close + 1..mem::len(bytes)], addresses, depth - 1);
+            return is_plain_data_bytes(module, bytes[close + 1..mem::len(bytes)], addresses, allow_size, depth - 1);
         }
         return false;
     }
@@ -439,7 +488,7 @@ fn is_plain_data_bytes(module: Module, bytes: []u8, addresses: bool, depth: i64)
         while declared.fields.get(index) |field| {
             index = index + 1;
             let field_text = name_text(module.names, field.type_name);
-            if !is_plain_data_bytes(module, field_text.as_bytes(), addresses, depth - 1) {
+            if !is_plain_data_bytes(module, field_text.as_bytes(), addresses, allow_size, depth - 1) {
                 return false;
             }
         }
@@ -452,7 +501,7 @@ fn is_plain_data_bytes(module: Module, bytes: []u8, addresses: bool, depth: i64)
             if declared.variants.get(key) |variant| {
                 if !is_empty(variant.payload) {
                     let payload_text = name_text(module.names, variant.payload);
-                    if !is_plain_data_bytes(module, payload_text.as_bytes(), addresses, depth - 1) {
+                    if !is_plain_data_bytes(module, payload_text.as_bytes(), addresses, allow_size, depth - 1) {
                         return false;
                     }
                 }
@@ -461,10 +510,10 @@ fn is_plain_data_bytes(module: Module, bytes: []u8, addresses: bool, depth: i64)
         return true;
     }
     if typ::optional_elem(bytes) |elem| {
-        return is_plain_data_bytes(module, elem, addresses, depth - 1);
+        return is_plain_data_bytes(module, elem, addresses, allow_size, depth - 1);
     }
     if typ::error_union_success(bytes) |succ| {
-        return is_plain_data_bytes(module, succ, addresses, depth - 1);
+        return is_plain_data_bytes(module, succ, addresses, allow_size, depth - 1);
     }
     return false;
 }
@@ -492,13 +541,13 @@ fn ir_type_bytes_contains(module: Module, container: []u8, target: []u8, depth: 
             }
         }
     }
-    if !is_pure_plain_data_bytes(module, container, depth) or !is_pure_plain_data_bytes(module, target, depth) {
+    if !is_safe_plain_data_bytes(module, container, depth) or !is_safe_plain_data_bytes(module, target, depth) {
         return true;
     }
     if mem::equal_bytes(container, "u8") or mem::equal_bytes(target, "u8") {
         return true;
     }
-    if is_pure_non_alias_scalar_bytes(module, container, depth) or typ::is_vector(container) {
+    if is_safe_non_alias_scalar_bytes(module, container, depth) or typ::is_vector(container) {
         return false;
     }
     if mem::len(container) >= 4 and container[0] == '[' and container[1] >= '0' and container[1] <= '9' {
@@ -564,7 +613,7 @@ fn ir_param_alias_for_elem(module: Module, param: Param, elem_bytes: []u8) -> Pa
             return ParamAlias::MayAlias;
         }
         let pointee = bytes[5..mem::len(bytes)];
-        if !is_pure_plain_data_bytes(module, pointee, 8) {
+        if !is_safe_plain_data_bytes(module, pointee, 8) {
             return ParamAlias::MayAlias;
         }
         if ir_types_may_overlap_bytes(module, pointee, elem_bytes) {
@@ -577,13 +626,13 @@ fn ir_param_alias_for_elem(module: Module, param: Param, elem_bytes: []u8) -> Pa
             return ParamAlias::MayAlias;
         }
         let pointee = bytes[1..mem::len(bytes)];
-        if !is_pure_plain_data_bytes(module, pointee, 8) {
+        if !is_safe_plain_data_bytes(module, pointee, 8) {
             return ParamAlias::MayAlias;
         }
         return ParamAlias::NoAlias;
     }
     if param.passing == Passing::Value {
-        if !is_pure_plain_data_bytes(module, bytes, 8) {
+        if !is_safe_plain_data_bytes(module, bytes, 8) {
             return ParamAlias::MayAlias;
         }
         return ParamAlias::NoAlias;
@@ -687,8 +736,8 @@ fn ir_op_safe_in_non_aliasing_callee(module: Module, node: InstrNode) -> bool {
         CtDeclassify => return true,
         Cast => {
             let a0 = node.args.get(0) orelse return false;
-            if is_pure_non_alias_scalar(module, a0.type_name) and
-                is_pure_non_alias_scalar(module, node.result.type_name) {
+            if is_safe_non_alias_scalar(module, a0.type_name) and
+                is_safe_non_alias_scalar(module, node.result.type_name) {
                 return true;
             }
             let a0_addr = module.names.is_reference_type(a0.type_name) or
@@ -758,7 +807,7 @@ fn call_may_alias_slice_elem(
     module: Module, raw: RawAccess, call: InstrNode, callee: Function, skip_arg: i64, elem: ReadonlySliceCandidate
 ) -> bool {
     let elem_type = elem.value.type_name;
-    if !is_pure_plain_data(module, elem_type) {
+    if !is_safe_plain_data(module, elem_type) {
         return true;
     }
     let elem_text = name_text(module.names, elem_type);

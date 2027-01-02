@@ -995,3 +995,147 @@ test "immutable with and field passing preserve snapshots across array reallocat
         testing::expect_equal<i64>(99, hslice[0].med.x);
     }
 }
+
+struct PageCell {
+    value: i64,
+    tag: i64,
+}
+
+struct PagedStore {
+    pages: usize,
+    count: i64,
+    pad: [64]i64,
+}
+
+struct PagedHolder {
+    med: MedStruct,
+    store: PagedStore,
+}
+
+fn read_paged_store_safe(s: PagedStore) -> i64 {
+    return s.count + s.pad[0] + (if s.pages > 0 { 1 } else { 0 });
+}
+
+fn copy_med_to_paged_store(m: MedStruct, var s: PagedStore) -> i64 {
+    s.count = m.x + m.data[0];
+    return s.count + s.pad[0];
+}
+
+fn read_paged_cell_unsafe(s: PagedStore, idx: i64) -> i64 {
+    let p = unsafe ptr_from_int<ptr<const PageCell>>(s.pages);
+    let view = unsafe view_from_ptr(p, s.count);
+    return view[idx].value + view[idx].tag + s.pad[0];
+}
+
+fn peek_paged_cell_unsafe(s: PagedStore) -> PageCell {
+    let p = unsafe ptr_from_int<ptr<const PageCell>>(s.pages);
+    let view = unsafe view_from_ptr(p, s.count);
+    return view[0];
+}
+
+fn write_paged_cell_unsafe(m: MedStruct, var s: PagedStore) -> i64 {
+    let p = unsafe ptr_from_int<ptr<PageCell>>(s.pages);
+    let view = unsafe mut_view_from_ptr(p, 1);
+    view[0].value = m.x + m.data[0];
+    s.count = s.count + 1;
+    return m.x + s.count;
+}
+
+fn clobber_med_via_addr(m: MedStruct, addr: usize) -> i64 {
+    let p = unsafe ptr_from_int<ptr<i64>>(addr);
+    unsafe ptr_write(p, 999);
+    return m.data[0] + m.x;
+}
+
+fn write_holder_via_param(var h: PagedHolder) -> i64 {
+    return write_paged_cell_unsafe(h.med, var h.store);
+}
+
+test "borrow elision handles usize structs, readonly unsafe callees, and non-escaping locals soundly" {
+    region r(mem::page_backing()) {
+        let raw_page = r.alloc_bytes(cast<i64>(mem::size_of<PageCell>()));
+        let page_ptr = unsafe cast<ptr<PageCell>>(raw_page);
+        var page_view = unsafe mut_view_from_ptr(page_ptr, 1);
+        page_view[0] = PageCell { value: 30, tag: 4 };
+        let page_addr = unsafe int_from_ptr<usize>(page_ptr);
+
+        var holder = PagedHolder {
+            med: make_med(10),
+            store: PagedStore { pages: page_addr, count: 1, pad: [64]i64{} }
+        };
+        holder.store.pad[0] = 6;
+        testing::expect_equal<i64>(8, read_paged_store_safe(holder.store));
+        testing::expect_equal<i64>(28, copy_med_to_paged_store(holder.med, var holder.store));
+        holder.store.count = 1;
+        testing::expect_equal<i64>(40, read_paged_cell_unsafe(holder.store, 0));
+        let cell = peek_paged_cell_unsafe(holder.store);
+        testing::expect_equal<i64>(30, cell.value);
+
+        var clean_med = make_med(5);
+        var clean_store = PagedStore { pages: page_addr, count: 2, pad: [64]i64{} };
+        testing::expect_equal<i64>(8, write_paged_cell_unsafe(clean_med, var clean_store));
+        testing::expect_equal<i64>(12, page_view[0].value);
+
+        holder.store.count = 3;
+        testing::expect_equal<i64>(14, write_holder_via_param(var holder));
+        testing::expect_equal<i64>(22, page_view[0].value);
+
+        var escaped = make_med(8);
+        var raw_addr: usize = 0;
+        {
+            let sl = escaped.data.as_mut_slice();
+            raw_addr = unsafe int_from_ptr<usize>(mut_ptr_of(sl));
+        }
+        testing::expect_equal<i64>(18, clobber_med_via_addr(escaped, raw_addr));
+        testing::expect_equal<i64>(999, escaped.data[0]);
+    }
+}
+
+@confined_writes
+fn confined_edit_page(var s: PagedStore, delta: i64) -> void {
+    let alloc = mem::page_allocator();
+    if mem::box<i64>(alloc, delta) |boxed| {
+        defer boxed.deinit(alloc);
+        let cell = boxed.borrow();
+        let p = unsafe ptr_from_int<ptr<PageCell>>(s.pages);
+        let view = unsafe mut_view_from_ptr(p, 1);
+        view[0].value = view[0].value + cell;
+    } else |_| {}
+    s.count = s.count + 1;
+    return;
+}
+fn draw_with_confined(m: MedStruct, var s: PagedStore) -> i64 {
+    confined_edit_page(var s, m.x + m.data[0]);
+    return m.x + s.count;
+}
+
+fn alias_store_confined(snap: PagedStore, var s: PagedStore) -> i64 {
+    confined_edit_page(var s, 50);
+    s.count = 888;
+    return snap.count;
+}
+
+test "@confined_writes enables zero-copy borrow across unsafe heap writes while preserving aliasing snapshots" {
+    region r(mem::page_backing()) {
+        let raw_page = r.alloc_bytes(cast<i64>(mem::size_of<PageCell>()));
+        let page_ptr = unsafe cast<ptr<PageCell>>(raw_page);
+        var page_view = unsafe mut_view_from_ptr(page_ptr, 1);
+        page_view[0] = PageCell { value: 10, tag: 1 };
+        let page_addr = unsafe int_from_ptr<usize>(page_ptr);
+
+        let raw_holder = r.alloc_bytes(cast<i64>(mem::size_of<PagedHolder>()));
+        let holder_ptr = unsafe cast<ptr<PagedHolder>>(raw_holder);
+        var holder_view = unsafe mut_view_from_ptr(holder_ptr, 1);
+        with holder_view[0] |var h| {
+            h.med = make_med(7);
+            h.store = PagedStore { pages: page_addr, count: 4, pad: [64]i64{} };
+            testing::expect_equal<i64>(12, draw_with_confined(h.med, var h.store));
+            testing::expect_equal<i64>(26, page_view[0].value);
+            testing::expect_equal<i64>(5, h.store.count);
+            let store_snap = h.store;
+            testing::expect_equal<i64>(5, alias_store_confined(store_snap, var h.store));
+            testing::expect_equal<i64>(76, page_view[0].value);
+            testing::expect_equal<i64>(888, h.store.count);
+        }
+    }
+}
