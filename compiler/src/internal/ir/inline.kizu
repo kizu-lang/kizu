@@ -1650,6 +1650,24 @@ fn has_ref_param(module: Module, params: array::Array<Param>) -> bool {
     return false;
 }
 
+fn has_mut_scalar_ref_param(module: Module, params: array::Array<Param>) -> bool {
+    var index = 0;
+    while params.get(index) |param| {
+        index = index + 1;
+        if module.names.starts_with(param.type_name, "&var ") {
+            let text = name_text(module.names, param.type_name);
+            let bytes = text.as_bytes();
+            let elem_bytes = bytes[5..mem::len(bytes)];
+            if module.names.lookup(elem_bytes) |elem| {
+                if scalar_type(module, elem) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn inline_callee_core<collect: bool>(
     var r: mem::Region,
     var inline_r: mem::Region,
@@ -1807,14 +1825,9 @@ fn inline_callee_core<collect: bool>(
     } else {
         false
     };
-    let heavy_cold_outside_loop = !unlimited and !call_in_cycle and caller_has_loop and
+    let guarded_slow = !unlimited and !call_in_cycle and caller_has_loop and
         shape.has_loop and shape.size > leaf_inline_limit() and
         is_dom_guarded_slow_path(var r, module, function, block);
-    let heavy_cold_inside_loop = !unlimited and call_in_cycle and
-        shape.size > 40 and callee_node.blocks.len() > 8 and
-        (shape.has_loop or shape.has_panic or shape.size > 96) and
-        block_skippable_in_loop(var r, module, function, block);
-    let guarded_slow = heavy_cold_outside_loop or heavy_cold_inside_loop;
     if guarded_slow and shape.size > inline_limit() {
         comptime if collect {
             constants.last_reason = facts::Reason::ColdCall;
@@ -1891,7 +1904,7 @@ fn inline_callee_core<collect: bool>(
     let single_cap = if sites == 1 { 128 } else { 64 };
     if !caller_recursive and !guarded_slow and shape.size > limit and shape.size <= single_cap and callee_node.blocks.len() <= max_single_blocks and
         !shape.other_calls and shape.external_calls <= 1 and is_empty(callee_node.export_abi) and
-        (sites == 1 or (sites == 2 and !shape.has_loop)) and
+        (sites == 1 or (sites == 2 and (!shape.has_loop or (!shape.has_buffer_or_io and !shape.has_grow_op and has_mut_scalar_ref_param(module, callee_node.params))))) and
         same_name(callers.get(name_id(node.operand)) orelse empty_name(), caller_name) and
         has_small_inline_arguments(module, callee_node.params) {
         limit = single_cap;
@@ -2568,7 +2581,12 @@ fn constant_folds_entry_branch(
     return uses_param;
 }
 
-fn block_reaches_cold_exit(var r: mem::Region, module: Module, function: Function, start: Block) -> bool {
+fn block_reaches_cold_exit_depth(
+    var r: mem::Region, module: Module, function: Function, start: Block, depth: i64
+) -> bool {
+    if depth <= 0 {
+        return false;
+    }
     region scratch(r) {
         var visited = map::new<i64, bool>(var scratch);
         var cur = start;
@@ -2585,7 +2603,11 @@ fn block_reaches_cold_exit(var r: mem::Region, module: Module, function: Functio
             var ii = 0;
             while bnode.instrs.get(ii) |instr| {
                 ii = ii + 1;
-                if module.instr_op(instr) == Op::PanicFail {
+                let inode = module.instrs.at(instr.node);
+                if inode.op == Op::PanicFail {
+                    return true;
+                }
+                if inode.op == Op::Call and is_c_noreturn_call(module, inode) {
                     return true;
                 }
             }
@@ -2603,6 +2625,12 @@ fn block_reaches_cold_exit(var r: mem::Region, module: Module, function: Functio
                 }
                 return false;
             }
+            if term.op == TermOp::Branch and depth > 1 {
+                let t_blk = find_block_by_name(module, function, term.target) orelse return false;
+                let e_blk = find_block_by_name(module, function, term.else_target) orelse return false;
+                return block_reaches_cold_exit_depth(var r, module, function, t_blk, depth - 1) and
+                    block_reaches_cold_exit_depth(var r, module, function, e_blk, depth - 1);
+            }
             if term.op != TermOp::Jump {
                 return false;
             }
@@ -2610,6 +2638,10 @@ fn block_reaches_cold_exit(var r: mem::Region, module: Module, function: Functio
         }
         return false;
     }
+}
+
+fn block_reaches_cold_exit(var r: mem::Region, module: Module, function: Function, start: Block) -> bool {
+    return block_reaches_cold_exit_depth(var r, module, function, start, 3);
 }
 
 fn is_inline_loop_header(preds: array::Array<array::Array<i64>>, tree: DominatorTree, pos: i64) -> bool {
@@ -2623,85 +2655,6 @@ fn is_inline_loop_header(preds: array::Array<array::Array<i64>>, tree: Dominator
         }
     }
     return false;
-}
-
-fn block_skippable_in_loop(
-    var r: mem::Region, module: Module, function: Function, block: Block
-) -> bool {
-    let fnode = module.function_nodes.at(function.node);
-    if fnode.blocks.len() < 3 {
-        return false;
-    }
-    let bname = module.block_name(block);
-    region scratch(r) {
-        let blocks = block_index(var scratch, module, function);
-        let target = blocks.position_of(bname) orelse return false;
-        let preds = block_predecessors(var scratch, module, function, blocks);
-        let order = reverse_postorder(var scratch, module, function, blocks);
-        let tree = build_dominator_tree_from_order(var scratch, blocks.len(), order, preds);
-        let target_rpo = tree.place.get_or_panic(target);
-        if target_rpo <= 0 {
-            return false;
-        }
-        var header = -1;
-        var cur_rpo = tree.idom.get_or_panic(target_rpo);
-        var steps = 0;
-        while cur_rpo >= 0 and steps < 64 {
-            steps = steps + 1;
-            let cur = order.get_or_panic(cur_rpo);
-            if is_inline_loop_header(preds, tree, cur) {
-                header = cur;
-                break;
-            }
-            let next_rpo = tree.idom.get_or_panic(cur_rpo);
-            if next_rpo < 0 or next_rpo == cur_rpo {
-                break;
-            }
-            cur_rpo = next_rpo;
-        }
-        if header < 0 or header == target {
-            return false;
-        }
-        var is_backedge = flags(var scratch, blocks.len());
-        var has_back = false;
-        if preds.at(header) |into| {
-            var pi = 0;
-            while into.get(pi) |p| {
-                pi = pi + 1;
-                if tree.dominates(header, p) {
-                    is_backedge[p] = true;
-                    has_back = true;
-                }
-            }
-        }
-        if !has_back {
-            return false;
-        }
-        var seen = flags(var scratch, blocks.len());
-        var queue = array::new<i64>(var scratch);
-        seen[header] = true;
-        queue.push(var scratch, header);
-        var qpos = 0;
-        while qpos < queue.len() {
-            let u = queue.get_or_panic(qpos);
-            qpos = qpos + 1;
-            if is_backedge.get_or_panic(u) {
-                return true;
-            }
-            let uterm = module.block_terminator(blocks.block_at(u));
-            var edge = 0;
-            while uterm.successor(edge) |succ| {
-                edge = edge + 1;
-                if blocks.position_of(succ) |pos| {
-                    if pos != target and !seen.get_or_panic(pos) and tree.dominates(header, pos) {
-                        seen[pos] = true;
-                        queue.push(var scratch, pos);
-                    }
-                }
-            }
-        }
-        return false;
-    }
 }
 
 fn is_dom_guarded_slow_path(
