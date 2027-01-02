@@ -623,18 +623,30 @@ fn sched_is_copy_run_load(win: array::Array<MInst>, w: i64, d: i64) -> bool {
     return false;
 }
 
+fn sched_is_high_lat_compute_or_fp(inst: MInst) -> bool {
+    let t = mop_traits(inst.op);
+    if t.reads_mem {
+        return is_float_reg(inst.rd) or inst.op == MOp::PackedLoad or inst.op == MOp::PackedLoadF64 or
+            inst.op == MOp::PackedLoadWiden or inst.op == MOp::PackedLoadI8ToF32 or
+            inst.op == MOp::PackedBroadcastLoad or inst.op == MOp::FBinMem or
+            inst.op == MOp::FBinMemIdx or inst.op == MOp::PackedFBinMem or inst.op == MOp::PackedIBinMem;
+    }
+    return sched_latency(inst) >= 3;
+}
+
 fn sched_rename_window(
     var win: array::Array<MInst>,
     w: i64,
-    var reads_m: [64]i64,
-    var writes_m: [64]i64,
+    var reads_m: [128]i64,
+    var writes_m: [128]i64,
     live_before: i64,
     live_after: i64,
     arch: Arch
-) -> void {
+) -> bool {
     if is_x86(arch) or w < 4 {
-        return;
+        return false;
     }
+    var renamed = false;
     var window_touched = live_before | live_after;
     for 0..w |i| {
         window_touched = window_touched | reads_m[i] | writes_m[i];
@@ -708,8 +720,9 @@ fn sched_rename_window(
         }
         window_touched = window_touched | cbit;
         seen_before = seen_before | cbit;
+        renamed = true;
     }
-    return;
+    return renamed;
 }
 
 fn sched_mem_pair_compatible(a: MInst, b: MInst, kind_a: i64, kind_b: i64) -> bool {
@@ -733,6 +746,13 @@ fn sched_mem_pair_compatible(a: MInst, b: MInst, kind_a: i64, kind_b: i64) -> bo
     return diff == a.width or diff == 0 - a.width;
 }
 
+fn sched_bit_get(lo: i64, hi: i64, idx: i64) -> bool {
+    if idx < 64 {
+        return (lo & (1 << idx)) != 0;
+    }
+    return (hi & (1 << (idx - 64))) != 0;
+}
+
 fn sched_window(
     var mem_r: mem::Region,
     var win: array::Array<MInst>,
@@ -746,19 +766,20 @@ fn sched_window(
     allow_rename: bool
 ) -> void {
     let w = end - start;
-    if w < 2 or w > 62 {
+    if w < 2 or w > 126 {
         return;
     }
     win.clear(mem::page_allocator());
-    var reads_m = [64]i64{};
-    var writes_m = [64]i64{};
-    var rflags = [64]bool{};
-    var wflags = [64]bool{};
-    var mkind = [64]i64{};
-    var mslot = [64]i64{};
-    var moff = [64]i64{};
-    var mw = [64]i64{};
-    var lat = [64]i64{};
+    var reads_m = [128]i64{};
+    var writes_m = [128]i64{};
+    var rflags = [128]bool{};
+    var wflags = [128]bool{};
+    var mkind = [128]i64{};
+    var mslot = [128]i64{};
+    var moff = [128]i64{};
+    var mw = [128]i64{};
+    var lat = [128]i64{};
+    var has_high_lat = false;
     for 0..w |i| {
         let inst = block.insts.get_or_panic(start + i);
         win.push(var mem_r, inst);
@@ -771,16 +792,25 @@ fn sched_window(
         moff[i] = inst.imm;
         mw[i] = inst.width;
         lat[i] = sched_latency(inst);
+        if sched_is_high_lat_compute_or_fp(inst) {
+            has_high_lat = true;
+        }
     }
+    var renamed = false;
     if allow_rename {
-        sched_rename_window(var win, w, var reads_m, var writes_m, live_before, live_after, arch);
+        renamed = sched_rename_window(var win, w, var reads_m, var writes_m, live_before, live_after, arch);
     }
-    var succ_mask = [64]i64{};
-    var raw_mask = [64]i64{};
-    var in_deg = [64]i64{};
+    var succ_lo = [128]i64{};
+    var succ_hi = [128]i64{};
+    var raw_lo = [128]i64{};
+    var raw_hi = [128]i64{};
+    var in_deg = [128]i64{};
+    var has_war = false;
     for 0..w |i| {
-        succ_mask[i] = 0;
-        raw_mask[i] = 0;
+        succ_lo[i] = 0;
+        succ_hi[i] = 0;
+        raw_lo[i] = 0;
+        raw_hi[i] = 0;
         in_deg[i] = 0;
     }
     for 0..w |i| {
@@ -792,8 +822,10 @@ fn sched_window(
         let msi = mslot[i];
         let moi = moff[i];
         let mwi = mw[i];
-        var sm = 0;
-        var rm = 0;
+        var slo = 0;
+        var shi = 0;
+        var rlo = 0;
+        var rhi = 0;
         for i + 1..w |j| {
             let rj = reads_m[j];
             let wj = writes_m[j];
@@ -803,19 +835,34 @@ fn sched_window(
             let fdep = (wfi and rflags[j]) or (rfi and wflags[j]) or (wfi and wflags[j]);
             let mdep = sched_mem_dep(mki, msi, moi, mwi, mkind[j], mslot[j], moff[j], mw[j]);
             if raw or war or waw or fdep or mdep >= 0 {
-                let jbit = 1 << j;
-                sm = sm | jbit;
-                if raw or (wfi and rflags[j]) or mdep > 0 {
-                    rm = rm | jbit;
+                let is_raw = raw or (wfi and rflags[j]) or mdep > 0;
+                if !is_raw and (war or waw or (rfi and wflags[j])) {
+                    has_war = true;
+                }
+                if j < 64 {
+                    let jbit = 1 << j;
+                    slo = slo | jbit;
+                    if is_raw {
+                        rlo = rlo | jbit;
+                    }
+                } else {
+                    let jbit = 1 << (j - 64);
+                    shi = shi | jbit;
+                    if is_raw {
+                        rhi = rhi | jbit;
+                    }
                 }
                 in_deg[j] = in_deg[j] + 1;
             }
         }
-        succ_mask[i] = sm;
-        raw_mask[i] = rm;
+        succ_lo[i] = slo;
+        succ_hi[i] = shi;
+        raw_lo[i] = rlo;
+        raw_hi[i] = rhi;
     }
     let arm64 = !is_x86(arch);
-    var pair_mate = [64]i64{};
+    var pair_mate = [128]i64{};
+    var has_pair = false;
     for 0..w |i| {
         pair_mate[i] = 0 - 1;
     }
@@ -823,19 +870,28 @@ fn sched_window(
         var pi = 0;
         while pi + 1 < w {
             let p1 = pi + 1;
-            let p1bit = 1 << p1;
-            let p0bit = 1 << pi;
-            if (succ_mask[pi] & p1bit) == 0 and
+            if !sched_bit_get(succ_lo[pi], succ_hi[pi], p1) and
                 sched_mem_pair_compatible(win.get_or_panic(pi), win.get_or_panic(p1), mkind[pi], mkind[p1]) {
                 pair_mate[pi] = p1;
                 pair_mate[p1] = pi;
+                has_pair = true;
                 for 0..pi |pred| {
-                    if (succ_mask[pred] & p1bit) != 0 and (succ_mask[pred] & p0bit) == 0 {
-                        succ_mask[pred] = succ_mask[pred] | p0bit;
+                    let has_p0 = sched_bit_get(succ_lo[pred], succ_hi[pred], pi);
+                    let has_p1 = sched_bit_get(succ_lo[pred], succ_hi[pred], p1);
+                    if has_p1 and !has_p0 {
+                        if pi < 64 {
+                            succ_lo[pred] = succ_lo[pred] | (1 << pi);
+                        } else {
+                            succ_hi[pred] = succ_hi[pred] | (1 << (pi - 64));
+                        }
                         in_deg[pi] = in_deg[pi] + 1;
                     }
-                    if (succ_mask[pred] & p0bit) != 0 and (succ_mask[pred] & p1bit) == 0 {
-                        succ_mask[pred] = succ_mask[pred] | p1bit;
+                    if has_p0 and !has_p1 {
+                        if p1 < 64 {
+                            succ_lo[pred] = succ_lo[pred] | (1 << p1);
+                        } else {
+                            succ_hi[pred] = succ_hi[pred] | (1 << (p1 - 64));
+                        }
                         in_deg[p1] = in_deg[p1] + 1;
                     }
                 }
@@ -845,18 +901,22 @@ fn sched_window(
             pi = pi + 1;
         }
     }
-    var height = [64]i64{};
+    if !renamed and !has_pair and !has_high_lat and has_war {
+        return;
+    }
+    var height = [128]i64{};
     var hi = w - 1;
     while hi >= 0 {
         var best_h = lat[hi];
-        let sm = succ_mask[hi];
-        if sm != 0 {
-            let rm = raw_mask[hi];
+        let slo = succ_lo[hi];
+        let shi = succ_hi[hi];
+        if slo != 0 or shi != 0 {
+            let rlo = raw_lo[hi];
+            let rhi = raw_hi[hi];
             let li = lat[hi];
             for hi + 1..w |j| {
-                let jbit = 1 << j;
-                if (sm & jbit) != 0 {
-                    let edge_l = if (rm & jbit) != 0 { li } else { 0 };
+                if sched_bit_get(slo, shi, j) {
+                    let edge_l = if sched_bit_get(rlo, rhi, j) { li } else { 0 };
                     let cand_h = height[j] + edge_l;
                     if cand_h > best_h {
                         best_h = cand_h;
@@ -879,21 +939,26 @@ fn sched_window(
             }
         }
     }
-    var earliest = [64]i64{};
-    var ready = 0;
+    var earliest = [128]i64{};
+    var ready_lo = 0;
+    var ready_hi = 0;
     for 0..w |i| {
         earliest[i] = 0;
         if in_deg[i] == 0 {
-            ready = ready | (1 << i);
+            if i < 64 {
+                ready_lo = ready_lo | (1 << i);
+            } else {
+                ready_hi = ready_hi | (1 << (i - 64));
+            }
         }
     }
-    var order = [64]i64{};
+    var order = [128]i64{};
     var cycle = 0;
     var prev_pair_idx = 0 - 1;
     for 0..w |step| {
         var min_early = 1000000;
         for 0..w |i| {
-            if (ready & (1 << i)) != 0 {
+            if sched_bit_get(ready_lo, ready_hi, i) {
                 if earliest[i] < min_early {
                     min_early = earliest[i];
                 }
@@ -907,7 +972,7 @@ fn sched_window(
         var pick_height = 0 - 1;
         var pick_load = false;
         for 0..w |i| {
-            if (ready & (1 << i)) == 0 or earliest[i] > cycle {
+            if !sched_bit_get(ready_lo, ready_hi, i) or earliest[i] > cycle {
                 continue;
             }
             let is_pair = arm64 and prev_pair_idx >= 0 and (
@@ -935,7 +1000,11 @@ fn sched_window(
             }
         }
         order[step] = pick;
-        ready = ready & (~(1 << pick));
+        if pick < 64 {
+            ready_lo = ready_lo & (~(1 << pick));
+        } else {
+            ready_hi = ready_hi & (~(1 << (pick - 64)));
+        }
         if pick_pair {
             prev_pair_idx = 0 - 1;
         } else if arm64 and mkind[pick] != 0 and (win.get_or_panic(pick).width == 8 or win.get_or_panic(pick).width == 16) {
@@ -943,14 +1012,15 @@ fn sched_window(
         } else {
             prev_pair_idx = 0 - 1;
         }
-        let sm = succ_mask[pick];
-        if sm != 0 {
-            let rm = raw_mask[pick];
+        let slo = succ_lo[pick];
+        let shi = succ_hi[pick];
+        if slo != 0 or shi != 0 {
+            let rlo = raw_lo[pick];
+            let rhi = raw_hi[pick];
             let li = lat[pick];
             for pick + 1..w |j| {
-                let jbit = 1 << j;
-                if (sm & jbit) != 0 {
-                    if (rm & jbit) != 0 {
+                if sched_bit_get(slo, shi, j) {
+                    if sched_bit_get(rlo, rhi, j) {
                         let ready_at = cycle + li;
                         if ready_at > earliest[j] {
                             earliest[j] = ready_at;
@@ -958,7 +1028,11 @@ fn sched_window(
                     }
                     in_deg[j] = in_deg[j] - 1;
                     if in_deg[j] == 0 {
-                        ready = ready | jbit;
+                        if j < 64 {
+                            ready_lo = ready_lo | (1 << j);
+                        } else {
+                            ready_hi = ready_hi | (1 << (j - 64));
+                        }
                     }
                 }
             }
@@ -981,7 +1055,7 @@ pub fn schedule_function(var mem_r: mem::Region, var func: MFunction, arch: Arch
     var live_out = array::new<i64>(var mem_r);
     sched_compute_liveness(var mem_r, func, arch, var live_out);
     var live_at = array::new<i64>(var mem_r);
-    var win = array::with_capacity<MInst>(var mem_r, 64);
+    var win = array::with_capacity<MInst>(var mem_r, 128);
     var bi = 0;
     while bi < nblocks {
         var n = 0;
@@ -1032,7 +1106,7 @@ pub fn schedule_function(var mem_r: mem::Region, var func: MFunction, arch: Arch
                     }
                     let start = pos;
                     var end = pos + 1;
-                    while end < limit and end < pin_flags and end - start < 62 {
+                    while end < limit and end < pin_flags and end - start < 126 {
                         if sched_is_barrier(block.insts.get_or_panic(end), arch) {
                             break;
                         }
