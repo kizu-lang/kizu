@@ -843,3 +843,124 @@ test "mark_dead_buffer_zeros omits zero fill on overwritten local buffer and kee
         }
     }
 }
+
+fn count_c_calls_named(func: MFunction, syms: SymTable, name: []u8) -> i64 {
+    var count = 0;
+    var b = 0;
+    while func.blocks.at(b) |block| {
+        b = b + 1;
+        var i = 0;
+        while block.insts.at(i) |inst| {
+            i = i + 1;
+            if inst.op == MOp::Call and mem::equal_bytes(sym_text(syms, inst.sym), name) {
+                count = count + 1;
+            }
+        }
+    }
+    return count;
+}
+
+fn count_nonzero_zero_branches(func: MFunction) -> i64 {
+    var count = 0;
+    var b = 0;
+    while func.blocks.at(b) |block| {
+        b = b + 1;
+        if block.term == Term::NonZero and block.treg == reg_zr() {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+test "direct box page_allocator skips runtime dispatch branch while dynamic allocator keeps it" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |arch_i| {
+            let arch = if arch_i == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            var module = ir::new_module(var mem_r);
+            module.optimized = true;
+            let entry_name = module.names.intern(var mem_r, "entry");
+            let i64_name = module.names.intern(var mem_r, "i64");
+            let void_name = module.names.intern(var mem_r, "void");
+            let alloc_name = module.names.intern(var mem_r, "Allocator");
+            let box_name = module.names.intern(var mem_r, "std::mem::Box<i64>");
+            let err_box_name = module.names.intern(var mem_r, "std::mem::Error!std::mem::Box<i64>");
+            let page_alloc_fn = module.names.intern(var mem_r, "std::internal::builtin::mem_page_allocator");
+
+            let f_page_new_name = module.names.intern(var mem_r, "box_page_new");
+            var p_new = array::new<ir::Param>(var mem_r);
+            let v_param = ir::Value { name: module.names.intern(var mem_r, "%v"), type_name: i64_name };
+            p_new.push(var mem_r, ir::Param { name: v_param.name, type_name: i64_name, passing: ir::Passing::Value });
+            let f_page_new = add_test_fn(var mem_r, var module, f_page_new_name, move p_new, err_box_name);
+            let b_pn = module.add_block(var mem_r, f_page_new, entry_name);
+            let a0 = ir::Value { name: module.names.intern(var mem_r, "%a0"), type_name: alloc_name };
+            let r0 = ir::Value { name: module.names.intern(var mem_r, "%r0"), type_name: err_box_name };
+            let _ = module.emit_instr0(var mem_r, b_pn, a0, ir::Op::Call, page_alloc_fn, ir::empty_name());
+            let _ = module.emit_instr2(var mem_r, b_pn, r0, ir::Op::BoxNew, ir::empty_name(), ir::empty_name(), a0, v_param);
+            module.set_terminator(b_pn, ir::return_terminator(r0));
+
+            let f_dyn_new_name = module.names.intern(var mem_r, "box_dyn_new");
+            var d_new = array::new<ir::Param>(var mem_r);
+            let da_param = ir::Value { name: module.names.intern(var mem_r, "%da"), type_name: alloc_name };
+            let dv_param = ir::Value { name: module.names.intern(var mem_r, "%dv"), type_name: i64_name };
+            d_new.push(var mem_r, ir::Param { name: da_param.name, type_name: alloc_name, passing: ir::Passing::Value });
+            d_new.push(var mem_r, ir::Param { name: dv_param.name, type_name: i64_name, passing: ir::Passing::Value });
+            let f_dyn_new = add_test_fn(var mem_r, var module, f_dyn_new_name, move d_new, err_box_name);
+            let b_dn = module.add_block(var mem_r, f_dyn_new, entry_name);
+            let r1 = ir::Value { name: module.names.intern(var mem_r, "%r1"), type_name: err_box_name };
+            let _ = module.emit_instr2(var mem_r, b_dn, r1, ir::Op::BoxNew, ir::empty_name(), ir::empty_name(), da_param, dv_param);
+            module.set_terminator(b_dn, ir::return_terminator(r1));
+
+            let f_page_free_name = module.names.intern(var mem_r, "box_page_free");
+            var p_free = array::new<ir::Param>(var mem_r);
+            let pb_param = ir::Value { name: module.names.intern(var mem_r, "%pb"), type_name: box_name };
+            p_free.push(var mem_r, ir::Param { name: pb_param.name, type_name: box_name, passing: ir::Passing::Value });
+            let f_page_free = add_test_fn(var mem_r, var module, f_page_free_name, move p_free, void_name);
+            let b_pf = module.add_block(var mem_r, f_page_free, entry_name);
+            let a2 = ir::Value { name: module.names.intern(var mem_r, "%a2"), type_name: alloc_name };
+            let _ = module.emit_instr0(var mem_r, b_pf, a2, ir::Op::Call, page_alloc_fn, ir::empty_name());
+            let _ = module.emit_instr2(var mem_r, b_pf, ir::Value { name: ir::empty_name(), type_name: void_name }, ir::Op::BoxDeinit, ir::empty_name(), ir::empty_name(), pb_param, a2);
+            module.set_terminator(b_pf, ir::return_terminator(ir::empty_value()));
+
+            let f_dyn_free_name = module.names.intern(var mem_r, "box_dyn_free");
+            var d_free = array::new<ir::Param>(var mem_r);
+            let db_param = ir::Value { name: module.names.intern(var mem_r, "%db"), type_name: box_name };
+            let dfa_param = ir::Value { name: module.names.intern(var mem_r, "%dfa"), type_name: alloc_name };
+            d_free.push(var mem_r, ir::Param { name: db_param.name, type_name: box_name, passing: ir::Passing::Value });
+            d_free.push(var mem_r, ir::Param { name: dfa_param.name, type_name: alloc_name, passing: ir::Passing::Value });
+            let f_dyn_free = add_test_fn(var mem_r, var module, f_dyn_free_name, move d_free, void_name);
+            let b_df = module.add_block(var mem_r, f_dyn_free, entry_name);
+            let _ = module.emit_instr2(var mem_r, b_df, ir::Value { name: ir::empty_name(), type_name: void_name }, ir::Op::BoxDeinit, ir::empty_name(), ir::empty_name(), db_param, dfa_param);
+            module.set_terminator(b_df, ir::return_terminator(ir::empty_value()));
+
+            var sel = new_selector(var mem_r, arch);
+            sel.oom = 168;
+            sel.index_functions(var mem_r, module);
+
+            if sel.select_function(var mem_r, module, f_page_new) |_| {
+                testing::fail("select_function failed on box_page_new");
+            }
+            testing::expect_equal<i64>(1, count_c_calls_named(sel.func, sel.syms, "_malloc"));
+            testing::expect_equal<i64>(0, count_c_calls_named(sel.func, sel.syms, "_kizu_rt_alloc"));
+            testing::expect_equal<i64>(0, count_nonzero_zero_branches(sel.func));
+
+            if sel.select_function(var mem_r, module, f_dyn_new) |_| {
+                testing::fail("select_function failed on box_dyn_new");
+            }
+            testing::expect_equal<i64>(1, count_c_calls_named(sel.func, sel.syms, "_malloc"));
+            testing::expect_equal<i64>(1, count_c_calls_named(sel.func, sel.syms, "_kizu_rt_alloc"));
+
+            if sel.select_function(var mem_r, module, f_page_free) |_| {
+                testing::fail("select_function failed on box_page_free");
+            }
+            testing::expect_equal<i64>(1, count_c_calls_named(sel.func, sel.syms, "_free"));
+            testing::expect_equal<i64>(0, count_c_calls_named(sel.func, sel.syms, "_kizu_rt_free"));
+            testing::expect_equal<i64>(0, count_nonzero_zero_branches(sel.func));
+
+            if sel.select_function(var mem_r, module, f_dyn_free) |_| {
+                testing::fail("select_function failed on box_dyn_free");
+            }
+            testing::expect_equal<i64>(1, count_c_calls_named(sel.func, sel.syms, "_free"));
+            testing::expect_equal<i64>(1, count_c_calls_named(sel.func, sel.syms, "_kizu_rt_free"));
+        }
+    }
+}

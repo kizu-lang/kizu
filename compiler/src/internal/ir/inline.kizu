@@ -108,6 +108,7 @@ fn inline_calls_core<collect: bool>(
         var type_sizes = map::new<i64, InlineTypeLayout>(var inline_r);
         index = 0;
         var field_helpers = false;
+        var max_site = 0;
         while order.get(index) |function| {
             index = index + 1;
             let fn_name = module.function_name(function);
@@ -118,7 +119,11 @@ fn inline_calls_core<collect: bool>(
             comptime if collect {
                 fn_log.push_mark(facts::PassId::IrInline, facts::PassStatus::Ran, facts::Reason::None);
             }
-            let depth = inline_into_core<collect>(var r, var inline_r, var module, function, functions, shapes, recursive_cycle, chain_depths, var type_sizes, callers, call_sites, unlimited, level, field_helpers, caller_recursive, var fn_log);
+            var site_used = 0;
+            let depth = inline_into_core<collect>(var r, var inline_r, var module, function, functions, shapes, recursive_cycle, chain_depths, var type_sizes, callers, call_sites, unlimited, level, field_helpers, caller_recursive, 0, var site_used, var fn_log);
+            if site_used > max_site {
+                max_site = site_used;
+            }
             comptime if collect {
                 flush_ir_fn_log_to_fact_log(module, fn_name, fn_log, var flog);
             }
@@ -135,6 +140,54 @@ fn inline_calls_core<collect: bool>(
                 shape.wraps_scalar_ref_write = wraps_scalar_helper(module, function, shapes);
             }
             let _ = shapes.put(var inline_r, fn_id, shape);
+        }
+        if !unlimited and level == OptLevel::Speed {
+            region post_r(inline_r) {
+                var touched = map::new<i64, bool>(var post_r);
+                if specialize_known_args_core<collect>(var r, var post_r, var module, var recursive, var flog, var touched) {
+                    var p_functions = map::new<i64, Function>(var post_r);
+                    var pi = 0;
+                    while module.functions.get(pi) |function| {
+                        pi = pi + 1;
+                        let fid = name_id(module.function_name(function));
+                        let _ = p_functions.put(var post_r, fid, function);
+                        if touched.contains(fid) {
+                            return_tried_unions(var r, var module, function);
+                        }
+                    }
+                    var p_callers = map::new<i64, Name>(var post_r);
+                    var p_call_sites = map::new<i64, i64>(var post_r);
+                    var p_recursive_cycle = map::new<i64, bool>(var post_r);
+                    let p_order = callee_first_order(var post_r, var r, module, false, var p_callers, var p_call_sites, var p_recursive_cycle, var recursive);
+                    var p_shapes = map::new<i64, CalleeShape>(var post_r);
+                    var p_chain_depths = map::new<i64, i64>(var post_r);
+                    var p_type_sizes = map::new<i64, InlineTypeLayout>(var post_r);
+                    pi = 0;
+                    while p_order.get(pi) |function| {
+                        pi = pi + 1;
+                        let fn_name = module.function_name(function);
+                        let fn_id = name_id(fn_name);
+                        if touched.contains(fn_id) {
+                            let caller_recursive = p_recursive_cycle.contains(fn_id);
+                            var fn_log = empty_ir_fn_log();
+                            defer fn_log.free_page();
+                            var p_site_used = max_site;
+                            let depth = inline_into_core<collect>(var r, var post_r, var module, function, p_functions, p_shapes, p_recursive_cycle, p_chain_depths, var p_type_sizes, p_callers, p_call_sites, unlimited, level, field_helpers, caller_recursive, max_site, var p_site_used, var fn_log);
+                            if p_site_used > max_site {
+                                max_site = p_site_used;
+                            }
+                            comptime if collect {
+                                flush_ir_fn_log_to_fact_log(module, fn_name, fn_log, var flog);
+                            }
+                            if depth > 0 {
+                                let _ = p_chain_depths.put(var post_r, fn_id, depth);
+                            }
+                        }
+                        let shape = callee_shape(var post_r, module, function, var p_type_sizes);
+                        let _ = p_shapes.put(var post_r, fn_id, shape);
+                    }
+                }
+            }
         }
     }
     return;
@@ -353,6 +406,7 @@ fn append_scc_leaf_first(
 fn return_tried_unions(var r: mem::Region, var module: Module, function: Function) -> void {
     let return_type = module.function_return(function);
     var changed = false;
+    var removed_edges = false;
     var block_index = 0;
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
@@ -365,7 +419,22 @@ fn return_tried_unions(var r: mem::Region, var module: Module, function: Functio
             returned.value = passed;
             module.set_terminator(block, returned);
             changed = true;
+            continue;
         }
+        if tried_phi_return(var r, module, function, block, return_type) |passed| {
+            let block_name = module.block_name(block);
+            let succ_name = module.block_terminator(block).target;
+            if module.blocks.at_mut(block.node) |node| {
+                let _ = node.instrs.pop();
+            }
+            module.set_terminator(block, return_terminator(passed));
+            remove_phi_edge_in_block(var module, function, succ_name, block_name);
+            changed = true;
+            removed_edges = true;
+        }
+    }
+    if removed_edges {
+        remove_unreachable_blocks(var r, var module, function);
     }
     if changed {
         let fn_id = name_id(module.function_name(function));
@@ -375,6 +444,209 @@ fn return_tried_unions(var r: mem::Region, var module: Module, function: Functio
         }
     }
     return;
+}
+
+fn count_value_uses_in_function(module: Module, function: Function, target: Name) -> i64 {
+    if is_empty(target) {
+        return 0;
+    }
+    let tid = name_id(target);
+    var count = 0;
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        let bnode = module.blocks.at(block.node);
+        var ii = 0;
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            var ai = 0;
+            while node.args.get(ai) |arg| {
+                ai = ai + 1;
+                if name_id(arg.name) == tid {
+                    count = count + 1;
+                }
+            }
+            var fi = 0;
+            while node.fields.get(fi) |field| {
+                fi = fi + 1;
+                if name_id(field.value.name) == tid {
+                    count = count + 1;
+                }
+            }
+            var inc = 0;
+            while node.incoming.get(inc) |edge| {
+                inc = inc + 1;
+                if name_id(edge.value.name) == tid {
+                    count = count + 1;
+                }
+            }
+            var ci = 0;
+            while node.cleanups.get(ci) |cleanup| {
+                ci = ci + 1;
+                var cai = 0;
+                while module.cleanup_arg(cleanup, cai) |arg| {
+                    cai = cai + 1;
+                    if name_id(arg.name) == tid {
+                        count = count + 1;
+                    }
+                }
+            }
+        }
+        let term = bnode.terminator;
+        if name_id(term.value.name) == tid {
+            count = count + 1;
+        }
+        if name_id(term.cond.name) == tid {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+fn find_block_by_name(module: Module, function: Function, target: Name) -> ?Block {
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        if same_name(module.block_name(block), target) {
+            return block;
+        }
+    }
+    return null;
+}
+
+fn remove_phi_edge_in_block(var module: Module, function: Function, target_block: Name, from_block: Name) -> void {
+    let block = find_block_by_name(module, function, target_block) orelse return;
+    var ii = 0;
+    while block_instr_at(module, block, ii) |instr| {
+        ii = ii + 1;
+        if module.instrs.at_mut(instr.node) |node| {
+            if node.op != Op::Phi {
+                continue;
+            }
+            var write = 0;
+            var read = 0;
+            while node.incoming.get(read) |edge| {
+                read = read + 1;
+                if !same_name(edge.block, from_block) {
+                    node.incoming[write] = edge;
+                    write = write + 1;
+                }
+            }
+            while node.incoming.len() > write {
+                let _ = node.incoming.pop();
+            }
+        }
+    }
+    return;
+}
+
+fn tried_phi_return(var r: mem::Region, module: Module, function: Function, block: Block, return_type: Name) -> ?Value {
+    let terminator = module.block_terminator(block);
+    let bnode = module.blocks.at(block.node);
+    let count = bnode.instrs.len();
+    if terminator.op != TermOp::Jump or count == 0 {
+        return null;
+    }
+    let block_name = module.block_name(block);
+    if same_name(terminator.target, block_name) {
+        return null;
+    }
+    let tried = module.instrs.at(bnode.instrs.get_or_panic(count - 1).node);
+    if tried.op != Op::ErrorTry or tried.args.len() != 1 or tried.cleanups.len() != 0 {
+        return null;
+    }
+    let passed = tried.args.get_or_panic(0);
+    if !same_name(passed.type_name, return_type) {
+        return null;
+    }
+    let is_void_payload = module.names.is(tried.result.type_name, "void");
+    if !is_void_payload and count_value_uses_in_function(module, function, tried.result.name) != 1 {
+        return null;
+    }
+    region scratch(r) {
+        var visited = map::new<i64, bool>(var scratch);
+        let _ = visited.put(var scratch, name_id(block_name), true);
+        var prev_name = block_name;
+        var cur_val = tried.result.name;
+        var cur_name = terminator.target;
+        var hops = 0;
+        while hops < 8 {
+            hops = hops + 1;
+            if visited.contains(name_id(cur_name)) {
+                return null;
+            }
+            let _ = visited.put(var scratch, name_id(cur_name), true);
+            let cur = find_block_by_name(module, function, cur_name) orelse return null;
+            let cur_node = module.blocks.at(cur.node);
+            let cur_len = cur_node.instrs.len();
+            let cur_term = cur_node.terminator;
+            if cur_term.op == TermOp::Return {
+                if cur_len == 0 {
+                    return null;
+                }
+                var ok_phi = empty_name();
+                var ii = 0;
+                while ii + 1 < cur_len {
+                    let ins = module.instrs.at(cur_node.instrs.get_or_panic(ii).node);
+                    ii = ii + 1;
+                    if ins.op != Op::Phi {
+                        return null;
+                    }
+                    var ei = 0;
+                    while ins.incoming.get(ei) |edge| {
+                        ei = ei + 1;
+                        if same_name(edge.block, prev_name) and same_name(edge.value.name, cur_val) {
+                            ok_phi = ins.result.name;
+                        }
+                    }
+                }
+                let last = module.instrs.at(cur_node.instrs.get_or_panic(cur_len - 1).node);
+                if last.op != Op::ErrorOk or last.cleanups.len() != 0 or
+                    !same_name(last.result.name, cur_term.value.name) or
+                    !same_name(last.result.type_name, return_type) {
+                    return null;
+                }
+                if is_void_payload {
+                    if last.args.len() == 0 {
+                        return passed;
+                    }
+                    return null;
+                }
+                if last.args.len() != 1 {
+                    return null;
+                }
+                let arg = last.args.get_or_panic(0);
+                if same_name(arg.name, cur_val) or (!is_empty(ok_phi) and same_name(arg.name, ok_phi)) {
+                    return passed;
+                }
+                return null;
+            }
+            if cur_term.op != TermOp::Jump {
+                return null;
+            }
+            var next_val = cur_val;
+            var ii = 0;
+            while ii < cur_len {
+                let ins = module.instrs.at(cur_node.instrs.get_or_panic(ii).node);
+                ii = ii + 1;
+                if ins.op != Op::Phi {
+                    return null;
+                }
+                var ei = 0;
+                while ins.incoming.get(ei) |edge| {
+                    ei = ei + 1;
+                    if same_name(edge.block, prev_name) and same_name(edge.value.name, cur_val) {
+                        next_val = ins.result.name;
+                    }
+                }
+            }
+            prev_name = cur_name;
+            cur_val = next_val;
+            cur_name = cur_term.target;
+        }
+    }
+    return null;
 }
 
 fn tried_return(module: Module, block: Block, return_type: Name) -> ?Value {
@@ -422,10 +694,12 @@ fn inline_into_core<collect: bool>(
     level: OptLevel,
     field_helpers: bool,
     caller_recursive: bool,
+    start_site: i64,
+    var out_site: i64,
     var log: IrFnLog in _
 ) -> i64 {
     region fn_r(r) {
-        var site = 0;
+        var site = start_site;
         var caller_size = 0 - 1;
         var inlined_stack = 0;
         var caller_chain_depth = 0;
@@ -463,6 +737,7 @@ fn inline_into_core<collect: bool>(
                 let _ = _orig_instr;
             }
             var split = false;
+            var tail_split = false;
             while inline_instr_at(module, block, instr_index) |call| {
                 let op = module.instr_op(call);
                 if op != Op::Call {
@@ -493,6 +768,10 @@ fn inline_into_core<collect: bool>(
                     continue;
                 }
                 if inline_callee_core<collect>(var fn_r, var inline_r, module, function, block, instr_index, call, functions, shapes, recursive_cycle, chain_depths, var type_sizes, callers, call_sites, var constants, results, constant_sites, unlimited, level, in_loop, caller_recursive, var caller_size, inlined_stack, caller_chain_depth) |callee| {
+                    let hoisted = hoist_loads_before_try_call(var module, function, block, instr_index, call);
+                    if hoisted > 0 {
+                        instr_index = instr_index + hoisted;
+                    }
                     let callee_id = name_id(module.function_name(callee));
                     if module.unsafe_functions.contains(callee_id) {
                         let caller_id = name_id(module.function_name(function));
@@ -514,6 +793,7 @@ fn inline_into_core<collect: bool>(
                         constant_sites = constant_sites - 1;
                     }
                     site = site + 1;
+                    var unboxed_next = false;
                     region site_r(fn_r) {
                         var spelled = string::from_bytes(var site_r, "in");
                         append_i64(var site_r, var spelled, site);
@@ -521,16 +801,22 @@ fn inline_into_core<collect: bool>(
                         let spelled_bytes = spelled.as_bytes();
                         let prefix = module.names.intern(var r, spelled_bytes);
                         let percent_prefix = module.names.prefixed(var r, "%", prefix);
+                        var caller_try_cleanups = array::new<Cleanup>(var site_r);
+                        collect_caller_try_cleanups(var site_r, module, block, instr_index, call, var caller_try_cleanups);
                         let copier = new_body_copier(var site_r, module, prefix, percent_prefix, callee, call);
                         let callee_blocks = inline_block_count(module, callee);
                         if callee_blocks == 1 {
-                            let spliced = splice_inlined_call(var r, var fn_r, var site_r, var module, block, instr_index, callee, call, copier, var results, var constants);
+                            let spliced = splice_inlined_call(var r, var fn_r, var site_r, var module, function, block, instr_index, callee, call, copier, caller_try_cleanups, var results, var constants, var unboxed_next);
                             instr_index = instr_index + spliced;
                         } else {
-                            advance = split_at_inlined_call(var r, var fn_r, var site_r, var module, function, block_index, instr_index, callee, copier, var results, var constants);
+                            advance = split_at_inlined_call(var r, var fn_r, var site_r, var module, function, block_index, instr_index, callee, copier, caller_try_cleanups, var results, var constants, var tail_split);
                             split = true;
-                            continuation_in_loop = in_loop;
-                            if in_wrapper {
+                            continuation_in_loop = in_loop and !tail_split;
+                            if tail_split {
+                                if in_wrapper {
+                                    wrapper_end = wrapper_end + advance - 1;
+                                }
+                            } else if in_wrapper {
                                 wrapper_end = wrapper_end + advance;
                             } else if in_loop and callee_info.wraps_scalar_ref_write {
                                 wrapper_end = block_index + advance;
@@ -551,7 +837,7 @@ fn inline_into_core<collect: bool>(
                         ev.aux2 = site;
                         ev.name_id = callee_id;
                         log.push_event(ev);
-                        _orig_instr = _orig_instr + 1;
+                        _orig_instr = _orig_instr + if unboxed_next { 2 } else { 1 };
                     }
                 } else {
                     comptime if collect {
@@ -577,7 +863,7 @@ fn inline_into_core<collect: bool>(
                 }
             }
             comptime if collect {
-                if split {
+                if split and !tail_split {
                     _block_ordinal = _block_ordinal + 1;
                 } else if !in_wrapper {
                     _orig_block = _orig_block + 1;
@@ -591,13 +877,14 @@ fn inline_into_core<collect: bool>(
         if results.len() > 0 {
             replace_function_values(var module, function, results);
         }
-        if site > 0 {
+        if site > start_site {
             let fn_id = name_id(module.function_name(function));
             if module.cached_ir_digests.contains(fn_id) {
                 let empty_dig = string::new(var r);
                 let _ = module.cached_ir_digests.put(var r, fn_id, move empty_dig);
             }
         }
+        out_site = site;
         return caller_chain_depth;
     }
 }
@@ -749,28 +1036,137 @@ fn inline_instr_at(module: Module, block: Block, index: i64) -> ?Instr {
     return node.instrs.get(index);
 }
 
+fn error_union_err_bytes(bytes: []u8) -> ?[]u8 {
+    let length = mem::len(bytes);
+    if length < 3 {
+        return null;
+    }
+    let first = bytes[0];
+    if first == '&' or first == '?' or first == '[' {
+        return null;
+    }
+    if typ::is_func_spelling(bytes) or mem::starts_with(bytes, "fn ") or mem::starts_with(bytes, "unsafe fn ") {
+        return null;
+    }
+    var angle = 0;
+    var paren = 0;
+    var bracket = 0;
+    var index = 0;
+    while index < length {
+        let byte = bytes[index];
+        if byte == '<' {
+            angle = angle + 1;
+        } else if byte == '>' and (index == 0 or bytes[index - 1] != '-') {
+            if angle > 0 {
+                angle = angle - 1;
+            }
+        } else if byte == '(' {
+            paren = paren + 1;
+        } else if byte == ')' {
+            if paren > 0 {
+                paren = paren - 1;
+            }
+        } else if byte == '[' {
+            bracket = bracket + 1;
+        } else if byte == ']' {
+            if bracket > 0 {
+                bracket = bracket - 1;
+            }
+        } else if byte == '!' and angle == 0 and paren == 0 and bracket == 0 {
+            if index == 0 or index + 1 >= length {
+                return null;
+            }
+            return bytes[0..index];
+        }
+        index = index + 1;
+    }
+    return null;
+}
+
+fn error_set_compatible(module: Module, source_type: Name, target_type: Name) -> bool {
+    if same_name(source_type, target_type) {
+        return true;
+    }
+    let src_text = name_text(module.names, source_type);
+    let src_bytes = src_text.as_bytes();
+    let dst_text = name_text(module.names, target_type);
+    let dst_bytes = dst_text.as_bytes();
+    if error_union_err_bytes(src_bytes) |src_err| {
+        if error_union_err_bytes(dst_bytes) |dst_err| {
+            return module.error_set_fits(src_err, dst_err);
+        }
+    }
+    return false;
+}
+
+fn try_unbox_ok_instr(module: Module, instr: Instr, expected_result: Name) -> ?Value {
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::ErrorOk or node.cleanups.len() != 0 or !same_name(node.result.name, expected_result) {
+        return null;
+    }
+    if node.args.len() == 0 {
+        return Value { name: empty_name(), type_name: empty_name() };
+    }
+    if node.args.len() == 1 {
+        return node.args.get_or_panic(0);
+    }
+    return null;
+}
+
 fn splice_inlined_call(
     var r: mem::Region,
     var fn_r: mem::Region,
     var scratch: mem::Region,
     var module: Module in r,
+    function: Function,
     block: Block,
     instr_index: i64,
     callee: Function,
     call: Instr,
     copier: BodyCopier,
+    caller_try_cleanups: array::Array<Cleanup>,
     var results: map::Map<i64, Value> in fn_r,
-    var constants: InlineConstants in fn_r
+    var constants: InlineConstants in fn_r,
+    var unboxed_next: bool
 ) -> i64 {
     let callee_block = inline_block_at(module, callee, 0) orelse return 0;
     var body = array::new<Instr>(var scratch);
-    copier.copy_instrs(var r, var scratch, var module, callee_block, var body);
+    copier.copy_instrs_with_try(var r, var scratch, var module, callee_block, caller_try_cleanups, var body);
     constants.note(var fn_r, module, body);
-    splice_block_instrs(var r, var module, block, instr_index, call, body);
     let call_result = module.instr_result(call);
+    let returned = module.block_terminator(callee_block).value;
+    let replacement = copier.value(var r, var module, returned);
+    if body.len() > 0 {
+        var matched_next = false;
+        var next_result = empty_value();
+        var ok_inner = empty_value();
+        if inline_instr_at(module, block, instr_index + 1) |next| {
+            let next_node = module.instrs.at(next.node);
+            if next_node.op == Op::ErrorTry and next_node.args.len() == 1 and
+                same_name(next_node.args.get_or_panic(0).name, call_result.name) and
+                count_value_uses_in_function(module, function, call_result.name) == 1 {
+                let last_body = body.get_or_panic(body.len() - 1);
+                if try_unbox_ok_instr(module, last_body, replacement.name) |inner| {
+                    matched_next = true;
+                    next_result = next_node.result;
+                    ok_inner = inner;
+                }
+            }
+        }
+        if matched_next {
+            let _ = body.pop();
+            splice_block_instrs_span(var r, var module, block, instr_index, 2, call, body);
+            if !module.names.is(next_result.type_name, "void") {
+                let _ = results.put(var fn_r, name_id(next_result.name), ok_inner);
+            } else {
+                note_void_result(var fn_r, next_result, var results);
+            }
+            unboxed_next = true;
+            return body.len();
+        }
+    }
+    splice_block_instrs(var r, var module, block, instr_index, call, body);
     if !module.names.is(call_result.type_name, "void") {
-        let returned = module.block_terminator(callee_block).value;
-        let replacement = copier.value(var r, var module, returned);
         let _ = results.put(var fn_r, name_id(call_result.name), replacement);
     } else {
         note_void_result(var fn_r, call_result, var results);
@@ -791,16 +1187,28 @@ fn splice_block_instrs(
     var r: mem::Region, var module: Module, block: Block, position: i64,
     call: Instr, body: array::Array<Instr>
 ) -> void {
+    return splice_block_instrs_span(var r, var module, block, position, 1, call, body);
+}
+
+fn splice_block_instrs_span(
+    var r: mem::Region, var module: Module, block: Block, position: i64, replaced: i64,
+    call: Instr, body: array::Array<Instr>
+) -> void {
     if module.blocks.at_mut(block.node) |node| {
         let count = node.instrs.len();
-        let extra = body.len() - 1;
+        let extra = body.len() - replaced;
         if extra < 0 {
-            var index = position + 1;
+            let drop = 0 - extra;
+            var index = position + replaced;
             while index < count {
-                node.instrs[index - 1] = node.instrs.get_or_panic(index);
+                node.instrs[index - drop] = node.instrs.get_or_panic(index);
                 index = index + 1;
             }
-            let _ = node.instrs.pop();
+            var popped = 0;
+            while popped < drop {
+                popped = popped + 1;
+                let _ = node.instrs.pop();
+            }
         } else if extra > 0 {
             var added = 0;
             while added < extra {
@@ -808,7 +1216,7 @@ fn splice_block_instrs(
                 node.instrs.push(var r, call);
             }
             var index = count - 1;
-            while index > position {
+            while index >= position + replaced {
                 node.instrs[index + extra] = node.instrs.get_or_panic(index);
                 index = index - 1;
             }
@@ -822,6 +1230,39 @@ fn splice_block_instrs(
     return;
 }
 
+fn callee_all_returns_unboxable(
+    module: Module,
+    callee: Function,
+    allow_error_return: bool
+) -> bool {
+    var ok_count = 0;
+    var bi = 0;
+    while inline_block_at(module, callee, bi) |source| {
+        bi = bi + 1;
+        let term = module.block_terminator(source);
+        if term.op != TermOp::Return {
+            continue;
+        }
+        let snode = module.blocks.at(source.node);
+        let len = snode.instrs.len();
+        if len == 0 {
+            return false;
+        }
+        let last = module.instrs.at(snode.instrs.get_or_panic(len - 1).node);
+        if last.cleanups.len() != 0 or !same_name(last.result.name, term.value.name) {
+            return false;
+        }
+        if last.op == Op::ErrorOk {
+            ok_count = ok_count + 1;
+        } else if last.op == Op::ErrorError and allow_error_return {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return ok_count > 0;
+}
+
 fn split_at_inlined_call(
     var r: mem::Region,
     var fn_r: mem::Region,
@@ -832,23 +1273,48 @@ fn split_at_inlined_call(
     instr_index: i64,
     callee: Function,
     copier: BodyCopier,
+    caller_try_cleanups: array::Array<Cleanup>,
     var results: map::Map<i64, Value> in fn_r,
-    var constants: InlineConstants in fn_r
+    var constants: InlineConstants in fn_r,
+    var tail_split: bool
 ) -> i64 {
     let block = inline_block_at(module, function, block_index) orelse return 0;
     let call = inline_instr_at(module, block, instr_index) orelse return 0;
     let call_result = module.instr_result(call);
     let block_name = module.block_name(block);
     let original_terminator = module.block_terminator(block);
-    let cont_name = module.names.wrapped(var r, "", copier.prefix, "cont");
-    let cont = new_detached_block(var r, var module, cont_name);
+    let caller_ret_type = module.function_return(function);
     var after = array::new<Instr>(var scratch);
     var index = instr_index + 1;
     while inline_instr_at(module, block, index) |instr| {
         after.push(var scratch, instr);
         index = index + 1;
     }
-    retarget_phis(var module, function, block_name, cont_name, original_terminator);
+    let tail_return = after.len() == 0 and
+        original_terminator.op == TermOp::Return and
+        same_name(call_result.type_name, caller_ret_type) and
+        (module.names.is(caller_ret_type, "void") or
+        same_name(original_terminator.value.name, call_result.name));
+    var unbox_try = false;
+    var unbox_result = empty_value();
+    if !tail_return and after.len() > 0 {
+        let first_after = after.get_or_panic(0);
+        let after_node = module.instrs.at(first_after.node);
+        if after_node.op == Op::ErrorTry and after_node.args.len() == 1 and
+            same_name(after_node.args.get_or_panic(0).name, call_result.name) and
+            count_value_uses_in_function(module, function, call_result.name) == 1 {
+            let allow_err = after_node.cleanups.len() == 0 and
+                error_set_compatible(module, call_result.type_name, caller_ret_type);
+            if callee_all_returns_unboxable(module, callee, allow_err) {
+                unbox_try = true;
+                unbox_result = after_node.result;
+            }
+        }
+    }
+    let cont_name = module.names.wrapped(var r, "", copier.prefix, "cont");
+    if !tail_return {
+        retarget_phis(var module, function, block_name, cont_name, original_terminator);
+    }
     if module.blocks.at_mut(block.node) |node| {
         while node.instrs.len() > instr_index {
             let _ = node.instrs.pop();
@@ -868,45 +1334,73 @@ fn split_at_inlined_call(
         let copied_name = copier.block(var r, var module, source_name);
         let copied = new_detached_block(var r, var module, copied_name);
         var instrs = array::new<Instr>(var scratch);
-        copier.copy_instrs(var r, var scratch, var module, source, var instrs);
+        copier.copy_instrs_with_try(var r, var scratch, var module, source, caller_try_cleanups, var instrs);
         constants.note(var fn_r, module, instrs);
-        set_block_instrs(var r, var module, copied, instrs);
         let source_terminator = module.block_terminator(source);
         let terminator = copier.terminator(var r, var module, source_terminator);
         if source_terminator.op == TermOp::Return {
-            returns.push(var scratch, Incoming { block: copied_name, value: terminator.value });
-            module.set_terminator(copied, jump_terminator(cont_name));
+            if tail_return {
+                set_block_instrs(var r, var module, copied, instrs);
+                module.set_terminator(copied, terminator);
+            } else if unbox_try {
+                let last_copied = instrs.get_or_panic(instrs.len() - 1);
+                let last_op = module.instr_op(last_copied);
+                if last_op == Op::ErrorError {
+                    if module.instrs.at_mut(last_copied.node) |enode| {
+                        enode.result.type_name = caller_ret_type;
+                    }
+                    var ret_term = terminator;
+                    ret_term.value.type_name = caller_ret_type;
+                    set_block_instrs(var r, var module, copied, instrs);
+                    module.set_terminator(copied, ret_term);
+                } else {
+                    let inner = try_unbox_ok_instr(module, last_copied, terminator.value.name) orelse empty_value();
+                    let _ = instrs.pop();
+                    set_block_instrs(var r, var module, copied, instrs);
+                    returns.push(var scratch, Incoming { block: copied_name, value: inner });
+                    module.set_terminator(copied, jump_terminator(cont_name));
+                }
+            } else {
+                set_block_instrs(var r, var module, copied, instrs);
+                returns.push(var scratch, Incoming { block: copied_name, value: terminator.value });
+                module.set_terminator(copied, jump_terminator(cont_name));
+            }
         } else {
+            set_block_instrs(var r, var module, copied, instrs);
             module.set_terminator(copied, terminator);
         }
         body.push(var scratch, copied);
     }
-    var cont_instrs = array::new<Instr>(var scratch);
-    if !module.names.is(call_result.type_name, "void") {
-        if returns.len() == 1 {
-            let only = returns.get_or_panic(0);
-            let _ = results.put(var fn_r, name_id(call_result.name), only.value);
-        } else {
-            var phi = blank_instr_in(var r, call_result, Op::Phi, empty_name(), empty_name());
-            var return_index = 0;
-            while returns.get(return_index) |incoming| {
-                return_index = return_index + 1;
-                phi.incoming.push(var r, incoming);
+    if !tail_return {
+        let cont = new_detached_block(var r, var module, cont_name);
+        var cont_instrs = array::new<Instr>(var scratch);
+        let merged_result = if unbox_try { unbox_result } else { call_result };
+        if !module.names.is(merged_result.type_name, "void") {
+            if returns.len() == 1 {
+                let only = returns.get_or_panic(0);
+                let _ = results.put(var fn_r, name_id(merged_result.name), only.value);
+            } else {
+                var phi = blank_instr_in(var r, merged_result, Op::Phi, empty_name(), empty_name());
+                var return_index = 0;
+                while returns.get(return_index) |incoming| {
+                    return_index = return_index + 1;
+                    phi.incoming.push(var r, incoming);
+                }
+                let handle = Instr { node: module.instrs.add(var r, move phi) };
+                cont_instrs.push(var scratch, handle);
             }
-            let handle = Instr { node: module.instrs.add(var r, move phi) };
-            cont_instrs.push(var scratch, handle);
+        } else {
+            note_void_result(var fn_r, merged_result, var results);
         }
-    } else {
-        note_void_result(var fn_r, call_result, var results);
+        index = if unbox_try { 1 } else { 0 };
+        while after.get(index) |instr| {
+            index = index + 1;
+            cont_instrs.push(var scratch, instr);
+        }
+        set_block_instrs(var r, var module, cont, cont_instrs);
+        module.set_terminator(cont, original_terminator);
+        body.push(var scratch, cont);
     }
-    index = 0;
-    while after.get(index) |instr| {
-        index = index + 1;
-        cont_instrs.push(var scratch, instr);
-    }
-    set_block_instrs(var r, var module, cont, cont_instrs);
-    module.set_terminator(cont, original_terminator);
-    body.push(var scratch, cont);
 
     var blocks = array::new<Block>(var scratch);
     index = 0;
@@ -922,6 +1416,10 @@ fn split_at_inlined_call(
         index = index + 1;
     }
     set_function_blocks(var r, var module, function, blocks);
+    if tail_return {
+        tail_split = true;
+        return body.len() + 1;
+    }
     return body.len();
 }
 
@@ -992,17 +1490,127 @@ fn function_instr_count(module: Module, function: Function) -> i64 {
     return total;
 }
 
-fn call_immediately_tried(module: Module, function: Function, block: Block, instr_index: i64, call: Instr) -> bool {
-    let call_result = module.instrs.at(call.node).result;
-    if !same_name(call_result.type_name, module.function_return(function)) {
+fn is_non_escaping_local_slot(module: Module, function: Function, slot_name: Name) -> bool {
+    if is_empty(slot_name) {
         return false;
     }
-    if inline_instr_at(module, block, instr_index + 1) |next| {
-        let next_node = module.instrs.at(next.node);
-        if next_node.op != Op::ErrorTry or next_node.cleanups.len() != 0 or next_node.args.len() != 1 {
+    let sid = name_id(slot_name);
+    var defined_as_slot = false;
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        let bnode = module.blocks.at(block.node);
+        var ii = 0;
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if name_id(node.result.name) == sid {
+                if node.op != Op::LocalSlot or is_debug_slot(node) {
+                    return false;
+                }
+                defined_as_slot = true;
+            }
+            var ai = 0;
+            while node.args.get(ai) |arg| {
+                if name_id(arg.name) == sid {
+                    let safe_use = ai == 0 and (node.op == Op::RefLoad or node.op == Op::RefStore or
+                        node.op == Op::FieldRef or node.op == Op::FieldRefSet);
+                    if !safe_use {
+                        return false;
+                    }
+                }
+                ai = ai + 1;
+            }
+            var fi = 0;
+            while node.fields.get(fi) |field| {
+                fi = fi + 1;
+                if name_id(field.value.name) == sid {
+                    return false;
+                }
+            }
+            var inc = 0;
+            while node.incoming.get(inc) |edge| {
+                inc = inc + 1;
+                if name_id(edge.value.name) == sid {
+                    return false;
+                }
+            }
+            var ci = 0;
+            while node.cleanups.get(ci) |cleanup| {
+                ci = ci + 1;
+                var cai = 0;
+                while module.cleanup_arg(cleanup, cai) |arg| {
+                    cai = cai + 1;
+                    if name_id(arg.name) == sid {
+                        return false;
+                    }
+                }
+            }
+        }
+        let term = bnode.terminator;
+        if name_id(term.value.name) == sid or name_id(term.cond.name) == sid {
             return false;
         }
-        return same_name(next_node.args.get_or_panic(0).name, call_result.name);
+    }
+    return defined_as_slot;
+}
+
+fn find_following_try_index(module: Module, function: Function, block: Block, instr_index: i64, call: Instr) -> i64 {
+    let call_result = module.instrs.at(call.node).result;
+    var scan = instr_index + 1;
+    var hops = 0;
+    while hops < 8 {
+        hops = hops + 1;
+        let next = inline_instr_at(module, block, scan) orelse return -1;
+        let next_node = module.instrs.at(next.node);
+        if next_node.op == Op::ErrorTry and next_node.args.len() == 1 and
+            same_name(next_node.args.get_or_panic(0).name, call_result.name) {
+            return scan;
+        }
+        if next_node.op == Op::RefLoad and next_node.cleanups.len() == 0 and next_node.args.len() == 1 {
+            let slot = next_node.args.get_or_panic(0);
+            if !same_name(slot.name, call_result.name) and is_non_escaping_local_slot(module, function, slot.name) {
+                scan = scan + 1;
+                continue;
+            }
+        }
+        return -1;
+    }
+    return -1;
+}
+
+fn hoist_loads_before_try_call(var module: Module, function: Function, block: Block, instr_index: i64, call: Instr) -> i64 {
+    let try_index = find_following_try_index(module, function, block, instr_index, call);
+    if try_index <= instr_index + 1 {
+        return 0;
+    }
+    let count = try_index - (instr_index + 1);
+    if module.blocks.at_mut(block.node) |bnode| {
+        var k = 0;
+        while k < count {
+            bnode.instrs[instr_index + k] = bnode.instrs.get_or_panic(instr_index + 1 + k);
+            k = k + 1;
+        }
+        bnode.instrs[instr_index + count] = call;
+    }
+    return count;
+}
+
+fn call_immediately_tried(module: Module, function: Function, block: Block, instr_index: i64, call: Instr) -> bool {
+    let call_node = module.instrs.at(call.node);
+    if call_node.cleanups.len() != 0 {
+        return false;
+    }
+    let call_result = call_node.result;
+    let caller_ret = module.function_return(function);
+    if !error_set_compatible(module, call_result.type_name, caller_ret) {
+        return false;
+    }
+    if find_following_try_index(module, function, block, instr_index, call) >= 0 {
+        return true;
+    }
+    if !same_name(call_result.type_name, caller_ret) {
+        return false;
     }
     let term = module.block_terminator(block);
     return term.op == TermOp::Return and same_name(term.value.name, call_result.name);
@@ -1920,8 +2528,12 @@ fn callee_shape(
                 return shape;
             }
             if instr_node.op == Op::ErrorTry {
-                if instr_node.cleanups.len() != 0 {
-                    return shape;
+                var ci = 0;
+                while instr_node.cleanups.get(ci) |cleanup| {
+                    ci = ci + 1;
+                    if cleanup.op == Op::Call and same_name(cleanup.operand, callee_node.name) {
+                        return shape;
+                    }
                 }
                 shape.error_try = true;
             }
@@ -1978,6 +2590,29 @@ struct BodyCopier {
     percent_prefix: Name,
     params: map::Map<i64, Value>,
     defined: map::Map<i64, bool>,
+}
+
+fn collect_caller_try_cleanups(
+    var scratch: mem::Region,
+    module: Module,
+    block: Block,
+    instr_index: i64,
+    call: Instr,
+    var out: array::Array<Cleanup> in scratch
+) -> void {
+    let call_node = module.instrs.at(call.node);
+    if inline_instr_at(module, block, instr_index + 1) |next| {
+        let next_node = module.instrs.at(next.node);
+        if next_node.op == Op::ErrorTry and next_node.args.len() == 1 and
+            same_name(next_node.args.get_or_panic(0).name, call_node.result.name) {
+            var ci = 0;
+            while next_node.cleanups.get(ci) |cleanup| {
+                ci = ci + 1;
+                out.push(var scratch, cleanup);
+            }
+        }
+    }
+    return;
 }
 
 fn new_body_copier(
@@ -2039,6 +2674,14 @@ fn (self: BodyCopier) block(var r: mem::Region, var module: Module, name: Name) 
 }
 
 fn (self: BodyCopier) copy_instrs(var r: mem::Region, var scratch: mem::Region, var module: Module in r, source: Block, var out: array::Array<Instr> in scratch) -> void {
+    var none = array::new<Cleanup>(var scratch);
+    return self.copy_instrs_with_try(var r, var scratch, var module, source, none, var out);
+}
+
+fn (self: BodyCopier) copy_instrs_with_try(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, source: Block,
+    caller_try_cleanups: array::Array<Cleanup>, var out: array::Array<Instr> in scratch
+) -> void {
     var index = 0;
     if inline_instr_at(module, source, 0) |first| {
         if self.params.contains(name_id(module.instr_result(first).name)) {
@@ -2047,13 +2690,22 @@ fn (self: BodyCopier) copy_instrs(var r: mem::Region, var scratch: mem::Region, 
     }
     while inline_instr_at(module, source, index) |instr| {
         index = index + 1;
-        let copied = self.copy_instr(var r, var module, instr);
+        let copied = self.copy_instr_with_try(var r, var module, instr, caller_try_cleanups);
         out.push(var scratch, copied);
     }
     return;
 }
 
 fn (self: BodyCopier) copy_instr(var r: mem::Region, var module: Module, instr: Instr) -> Instr {
+    region scratch(r) {
+        let none = array::new<Cleanup>(var scratch);
+        return self.copy_instr_with_try(var r, var module, instr, none);
+    }
+}
+
+fn (self: BodyCopier) copy_instr_with_try(
+    var r: mem::Region, var module: Module, instr: Instr, caller_try_cleanups: array::Array<Cleanup>
+) -> Instr {
     region scratch(r) {
         var op = Op::Const;
         var operand = empty_name();
@@ -2153,6 +2805,21 @@ fn (self: BodyCopier) copy_instr(var r: mem::Region, var module: Module, instr: 
             renamed.args_start = module.add_cleanup_args(var r, renamed_args);
             node.cleanups.push(var r, renamed);
         }
+        if op == Op::ErrorTry and caller_try_cleanups.len() > 0 {
+            index = 0;
+            while caller_try_cleanups.get(index) |caller_cleanup| {
+                index = index + 1;
+                var copied_args = array::new<Value>(var scratch);
+                var arg_index = 0;
+                while module.cleanup_arg(caller_cleanup, arg_index) |arg| {
+                    arg_index = arg_index + 1;
+                    copied_args.push(var scratch, arg);
+                }
+                var dup = caller_cleanup;
+                dup.args_start = module.add_cleanup_args(var r, copied_args);
+                node.cleanups.push(var r, dup);
+            }
+        }
         return Instr { node: module.instrs.add(var r, move node) };
     }
 }
@@ -2231,4 +2898,968 @@ fn resolve_replacement(replacements: map::Map<i64, Value>, value: Value) -> Valu
         current = next;
     }
     return current;
+}
+
+enum SpecKind {
+    None,
+    PageAllocator,
+    FuncAddr,
+}
+
+struct SpecArg {
+    kind: SpecKind,
+    target: Name,
+    type_name: Name,
+}
+
+struct SpecEntry {
+    orig_id: i64,
+    mask: i64,
+    target_ids: [16]i64,
+    spec_fn: Function,
+    spec_name: Name,
+}
+
+fn empty_spec_arg() -> SpecArg {
+    return SpecArg {
+        kind: SpecKind::None,
+        target: empty_name(),
+        type_name: empty_name()
+    };
+}
+
+fn empty_spec_args() -> [16]SpecArg {
+    let e = empty_spec_arg();
+    return [16]SpecArg{ e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e };
+}
+
+fn spec_max_clones() -> i64 {
+    return 64;
+}
+
+fn spec_max_per_fn() -> i64 {
+    return 4;
+}
+
+fn spec_max_instrs() -> i64 {
+    return 256;
+}
+
+fn spec_is_allocator_dispatch_op(op: Op) -> bool {
+    return op == Op::BoxNew or op == Op::BoxTake or op == Op::BoxDeinit or
+        op == Op::ArrayNew or op == Op::ArrayAppend or op == Op::ArrayReserve or
+        op == Op::ArrayDeinit or op == Op::ArrayAppendBytes or
+        op == Op::MapInsert or op == Op::MapDeinit or op == Op::ArenaAdd or op == Op::ArenaDeinit;
+}
+
+fn spec_fn_eligible(module: Module, function: Function) -> bool {
+    let fnode = module.function_nodes.at(function.node);
+    if fnode.blocks.len() == 0 or fnode.params.len() == 0 or fnode.params.len() > 16 {
+        return false;
+    }
+    if !is_empty(fnode.export_abi) or !is_empty(fnode.export_name) or
+        module.is_icf_alias(fnode.name) or module.lazy_info_of(fnode.name) != null {
+        return false;
+    }
+    if fnode.workgroup_x != 0 or fnode.workgroup_y != 0 or fnode.workgroup_z != 0 {
+        return false;
+    }
+    if module.names.is(fnode.name, "main") or module.names.starts_with(fnode.name, "test.") {
+        return false;
+    }
+    return function_instr_count(module, function) <= spec_max_instrs();
+}
+
+fn spec_collect_known_values(
+    var r: mem::Region,
+    module: Module,
+    function: Function,
+    var known: map::Map<i64, SpecArg> in r
+) -> void {
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if is_empty(node.result.name) {
+                continue;
+            }
+            if node.op == Op::Call and is_empty(node.extern_abi) and node.args.len() == 0 and
+                module.names.is(node.operand, "std::internal::builtin::mem_page_allocator") {
+                let _ = known.put(var r, name_id(node.result.name), SpecArg {
+                    kind: SpecKind::PageAllocator,
+                    target: empty_name(),
+                    type_name: node.result.type_name
+                });
+            } else if node.op == Op::FuncAddr and !is_empty(node.operand) {
+                let _ = known.put(var r, name_id(node.result.name), SpecArg {
+                    kind: SpecKind::FuncAddr,
+                    target: node.operand,
+                    type_name: node.result.type_name
+                });
+            } else if node.op == Op::Id and node.args.len() == 1 {
+                if known.get(name_id(node.args.get_or_panic(0).name)) |info| {
+                    let _ = known.put(var r, name_id(node.result.name), info);
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn spec_can_devirt_call_indirect(module: Module, node: InstrNode, target: Name, fn_by_id: map::Map<i64, Function>) -> bool {
+    if node.op != Op::CallIndirect or node.args.len() < 1 or node.cleanups.len() != 0 {
+        return false;
+    }
+    let callee = fn_by_id.get(name_id(target)) orelse return false;
+    let cnode = module.function_nodes.at(callee.node);
+    if cnode.blocks.len() == 0 or !is_empty(cnode.export_abi) or module.is_extern_symbol(cnode.name) {
+        return false;
+    }
+    let arg_count = node.args.len() - 1;
+    if cnode.params.len() != arg_count or !same_name(cnode.return_type, node.result.type_name) {
+        return false;
+    }
+    if node.call_params.len() != arg_count {
+        return false;
+    }
+    for 0..arg_count |i| {
+        let cp = cnode.params.get_or_panic(i);
+        let dp = node.call_params.get_or_panic(i);
+        if cp.passing != dp.passing or !same_name(cp.type_name, dp.type_name) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn spec_devirt_target_of(
+    module: Module,
+    instr: Instr,
+    known: map::Map<i64, SpecArg>,
+    fn_by_id: map::Map<i64, Function>
+) -> Name {
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::CallIndirect and node.args.len() >= 1 {
+        let callee_val = node.args.get_or_panic(0);
+        if known.get(name_id(callee_val.name)) |info| {
+            if info.kind == SpecKind::FuncAddr and
+                spec_can_devirt_call_indirect(module, node, info.target, fn_by_id) {
+                return info.target;
+            }
+        }
+    }
+    return empty_name();
+}
+
+fn spec_devirtualize_function(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module in r,
+    function: Function,
+    fn_by_id: map::Map<i64, Function>
+) -> bool {
+    var known = map::new<i64, SpecArg>(var scratch);
+    spec_collect_known_values(var scratch, module, function, var known);
+    if known.len() == 0 {
+        return false;
+    }
+    var changed = false;
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let target = spec_devirt_target_of(module, instr, known, fn_by_id);
+            if !is_empty(target) {
+                if module.instrs.at_mut(instr.node) |node| {
+                    node.op = Op::Call;
+                    node.operand = target;
+                    var ai = 1;
+                    while ai < node.args.len() {
+                        node.args[ai - 1] = node.args.get_or_panic(ai);
+                        ai = ai + 1;
+                    }
+                    let _ = node.args.pop();
+                    while node.call_params.pop() |_| {}
+                }
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let fn_id = name_id(module.function_name(function));
+        if module.cached_ir_digests.contains(fn_id) {
+            let empty_dig = string::new(var r);
+            let _ = module.cached_ir_digests.put(var r, fn_id, move empty_dig);
+        }
+    }
+    return changed;
+}
+
+fn spec_direct_benefit_mask(module: Module, function: Function) -> i64 {
+    let fnode = module.function_nodes.at(function.node);
+    let pcount = fnode.params.len();
+    var mask = 0;
+    var bi = 0;
+    while fnode.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let bnode = module.blocks.at(block.node);
+        var ii = 0;
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if spec_is_allocator_dispatch_op(node.op) {
+                var ai = 0;
+                while node.args.get(ai) |arg| {
+                    ai = ai + 1;
+                    if !module.names.is(arg.type_name, "Allocator") {
+                        continue;
+                    }
+                    for 0..pcount |pi| {
+                        let p = fnode.params.get_or_panic(pi);
+                        if p.passing == Passing::Value and same_name(p.name, arg.name) {
+                            mask = mask | (1 << pi);
+                        }
+                    }
+                }
+            } else if node.op == Op::CallIndirect and node.args.len() >= 1 {
+                let callee_arg = node.args.get_or_panic(0);
+                for 0..pcount |pi| {
+                    let p = fnode.params.get_or_panic(pi);
+                    if p.passing == Passing::Value and same_name(p.name, callee_arg.name) {
+                        mask = mask | (1 << pi);
+                    }
+                }
+            }
+        }
+    }
+    return mask;
+}
+
+fn spec_param_index(fnode: FunctionNode, val_name: Name) -> i64 {
+    let pcount = fnode.params.len();
+    for 0..pcount |pi| {
+        let p = fnode.params.get_or_panic(pi);
+        if p.passing == Passing::Value and same_name(p.name, val_name) {
+            return pi;
+        }
+    }
+    return -1;
+}
+
+fn spec_compute_benefits(
+    var scratch: mem::Region,
+    module: Module,
+    fn_idx_by_id: map::Map<i64, i64>
+) -> array::Array<i64> in scratch {
+    let n = module.functions.len();
+    var benefits = array::with_capacity<i64>(var scratch, n);
+    var eligible = array::with_capacity<bool>(var scratch, n);
+    for 0..n |fi| {
+        let f = module.functions.get_or_panic(fi);
+        let ok = spec_fn_eligible(module, f);
+        eligible.push(var scratch, ok);
+        if ok {
+            benefits.push(var scratch, spec_direct_benefit_mask(module, f));
+        } else {
+            benefits.push(var scratch, 0);
+        }
+    }
+    var changed = true;
+    var rounds = 0;
+    while changed and rounds < 8 {
+        changed = false;
+        rounds = rounds + 1;
+        for 0..n |fi| {
+            if !eligible.get_or_panic(fi) {
+                continue;
+            }
+            let f = module.functions.get_or_panic(fi);
+            let fnode = module.function_nodes.at(f.node);
+            var cur = benefits.get_or_panic(fi);
+            var bi = 0;
+            while fnode.blocks.get(bi) |block| {
+                bi = bi + 1;
+                let bnode = module.blocks.at(block.node);
+                var ii = 0;
+                while bnode.instrs.get(ii) |instr| {
+                    ii = ii + 1;
+                    let node = module.instrs.at(instr.node);
+                    if node.op == Op::Call and is_empty(node.extern_abi) and node.variadic_fixed == 0 {
+                        if fn_idx_by_id.get(name_id(node.operand)) |gi| {
+                            let gmask = benefits.get_or_panic(gi);
+                            if gmask != 0 {
+                                var ai = 0;
+                                while node.args.get(ai) |arg| {
+                                    if ai < 16 and (gmask & (1 << ai)) != 0 {
+                                        let pi = spec_param_index(fnode, arg.name);
+                                        if pi >= 0 {
+                                            cur = cur | (1 << pi);
+                                        }
+                                    }
+                                    ai = ai + 1;
+                                }
+                            }
+                        }
+                    }
+                    var ci = 0;
+                    while node.cleanups.get(ci) |cleanup| {
+                        ci = ci + 1;
+                        if cleanup.op == Op::Call and is_empty(cleanup.extern_abi) and cleanup.variadic_fixed == 0 {
+                            if fn_idx_by_id.get(name_id(cleanup.operand)) |gi| {
+                                let gmask = benefits.get_or_panic(gi);
+                                if gmask != 0 {
+                                    var ai = 0;
+                                    while module.cleanup_arg(cleanup, ai) |arg| {
+                                        if ai < 16 and (gmask & (1 << ai)) != 0 and !cleanup_loads(cleanup, ai) {
+                                            let pi = spec_param_index(fnode, arg.name);
+                                            if pi >= 0 {
+                                                cur = cur | (1 << pi);
+                                            }
+                                        }
+                                        ai = ai + 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if cur != benefits.get_or_panic(fi) {
+                benefits[fi] = cur;
+                changed = true;
+            }
+        }
+    }
+    return move benefits;
+}
+
+fn spec_entry_has_predecessor(module: Module, function: Function) -> bool {
+    let fnode = module.function_nodes.at(function.node);
+    let entry = fnode.blocks.get(0) orelse return false;
+    let entry_name = module.block_name(entry);
+    var bi = 0;
+    while fnode.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let term = module.block_terminator(block);
+        var si = 0;
+        while term.successor(si) |succ| {
+            si = si + 1;
+            if same_name(succ, entry_name) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn spec_clone_instr(var r: mem::Region, var module: Module, instr: Instr) -> Instr {
+    region scratch(r) {
+        var op = Op::Const;
+        var operand = empty_name();
+        var immediate = empty_name();
+        var extern_abi = empty_name();
+        var extern_name = empty_name();
+        var variadic_fixed = 0;
+        var check_flags: u8 = 0;
+        let span = module.instrs.at(instr.node).span;
+        var result = empty_value();
+        var args = array::new<Value>(var scratch);
+        var call_params = array::new<Param>(var scratch);
+        var fields = array::new<FieldArg>(var scratch);
+        var incoming = array::new<Incoming>(var scratch);
+        var cleanups = array::new<Cleanup>(var scratch);
+        with module.instrs |instrs| {
+            let src = instrs.at(instr.node);
+            op = src.op;
+            operand = src.operand;
+            immediate = src.immediate;
+            extern_abi = src.extern_abi;
+            extern_name = src.extern_name;
+            variadic_fixed = src.variadic_fixed;
+            check_flags = src.check_flags;
+            result = src.result;
+            var i = 0;
+            while src.args.get(i) |v| {
+                i = i + 1;
+                args.push(var scratch, v);
+            }
+            i = 0;
+            while src.call_params.get(i) |v| {
+                i = i + 1;
+                call_params.push(var scratch, v);
+            }
+            i = 0;
+            while src.fields.get(i) |v| {
+                i = i + 1;
+                fields.push(var scratch, v);
+            }
+            i = 0;
+            while src.incoming.get(i) |v| {
+                i = i + 1;
+                incoming.push(var scratch, v);
+            }
+            i = 0;
+            while src.cleanups.get(i) |v| {
+                i = i + 1;
+                cleanups.push(var scratch, v);
+            }
+        }
+        var node = blank_instr_in(var r, result, op, operand, immediate);
+        node.extern_abi = extern_abi;
+        node.extern_name = extern_name;
+        node.variadic_fixed = variadic_fixed;
+        node.span = span;
+        node.check_flags = check_flags;
+        var i = 0;
+        while args.get(i) |v| {
+            i = i + 1;
+            node.args.push(var r, v);
+        }
+        i = 0;
+        while call_params.get(i) |v| {
+            i = i + 1;
+            node.call_params.push(var r, v);
+        }
+        i = 0;
+        while fields.get(i) |v| {
+            i = i + 1;
+            node.fields.push(var r, v);
+        }
+        i = 0;
+        while incoming.get(i) |v| {
+            i = i + 1;
+            node.incoming.push(var r, v);
+        }
+        i = 0;
+        while cleanups.get(i) |cleanup| {
+            i = i + 1;
+            var cargs = array::new<Value>(var scratch);
+            var ai = 0;
+            while module.cleanup_arg(cleanup, ai) |arg| {
+                ai = ai + 1;
+                cargs.push(var scratch, arg);
+            }
+            var dup = cleanup;
+            dup.args_start = module.add_cleanup_args(var r, cargs);
+            if cleanup.params_len > 0 {
+                var cparams = array::new<Param>(var scratch);
+                var pi = 0;
+                while module.cleanup_param(cleanup, pi) |param| {
+                    pi = pi + 1;
+                    cparams.push(var scratch, param);
+                }
+                dup.params_start = module.add_cleanup_params(var r, cparams);
+            }
+            node.cleanups.push(var r, dup);
+        }
+        return Instr { node: module.instrs.add(var r, move node) };
+    }
+}
+
+fn spec_create_clone(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module in r,
+    callee: Function,
+    mask: i64,
+    spec_args: [16]SpecArg,
+    clone_id: i64
+) -> Function {
+    let orig_name = module.function_name(callee);
+    let orig_id = name_id(orig_name);
+    var spelled = string::new(var scratch);
+    with module.names |table| {
+        let orig_text = name_text(table, orig_name);
+        spelled.append_bytes(var scratch, orig_text.as_bytes());
+    }
+    spelled.append_bytes(var scratch, "$sp.");
+    append_i64(var scratch, var spelled, clone_id);
+    let spec_name = module.names.intern(var r, spelled.as_bytes());
+
+    var orig_params = array::new<Param>(var scratch);
+    var orig_var_params: u64 = 0;
+    var return_type = empty_name();
+    var source_module = empty_name();
+    var instance = false;
+    var source_cpu = stdtarget::Cpu::Baseline;
+    var orig_blocks = array::new<Block>(var scratch);
+    with module.function_nodes |fnodes| {
+        let fnode = fnodes.at(callee.node);
+        return_type = fnode.return_type;
+        source_module = fnode.module;
+        instance = fnode.instance;
+        source_cpu = fnode.cpu;
+        orig_var_params = fnode.var_params;
+        var pi = 0;
+        while fnode.params.get(pi) |param| {
+            pi = pi + 1;
+            orig_params.push(var scratch, param);
+        }
+        var bi = 0;
+        while fnode.blocks.get(bi) |blk| {
+            bi = bi + 1;
+            orig_blocks.push(var scratch, blk);
+        }
+    }
+    var new_params = array::new<Param>(var r);
+    var mat_instrs = array::new<Instr>(var scratch);
+    var new_var_params: u64 = 0;
+    let page_builtin = module.names.intern(var r, "std::internal::builtin::mem_page_allocator");
+    var out_idx: u64 = 0;
+    var pi = 0;
+    while orig_params.get(pi) |param| {
+        if (mask & (1 << pi)) != 0 {
+            let sa = spec_args[pi];
+            let res = Value { name: param.name, type_name: param.type_name };
+            if sa.kind == SpecKind::PageAllocator {
+                let ins = blank_instr_in(var r, res, Op::Call, page_builtin, empty_name());
+                mat_instrs.push(var scratch, Instr { node: module.instrs.add(var r, move ins) });
+            } else if sa.kind == SpecKind::FuncAddr {
+                let ins = blank_instr_in(var r, res, Op::FuncAddr, sa.target, empty_name());
+                mat_instrs.push(var scratch, Instr { node: module.instrs.add(var r, move ins) });
+            }
+        } else {
+            new_params.push(var r, param);
+            let old_bit: u64 = 1;
+            if (orig_var_params & (old_bit << cast<u64>(pi))) != 0 {
+                new_var_params = new_var_params | (old_bit << out_idx);
+            }
+            out_idx = out_idx + 1;
+        }
+        pi = pi + 1;
+    }
+
+    let need_preheader = spec_entry_has_predecessor(module, callee);
+    var new_blocks = array::new<Block>(var r);
+    if need_preheader {
+        let entry_name = module.names.intern(var r, "sp.entry");
+        let pre = new_detached_block(var r, var module, entry_name);
+        set_block_instrs(var r, var module, pre, mat_instrs);
+        let first_name = module.block_name(orig_blocks.get_or_panic(0));
+        module.set_terminator(pre, jump_terminator(first_name));
+        new_blocks.push(var r, pre);
+    }
+    var bi = 0;
+    while orig_blocks.get(bi) |orig_blk| {
+        let blk_name = module.block_name(orig_blk);
+        let blk_term = module.block_terminator(orig_blk);
+        let copied = new_detached_block(var r, var module, blk_name);
+        var cloned_instrs = array::new<Instr>(var scratch);
+        if bi == 0 and !need_preheader {
+            var mi = 0;
+            while mat_instrs.get(mi) |ins| {
+                mi = mi + 1;
+                cloned_instrs.push(var scratch, ins);
+            }
+        }
+        var orig_ins = array::new<Instr>(var scratch);
+        var ii = 0;
+        while block_instr_at(module, orig_blk, ii) |ins| {
+            ii = ii + 1;
+            orig_ins.push(var scratch, ins);
+        }
+        ii = 0;
+        while orig_ins.get(ii) |ins| {
+            ii = ii + 1;
+            cloned_instrs.push(var scratch, spec_clone_instr(var r, var module, ins));
+        }
+        set_block_instrs(var r, var module, copied, cloned_instrs);
+        module.set_terminator(copied, blk_term);
+        new_blocks.push(var r, copied);
+        bi = bi + 1;
+    }
+
+    let spec_fn = Function {
+        node: module.function_nodes.add(var r, FunctionNode {
+            name: spec_name,
+            params: move new_params,
+            return_type: return_type,
+            blocks: move new_blocks,
+            export_abi: empty_name(),
+            export_name: empty_name(),
+            workgroup_x: 0,
+            workgroup_y: 0,
+            workgroup_z: 0,
+            var_params: new_var_params,
+            module: source_module,
+            instance: instance,
+            cpu: source_cpu
+        })
+    };
+    module.functions.push(var r, spec_fn);
+    if module.unsafe_functions.contains(orig_id) {
+        let _ = module.unsafe_functions.put(var r, name_id(spec_name), true);
+    }
+    return spec_fn;
+}
+
+fn spec_find_existing(
+    entries: array::Array<SpecEntry>,
+    orig_id: i64,
+    mask: i64,
+    target_ids: [16]i64
+) -> ?Name {
+    var i = 0;
+    while entries.get(i) |entry| {
+        i = i + 1;
+        if entry.orig_id != orig_id or entry.mask != mask {
+            continue;
+        }
+        var same = true;
+        for 0..16 |k| {
+            if (mask & (1 << k)) != 0 and entry.target_ids[k] != target_ids[k] {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return entry.spec_name;
+        }
+    }
+    return null;
+}
+
+fn spec_fn_is_self_recursive(module: Module, function: Function) -> bool {
+    let own = module.function_name(function);
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Call and is_empty(node.extern_abi) and same_name(node.operand, own) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn specialize_known_args_core<collect: bool>(
+    var r: mem::Region,
+    var scratch_parent: mem::Region,
+    var module: Module in r,
+    var recursive: array::Array<Function> in r,
+    var flog: facts::FactLog in _,
+    var touched: map::Map<i64, bool> in scratch_parent
+) -> bool {
+    var any_changed = false;
+    region spec_names_r(scratch_parent) {
+        var created = array::new<Name>(var spec_names_r);
+        any_changed = specialize_known_args_impl(var r, var scratch_parent, var spec_names_r, var module, var recursive, var created, var touched);
+        comptime if collect {
+            var i = 0;
+            while created.get(i) |spec_name| {
+                i = i + 1;
+                let stext = name_text(module.names, spec_name);
+                flog.push_mark(stext.as_bytes(), facts::PassId::IrInline, facts::PassStatus::Ran, facts::Reason::None);
+            }
+        }
+    }
+    return any_changed;
+}
+
+fn spec_match_call(
+    module: Module,
+    instr: Instr,
+    known: map::Map<i64, SpecArg>,
+    fn_idx_by_id: map::Map<i64, i64>,
+    benefits: array::Array<i64>,
+    var call_callee_idx: i64,
+    var call_mask: i64,
+    var call_target_ids: [16]i64,
+    var call_spec_args: [16]SpecArg,
+    var call_orig_id: i64
+) -> void {
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Call and is_empty(node.extern_abi) and node.variadic_fixed == 0 {
+        if fn_idx_by_id.get(name_id(node.operand)) |gi| {
+            let bmask = benefits.get_or_panic(gi);
+            if bmask != 0 {
+                let gfn = module.functions.get_or_panic(gi);
+                let gnode = module.function_nodes.at(gfn.node);
+                if node.args.len() == gnode.params.len() {
+                    var mask = 0;
+                    var ai = 0;
+                    while node.args.get(ai) |arg| {
+                        if ai < 16 and (bmask & (1 << ai)) != 0 {
+                            if known.get(name_id(arg.name)) |info| {
+                                mask = mask | (1 << ai);
+                                call_spec_args[ai] = info;
+                                call_target_ids[ai] = if info.kind == SpecKind::PageAllocator {
+                                    -1
+                                } else {
+                                    name_id(info.target)
+                                };
+                            }
+                        }
+                        ai = ai + 1;
+                    }
+                    if mask != 0 {
+                        call_callee_idx = gi;
+                        call_mask = mask;
+                        call_orig_id = name_id(gnode.name);
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn spec_instr_cleanup_count(module: Module, instr: Instr) -> i64 {
+    let node = module.instrs.at(instr.node);
+    return node.cleanups.len();
+}
+
+fn spec_instr_cleanup_at(module: Module, instr: Instr, index: i64) -> Cleanup {
+    let node = module.instrs.at(instr.node);
+    return node.cleanups.get_or_panic(index);
+}
+
+fn specialize_known_args_impl(
+    var r: mem::Region,
+    var touched_r: mem::Region,
+    var out_r: mem::Region,
+    var module: Module in r,
+    var recursive: array::Array<Function> in r,
+    var created: array::Array<Name> in out_r,
+    var touched: map::Map<i64, bool> in touched_r
+) -> bool {
+    var any_changed = false;
+    region spec_r(out_r) {
+        var fn_by_id = map::new<i64, Function>(var spec_r);
+        var fn_idx_by_id = map::new<i64, i64>(var spec_r);
+        let orig_count = module.functions.len();
+        for 0..orig_count |fi| {
+            let f = module.functions.get_or_panic(fi);
+            let fid = name_id(module.function_name(f));
+            let _ = fn_by_id.put(var spec_r, fid, f);
+            let _ = fn_idx_by_id.put(var spec_r, fid, fi);
+        }
+        for 0..orig_count |fi| {
+            let f = module.functions.get_or_panic(fi);
+            region fn_s(spec_r) {
+                if spec_devirtualize_function(var r, var fn_s, var module, f, fn_by_id) {
+                    any_changed = true;
+                    let _ = touched.put(var touched_r, name_id(module.function_name(f)), true);
+                }
+            }
+        }
+        let benefits = spec_compute_benefits(var spec_r, module, fn_idx_by_id);
+        var entries = array::new<SpecEntry>(var spec_r);
+        var per_fn_count = map::new<i64, i64>(var spec_r);
+        var clone_id = 0;
+        var fi = 0;
+        while fi < module.functions.len() {
+            let caller = module.functions.get_or_panic(fi);
+            fi = fi + 1;
+            region fn_s(spec_r) {
+                var known = map::new<i64, SpecArg>(var fn_s);
+                spec_collect_known_values(var fn_s, module, caller, var known);
+                if known.len() == 0 {
+                    continue;
+                }
+                var caller_changed = false;
+                var bi = 0;
+                while function_block_at(module, caller, bi) |block| {
+                    bi = bi + 1;
+                    var ii = 0;
+                    while block_instr_at(module, block, ii) |instr| {
+                        ii = ii + 1;
+                        var call_callee_idx = -1;
+                        var call_mask = 0;
+                        var call_target_ids = [16]i64{};
+                        var call_spec_args = empty_spec_args();
+                        var call_orig_id = 0;
+                        spec_match_call(
+                            module, instr, known, fn_idx_by_id, benefits,
+                            var call_callee_idx, var call_mask, var call_target_ids, var call_spec_args, var call_orig_id
+                        );
+                        if call_callee_idx >= 0 {
+                            var spec_name = empty_name();
+                            if spec_find_existing(entries, call_orig_id, call_mask, call_target_ids) |found| {
+                                spec_name = found;
+                            } else if entries.len() < spec_max_clones() and
+                                (per_fn_count.get(call_orig_id) orelse 0) < spec_max_per_fn() {
+                                clone_id = clone_id + 1;
+                                let gfn = module.functions.get_or_panic(call_callee_idx);
+                                let spec_fn = spec_create_clone(var r, var fn_s, var module, gfn, call_mask, call_spec_args, clone_id);
+                                spec_name = module.function_name(spec_fn);
+                                let _ = spec_devirtualize_function(var r, var fn_s, var module, spec_fn, fn_by_id);
+                                entries.push(var spec_r, SpecEntry {
+                                    orig_id: call_orig_id,
+                                    mask: call_mask,
+                                    target_ids: call_target_ids,
+                                    spec_fn: spec_fn,
+                                    spec_name: spec_name
+                                });
+                                let prev_cnt = per_fn_count.get(call_orig_id) orelse 0;
+                                let _ = per_fn_count.put(var spec_r, call_orig_id, prev_cnt + 1);
+                                created.push(var out_r, spec_name);
+                            }
+                            if !is_empty(spec_name) {
+                                if module.instrs.at_mut(instr.node) |node| {
+                                    node.operand = spec_name;
+                                    var w = 0;
+                                    var k = 0;
+                                    while node.args.get(k) |arg| {
+                                        if (call_mask & (1 << k)) == 0 {
+                                            node.args[w] = arg;
+                                            w = w + 1;
+                                        }
+                                        k = k + 1;
+                                    }
+                                    while node.args.len() > w {
+                                        let _ = node.args.pop();
+                                    }
+                                    if node.call_params.len() > 0 {
+                                        var pw = 0;
+                                        var pk = 0;
+                                        while node.call_params.get(pk) |cp| {
+                                            if (call_mask & (1 << pk)) == 0 {
+                                                node.call_params[pw] = cp;
+                                                pw = pw + 1;
+                                            }
+                                            pk = pk + 1;
+                                        }
+                                        while node.call_params.len() > pw {
+                                            let _ = node.call_params.pop();
+                                        }
+                                    }
+                                }
+                                caller_changed = true;
+                            }
+                        }
+
+                        let cleanup_count = spec_instr_cleanup_count(module, instr);
+                        var ci = 0;
+                        while ci < cleanup_count {
+                            var c_callee_idx = -1;
+                            var c_mask = 0;
+                            var c_target_ids = [16]i64{};
+                            var c_spec_args = empty_spec_args();
+                            var c_orig_id = 0;
+                            let c_orig = spec_instr_cleanup_at(module, instr, ci);
+                            if c_orig.op == Op::Call and is_empty(c_orig.extern_abi) and c_orig.variadic_fixed == 0 {
+                                if fn_idx_by_id.get(name_id(c_orig.operand)) |gi| {
+                                    let bmask = benefits.get_or_panic(gi);
+                                    if bmask != 0 {
+                                        let gfn = module.functions.get_or_panic(gi);
+                                        let gnode = module.function_nodes.at(gfn.node);
+                                        if c_orig.args_len == gnode.params.len() {
+                                            var mask = 0;
+                                            var ai = 0;
+                                            while module.cleanup_arg(c_orig, ai) |arg| {
+                                                if ai < 16 and (bmask & (1 << ai)) != 0 and !cleanup_loads(c_orig, ai) {
+                                                    if known.get(name_id(arg.name)) |info| {
+                                                        mask = mask | (1 << ai);
+                                                        c_spec_args[ai] = info;
+                                                        c_target_ids[ai] = if info.kind == SpecKind::PageAllocator {
+                                                            -1
+                                                        } else {
+                                                            name_id(info.target)
+                                                        };
+                                                    }
+                                                }
+                                                ai = ai + 1;
+                                            }
+                                            if mask != 0 {
+                                                c_callee_idx = gi;
+                                                c_mask = mask;
+                                                c_orig_id = name_id(gnode.name);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if c_callee_idx >= 0 {
+                                var spec_name = empty_name();
+                                if spec_find_existing(entries, c_orig_id, c_mask, c_target_ids) |found| {
+                                    spec_name = found;
+                                } else if entries.len() < spec_max_clones() and
+                                    (per_fn_count.get(c_orig_id) orelse 0) < spec_max_per_fn() {
+                                    clone_id = clone_id + 1;
+                                    let gfn = module.functions.get_or_panic(c_callee_idx);
+                                    let spec_fn = spec_create_clone(var r, var fn_s, var module, gfn, c_mask, c_spec_args, clone_id);
+                                    spec_name = module.function_name(spec_fn);
+                                    let _ = spec_devirtualize_function(var r, var fn_s, var module, spec_fn, fn_by_id);
+                                    entries.push(var spec_r, SpecEntry {
+                                        orig_id: c_orig_id,
+                                        mask: c_mask,
+                                        target_ids: c_target_ids,
+                                        spec_fn: spec_fn,
+                                        spec_name: spec_name
+                                    });
+                                    let prev_cnt = per_fn_count.get(c_orig_id) orelse 0;
+                                    let _ = per_fn_count.put(var spec_r, c_orig_id, prev_cnt + 1);
+                                    created.push(var out_r, spec_name);
+                                }
+                                if !is_empty(spec_name) {
+                                    var new_args = array::new<Value>(var fn_s);
+                                    var new_params = array::new<Param>(var fn_s);
+                                    var new_load_mask = 0;
+                                    var out_i = 0;
+                                    var ai = 0;
+                                    while module.cleanup_arg(c_orig, ai) |arg| {
+                                        if (c_mask & (1 << ai)) == 0 {
+                                            new_args.push(var fn_s, arg);
+                                            if cleanup_loads(c_orig, ai) {
+                                                new_load_mask = new_load_mask | (1 << out_i);
+                                            }
+                                            if c_orig.params_len > 0 {
+                                                if module.cleanup_param(c_orig, ai) |cp| {
+                                                    new_params.push(var fn_s, cp);
+                                                }
+                                            }
+                                            out_i = out_i + 1;
+                                        }
+                                        ai = ai + 1;
+                                    }
+                                    var updated = c_orig;
+                                    updated.operand = spec_name;
+                                    updated.args_start = module.add_cleanup_args(var r, new_args);
+                                    updated.args_len = new_args.len();
+                                    updated.loads = new_load_mask;
+                                    if c_orig.params_len > 0 {
+                                        updated.params_start = module.add_cleanup_params(var r, new_params);
+                                        updated.params_len = new_params.len();
+                                    }
+                                    if module.instrs.at_mut(instr.node) |node| {
+                                        node.cleanups[ci] = updated;
+                                    }
+                                    caller_changed = true;
+                                }
+                            }
+                            ci = ci + 1;
+                        }
+                    }
+                }
+                if caller_changed {
+                    any_changed = true;
+                    let cid = name_id(module.function_name(caller));
+                    let _ = touched.put(var touched_r, cid, true);
+                    if module.cached_ir_digests.contains(cid) {
+                        let empty_dig = string::new(var r);
+                        let _ = module.cached_ir_digests.put(var r, cid, move empty_dig);
+                    }
+                }
+            }
+        }
+        var ei = 0;
+        while entries.get(ei) |entry| {
+            ei = ei + 1;
+            let _ = touched.put(var touched_r, name_id(entry.spec_name), true);
+            if spec_fn_is_self_recursive(module, entry.spec_fn) {
+                recursive.push(var r, entry.spec_fn);
+            }
+        }
+    }
+    return any_changed;
 }
