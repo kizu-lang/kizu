@@ -305,6 +305,16 @@ fn version_loops_in_core<collect: bool>(
                             ev.aux1 = 1;
                             fn_log.push_event(ev);
                         }
+                        if loop.has_inner_loop {
+                            var inner_pos = 0;
+                            while inner_pos < blocks.len() {
+                                let iname = blocks.name_at(inner_pos);
+                                if inner_pos != at and loop.is_inside(iname) {
+                                    let _ = seen.put(var fn_r, name_id(iname), true);
+                                }
+                                inner_pos = inner_pos + 1;
+                            }
+                        }
                         version_budget = version_budget - 1;
                         versioned = true;
                         break;
@@ -628,7 +638,7 @@ fn overflow_versionable_loop(
         pure_hoist: false
     };
     if !loop.collect_natural_loop(var r, module, blocks, preds, tree) or
-        !loop.check_overflow_edges(module, blocks, preds, tree) or
+        !loop.check_overflow_edges(module, blocks, preds, tree, false) or
         !loop.read_definitions(var r, module, raw, blocks) or
         !loop.find_overflow_guards(var r, module, blocks) {
         return null;
@@ -674,6 +684,16 @@ fn masked_value_mask(module: Module, loop: VersionedLoop, value: Value) -> ?Valu
             if snode.op == Op::Binary and snode.args.len() == 2 and module.names.is(snode.operand, "&") {
                 let ua = snode.args.get_or_panic(0);
                 let ub = snode.args.get_or_panic(1);
+                if integer_immediate(module, ub, loop.defs) |c| {
+                    if c >= 0 {
+                        return ub;
+                    }
+                }
+                if integer_immediate(module, ua, loop.defs) |c| {
+                    if c >= 0 {
+                        return ua;
+                    }
+                }
                 if unsigned_of(module, loop.defs, ub) |mb| {
                     if loop.invariant(module, mb) {
                         return mb;
@@ -694,9 +714,9 @@ fn same_mask_value(module: Module, defs: map::Map<i64, Instr>, a: Value, b: Valu
     if same_name(a.name, b.name) {
         return true;
     }
-    if constant_value(module, a, defs) |ca| {
-        if constant_value(module, b, defs) |cb| {
-            return ca == cb;
+    if integer_immediate(module, a, defs) |ca| {
+        if integer_immediate(module, b, defs) |cb| {
+            return ca >= 0 and ca == cb;
         }
     }
     if negative_constant_offset(module, defs, a) |da| {
@@ -776,7 +796,7 @@ fn masked_versionable_loop(
         return null;
     }
     loop.absorb_return_exits(var r, module, raw, blocks, preds, tree);
-    if !loop.check_overflow_edges(module, blocks, preds, tree) or
+    if !loop.check_overflow_edges(module, blocks, preds, tree, true) or
         !loop.read_definitions(var r, module, raw, blocks) {
         return null;
     }
@@ -788,7 +808,8 @@ fn masked_versionable_loop(
         }
         bpos = bpos + 1;
     }
-    if total_instrs > 128 {
+    let instr_limit = if loop.has_inner_loop { 192 } else { 128 };
+    if total_instrs > instr_limit or (loop.has_inner_loop and loop.inside.len() > 40) {
         return null;
     }
     let pre_name = blocks.name_at(pre);
@@ -807,12 +828,13 @@ fn masked_versionable_loop(
         if !same_mask_value(module, loop.defs, pre_mask, latch_mask) {
             continue;
         }
-        if !loop.invariant(module, pre_mask) {
+        let chosen_mask = if module.names.is(pre_mask.type_name, "i64") { pre_mask } else { latch_mask };
+        if !module.names.is(chosen_mask.type_name, "i64") or !loop.invariant(module, chosen_mask) {
             continue;
         }
         loop.counter = node.result.name;
-        loop.start = pre_mask;
-        loop.limit = pre_mask;
+        loop.start = chosen_mask;
+        loop.limit = chosen_mask;
         found = true;
         break;
     }
@@ -821,6 +843,9 @@ fn masked_versionable_loop(
     }
     loop.find_checks(var r, module, blocks);
     if loop.answered.len() == 0 {
+        return null;
+    }
+    if loop.has_inner_loop and loop.checks.len() > 2 {
         return null;
     }
     if loop.side_exits and !loop.exports_only_on_edges(module, blocks) {
@@ -938,7 +963,9 @@ fn (var self: VersionedLoop) absorb_return_exits(
         }
         let block = blocks.block_at(at);
         let term = module.block_terminator(block);
-        if term.op != TermOp::Return or block_instr_count(module, block) > 16 {
+        let is_jump_exit = term.op == TermOp::Jump and !self.is_inside(term.target) and
+            !same_name(term.target, blocks.name_at(self.header));
+        if (term.op != TermOp::Return and !is_jump_exit) or block_instr_count(module, block) > 16 {
             continue;
         }
         var all_inside = false;
@@ -978,7 +1005,8 @@ fn (var self: VersionedLoop) check_overflow_edges(
     module: Module,
     blocks: BlockIndex,
     preds: array::Array<array::Array<i64>>,
-    tree: DominatorTree
+    tree: DominatorTree,
+    allow_inner_loops: bool
 ) -> bool {
     let header_name = blocks.name_at(self.header);
     var exit_src = -1;
@@ -1021,7 +1049,10 @@ fn (var self: VersionedLoop) check_overflow_edges(
             if self.is_inside(target) {
                 if blocks.position_of(target) |tpos| {
                     if tree.dominates(tpos, at) {
-                        return false;
+                        if !allow_inner_loops {
+                            return false;
+                        }
+                        self.has_inner_loop = true;
                     }
                 }
                 continue;

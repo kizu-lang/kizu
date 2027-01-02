@@ -1312,6 +1312,7 @@ fn (self: BoundsWalker) visit_phi(
         }
     }
     if !all_visited {
+        self.learn_masked_phi(var r, module, counters, plan, var facts, node, phi_name, position);
         return;
     }
     let target = self.blocks.name_at(position);
@@ -2858,6 +2859,15 @@ fn (self: BoundsWalker) visit_cast(
                     facts.add_upper(var facts_r, res_name, mask_name, 0);
                     let _ = facts.at_most.put(var facts_r, pair_key(res_name, mask_name), true);
                 }
+                if negative_constant_offset(module, self.defs, mask_i) |diff| {
+                    if diff.offset == -1 and self.proven_at_least(module, counters, plan, facts, diff.base, 1, false) {
+                        let base_name = self.fact_name(plan, diff.base.name);
+                        if !same_name(res_name, base_name) {
+                            facts.add_upper(var facts_r, res_name, base_name, 1);
+                            facts.add_less(var facts_r, res_name, base_name);
+                        }
+                    }
+                }
             }
         }
     }
@@ -3236,12 +3246,21 @@ fn (self: BoundsWalker) visit_unsigned_check(
         }
     }
     if self.non_negative(module, counters, plan, facts, index) {
-        if const_count |count| {
-            if facts.less_const.get(name_id(index_name)) |bound| {
+        if facts.less_const.get(name_id(index_name)) |bound| {
+            if const_count |count| {
                 if bound <= count {
                     let _ = plan.drops.put(var plan_r, key, true);
                     return;
                 }
+            }
+            var least = facts.length_floor.get(name_id(length_name)) orelse 0;
+            let lower_c = facts.lower_const.get(name_id(length_name)) orelse 0;
+            if lower_c > least {
+                least = lower_c;
+            }
+            if bound <= least {
+                let _ = plan.drops.put(var plan_r, key, true);
+                return;
             }
         }
         if facts.proves_less(index_name, length_name) {
@@ -3410,11 +3429,181 @@ fn (self: BoundsWalker) sum_bound_fits_offset(
     return false;
 }
 
+struct MaskedBound {
+    is_const: bool,
+    const_val: i64,
+    sym: Value,
+    is_zero: bool,
+}
+
+fn (self: BoundsWalker) bitmask_value_bound(module: Module, value: Value) -> ?MaskedBound {
+    if constant_value(module, value, self.defs) |c| {
+        if c >= 0 {
+            return MaskedBound { is_const: true, const_val: c, sym: empty_value(), is_zero: c == 0 };
+        }
+        return null;
+    }
+    let instr = self.defs.get(name_id(value.name)) orelse return null;
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Id and node.args.len() == 1 {
+        return self.bitmask_value_bound(module, node.args.get_or_panic(0));
+    }
+    if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "&") {
+        for 0..2 |side| {
+            let m = node.args.get_or_panic(side);
+            if constant_value(module, m, self.defs) |c| {
+                if c >= 0 {
+                    return MaskedBound { is_const: true, const_val: c, sym: empty_value(), is_zero: false };
+                }
+            }
+        }
+        for 0..2 |side| {
+            let m = node.args.get_or_panic(side);
+            if module.names.is(m.type_name, "i64") {
+                return MaskedBound { is_const: false, const_val: 0, sym: m, is_zero: false };
+            }
+        }
+        return null;
+    }
+    if node.op == Op::Cast and node.args.len() == 1 and module.names.is(node.result.type_name, "i64") {
+        let src = node.args.get_or_panic(0);
+        if module.names.is(src.type_name, "u64") {
+            let sinstr = self.defs.get(name_id(src.name)) orelse return null;
+            let snode = module.instrs.at(sinstr.node);
+            if snode.op == Op::Binary and snode.args.len() == 2 and module.names.is(snode.operand, "&") {
+                for 0..2 |side| {
+                    let mu = snode.args.get_or_panic(side);
+                    if integer_immediate(module, mu, self.defs) |c| {
+                        if c >= 0 {
+                            return MaskedBound { is_const: true, const_val: c, sym: empty_value(), is_zero: false };
+                        }
+                    }
+                }
+                for 0..2 |side| {
+                    let mu = snode.args.get_or_panic(side);
+                    if unsigned_of(module, self.defs, mu) |mi| {
+                        return MaskedBound { is_const: false, const_val: 0, sym: mi, is_zero: false };
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn (self: BoundsWalker) learn_masked_phi(
+    var r: mem::Region,
+    module: Module,
+    counters: LoopCounters,
+    plan: BoundsPlan,
+    var facts: BoundsFacts,
+    node: InstrNode,
+    phi_name: Name,
+    position: i64
+) -> void {
+    var all_const = true;
+    var max_const: i64 = 0;
+    var all_sym = true;
+    var common_sym = empty_value();
+    var have_sym = false;
+    var idx = 0;
+    while node.incoming.get(idx) |inc| {
+        idx = idx + 1;
+        let bound = self.bitmask_value_bound(module, inc.value) orelse return;
+        if bound.is_const {
+            if bound.const_val > max_const {
+                max_const = bound.const_val;
+            }
+            if !bound.is_zero {
+                all_sym = false;
+            }
+        } else {
+            all_const = false;
+            let sym_name = self.fact_name(plan, bound.sym.name);
+            if !self.name_dominates(sym_name, position) or
+                !self.non_negative(module, counters, plan, facts, bound.sym) {
+                all_sym = false;
+            } else if !have_sym {
+                common_sym = bound.sym;
+                have_sym = true;
+            } else if !same_name(self.fact_name(plan, common_sym.name), sym_name) {
+                all_sym = false;
+            }
+        }
+    }
+    if all_const and max_const >= 0 {
+        let _ = facts.nonneg.put(var r, name_id(phi_name), true);
+        if max_const < 9223372036854775807 {
+            facts.add_less_const(var r, phi_name, max_const + 1);
+        }
+        return;
+    }
+    if all_sym and have_sym {
+        let _ = facts.nonneg.put(var r, name_id(phi_name), true);
+        let mask_name = self.fact_name(plan, common_sym.name);
+        if !same_name(phi_name, mask_name) {
+            facts.add_upper(var r, phi_name, mask_name, 0);
+            let _ = facts.at_most.put(var r, pair_key(phi_name, mask_name), true);
+        }
+        if negative_constant_offset(module, self.defs, common_sym) |diff| {
+            if diff.offset == -1 and self.proven_at_least(module, counters, plan, facts, diff.base, 1, false) {
+                let base_name = self.fact_name(plan, diff.base.name);
+                if !same_name(phi_name, base_name) {
+                    facts.add_upper(var r, phi_name, base_name, 1);
+                    facts.add_less(var r, phi_name, base_name);
+                }
+            }
+        }
+    }
+    return;
+}
+
 fn (self: BoundsWalker) masked_index_fits(
     module: Module, counters: LoopCounters, plan: BoundsPlan, facts: BoundsFacts, index: Value, length: Name
 ) -> bool {
     let instr = self.defs.get(name_id(index.name)) orelse return false;
     let node = module.instrs.at(instr.node);
+    if node.op == Op::Cast and node.args.len() == 1 and module.names.is(node.result.type_name, "i64") {
+        let src = node.args.get_or_panic(0);
+        if module.names.is(src.type_name, "u64") {
+            let sinstr = self.defs.get(name_id(src.name)) orelse return false;
+            let snode = module.instrs.at(sinstr.node);
+            if snode.op == Op::Binary and snode.args.len() == 2 and module.names.is(snode.operand, "&") {
+                for 0..2 |side| {
+                    let mask_u = snode.args.get_or_panic(side);
+                    if integer_immediate(module, mask_u, self.defs) |m| {
+                        if m >= 0 and m < 9223372036854775807 {
+                            var least = facts.length_floor.get(name_id(length)) orelse 0;
+                            let lower_c = facts.lower_const.get(name_id(length)) orelse 0;
+                            if lower_c > least {
+                                least = lower_c;
+                            }
+                            if least >= m + 1 {
+                                return true;
+                            }
+                        }
+                    } else if unsigned_of(module, self.defs, mask_u) |mask_i| {
+                        if facts.proves_less(self.fact_name(plan, mask_i.name), length) and
+                            self.non_negative(module, counters, plan, facts, mask_i) {
+                            return true;
+                        }
+                        if self.defs.get(name_id(mask_i.name)) |mdef| {
+                            if constant_offset(module, self.defs, mdef) |offset| {
+                                if offset.offset == -1 {
+                                    let base = self.fact_name(plan, offset.base.name);
+                                    if (facts.length_floor.get(name_id(base)) orelse 0) > 0 and
+                                        (same_name(base, length) or facts.proves_less(base, length)) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
     if node.op != Op::Binary or node.args.len() != 2 or !module.names.is(node.operand, "&") {
         return false;
     }
@@ -3540,11 +3729,37 @@ fn (self: BoundsWalker) direct_non_negative(
             if unsigned_max(module, source.type_name) |_| {
                 return true;
             }
+            if module.names.is(node.result.type_name, "i64") and module.names.is(source.type_name, "u64") {
+                if self.defs.get(name_id(source.name)) |sinstr| {
+                    let snode = module.instrs.at(sinstr.node);
+                    if snode.op == Op::Binary and snode.args.len() == 2 and module.names.is(snode.operand, "&") {
+                        for 0..2 |side| {
+                            let mu = snode.args.get_or_panic(side);
+                            if integer_immediate(module, mu, self.defs) |m| {
+                                if m >= 0 {
+                                    return true;
+                                }
+                            }
+                            if unsigned_of(module, self.defs, mu) |mi| {
+                                let mi_name = self.fact_name(plan, mi.name);
+                                if facts.nonneg.contains(name_id(mi_name)) or counters.is_counter(mi_name) or
+                                    non_negative_constant(module, mi, self.defs) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "&") {
-            if non_negative_constant(module, node.args.get_or_panic(0), self.defs) or
-                non_negative_constant(module, node.args.get_or_panic(1), self.defs) {
-                return true;
+            for 0..2 |side| {
+                let m = node.args.get_or_panic(side);
+                let m_name = self.fact_name(plan, m.name);
+                if non_negative_constant(module, m, self.defs) or
+                    facts.nonneg.contains(name_id(m_name)) or counters.is_counter(m_name) {
+                    return true;
+                }
             }
         }
         if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "%") {
