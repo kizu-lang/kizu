@@ -7,7 +7,6 @@ import compiler::internal::ir;
 import compiler::internal::ownership;
 import compiler::internal::parallel;
 import compiler::internal::project;
-import compiler::internal::sha256;
 import compiler::internal::stdfmt;
 import compiler::internal::stdtarget;
 import compiler::internal::types;
@@ -18,6 +17,7 @@ import std::map;
 import std::mem;
 import std::process;
 import std::string;
+import std::time;
 
 pub struct Machine {
     pub arch: direct::Arch,
@@ -35,13 +35,15 @@ struct RuntimeSource {
     mode: RuntimeInput,
     text: string::String,
     used: map::Map<[]u8, bool>,
+    sizes: array::Array<i64>,
 }
 
 fn (var self: RuntimeSource) add(var r: mem::Region, name: []u8, bytes: []u8) -> void {
     if self.mode == RuntimeInput::Inventory {
         project::pack_put_bytes(var r, var self.text, name);
-        let digest = sha256::blake3_bytes(bytes);
+        let digest = buildcache::sha256_bytes(bytes);
         self.text.append_bytes(var r, digest.as_bytes());
+        self.sizes.push(var r, mem::len(bytes));
         return;
     }
     if self.mode == RuntimeInput::Source {
@@ -87,7 +89,8 @@ fn new_runtime_source(var r: mem::Region, mode: RuntimeInput) -> RuntimeSource {
     return RuntimeSource {
         mode: mode,
         text: string::new(var r),
-        used: map::new<[]u8, bool>(var r)
+        used: map::new<[]u8, bool>(var r),
+        sizes: array::new<i64>(var r)
     };
 }
 
@@ -306,6 +309,122 @@ fn append_error_sets_identity(
     return;
 }
 
+fn verify_runtime_disk_tree(
+    io: Io,
+    var scratch: mem::Region,
+    root: []u8,
+    inventory_hash: []u8,
+    files: []u8,
+    sizes: array::Array<i64>
+) -> bool {
+    let now = time::unix_millis(io);
+    var settled = true;
+    comptime if std::target::is_windows() {
+        settled = false;
+    }
+    var stamps = string::new(var scratch);
+    stamps.append_bytes(var scratch, inventory_hash);
+    let dir_stamp = buildcache::stamp_dir(io, var scratch, root) orelse return false;
+    if !buildcache::stamp_settled(dir_stamp, now) {
+        settled = false;
+    }
+    project::pack_put_stamp(var scratch, var stamps, dir_stamp);
+    let count = sizes.len();
+    var file_stamps = array::with_capacity<buildcache::FileStamp>(var scratch, count);
+    var file_paths = array::with_capacity<string::String>(var scratch, count);
+    var hash_offsets = array::with_capacity<i64>(var scratch, count);
+    var at = 0;
+    var fi = 0;
+    while at < mem::len(files) {
+        let name = project::pack_get_bytes(files, var at) orelse return false;
+        if at + 32 > mem::len(files) or fi >= count {
+            return false;
+        }
+        let file_path = fsutil::path_join(var scratch, root, files[name.start..name.end]);
+        var st = project::zero_file_stamp();
+        with file_path.as_bytes() |fb| {
+            st = buildcache::stamp_file(io, var scratch, fb) orelse return false;
+        }
+        if st.size != sizes.get_or_panic(fi) {
+            return false;
+        }
+        if !buildcache::stamp_settled(st, now) {
+            settled = false;
+        }
+        project::pack_put_stamp(var scratch, var stamps, st);
+        file_stamps.push(var scratch, st);
+        file_paths.push(var scratch, move file_path);
+        hash_offsets.push(var scratch, at);
+        at = at + 32;
+        fi = fi + 1;
+    }
+    if fi != count {
+        return false;
+    }
+    var cache = string::new(var scratch);
+    if settled {
+        buildcache::append_cache_dir_best_effort(io, var scratch, var cache);
+    }
+    let proof = buildcache::sha256_bytes(stamps.as_bytes());
+    var slot = string::new(var scratch);
+    var key = string::new(var scratch);
+    var record = string::new(var scratch);
+    if cache.len() > 0 {
+        slot = fsutil::path_join(var scratch, cache.as_bytes(), "mod-v1");
+        buildcache::append_sha256_hex_in(var scratch, root, var key);
+        var fname = string::from_bytes(var scratch, "runtime-tree-");
+        fname.append_string(var scratch, key);
+        fname.append_bytes(var scratch, ".v1");
+        record = fsutil::path_join(var scratch, slot.as_bytes(), fname.as_bytes());
+        if fsutil::read_file(io, var scratch, record.as_bytes(), mem::Limit::Bytes(32)) |cached| {
+            if mem::equal_bytes(cached.as_bytes(), proof.as_bytes()) {
+                return true;
+            }
+        } else |_| {}
+    }
+    let entries = fs::read_dir(io, var scratch, root) catch return false;
+    var kizu_count = 0;
+    var ei = 0;
+    while entries.at(ei) |entry| {
+        ei = ei + 1;
+        if fsutil::has_suffix(entry.name.as_bytes(), ".kizu") {
+            kizu_count = kizu_count + 1;
+        }
+    }
+    if kizu_count != count {
+        return false;
+    }
+    var read_buf = array::with_capacity<u8>(var scratch, 65536);
+    for 0..count |i| {
+        let expected_stamp = file_stamps.get_or_panic(i);
+        let h_off = hash_offsets.get_or_panic(i);
+        if file_paths.at(i) |fp| {
+            var actual = [32]u8{};
+            if !buildcache::sha256_file_if_stamp_matches(io, var scratch, fp.as_bytes(), expected_stamp, var read_buf, var actual) {
+                return false;
+            }
+            if !mem::equal_bytes(actual.as_bytes(), files[h_off..h_off + 32]) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    let dir_after = buildcache::stamp_dir(io, var scratch, root) orelse return false;
+    if !buildcache::stamps_equal(dir_stamp, dir_after) {
+        return false;
+    }
+    if cache.len() > 0 {
+        let proof_bytes = proof.as_bytes();
+        if buildcache::write_sidecar_atomic_checked(
+            io, var scratch, slot.as_bytes(), ".runtime-tree-", key.as_bytes(), record.as_bytes(), proof_bytes
+        ) {
+            buildcache::record_cache_write(io, var scratch, cache.as_bytes(), mem::len(proof_bytes));
+        }
+    }
+    return true;
+}
+
 pub fn runtime_inputs(
     io: Io,
     var r: mem::Region,
@@ -319,40 +438,19 @@ pub fn runtime_inputs(
         var inventory = new_runtime_source(var scratch, RuntimeInput::Inventory);
         direct_runtime_body(var scratch, options, machine, var inventory);
         let files = inventory.text.as_bytes();
+        let inventory_hash = buildcache::sha256_bytes(files);
         let path = fsutil::path_join(var scratch, lib_dir, "../../compiler/runtime");
         let root = path.as_bytes();
         if fs::exists(io, root) catch return false {
-            let entries = fs::read_dir(io, var scratch, root) catch return false;
-            var remaining = 0;
-            var i = 0;
-            while entries.at(i) |entry| {
-                i = i + 1;
-                if fsutil::has_suffix(entry.name.as_bytes(), ".kizu") {
-                    remaining = remaining + 1;
-                }
-            }
-            var at = 0;
-            while at < mem::len(files) {
-                let name = project::pack_get_bytes(files, var at) orelse return false;
-                remaining = remaining - 1;
-                let file = fsutil::path_join(var scratch, root, files[name.start..name.end]);
-                let content = fsutil::read_file(io, var scratch, file.as_bytes(), mem::Limit::Bytes(16777216)) catch return false;
-                let actual = sha256::blake3_bytes(content.as_bytes());
-                if !mem::equal_bytes(actual.as_bytes(), files[at..at + 32]) {
-                    return false;
-                }
-                at = at + 32;
-            }
-            if remaining != 0 {
+            if !verify_runtime_disk_tree(io, var scratch, root, inventory_hash.as_bytes(), files, inventory.sizes) {
                 return false;
             }
         }
         let source = direct_runtime_source(var scratch, options, machine, "");
-        let source_hash = sha256::blake3_bytes(source.as_bytes());
-        let inventory_hash = sha256::blake3_bytes(files);
+        let source_hash = buildcache::sha256_bytes(source.as_bytes());
         var errors = string::new(var scratch);
         append_error_sets_identity(var scratch, codes.sets, var errors);
-        let error_hash = sha256::blake3_bytes(errors.as_bytes());
+        let error_hash = buildcache::sha256_bytes(errors.as_bytes());
         out.append_bytes(var r, inventory_hash.as_bytes());
         out.append_bytes(var r, source_hash.as_bytes());
         out.append_bytes(var r, error_hash.as_bytes());

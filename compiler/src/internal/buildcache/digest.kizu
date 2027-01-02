@@ -1,6 +1,8 @@
 import compiler::internal::fsutil;
 import compiler::internal::sha256;
 import compiler::internal::stdfmt;
+import std::array;
+import std::crypto;
 import std::fs;
 import std::mem;
 import std::process;
@@ -8,6 +10,10 @@ import std::string;
 import std::time;
 
 extern "c" fn stat(file: ptr<const u8>, out: ptr<u8>) -> i32
+extern "c" fn read(fd: i32, buf: ptr<u8>, count: usize) -> isize
+extern "c" fn CC_SHA256_Init(ctx: ptr<u32>) -> i32
+extern "c" fn CC_SHA256_Update(ctx: ptr<u32>, data: ptr<const u8>, len: u32) -> i32
+extern "c" fn CC_SHA256_Final(md: ptr<u8>, ctx: ptr<u32>) -> i32
 pub struct FileStamp {
     pub dev: i64,
     pub ino: i64,
@@ -124,7 +130,13 @@ fn stamp_entry(io: Io, var r: mem::Region, file: []u8, expect_dir: bool) -> ?Fil
     if code != 0 {
         return null;
     }
-    let bytes = raw.as_bytes();
+    return decode_posix_stat(raw.as_bytes(), expect_dir);
+}
+
+fn decode_posix_stat(bytes: []u8, expect_dir: bool) -> ?FileStamp {
+    comptime if !std::target::is_darwin() and !std::target::is_linux() {
+        return null;
+    }
     let want_type = if expect_dir { 16384 } else { 32768 };
     comptime if std::target::is_darwin() {
         let dev = read_u32_le(bytes, 0);
@@ -181,6 +193,203 @@ fn stamp_entry(io: Io, var r: mem::Region, file: []u8, expect_dir: bool) -> ?Fil
         };
     }
     return null;
+}
+
+fn fstat_stamp(fd: i32, expect_dir: bool) -> ?FileStamp {
+    comptime if !std::target::is_darwin() and !std::target::is_linux() {
+        return null;
+    }
+    var raw = [256]u8{};
+    var code: i32 = -1;
+    {
+        let raw_mut = raw.as_mut_bytes();
+        code = unsafe fstat(fd, mut_ptr_of(raw_mut));
+    }
+    if code != 0 {
+        return null;
+    }
+    return decode_posix_stat(raw.as_bytes(), expect_dir);
+}
+
+fn open_readonly_posix(var r: mem::Region, file_path: []u8) -> i32 {
+    comptime if !std::target::is_darwin() and !std::target::is_linux() {
+        return -1;
+    }
+    let length = mem::len(file_path);
+    if length == 0 or has_nul(file_path) {
+        return -1;
+    }
+    if length < 512 {
+        var stack_buf = [512]u8{};
+        for 0..length |index| {
+            stack_buf[index] = file_path[index];
+        }
+        stack_buf[length] = 0;
+        let cpath_bytes = stack_buf.as_bytes();
+        return unsafe open(ptr_of(cpath_bytes), 0);
+    }
+    region scratch(r) {
+        var cpath = string::from_bytes(var scratch, file_path);
+        cpath.append_byte(var scratch, 0);
+        let cpath_bytes = cpath.as_bytes();
+        return unsafe open(ptr_of(cpath_bytes), 0);
+    }
+}
+
+pub fn sha256_bytes(bytes: []u8) -> [32]u8 {
+    var out = [32]u8{};
+    comptime if std::target::is_darwin() {
+        var ctx = [32]u32{};
+        let ctx_mut = ctx.as_mut_slice();
+        let _ = unsafe CC_SHA256_Init(mut_ptr_of(ctx_mut));
+        let total = mem::len(bytes);
+        var offset = 0;
+        let chunk_limit = 1073741824;
+        while offset < total {
+            var take = total - offset;
+            if take > chunk_limit {
+                take = chunk_limit;
+            }
+            let slice = bytes[offset..offset + take];
+            let _ = unsafe CC_SHA256_Update(mut_ptr_of(ctx_mut), ptr_of(slice), cast<u32>(take));
+            offset = offset + take;
+        }
+        {
+            let out_mut = out.as_mut_bytes();
+            let _ = unsafe CC_SHA256_Final(mut_ptr_of(out_mut), mut_ptr_of(ctx_mut));
+        }
+        return out;
+    }
+    {
+        let out_mut = out.as_mut_bytes();
+        crypto::sha256(bytes, var out_mut);
+    }
+    return out;
+}
+
+pub fn append_sha256_hex_in(var r: mem::Region, bytes: []u8, var out: string::String) -> void {
+    comptime if std::target::is_darwin() {
+        let raw = sha256_bytes(bytes);
+        sha256::append_hex_from_bytes_32(var r, raw, var out);
+        return;
+    }
+    sha256::append_hex_digest_in(var r, bytes, var out);
+    return;
+}
+
+fn close_fd_quiet(fd: i32) -> void {
+    comptime if std::target::is_darwin() or std::target::is_linux() {
+        let _ = unsafe close(fd);
+    }
+    return;
+}
+
+fn darwin_stream_sha256(var r: mem::Region, file_path: []u8, var out: string::String) -> bool {
+    comptime if !std::target::is_darwin() {
+        return false;
+    }
+    let fd = open_readonly_posix(var r, file_path);
+    if fd < 0 {
+        return false;
+    }
+    defer close_fd_quiet(fd);
+    var ctx = [32]u32{};
+    let ctx_mut = ctx.as_mut_slice();
+    let _ = unsafe CC_SHA256_Init(mut_ptr_of(ctx_mut));
+    region buf_r(r) {
+        var buf = array::with_capacity<u8>(var buf_r, 262144);
+        for 0..262144 |_| {
+            buf.push(var buf_r, 0);
+        }
+        let slice = buf.as_mut_slice();
+        while true {
+            let got = unsafe read(fd, mut_ptr_of(slice), 262144);
+            if got == 0 {
+                break;
+            }
+            if got < 0 {
+                if posix_errno() == 4 {
+                    continue;
+                }
+                return false;
+            }
+            let count = cast<i64>(got);
+            let _ = unsafe CC_SHA256_Update(mut_ptr_of(ctx_mut), ptr_of(slice), cast<u32>(count));
+        }
+    }
+    var digest = [32]u8{};
+    {
+        let out_mut = digest.as_mut_bytes();
+        let _ = unsafe CC_SHA256_Final(mut_ptr_of(out_mut), mut_ptr_of(ctx_mut));
+    }
+    sha256::append_hex_from_bytes_32(var r, digest, var out);
+    return true;
+}
+
+pub fn sha256_file_if_stamp_matches(
+    io: Io,
+    var r: mem::Region,
+    file_path: []u8,
+    expected: FileStamp,
+    var buf: array::Array<u8>,
+    var out: [32]u8
+) -> bool {
+    if expected.size < 0 or expected.size > 16777216 {
+        return false;
+    }
+    comptime if std::target::is_darwin() or std::target::is_linux() {
+        let fd = open_readonly_posix(var r, file_path);
+        if fd < 0 {
+            return false;
+        }
+        defer close_fd_quiet(fd);
+        let want = expected.size;
+        let need = want + 1;
+        if buf.len() < need {
+            buf.reserve(var r, need - buf.len());
+            while buf.len() < need {
+                buf.push(var r, 0);
+            }
+        }
+        var total = 0;
+        {
+            let full = buf.as_mut_slice();
+            let base_addr = unsafe int_from_ptr<usize>(mut_ptr_of(full));
+            while total < need {
+                let dst = unsafe ptr_from_int<ptr<u8>>(base_addr + cast<usize>(total));
+                let got = unsafe read(fd, dst, cast<usize>(need - total));
+                if got == 0 {
+                    break;
+                }
+                if got < 0 {
+                    if posix_errno() == 4 {
+                        continue;
+                    }
+                    return false;
+                }
+                total = total + cast<i64>(got);
+            }
+        }
+        if total != want {
+            return false;
+        }
+        let after = fstat_stamp(fd, false) orelse return false;
+        if !stamps_equal(expected, after) {
+            return false;
+        }
+        let view = buf.as_slice();
+        out = sha256_bytes(view[0..want]);
+        return true;
+    }
+    region scratch(r) {
+        let data = fsutil::read_file(io, var scratch, file_path, mem::Limit::Bytes(16777216)) catch return false;
+        let after = stamp_file(io, var scratch, file_path) orelse return false;
+        if !stamps_equal(expected, after) {
+            return false;
+        }
+        out = sha256_bytes(data.as_bytes());
+        return true;
+    }
 }
 
 pub fn stamps_equal(left: FileStamp, right: FileStamp) -> bool {
@@ -526,10 +735,15 @@ fn direct_file_digest(
     file_path: []u8,
     var out: string::String
 ) -> bool {
+    comptime if std::target::is_darwin() {
+        if darwin_stream_sha256(var r, file_path, var out) {
+            return true;
+        }
+    }
     region scratch(r) {
         let bytes = fsutil::read_file(io, var scratch, file_path, mem::Limit::Unlimited) catch return false;
         let data = bytes.as_bytes();
-        sha256::append_hex_digest_in(var r, data, var out);
+        append_sha256_hex_in(var r, data, var out);
         return true;
     }
 }
@@ -607,6 +821,7 @@ fn is_digest_sidecar_name(name: []u8) -> bool {
             mem::starts_with(name, "size-ledger") or
             mem::starts_with(name, "check-") or
             mem::starts_with(name, "std-tree-") or
+            mem::starts_with(name, "runtime-tree-") or
             mem::starts_with(name, "std-iface-") or
             mem::starts_with(name, "modir-");
     }
@@ -617,6 +832,7 @@ fn is_digest_sidecar_name(name: []u8) -> bool {
             mem::starts_with(name, ".size-ledger-") or
             mem::starts_with(name, ".check-") or
             mem::starts_with(name, ".std-tree-") or
+            mem::starts_with(name, ".runtime-tree-") or
             mem::starts_with(name, ".std-iface-") or
             mem::starts_with(name, ".modir-");
     }
