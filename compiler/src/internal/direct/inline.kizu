@@ -293,13 +293,724 @@ fn mir_stack_bytes(func: MFunction) -> i64 {
     return total;
 }
 
+fn partial_hot_size() -> i64 {
+    return 20;
+}
+
+fn partial_blocks() -> i64 {
+    return 8;
+}
+
+fn partial_sites() -> i64 {
+    return 32;
+}
+
+fn partial_caller_max_blocks() -> i64 {
+    return 512;
+}
+
+fn is_pure_partial_op(inst: MInst) -> bool {
+    if inst.volatile or inst.rn == reg_frame() or inst.rn == reg_inarg() or inst.rn == reg_sp() {
+        return false;
+    }
+    return match inst.op {
+        Mov => true,
+        MovImm => true,
+        Load => true,
+        LoadIdx => true,
+        Add => true,
+        AddImm => true,
+        AddShift => true,
+        Sub => true,
+        SubImm => true,
+        SubShift => true,
+        Mul => true,
+        And => true,
+        AndImm => true,
+        Orr => true,
+        Eor => true,
+        Lsl => true,
+        LslImm => true,
+        Lsr => true,
+        LsrImm => true,
+        Asr => true,
+        AsrImm => true,
+        Ror => true,
+        RorImm => true,
+        Rol => true,
+        AndNot => true,
+        Neg => true,
+        Mvn => true,
+        Extend => true,
+        Cmp => true,
+        CmpImm => true,
+        CmnImm => true,
+        TstImm => true,
+        CSet => true,
+        CSel => true,
+        CSInc => true,
+        SymAddr => true,
+        _ => false,
+    };
+}
+
+fn reads_any_phys_reg(var mem_r: mem::Region, inst: MInst, copies: array::Array<Copy>, var buf: array::Array<i64>) -> bool {
+    reads(inst, var buf, var mem_r, copies);
+    var i = 0;
+    while buf.get(i) |r| {
+        i = i + 1;
+        if r >= 0 and r < physical_register_count() {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn inst_touches_forbidden_partial_reg(
+    var mem_r: mem::Region, inst: MInst, copies: array::Array<Copy>, entry_gp: i64, ret_words: i64, var buf: array::Array<i64>
+) -> bool {
+    if inst.op == MOp::FArg or inst.op == MOp::FRet or inst.op == MOp::ParCopy or
+        inst.op == MOp::Atomic or inst.op == MOp::Aarch64Call or inst.op == MOp::CallReg or
+        is_vector(inst.op) {
+        return true;
+    }
+    if inst.rn == reg_inarg() or inst.rn == reg_sp() {
+        return true;
+    }
+    if writes_rd(inst.op) and inst.rd >= 0 and inst.rd < physical_register_count() {
+        if is_float_reg(inst.rd) or inst.rd >= ret_words {
+            return true;
+        }
+    }
+    reads(inst, var buf, var mem_r, copies);
+    var i = 0;
+    while buf.get(i) |r| {
+        i = i + 1;
+        if is_float_reg(r) {
+            return true;
+        }
+        if r >= 0 and r < 32 and r >= entry_gp {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn rewrite_entry_arg_reads(inst: MInst, entry_gp: i64, saved: array::Array<i64>) -> MInst {
+    var out = inst;
+    let stores = inst.op == MOp::Store or inst.op == MOp::StoreIdx or inst.op == MOp::PackedStore;
+    if stores and out.rd >= 0 and out.rd < entry_gp {
+        out.rd = saved.get_or_panic(out.rd);
+    }
+    if out.rn >= 0 and out.rn < entry_gp {
+        out.rn = saved.get_or_panic(out.rn);
+    }
+    if out.rm >= 0 and out.rm < entry_gp {
+        out.rm = saved.get_or_panic(out.rm);
+    }
+    if out.ra >= 0 and out.ra < entry_gp {
+        out.ra = saved.get_or_panic(out.ra);
+    }
+    return out;
+}
+
+fn stub_const_val(func: MFunction, start_block: i64, start_limit: i64, reg: i64) -> ?i64 {
+    if reg == reg_zr() {
+        return 0;
+    }
+    if !is_vreg(reg) {
+        return null;
+    }
+    var target = reg;
+    var cur = start_block;
+    var limit = start_limit;
+    var hops = 0;
+    while cur >= 0 {
+        var resolved = false;
+        var found: ?i64 = null;
+        if func.blocks.at(cur) |block| {
+            var index = limit - 1;
+            if index >= block.insts.len() {
+                index = block.insts.len() - 1;
+            }
+            while index >= 0 {
+                let inst = block.insts.get_or_panic(index);
+                index = index - 1;
+                if inst.op == MOp::ParCopy {
+                    resolved = true;
+                    break;
+                }
+                if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Aarch64Call {
+                    continue;
+                }
+                if !writes_rd(inst.op) or inst.rd != target {
+                    continue;
+                }
+                if inst.op == MOp::Mov {
+                    if inst.rn == reg_zr() {
+                        found = 0;
+                        resolved = true;
+                        break;
+                    }
+                    if is_vreg(inst.rn) {
+                        target = inst.rn;
+                        continue;
+                    }
+                }
+                if inst.op == MOp::MovImm {
+                    found = inst.imm;
+                }
+                resolved = true;
+                break;
+            }
+        }
+        if found |v| {
+            return v;
+        }
+        if resolved or hops >= 4 {
+            return null;
+        }
+        let pred = unique_predecessor(func, cur);
+        if pred < 0 or pred == cur or pred == start_block {
+            return null;
+        }
+        cur = pred;
+        limit = 1048576;
+        hops = hops + 1;
+    }
+    return null;
+}
+
+fn eval_const_cond(cond: Cond, lhs: i64, rhs: i64) -> ?bool {
+    let ul = cast<u64>(lhs);
+    let ur = cast<u64>(rhs);
+    match cond {
+        Eq => return lhs == rhs,
+        Ne => return lhs != rhs,
+        Lt => return lhs < rhs,
+        Le => return lhs <= rhs,
+        Gt => return lhs > rhs,
+        Ge => return lhs >= rhs,
+        Lo => return ul < ur,
+        Ls => return ul <= ur,
+        Hi => return ul > ur,
+        Hs => return ul >= ur,
+        _ => return null,
+    }
+}
+
+fn fold_stub_const_branches(var func: MFunction) -> bool {
+    var folded = fold_constant_branches(var func);
+    let nb = func.blocks.len();
+    var b = 0;
+    while b < nb {
+        var term = Term::Open;
+        var cond = Cond::Eq;
+        var cmp_idx = 0 - 1;
+        var cmp_op = MOp::Mov;
+        var cmp_rn = reg_none();
+        var cmp_rm = reg_none();
+        var cmp_imm = 0;
+        if func.blocks.at(b) |block| {
+            term = block.term;
+            cond = block.cond;
+            if term == Term::Flags {
+                var ii = block.insts.len() - 1;
+                while ii >= 0 {
+                    let inst = block.insts.get_or_panic(ii);
+                    if inst.op == MOp::CmpImm or inst.op == MOp::Cmp {
+                        cmp_idx = ii;
+                        cmp_op = inst.op;
+                        cmp_rn = inst.rn;
+                        cmp_rm = inst.rm;
+                        cmp_imm = inst.imm;
+                        break;
+                    }
+                    if inst.op == MOp::CmnImm or inst.op == MOp::TstImm or
+                        inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Aarch64Call {
+                        break;
+                    }
+                    ii = ii - 1;
+                }
+            }
+        }
+        if term == Term::Flags and cmp_idx >= 0 {
+            if stub_const_val(func, b, cmp_idx, cmp_rn) |lhs| {
+                var rhs_opt: ?i64 = null;
+                if cmp_op == MOp::CmpImm {
+                    rhs_opt = cmp_imm;
+                } else {
+                    rhs_opt = stub_const_val(func, b, cmp_idx, cmp_rm);
+                }
+                if rhs_opt |rhs| {
+                    if eval_const_cond(cond, lhs, rhs) |taken| {
+                        if func.blocks.at_mut(b) |block| {
+                            if !taken {
+                                block.succ0 = block.succ1;
+                            }
+                            block.term = Term::Jump;
+                            block.succ1 = 0 - 1;
+                            block.treg = reg_none();
+                            var flags_used = false;
+                            var k = cmp_idx + 1;
+                            while k < block.insts.len() {
+                                let after = block.insts.get_or_panic(k);
+                                if after.op == MOp::CSet or after.op == MOp::CSel or
+                                    after.op == MOp::CSInc or after.op == MOp::FSelect {
+                                    flags_used = true;
+                                    break;
+                                }
+                                k = k + 1;
+                            }
+                            if !flags_used {
+                                var wi = cmp_idx;
+                                while wi + 1 < block.insts.len() {
+                                    block.insts[wi] = block.insts.get_or_panic(wi + 1);
+                                    wi = wi + 1;
+                                }
+                                let _ = block.insts.pop();
+                            }
+                            folded = true;
+                        }
+                    }
+                }
+            }
+        }
+        b = b + 1;
+    }
+    return folded;
+}
+
+fn build_partial_fast_path(var mem_r: mem::Region, func: MFunction, symbol: Sym) -> ?MFunction {
+    if func.is_main or func.extended_args or func.c_return or func.wide_regs.len() > 0 {
+        return null;
+    }
+    if func.ret_kind == AbiKind::HiddenResult or func.ret_fp != 0 or func.ret_words < 0 or func.ret_words > 2 {
+        return null;
+    }
+    let entry_gp = func.entry_gp;
+    if entry_gp < 0 or entry_gp > 8 {
+        return null;
+    }
+    let nb = func.blocks.len();
+    if nb < 2 or nb > 32 {
+        return null;
+    }
+    var entry_ok = false;
+    if func.blocks.at(0) |entry_blk| {
+        entry_ok = !entry_blk.cold and !entry_blk.fails();
+    }
+    if !entry_ok {
+        return null;
+    }
+    region scratch(mem_r) {
+        var buf = array::new<i64>(var scratch);
+        var has_cold_call = false;
+        var bi = 0;
+        while func.blocks.at(bi) |block| {
+            bi = bi + 1;
+            var ii = 0;
+            while block.insts.at(ii) |inst| {
+                ii = ii + 1;
+                if inst.op == MOp::Call {
+                    if sym_id(inst.sym) == sym_id(symbol) {
+                        return null;
+                    }
+                    if !block.cold {
+                        return null;
+                    }
+                    has_cold_call = true;
+                    continue;
+                }
+                if !block.cold {
+                    if inst_touches_forbidden_partial_reg(var scratch, inst, func.copies, entry_gp, func.ret_words, var buf) {
+                        return null;
+                    }
+                } else {
+                    if inst.op == MOp::FArg or inst.op == MOp::FRet or inst.op == MOp::CallReg or
+                        inst.op == MOp::Atomic or inst.op == MOp::Aarch64Call or is_vector(inst.op) or
+                        inst.rn == reg_inarg() or inst.rn == reg_sp() {
+                        return null;
+                    }
+                    reads(inst, var buf, var scratch, func.copies);
+                    var ri = 0;
+                    while buf.get(ri) |r| {
+                        ri = ri + 1;
+                        if is_float_reg(r) {
+                            return null;
+                        }
+                    }
+                }
+            }
+            if !block.cold and block.treg >= 0 and block.treg < physical_register_count() {
+                if is_float_reg(block.treg) or block.treg >= entry_gp {
+                    return null;
+                }
+            }
+        }
+        if !has_cold_call {
+            return null;
+        }
+        var blk_cold = array::with_capacity<bool>(var scratch, nb);
+        var blk_pure = array::with_capacity<bool>(var scratch, nb);
+        var pure_prefix = array::with_capacity<bool>(var scratch, nb);
+        var dirty_reach = array::with_capacity<bool>(var scratch, nb);
+        for 0..nb |b| {
+            var is_cold = false;
+            var pure = false;
+            if func.blocks.at(b) |block| {
+                is_cold = block.cold;
+                pure = !block.cold and !block.fails();
+                if pure {
+                    var ii = 0;
+                    while block.insts.at(ii) |inst| {
+                        ii = ii + 1;
+                        if !is_pure_partial_op(inst) {
+                            pure = false;
+                            break;
+                        }
+                        if writes_rd(inst.op) and inst.rd >= 0 and inst.rd < physical_register_count() {
+                            pure = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            blk_cold.push(var scratch, is_cold);
+            blk_pure.push(var scratch, pure);
+            pure_prefix.push(var scratch, false);
+            dirty_reach.push(var scratch, false);
+        }
+        if !blk_pure.get_or_panic(0) {
+            return null;
+        }
+        var pstack = array::new<i64>(var scratch);
+        var dstack = array::new<i64>(var scratch);
+        pure_prefix[0] = true;
+        pstack.push(var scratch, 0);
+        while pstack.pop() |b| {
+            for 0..2 |pos| {
+                let succ = func.successor(b, pos);
+                if succ < 0 or succ >= nb {
+                    continue;
+                }
+                if blk_cold.get_or_panic(succ) {
+                    continue;
+                }
+                if blk_pure.get_or_panic(succ) {
+                    if !pure_prefix.get_or_panic(succ) {
+                        pure_prefix[succ] = true;
+                        pstack.push(var scratch, succ);
+                    }
+                } else if !dirty_reach.get_or_panic(succ) {
+                    dirty_reach[succ] = true;
+                    dstack.push(var scratch, succ);
+                }
+            }
+        }
+        while dstack.pop() |b| {
+            for 0..2 |pos| {
+                let succ = func.successor(b, pos);
+                if succ < 0 or succ >= nb {
+                    continue;
+                }
+                if blk_cold.get_or_panic(succ) {
+                    continue;
+                }
+                if !dirty_reach.get_or_panic(succ) {
+                    dirty_reach[succ] = true;
+                    dstack.push(var scratch, succ);
+                }
+            }
+        }
+        for 0..nb |b| {
+            if dirty_reach.get_or_panic(b) {
+                pure_prefix[b] = false;
+            }
+        }
+        if !pure_prefix.get_or_panic(0) {
+            return null;
+        }
+
+        var stub = clone_function(var scratch, func);
+        let fallback_id = stub.add_block(var scratch);
+        if stub.blocks.at_mut(fallback_id) |fb| {
+            fb.cold = true;
+        }
+        var redirected = 0;
+        for 0..nb |b| {
+            if !pure_prefix.get_or_panic(b) {
+                continue;
+            }
+            if stub.blocks.at_mut(b) |blk| {
+                if blk.succ0 >= 0 and blk.succ0 < nb and blk_cold.get_or_panic(blk.succ0) {
+                    blk.succ0 = fallback_id;
+                    redirected = redirected + 1;
+                }
+                if blk.succ1 >= 0 and blk.succ1 < nb and blk_cold.get_or_panic(blk.succ1) {
+                    blk.succ1 = fallback_id;
+                    redirected = redirected + 1;
+                }
+            }
+        }
+        if redirected == 0 {
+            return null;
+        }
+
+        var saved = array::with_capacity<i64>(var scratch, entry_gp);
+        for 0..entry_gp |_k| {
+            saved.push(var scratch, stub.new_vreg());
+        }
+        if stub.blocks.at_mut(0) |b0| {
+            var rebuilt = array::with_capacity<MInst>(var scratch, b0.insts.len() + entry_gp);
+            for 0..entry_gp |k| {
+                var mv = blank(MOp::Mov);
+                mv.rd = saved.get_or_panic(k);
+                mv.rn = k;
+                rebuilt.push(var scratch, mv);
+            }
+            var ii = 0;
+            while b0.insts.get(ii) |inst| {
+                ii = ii + 1;
+                rebuilt.push(var scratch, rewrite_entry_arg_reads(inst, entry_gp, saved));
+            }
+            if b0.treg >= 0 and b0.treg < entry_gp {
+                b0.treg = saved.get_or_panic(b0.treg);
+            }
+            b0.insts = move rebuilt;
+        }
+        for 0..entry_gp |k| {
+            var mv = blank(MOp::Mov);
+            mv.rd = k;
+            mv.rn = saved.get_or_panic(k);
+            stub.emit(var scratch, fallback_id, mv);
+        }
+        var fb_call = blank(MOp::Call);
+        fb_call.sym = symbol;
+        fb_call.imm = entry_gp;
+        fb_call.ra = reg_none();
+        stub.emit(var scratch, fallback_id, fb_call);
+        stub.end(fallback_id, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+        clear_unreachable(var scratch, var stub);
+        var pass = 0;
+        while pass < 3 and fold_stub_const_branches(var stub) {
+            clear_unreachable(var scratch, var stub);
+            pass = pass + 1;
+        }
+        thread_empty_jumps(var stub);
+        clear_unreachable(var scratch, var stub);
+
+        let total_b = stub.blocks.len();
+        var live = array::with_capacity<bool>(var scratch, total_b);
+        var remap = array::with_capacity<i64>(var scratch, total_b);
+        for 0..total_b |_i| {
+            live.push(var scratch, false);
+            remap.push(var scratch, 0 - 1);
+        }
+        var rstack = array::new<i64>(var scratch);
+        live[0] = true;
+        rstack.push(var scratch, 0);
+        while rstack.pop() |b| {
+            for 0..2 |pos| {
+                let succ = stub.successor(b, pos);
+                if succ >= 0 and succ < total_b and !live.get_or_panic(succ) {
+                    live[succ] = true;
+                    rstack.push(var scratch, succ);
+                }
+            }
+        }
+        if !live.get_or_panic(fallback_id) {
+            return null;
+        }
+        var live_count = 0;
+        for 0..total_b |b| {
+            if live.get_or_panic(b) {
+                remap[b] = live_count;
+                live_count = live_count + 1;
+            }
+        }
+        if live_count > partial_blocks() {
+            return null;
+        }
+        var hot_ops = 0;
+        for 0..total_b |b| {
+            if !live.get_or_panic(b) or b == fallback_id {
+                continue;
+            }
+            if stub.blocks.at(b) |blk| {
+                if blk.cold or blk.fails() {
+                    return null;
+                }
+                var ii = 0;
+                while blk.insts.at(ii) |inst| {
+                    let cur_i = ii;
+                    ii = ii + 1;
+                    if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Aarch64Call or
+                        inst.op == MOp::Atomic or inst.op == MOp::Trap or inst.op == MOp::FrameAddr or
+                        inst.op == MOp::CopyToFrame or inst.rn == reg_frame() {
+                        return null;
+                    }
+                    if !(b == 0 and cur_i < entry_gp) {
+                        if reads_any_phys_reg(var scratch, inst, stub.copies, var buf) {
+                            return null;
+                        }
+                        hot_ops = hot_ops + 1;
+                    }
+                }
+                if blk.treg >= 0 and blk.treg < physical_register_count() {
+                    return null;
+                }
+            }
+        }
+        if hot_ops <= 0 or hot_ops > partial_hot_size() {
+            return null;
+        }
+
+        var compact = new_function(var mem_r);
+        for 0..total_b |b| {
+            if !live.get_or_panic(b) {
+                continue;
+            }
+            if stub.blocks.at(b) |src| {
+                var insts = array::with_capacity<MInst>(var mem_r, src.insts.len());
+                var ii = 0;
+                while src.insts.get(ii) |inst| {
+                    ii = ii + 1;
+                    insts.push(var mem_r, inst);
+                }
+                let s0 = if src.succ0 >= 0 { remap.get_or_panic(src.succ0) } else { 0 - 1 };
+                let s1 = if src.succ1 >= 0 { remap.get_or_panic(src.succ1) } else { 0 - 1 };
+                compact.blocks.push(var mem_r, MBlock {
+                    insts: move insts,
+                    term: src.term,
+                    cond: src.cond,
+                    treg: src.treg,
+                    succ0: s0,
+                    succ1: s1,
+                    cold: src.cold,
+                    loc_id: src.loc_id
+                });
+            }
+        }
+        compact.vregs = stub.vregs;
+        compact.out_words = 0;
+        compact.ret_words = stub.ret_words;
+        compact.ret_kind = stub.ret_kind;
+        compact.ret_fp = stub.ret_fp;
+        compact.entry_gp = stub.entry_gp;
+        compact.calls = true;
+        compact.is_main = false;
+        compact.c_return = false;
+        compact.extended_args = false;
+        if has_cycle(var scratch, compact) {
+            return null;
+        }
+        if verify_mir(var scratch, compact, "partial_stub") |_| {
+            return null;
+        }
+        return move compact;
+    }
+}
+
+fn block_in_mir_cycle(var mem_r: mem::Region, func: MFunction, target: i64) -> bool {
+    let nb = func.blocks.len();
+    if target < 0 or target >= nb {
+        return false;
+    }
+    region scratch(mem_r) {
+        var seen = array::with_capacity<bool>(var scratch, nb);
+        for 0..nb |_i| {
+            seen.push(var scratch, false);
+        }
+        var stack = array::new<i64>(var scratch);
+        for 0..2 |pos| {
+            let succ = func.successor(target, pos);
+            if succ == target {
+                return true;
+            }
+            if succ >= 0 and succ < nb and !seen.get_or_panic(succ) {
+                seen[succ] = true;
+                stack.push(var scratch, succ);
+            }
+        }
+        while stack.pop() |cur| {
+            for 0..2 |pos| {
+                let succ = func.successor(cur, pos);
+                if succ == target {
+                    return true;
+                }
+                if succ >= 0 and succ < nb and !seen.get_or_panic(succ) {
+                    seen[succ] = true;
+                    stack.push(var scratch, succ);
+                }
+            }
+        }
+        return false;
+    }
+}
+
+fn call_passes_frame_addr(func: MFunction, block_id: i64, inst_index: i64) -> bool {
+    if func.blocks.at(block_id) |blk| {
+        var scan = inst_index - 1;
+        while scan >= 0 {
+            let inst = blk.insts.get_or_panic(scan);
+            if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::ParCopy {
+                break;
+            }
+            if inst.op == MOp::FrameAddr and inst.rd >= 0 and inst.rd < 8 {
+                return true;
+            }
+            if inst.op == MOp::Mov and inst.rd >= 0 and inst.rd < 8 and is_vreg(inst.rn) {
+                let target_vreg = inst.rn;
+                var back = scan - 1;
+                var steps = 0;
+                while back >= 0 and steps < 24 {
+                    steps = steps + 1;
+                    let prev = blk.insts.get_or_panic(back);
+                    if prev.op == MOp::FrameAddr and prev.rd == target_vreg {
+                        return true;
+                    }
+                    if writes_rd(prev.op) and prev.rd == target_vreg {
+                        break;
+                    }
+                    back = back - 1;
+                }
+            }
+            scan = scan - 1;
+        }
+    }
+    return false;
+}
+
+fn count_hot_calls_to_sym(func: MFunction, sid: i64) -> i64 {
+    var count = 0;
+    var index = 0;
+    while func.blocks.at(index) |block| {
+        index = index + 1;
+        if block.cold {
+            continue;
+        }
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            ii = ii + 1;
+            if inst.op == MOp::Call and sym_id(inst.sym) == sid {
+                count = count + 1;
+            }
+        }
+    }
+    return count;
+}
+
 pub struct Inliner {
     by_symbol: array::Array<i64>,
     bodies: array::Array<MFunction>,
     has_calls: array::Array<bool>,
+    is_partial: array::Array<bool>,
     has_loops: array::Array<bool>,
     sizes: array::Array<i64>,
     stack_bytes: array::Array<i64>,
+    entry_gps: array::Array<i64>,
     cpus: array::Array<stdtarget::Cpu>,
     recursive_syms: array::Array<bool>,
     reject_reasons: array::Array<facts::Reason>,
@@ -311,9 +1022,11 @@ pub fn new_inliner(var mem_r: mem::Region) -> Inliner {
         by_symbol: array::new<i64>(var mem_r),
         bodies: array::new<MFunction>(var mem_r),
         has_calls: array::new<bool>(var mem_r),
+        is_partial: array::new<bool>(var mem_r),
         has_loops: array::new<bool>(var mem_r),
         sizes: array::new<i64>(var mem_r),
         stack_bytes: array::new<i64>(var mem_r),
+        entry_gps: array::new<i64>(var mem_r),
         cpus: array::new<stdtarget::Cpu>(var mem_r),
         recursive_syms: array::new<bool>(var mem_r),
         reject_reasons: array::new<facts::Reason>(var mem_r),
@@ -367,10 +1080,15 @@ fn allow_mir_inline(
     var mem_r: mem::Region,
     inliner: Inliner,
     func: MFunction,
+    block_id: i64,
+    inst_index: i64,
+    call_inst: MInst,
     target: i64,
     sid: i64,
     is_wrapper: bool,
+    is_partial: bool,
     allow_wrapper: bool,
+    allow_partial: bool,
     block_cold: bool,
     caller_recursive: bool,
     var caller_cycle: i64,
@@ -379,7 +1097,8 @@ fn allow_mir_inline(
     var reason = facts::Reason::None;
     var limit = -1;
     return allow_mir_inline_core<false>(
-        var mem_r, inliner, func, target, sid, is_wrapper, allow_wrapper, block_cold,
+        var mem_r, inliner, func, block_id, inst_index, call_inst, target, sid,
+        is_wrapper, is_partial, allow_wrapper, allow_partial, block_cold,
         caller_recursive, var caller_cycle, inlined_stack, var reason, var limit
     );
 }
@@ -388,10 +1107,15 @@ fn allow_mir_inline_core<collect: bool>(
     var mem_r: mem::Region,
     inliner: Inliner,
     func: MFunction,
+    block_id: i64,
+    inst_index: i64,
+    call_inst: MInst,
     target: i64,
     sid: i64,
     is_wrapper: bool,
+    is_partial: bool,
     allow_wrapper: bool,
+    allow_partial: bool,
     block_cold: bool,
     caller_recursive: bool,
     var caller_cycle: i64,
@@ -425,7 +1149,7 @@ fn allow_mir_inline_core<collect: bool>(
         return false;
     }
     if caller_recursive {
-        if is_wrapper or inliner.has_loops.get_or_panic(target) {
+        if is_wrapper or is_partial or inliner.has_loops.get_or_panic(target) {
             comptime if collect {
                 reject_reason = facts::Reason::Recursive;
                 out_limit = recursive_inline_size();
@@ -443,13 +1167,39 @@ fn allow_mir_inline_core<collect: bool>(
         return true;
     }
     if block_cold {
-        if is_wrapper or inliner.has_loops.get_or_panic(target) or inliner.sizes.get_or_panic(target) > 16 {
+        if is_wrapper or is_partial or inliner.has_loops.get_or_panic(target) or inliner.sizes.get_or_panic(target) > 16 {
             comptime if collect {
                 reject_reason = facts::Reason::ColdCall;
-                out_limit = if is_wrapper { wrapper_total_size() } else { 16 };
+                out_limit = if is_partial { partial_hot_size() } else if is_wrapper { wrapper_total_size() } else { 16 };
             }
             return false;
         }
+    }
+    if is_partial {
+        if !allow_partial {
+            comptime if collect {
+                reject_reason = facts::Reason::SizeBudget;
+                out_limit = partial_caller_max_blocks();
+            }
+            return false;
+        }
+        if call_inst.ra != reg_none() or call_inst.signed or call_inst.imm != inliner.entry_gps.get_or_panic(target) {
+            comptime if collect {
+                reject_reason = facts::Reason::UnsupportedControlFlow;
+                out_limit = partial_hot_size();
+            }
+            return false;
+        }
+        let hot_sites = count_hot_calls_to_sym(func, sid);
+        if hot_sites > 3 and !block_in_mir_cycle(var mem_r, func, block_id) {
+            comptime if collect {
+                reject_reason = facts::Reason::SizeBudget;
+                out_limit = 3;
+            }
+            return false;
+        }
+        comptime if collect { out_limit = partial_hot_size(); }
+        return true;
     }
     if is_wrapper {
         if !allow_wrapper {
@@ -482,10 +1232,15 @@ fn allow_mir_inline_core<collect: bool>(
         return true;
     }
     let loop_sites = count_calls_to_sym(func, sid);
-    if loop_sites > 2 or (loop_sites >= 2 and callee_sz > 32) {
+    let loop_two_site_cap = if loop_sites == 2 and call_passes_frame_addr(func, block_id, inst_index) {
+        loop_inline_size()
+    } else {
+        32
+    };
+    if loop_sites > 2 or (loop_sites >= 2 and callee_sz > loop_two_site_cap) {
         comptime if collect {
             reject_reason = facts::Reason::SizeBudget;
-            out_limit = if loop_sites >= 2 { 32 } else { loop_inline_size() };
+            out_limit = if loop_sites >= 2 { loop_two_site_cap } else { loop_inline_size() };
         }
         return false;
     }
@@ -531,6 +1286,12 @@ fn remember_kind_core<collect: bool>(var self: Inliner, var mem_r: mem::Region, 
     var rej = facts::Reason::None;
     var size = -1;
     let kind = classify_inlinable_core<collect>(var mem_r, func, symbol, var rej, var size);
+    if kind == 0 or kind == 2 {
+        if build_partial_fast_path(var mem_r, func, symbol) |stub| {
+            self.insert_entry(var mem_r, move stub, symbol, true, true, cpu);
+            return 3;
+        }
+    }
     if kind == 0 {
         comptime if collect {
             let sid = sym_id(symbol);
@@ -544,19 +1305,21 @@ fn remember_kind_core<collect: bool>(var self: Inliner, var mem_r: mem::Region, 
         return 0;
     }
     var body = clone_function(var mem_r, func);
-    self.insert_hydrated(var mem_r, move body, symbol, kind == 2, cpu);
+    self.insert_entry(var mem_r, move body, symbol, kind == 2, false, cpu);
     return kind;
 }
 
-pub fn (var self: Inliner) insert_hydrated(
+fn (var self: Inliner) insert_entry(
     var mem_r: mem::Region,
     move body: MFunction,
     symbol: Sym,
     is_wrapper: bool,
+    is_partial: bool,
     cpu: stdtarget::Cpu
 ) -> void {
     let body_size = mir_non_failing_size(body);
     let body_stack = mir_stack_bytes(body);
+    let body_entry_gp = body.entry_gp;
     var body_has_loop = false;
     region scratch(mem_r) {
         body_has_loop = has_cycle(var scratch, body);
@@ -568,9 +1331,11 @@ pub fn (var self: Inliner) insert_hydrated(
     self.by_symbol[sid] = self.bodies.len() + 1;
     self.bodies.push(var mem_r, move body);
     self.has_calls.push(var mem_r, is_wrapper);
+    self.is_partial.push(var mem_r, is_partial);
     self.has_loops.push(var mem_r, body_has_loop);
     self.sizes.push(var mem_r, body_size);
     self.stack_bytes.push(var mem_r, body_stack);
+    self.entry_gps.push(var mem_r, body_entry_gp);
     self.cpus.push(var mem_r, cpu);
     return;
 }
@@ -758,6 +1523,7 @@ fn inline_into_core<collect: bool>(
     let caller_recursive = self.is_recursive(symbol);
     var budget = inline_sites();
     var wrapper_budget = wrapper_sites();
+    var partial_budget = partial_sites();
     var caller_cycle = 0 - 1;
     var inlined_stack = 0;
     var inlined = false;
@@ -772,6 +1538,7 @@ fn inline_into_core<collect: bool>(
             var found_inst = 0 - 1;
             var callee = 0 - 1;
             var callee_is_wrapper = false;
+            var callee_is_partial = false;
             var _callee_sym = empty_sym();
             var _applied_limit = -1;
             comptime if !collect {
@@ -779,6 +1546,7 @@ fn inline_into_core<collect: bool>(
                 let _ = _applied_limit;
             }
             let allow_wrapper = wrapper_budget > 0 and func.blocks.len() <= wrapper_caller_max_blocks();
+            let allow_partial = partial_budget > 0 and func.blocks.len() <= partial_caller_max_blocks();
             var block_id = start_block;
             while func.blocks.at(block_id) |block| {
                 var inst_index = 0;
@@ -792,17 +1560,19 @@ fn inline_into_core<collect: bool>(
                                     let callee_cpu = self.cpus.get_or_panic(target);
                                     if stdtarget::cpu_allows(caller_cpu, callee_cpu) {
                                         let is_wrapper = self.has_calls.get_or_panic(target);
+                                        let is_partial = self.is_partial.get_or_panic(target);
                                         var _rej = facts::Reason::None;
                                         var _lim = -1;
                                         comptime if !collect {
                                             let _ = _rej;
                                             let _ = _lim;
                                         }
-                                        if allow_mir_inline_core<collect>(var mem_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, caller_recursive, var caller_cycle, inlined_stack, var _rej, var _lim) {
+                                        if allow_mir_inline_core<collect>(var mem_r, self, func, block_id, inst_index, inst, target, sid, is_wrapper, is_partial, allow_wrapper, allow_partial, block.cold, caller_recursive, var caller_cycle, inlined_stack, var _rej, var _lim) {
                                             found_block = block_id;
                                             found_inst = inst_index;
                                             callee = target;
                                             callee_is_wrapper = is_wrapper;
+                                            callee_is_partial = is_partial;
                                             comptime if collect {
                                                 _callee_sym = inst.sym;
                                                 _applied_limit = _lim;
@@ -826,7 +1596,9 @@ fn inline_into_core<collect: bool>(
             }
             start_block = found_block;
             budget = budget - 1;
-            if callee_is_wrapper {
+            if callee_is_partial {
+                partial_budget = partial_budget - 1;
+            } else if callee_is_wrapper {
                 wrapper_budget = wrapper_budget - 1;
             }
             inlined_stack = inlined_stack + self.stack_bytes.get_or_panic(callee);
@@ -835,7 +1607,7 @@ fn inline_into_core<collect: bool>(
             }
             if self.bodies.at(callee) |source| {
                 let body = clone_function(var mem_r, source);
-                splice(var mem_r, var func, found_block, found_inst, body, callee_is_wrapper);
+                splice(var mem_r, var func, found_block, found_inst, body, callee_is_wrapper, callee_is_partial);
                 inlined = true;
                 comptime if collect {
                     _derived = _derived + 1;
@@ -856,6 +1628,7 @@ fn inline_into_core<collect: bool>(
     }
     comptime if collect {
         let allow_wrapper = wrapper_budget > 0 and func.blocks.len() <= wrapper_caller_max_blocks();
+        let allow_partial = partial_budget > 0 and func.blocks.len() <= partial_caller_max_blocks();
         var bi = 0;
         while func.blocks.at(bi) |block| {
             var ii = 0;
@@ -905,9 +1678,11 @@ fn inline_into_core<collect: bool>(
                                 reason = facts::Reason::CpuMismatch;
                             } else {
                                 let is_wrapper = self.has_calls.get_or_panic(target);
+                                let is_partial = self.is_partial.get_or_panic(target);
                                 var tmp_cycle = caller_cycle;
+                                reason = facts::Reason::None;
                                 let _ = allow_mir_inline_core<true>(
-                                    var mem_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold,
+                                    var mem_r, self, func, bi, ii, inst, target, sid, is_wrapper, is_partial, allow_wrapper, allow_partial, block.cold,
                                     caller_recursive, var tmp_cycle, inlined_stack, var reason, var lim
                                 );
                                 if reason == facts::Reason::None {
@@ -969,6 +1744,7 @@ pub fn (var self: Inliner in mem_r) inline_into_observing(
     let caller_recursive = self.is_recursive(symbol);
     var budget = inline_sites();
     var wrapper_budget = wrapper_sites();
+    var partial_budget = partial_sites();
     var caller_cycle = 0 - 1;
     var inlined_stack = 0;
     var inlined = false;
@@ -978,7 +1754,9 @@ pub fn (var self: Inliner in mem_r) inline_into_observing(
         var found_inst = 0 - 1;
         var callee = 0 - 1;
         var callee_is_wrapper = false;
+        var callee_is_partial = false;
         let allow_wrapper = wrapper_budget > 0 and func.blocks.len() <= wrapper_caller_max_blocks();
+        let allow_partial = partial_budget > 0 and func.blocks.len() <= partial_caller_max_blocks();
         var block_id = start_block;
         while func.blocks.at(block_id) |block| {
             var inst_index = 0;
@@ -996,11 +1774,13 @@ pub fn (var self: Inliner in mem_r) inline_into_observing(
                                 let callee_cpu = self.cpus.get_or_panic(target);
                                 if stdtarget::cpu_allows(caller_cpu, callee_cpu) {
                                     let is_wrapper = self.has_calls.get_or_panic(target);
-                                    if allow_mir_inline(var batch_r, self, func, target, sid, is_wrapper, allow_wrapper, block.cold, caller_recursive, var caller_cycle, inlined_stack) {
+                                    let is_partial = self.is_partial.get_or_panic(target);
+                                    if allow_mir_inline(var batch_r, self, func, block_id, inst_index, inst, target, sid, is_wrapper, is_partial, allow_wrapper, allow_partial, block.cold, caller_recursive, var caller_cycle, inlined_stack) {
                                         found_block = block_id;
                                         found_inst = inst_index;
                                         callee = target;
                                         callee_is_wrapper = is_wrapper;
+                                        callee_is_partial = is_partial;
                                         break;
                                     }
                                 }
@@ -1020,7 +1800,9 @@ pub fn (var self: Inliner in mem_r) inline_into_observing(
         }
         start_block = found_block;
         budget = budget - 1;
-        if callee_is_wrapper {
+        if callee_is_partial {
+            partial_budget = partial_budget - 1;
+        } else if callee_is_wrapper {
             wrapper_budget = wrapper_budget - 1;
         }
         inlined_stack = inlined_stack + self.stack_bytes.get_or_panic(callee);
@@ -1029,7 +1811,7 @@ pub fn (var self: Inliner in mem_r) inline_into_observing(
         }
         if self.bodies.at(callee) |source| {
             let body = clone_function(var batch_r, source);
-            splice(var batch_r, var func, found_block, found_inst, body, callee_is_wrapper);
+            splice(var batch_r, var func, found_block, found_inst, body, callee_is_wrapper, callee_is_partial);
             inlined = true;
         }
     }
@@ -1039,12 +1821,13 @@ pub fn (var self: Inliner in mem_r) inline_into_observing(
     return;
 }
 
-fn splice(var mem_r: mem::Region, var func: MFunction, block: i64, at: i64, callee: MFunction, callee_has_calls: bool) -> void {
+fn splice(var mem_r: mem::Region, var func: MFunction, block: i64, at: i64, callee: MFunction, callee_has_calls: bool, callee_is_partial: bool) -> void {
     let vreg_base = func.vregs;
     let slot_base = func.slots.len();
     let copy_base = func.copies.len();
     let block_base = func.blocks.len();
     var rest = array::new<MInst>(var mem_r);
+    var orig_call = blank(MOp::Call);
     var term = Term::Open;
     var cond = Cond::Eq;
     var treg = reg_none();
@@ -1053,6 +1836,7 @@ fn splice(var mem_r: mem::Region, var func: MFunction, block: i64, at: i64, call
     var cold = false;
     var loc_id: u32 = 0;
     if func.blocks.at_mut(block) |node| {
+        orig_call = node.insts.get_or_panic(at);
         var index = at + 1;
         while node.insts.get(index) |inst| {
             index = index + 1;
@@ -1080,7 +1864,14 @@ fn splice(var mem_r: mem::Region, var func: MFunction, block: i64, at: i64, call
         var inst_index = 0;
         while source.insts.get(inst_index) |inst| {
             inst_index = inst_index + 1;
-            insts.push(var mem_r, renumber(inst, vreg_base, slot_base, copy_base));
+            var copied = renumber(inst, vreg_base, slot_base, copy_base);
+            if callee_is_partial and copied.op == MOp::Call and sym_id(copied.sym) == sym_id(orig_call.sym) {
+                copied.imm = orig_call.imm;
+                copied.disp = orig_call.disp;
+                copied.signed = orig_call.signed;
+                copied.ra = orig_call.ra;
+            }
+            insts.push(var mem_r, copied);
         }
         var block_term = source.term;
         var block_succ0 = shift_block(source.succ0, block_base);

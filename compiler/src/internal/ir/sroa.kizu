@@ -37,6 +37,7 @@ fn promote_struct_slots(
     region scratch(dead_r) {
         var struct_candidates = array::new<SroaCandidate>(var scratch);
         var scalar_candidates = array::new<i64>(var scratch);
+        var readonly_whole_candidates = array::new<i64>(var scratch);
         var array_candidates = array::new<ArraySroaCandidate>(var scratch);
         var budget = 24;
         let array_limit = if is_gpu { 64 } else { 8 };
@@ -44,7 +45,9 @@ fn promote_struct_slots(
         var root = 0;
         while scan.slots.get(root) |slot| {
             root = root + 1;
-            if check_promotable_struct_slot(module, scan, root - 1, slot, is_gpu, var budget) |cand| {
+            if promotable_readonly_whole_slot(module, scan, root - 1, slot, is_gpu) {
+                readonly_whole_candidates.push(var scratch, root - 1);
+            } else if check_promotable_struct_slot(module, scan, root - 1, slot, is_gpu, var budget) |cand| {
                 struct_candidates.push(var scratch, cand);
             } else if promotable_scalar_slot(module, scan, root - 1, slot) {
                 scalar_candidates.push(var scratch, root - 1);
@@ -52,7 +55,7 @@ fn promote_struct_slots(
                 array_candidates.push(var scratch, acand);
             }
         }
-        if struct_candidates.len() == 0 and scalar_candidates.len() == 0 and array_candidates.len() == 0 {
+        if struct_candidates.len() == 0 and scalar_candidates.len() == 0 and readonly_whole_candidates.len() == 0 and array_candidates.len() == 0 {
             return;
         }
         let blocks = block_index(var scratch, module, function);
@@ -101,6 +104,17 @@ fn promote_struct_slots(
             let _ = dead.put(var dead_r, -candidate.root - 1, true);
         }
         index = 0;
+        while readonly_whole_candidates.get(index) |candidate| {
+            index = index + 1;
+            let slot = scan.slots.get_or_panic(candidate);
+            var pos = 0;
+            while pos < blocks.len() {
+                rewrite_scalar_slot_reads(var r, var module, blocks.block_at(pos), slot, slot.init);
+                pos = pos + 1;
+            }
+            let _ = dead.put(var dead_r, -candidate - 1, true);
+        }
+        index = 0;
         while scalar_candidates.get(index) |candidate| {
             index = index + 1;
             let slot = scan.slots.get_or_panic(candidate);
@@ -127,6 +141,19 @@ fn promote_struct_slots(
     return;
 }
 
+fn promotable_readonly_whole_slot(module: Module, scan: SlotScan, root: i64, slot: SlotRoot, is_gpu: bool) -> bool {
+    if slot.escaped or slot_contains_atomic(module, slot.init.type_name, 0) {
+        return false;
+    }
+    let ty = slot.init.type_name;
+    if !is_forward_scalar(module, ty) and !struct_all_forward_scalars(module, ty, is_gpu) {
+        return false;
+    }
+    let whole_loads = direct_whole_load_count(module, scan.reads, root, slot.name, ty);
+    let uses = scan.uses.get(name_id(slot.name)) orelse 0;
+    return whole_loads > 0 and whole_loads == uses;
+}
+
 fn promotable_scalar_slot(module: Module, scan: SlotScan, root: i64, slot: SlotRoot) -> bool {
     if slot.escaped or slot_contains_atomic(module, slot.init.type_name, 0) {
         return false;
@@ -138,7 +165,7 @@ fn promotable_scalar_slot(module: Module, scan: SlotScan, root: i64, slot: SlotR
     let reads = direct_scalar_access_count(module, scan.reads, root, slot.name, Op::RefLoad, ty);
     let writes = direct_scalar_access_count(module, scan.writes, root, slot.name, Op::RefStore, ty);
     let uses = scan.uses.get(name_id(slot.name)) orelse 0;
-    return reads > 0 and writes > 0 and reads + writes == uses;
+    return reads > 0 and reads + writes == uses;
 }
 
 fn direct_scalar_access_count(
@@ -417,7 +444,7 @@ fn check_promotable_struct_slot(module: Module, scan: SlotScan, root: i64, slot:
     let writes = direct_slot_field_count(module, scan.writes, root, slot.name, Op::FieldRefSet, slot.init.type_name);
     let whole_loads = direct_whole_load_count(module, scan.reads, root, slot.name, slot.init.type_name);
     let uses = scan.uses.get(name_id(slot.name)) orelse 0;
-    if writes == 0 or (reads == 0 and whole_loads == 0) or reads + writes + whole_loads != uses {
+    if (reads == 0 and whole_loads == 0) or reads + writes + whole_loads != uses {
         return null;
     }
     if whole_loads > 0 and from_struct_new {
