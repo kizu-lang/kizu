@@ -43,29 +43,77 @@ pub fn borrow_call_inputs(var r: mem::Region, var module: Module in r) -> void {
     region scratch(r) {
         var functions = map::new<i64, Function>(var scratch);
         var fn_index = map::new<i64, i64>(var scratch);
+        var safe_pure = map::new<i64, bool>(var scratch);
         var safe = map::new<i64, bool>(var scratch);
         var readonly_safe = map::new<i64, bool>(var scratch);
         for 0..module.functions.len() |index| {
             let function = module.functions.get_or_panic(index);
-            let id = name_id(module.function_name(function));
+            let fnode = module.function_nodes.at(function.node);
+            let id = name_id(fnode.name);
             let _ = functions.put(var scratch, id, function);
             let _ = fn_index.put(var scratch, id, index);
             if borrow_body_candidate(module, function) {
+                let _ = safe_pure.put(var scratch, id, true);
+                let _ = safe.put(var scratch, id, true);
+            } else if fnode.blocks.len() > 0 and module.confined_writes_functions.contains(id) {
                 let _ = safe.put(var scratch, id, true);
             }
             if borrow_readonly_candidate(module, function) {
                 let _ = readonly_safe.put(var scratch, id, true);
             }
         }
-        retain_closed_functions(var scratch, module, var safe);
+        retain_closed_functions(var scratch, module, var safe_pure);
+        retain_closed_borrow_functions(var scratch, module, var safe);
         retain_closed_functions(var scratch, module, var readonly_safe);
         let escape = compute_escape_summary(var scratch, module, functions, fn_index);
         for 0..module.functions.len() |index| {
             let function = module.functions.get_or_panic(index);
             region local(scratch) {
                 borrow_function_inputs(
-                    var r, var local, var module, function, index, functions, fn_index, safe, readonly_safe, escape
+                    var r, var local, var module, function, index, functions, fn_index, safe_pure, safe, readonly_safe, escape
                 );
+            }
+        }
+    }
+}
+
+fn retain_closed_borrow_functions(var r: mem::Region, module: Module, var safe: map::Map<i64, bool> in r) -> void {
+    var changed = true;
+    while changed {
+        changed = false;
+        var fi = 0;
+        while module.functions.get(fi) |function| {
+            fi = fi + 1;
+            let fnode = module.function_nodes.at(function.node);
+            let fid = name_id(fnode.name);
+            let active = safe.get(fid) orelse false;
+            if !active or module.confined_writes_functions.contains(fid) {
+                continue;
+            }
+            var ok = true;
+            var bi = 0;
+            while fnode.blocks.get(bi) |block| {
+                if !ok {
+                    break;
+                }
+                bi = bi + 1;
+                let bnode = module.blocks.at(block.node);
+                var ii = 0;
+                while bnode.instrs.get(ii) |instr| {
+                    ii = ii + 1;
+                    let inode = module.instrs.at(instr.node);
+                    if inode.op == Op::Call {
+                        let callee_safe = safe.get(name_id(module.icf_canonical(inode.operand))) orelse false;
+                        if !callee_safe {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                let _ = safe.put(var r, fid, false);
+                changed = true;
             }
         }
     }
@@ -74,7 +122,7 @@ pub fn borrow_call_inputs(var r: mem::Region, var module: Module in r) -> void {
 fn borrow_function_inputs(
     var r: mem::Region, var local: mem::Region, var module: Module in r, function: Function, caller_fi: i64,
     functions: map::Map<i64, Function>, fn_index: map::Map<i64, i64>,
-    safe: map::Map<i64, bool>, readonly_safe: map::Map<i64, bool>, escape: EscapeSummary
+    safe_pure: map::Map<i64, bool>, safe: map::Map<i64, bool>, readonly_safe: map::Map<i64, bool>, escape: EscapeSummary
 ) -> void {
     var uses = map::new<i64, i64>(var local);
     var roots = empty_function_roots(var local);
@@ -97,11 +145,11 @@ fn borrow_function_inputs(
             if op == Op::Call and has_load {
                 borrow_inputs_at_call(
                     var r, var local, var module, function, caller_fi, block, start, pos, instr,
-                    var uses, var roots, unsafe_caller, functions, fn_index, safe, readonly_safe, escape
+                    var uses, var roots, unsafe_caller, functions, fn_index, safe_pure, safe, readonly_safe, escape
                 );
             }
             if op == Op::Call and has_load and !cleanup and
-                (plain_closed_call(module, instr, safe) or readonly_closed_call(module, instr, readonly_safe)) {
+                (plain_closed_call(module, instr, safe_pure) or readonly_closed_call(module, instr, readonly_safe)) {
                 continue;
             }
             if instr_may_write_memory(module, instr) or cleanup {
@@ -122,7 +170,7 @@ fn borrow_inputs_at_call(
     block: Block, start: i64, end: i64, instr: Instr,
     var uses: map::Map<i64, i64> in scratch, var roots: FunctionRoots in scratch, unsafe_caller: bool,
     functions: map::Map<i64, Function>, fn_index: map::Map<i64, i64>,
-    safe: map::Map<i64, bool>, readonly_safe: map::Map<i64, bool>, escape: EscapeSummary
+    safe_pure: map::Map<i64, bool>, safe: map::Map<i64, bool>, readonly_safe: map::Map<i64, bool>, escape: EscapeSummary
 ) -> void {
     let callee = direct_input_callee(module, instr, functions) orelse return;
     let callee_id = name_id(module.function_name(callee));
@@ -166,7 +214,7 @@ fn borrow_inputs_at_call(
             ok = non_escaping_input_disjoint(module, block, instr, load, callee, callee_fi, i, caller_fi, roots, escape);
         }
         if !ok and plain_return {
-            ok = read_before_effects(var scratch, module, callee, param, safe, readonly_safe);
+            ok = read_before_effects(var scratch, module, callee, param, safe_pure, readonly_safe);
         }
         if !ok {
             continue;
@@ -748,8 +796,7 @@ fn refine_param_escape_for_function(
                         }
                     } else if ai == 0 {
                         if node.op == Op::FieldAddr or node.op == Op::BufferAddr or node.op == Op::Id or
-                            node.op == Op::RefLoad or node.op == Op::FieldRef {
-                        } else if node.op == Op::Cast and module.names.is_reference_type(node.result.type_name) {
+                            node.op == Op::RefLoad or node.op == Op::FieldRef {} else if node.op == Op::Cast and module.names.is_reference_type(node.result.type_name) {
                             if module.names.starts_with(node.result.type_name, "&var ") {
                                 fn_copy = clear_bits(fn_copy, mask);
                             }

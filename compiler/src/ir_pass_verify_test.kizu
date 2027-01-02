@@ -2776,3 +2776,102 @@ test "borrow_call_inputs handles usize fields, readonly unsafe callees, and non-
         try verify_each_pass_on_every_target(io, var r, source);
     }
 }
+
+fn borrow_call_confined_writes_source() -> []u8 {
+    return
+        \\pub struct Page {
+        \\    pub val: i64,
+        \\}
+        \\
+        \\pub struct PagedStore {
+        \\    pub pages: usize,
+        \\    pub count: i64,
+        \\    pub pad: [256]i64,
+        \\}
+        \\
+        \\pub struct BigView {
+        \\    pub cells: [256]i64,
+        \\    pub tag: i64,
+        \\}
+        \\
+        \\pub struct Holder {
+        \\    pub big: BigView,
+        \\    pub store: PagedStore,
+        \\}
+        \\
+        \\@confined_writes
+        \\pub fn edit_page(var store: PagedStore, delta: i64) -> void {
+        \\    let p = unsafe ptr_from_int<ptr<Page>>(store.pages);
+        \\    let view = unsafe mut_view_from_ptr(p, 1);
+        \\    view[0].val = view[0].val + delta;
+        \\    store.count = store.count + 1;
+        \\    return;
+        \\}
+        \\
+        \\pub fn draw_big(big: BigView, var store: PagedStore) -> i64 {
+        \\    edit_page(var store, big.cells[0] + big.tag);
+        \\    return big.tag + store.count;
+        \\}
+        \\
+        \\pub fn overwrite_store(snap: PagedStore, var store: PagedStore) -> i64 {
+        \\    edit_page(var store, 1);
+        \\    store.count = 99;
+        \\    return snap.count;
+        \\}
+        \\
+        \\pub fn draw_from_holder(addr: usize) -> i64 {
+        \\    let view = unsafe mut_view_from_ptr(unsafe ptr_from_int<ptr<Holder>>(addr), 1);
+        \\    var out: i64 = 0;
+        \\    with view[0] |var h| {
+        \\        out = draw_big(h.big, var h.store);
+        \\    }
+        \\    return out;
+        \\}
+        \\
+        \\pub fn draw_aliasing_store(var store: PagedStore) -> i64 {
+        \\    let snap = store;
+        \\    return overwrite_store(snap, var store);
+        \\}
+        \\
+    ;
+}
+
+test "borrow_call_inputs trusts @confined_writes boundary while preserving aliasing snapshots" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let source = borrow_call_confined_writes_source();
+        let cached = try project::load_std_cache(io, var r, "lib/kizu");
+        match cached {
+            Error(_) => testing::fail("could not load std cache"),
+            Cache(std_cache) => {
+                var tree = ast::new(var r);
+                var loader = project::new_loader(io, var r, "lib/kizu");
+                let loaded = try loader.load_source_cached(var r, var tree, "", source, std_cache);
+                match loaded {
+                    Error(_) => testing::fail("failed to load confined_writes source"),
+                    Program(program) => {
+                        if types::check_in_region(var r, var tree, program) |_| {
+                            return testing::fail("type check failed");
+                        }
+                        var checker = ownership::new_checker(var r, tree, program);
+                        if checker.check_program(var r, var tree, program) |_| {
+                            return testing::fail("ownership check failed");
+                        }
+                        var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                        if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                            return testing::fail("ir lower failed");
+                        }
+                        ir::borrow_call_inputs(var r, var lowerer.module);
+                        if ir::verify_in_region(var r, lowerer.module) |failed| {
+                            return testing::fail(failed.message.as_bytes());
+                        }
+                        testing::expect_equal<i64>(0, ir_fn_op_count(lowerer.module, "draw_from_holder", ir::Op::FieldRef, "BigView"));
+                        testing::expect_equal<i64>(0, ir_fn_op_count(lowerer.module, "draw_from_holder", ir::Op::RefLoad, "BigView"));
+                        testing::expect_equal<i64>(1, ir_fn_op_count(lowerer.module, "draw_aliasing_store", ir::Op::RefLoad, "PagedStore"));
+                    },
+                }
+            },
+        }
+        try verify_each_pass_on_every_target(io, var r, source);
+    }
+}
