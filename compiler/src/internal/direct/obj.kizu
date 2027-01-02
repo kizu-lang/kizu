@@ -8,6 +8,7 @@ pub enum SectionKind {
     Text,
     DataConst,
     Data,
+    Bss,
     TextConst,
     Cstring,
     Note,
@@ -25,6 +26,7 @@ struct Section {
     name: Sym,
     retain: bool,
     bytes: string::String,
+    bss_size: i64,
     align: i64,
     relocs: array::Array<Reloc>,
     start: i64,
@@ -225,12 +227,12 @@ fn (var self: Obj) symbol_of(var mem_r: mem::Region, syms: SymTable, name: Sym) 
 
 pub fn (var self: Obj) enter(var mem_r: mem::Region, var syms: SymTable, given: SectionKind) -> void {
     var kind = given;
-    if self.format == Format::Coff and kind != SectionKind::Text and kind != SectionKind::Data and kind != SectionKind::Directives and !coff_debug_section(kind) {
+    if self.format == Format::Coff and kind != SectionKind::Text and kind != SectionKind::Data and kind != SectionKind::Bss and kind != SectionKind::Directives and !coff_debug_section(kind) {
         kind = SectionKind::TextConst;
     }
     var index = 0;
     while self.sections.at(index) |section| {
-        if section.kind == kind {
+        if section.kind == kind and (kind != SectionKind::TextConst or is_empty_sym(section.name)) {
             self.current = index;
             return;
         }
@@ -251,6 +253,7 @@ pub fn (var self: Obj) enter(var mem_r: mem::Region, var syms: SymTable, given: 
         name: empty_sym(),
         retain: false,
         bytes: move bytes,
+        bss_size: 0,
         align: 0,
         relocs: move relocs,
         start: start,
@@ -303,6 +306,7 @@ pub fn (var self: Obj) enter_function_section(var mem_r: mem::Region, name: Sym)
             name: name,
             retain: false,
             bytes: move bytes,
+            bss_size: 0,
             align: 0,
             relocs: move relocs,
             start: start,
@@ -325,6 +329,7 @@ pub fn (var self: Obj) enter_function_section(var mem_r: mem::Region, name: Sym)
         name: name,
         retain: false,
         bytes: move bytes,
+        bss_size: 0,
         align: 0,
         relocs: move relocs,
         start: 0 - 1,
@@ -513,11 +518,59 @@ fn (var self: Obj) set_symbol_size(index: i64, size: i64) -> void {
     return;
 }
 
+fn (var self: Obj) enter_elf_rodata_section(var mem_r: mem::Region, syms: SymTable, name: Sym) -> void {
+    if self.format != Format::Elf or !self.split_text_sections {
+        return;
+    }
+    let name_bytes = sym_text(syms, name);
+    if mem::len(name_bytes) == 0 or name_bytes[0] != 'L' {
+        return;
+    }
+    var in_const = false;
+    var prev_align = 0;
+    var reuse_current = false;
+    if self.sections.at_mut(self.current) |section| {
+        if section.kind == SectionKind::TextConst {
+            in_const = true;
+            prev_align = section.align;
+            if section.bytes.len() == 0 and is_empty_sym(section.name) and !section.retain {
+                section.name = name;
+                reuse_current = true;
+            }
+        }
+    }
+    if !in_const or reuse_current or self.sections.len() >= 30000 {
+        return;
+    }
+    let index = self.sections.len();
+    let start = self.symbols.len();
+    self.symbols.push(var mem_r, unnamed(SymbolKind::Section, index, 0));
+    let bytes = string::new(var mem_r);
+    let relocs = array::new<Reloc>(var mem_r);
+    self.sections.push(var mem_r, Section {
+        kind: SectionKind::TextConst,
+        name: name,
+        retain: false,
+        bytes: move bytes,
+        bss_size: 0,
+        align: prev_align,
+        relocs: move relocs,
+        start: start,
+        mapped: SymbolKind::Named
+    });
+    self.current = index;
+    return;
+}
+
 fn (var self: Obj) define_object(var r: mem::Region, syms: SymTable, name: Sym, size: i64) -> void {
+    self.enter_elf_rodata_section(var r, syms, name);
     self.define(var r, syms, name);
+    let index = self.symbol_of(var r, syms, name);
     if self.format == Format::Elf {
-        let index = self.symbol_of(var r, syms, name);
         self.set_symbol_size(index, size);
+    }
+    if self.symbols.get_or_panic(index).global {
+        self.retain_export(name);
     }
     return;
 }
@@ -708,8 +761,10 @@ fn pad_to(var mem_r: mem::Region, var out: string::String, at: i64) -> void {
 fn (self: Obj) put_contents(var mem_r: mem::Region, var out: string::String, base: i64, offsets: array::Array<i64>) -> void {
     var section_index = 0;
     while self.sections.at(section_index) |section| {
-        pad_to(var mem_r, var out, base + offsets.get_or_panic(section_index));
-        out.append_string(var mem_r, section.bytes);
+        if section.kind != SectionKind::Bss {
+            pad_to(var mem_r, var out, base + offsets.get_or_panic(section_index));
+            out.append_string(var mem_r, section.bytes);
+        }
         section_index = section_index + 1;
     }
     return;
@@ -792,14 +847,11 @@ fn (var self: Obj) place_runtime_storage(var mem_r: mem::Region, syms: SymTable)
     }
     let contents = string::new(var mem_r);
     let relocs = array::new<Reloc>(var mem_r);
+    let storage_bytes = 28 * 8;
     self.sections.push(var mem_r, Section {
-        kind: SectionKind::Data, name: empty_sym(), retain: false, bytes: move contents, align: 4,
+        kind: SectionKind::Bss, name: empty_sym(), retain: false, bytes: move contents, bss_size: storage_bytes, align: 4,
         relocs: move relocs, start: start, mapped: SymbolKind::Named
     });
     self.current = section;
-    self.define_object(var mem_r, syms, name, 26 * 8);
-    for 0..26 |word| {
-        let value = if word == 13 and self.format == Format::MachO { 0x30B1BCBA } else { 0 };
-        self.datum(var mem_r, value, 8);
-    }
+    self.define_object(var mem_r, syms, name, storage_bytes);
 }
