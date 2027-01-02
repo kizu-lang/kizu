@@ -39,6 +39,11 @@ struct ByteBranch {
     paired: bool,
 }
 
+struct YmmClearStub {
+    label: i64,
+    target: i64,
+}
+
 fn amd64_omit_frame_pointer(out: Out, format: Format) -> bool {
     return format == Format::Elf and out.optimized and !out.obj.debug_active;
 }
@@ -147,6 +152,7 @@ fn amd64_print_prepared(var mem_r: mem::Region, var out: Out, func: MFunction, a
     } else {
         array::new<bool>(var mem_r)
     };
+    var ymm_stubs = array::new<YmmClearStub>(var mem_r);
     var predecessor = -1;
     var order_index = 0;
     while tables.next(emit_order, var order_index) |block_id| {
@@ -156,10 +162,18 @@ fn amd64_print_prepared(var mem_r: mem::Region, var out: Out, func: MFunction, a
             following = next;
         }
         if heads.len() > 0 and heads.get_or_panic(block_id) {
-            if !amd64_falls_through(func, predecessor, block_id) {
-                out.obj.x86_loop_head(var mem_r, block_id);
-            } else if block_has_packed_op(func, block_id) or tables.tables.len() > 0 {
-                out.obj.x86_loop_head_capped(var mem_r, block_id, 20);
+            var head_cold = false;
+            if func.blocks.at(block_id) |hblk| {
+                head_cold = hblk.cold;
+            }
+            if !head_cold {
+                if !amd64_falls_through(func, predecessor, block_id) {
+                    out.obj.x86_loop_head_align16(var mem_r, block_id, 64);
+                } else if block_has_packed_op(func, block_id) or tables.tables.len() > 0 {
+                    out.obj.x86_loop_head_align16(var mem_r, block_id, 20);
+                } else {
+                    out.obj.x86_loop_head_align16(var mem_r, block_id, 15);
+                }
             }
         }
         predecessor = block_id;
@@ -195,11 +209,17 @@ fn amd64_print_prepared(var mem_r: mem::Region, var out: Out, func: MFunction, a
             if amd.uses_ymm {
                 ymm_flags = ymm_plan.get_or_panic(block_id);
             }
-            amd.print_block(var mem_r, var out, func, block, following, allocation.saved, allocation.deferred.volatile_saves, syms, var restore, var wrap, var reads_buf, after, live_out, tables.has(block_id), true, byte_test, byte_update, byte_pair, ymm_flags, escaped_slots);
+            amd.print_block(var mem_r, var out, func, block, following, allocation.saved, allocation.deferred.volatile_saves, syms, var restore, var wrap, var reads_buf, after, live_out, tables.has(block_id), true, byte_test, byte_update, byte_pair, ymm_flags, var ymm_stubs, escaped_slots);
             if table |dispatch| {
                 amd.jump_table(var mem_r, var out, dispatch, tables.targets);
             }
         }
+    }
+    for 0..ymm_stubs.len() |si| {
+        let stub = ymm_stubs.get_or_panic(si);
+        amd.local_label(var mem_r, var out, stub.label);
+        out.obj.x86_vzeroupper(var mem_r);
+        amd.jump(var mem_r, var out, stub.target);
     }
     return;
 }
@@ -301,24 +321,33 @@ fn inst_writes_float_mask(inst: MInst) -> i64 {
 fn plan_ymm_vzeroupper(var mem_r: mem::Region, func: MFunction, layout: array::Array<i64>, tables: JumpTables, var plan: array::Array<i64>) -> void {
     let nb = func.blocks.len();
     var has_ymm = array::new<bool>(var mem_r);
+    var has_call = array::new<bool>(var mem_r);
+    var ends_dirty_local = array::new<bool>(var mem_r);
     var ymm_live_in = array::new<i64>(var mem_r);
     var ymm_live_out = array::new<i64>(var mem_r);
     var in_loop = array::new<bool>(var mem_r);
     var following_of = array::new<i64>(var mem_r);
     var dirty_in = array::new<bool>(var mem_r);
     for 0..nb |b| {
-        var found = false;
+        var found_ymm = false;
+        var found_call = false;
+        var local_dirty = false;
         if func.blocks.at(b) |blk| {
             var ii = 0;
             while blk.insts.at(ii) |inst| {
                 ii = ii + 1;
                 if inst_uses_ymm(inst) {
-                    found = true;
-                    break;
+                    found_ymm = true;
+                    local_dirty = true;
+                } else if inst.op == MOp::Call or inst.op == MOp::CallReg {
+                    found_call = true;
+                    local_dirty = false;
                 }
             }
         }
-        has_ymm.push(var mem_r, found);
+        has_ymm.push(var mem_r, found_ymm);
+        has_call.push(var mem_r, found_call);
+        ends_dirty_local.push(var mem_r, local_dirty);
         ymm_live_in.push(var mem_r, 0);
         ymm_live_out.push(var mem_r, 0);
         in_loop.push(var mem_r, false);
@@ -338,10 +367,22 @@ fn plan_ymm_vzeroupper(var mem_r: mem::Region, func: MFunction, layout: array::A
         var b = nb - 1;
         while b >= 0 {
             var live = 0;
-            for 0..2 |pos| {
-                let s = func.successor(b, pos);
-                if s >= 0 and s < nb {
-                    live = live | ymm_live_in.get_or_panic(s);
+            if tables.at(b) |dispatch| {
+                if dispatch.miss >= 0 and dispatch.miss < nb {
+                    live = live | ymm_live_in.get_or_panic(dispatch.miss);
+                }
+                for dispatch.start..dispatch.start + dispatch.count |ti| {
+                    let s = tables.targets.get_or_panic(ti);
+                    if s >= 0 and s < nb {
+                        live = live | ymm_live_in.get_or_panic(s);
+                    }
+                }
+            } else {
+                for 0..2 |pos| {
+                    let s = func.successor(b, pos);
+                    if s >= 0 and s < nb {
+                        live = live | ymm_live_in.get_or_panic(s);
+                    }
                 }
             }
             ymm_live_out[b] = live;
@@ -366,21 +407,22 @@ fn plan_ymm_vzeroupper(var mem_r: mem::Region, func: MFunction, layout: array::A
     }
     var rpo = array::new<i64>(var mem_r);
     reverse_postorder(var mem_r, func, var rpo);
+    var place = array::new<i64>(var mem_r);
+    for 0..nb |_i| {
+        place.push(var mem_r, 0 - 1);
+    }
+    var pred_start = array::new<i64>(var mem_r);
+    var preds = array::new<i64>(var mem_r);
+    var idom = array::new<i64>(var mem_r);
+    var entry = 0;
     if rpo.len() > 0 {
-        var place = array::new<i64>(var mem_r);
-        for 0..nb |_i| {
-            place.push(var mem_r, 0 - 1);
-        }
         var ri = 0;
         while rpo.get(ri) |bid| {
             place[bid] = ri;
             ri = ri + 1;
         }
-        var pred_start = array::new<i64>(var mem_r);
-        var preds = array::new<i64>(var mem_r);
-        var idom = array::new<i64>(var mem_r);
         compute_idom_and_preds(var mem_r, func, rpo, place, var pred_start, var preds, var idom);
-        let entry = rpo.get_or_panic(0);
+        entry = rpo.get_or_panic(0);
         var stack = array::new<i64>(var mem_r);
         for 0..nb |u| {
             if place.get_or_panic(u) < 0 {
@@ -410,45 +452,110 @@ fn plan_ymm_vzeroupper(var mem_r: mem::Region, func: MFunction, layout: array::A
             }
         }
     }
-    var can_clear_entry = array::new<bool>(var mem_r);
-    var can_clear_end = array::new<bool>(var mem_r);
-    var can_clear_fallthrough = array::new<bool>(var mem_r);
-    for 0..nb |b| {
-        can_clear_entry.push(var mem_r, !in_loop.get_or_panic(b) and !has_ymm.get_or_panic(b) and ymm_live_in.get_or_panic(b) == 0);
+    var table_target = array::new<bool>(var mem_r);
+    for 0..nb |_b| {
+        table_target.push(var mem_r, false);
     }
     for 0..nb |b| {
-        var end_ok = false;
-        var ft_ok = false;
-        if func.blocks.at(b) |blk| {
-            if !in_loop.get_or_panic(b) and ymm_live_out.get_or_panic(b) == 0 and
-                blk.term != Term::Return and blk.term != Term::TailCall and
-                blk.term != Term::Open and blk.term != Term::Stop and !tables.has(b) {
-                var needs_end = false;
-                var any_ymm = false;
-                for 0..2 |pos| {
-                    let s = func.successor(b, pos);
-                    if s >= 0 and s < nb {
-                        if has_ymm.get_or_panic(s) {
-                            any_ymm = true;
-                        } else if !can_clear_entry.get_or_panic(s) {
-                            needs_end = true;
-                        }
-                    }
-                }
-                end_ok = needs_end and !any_ymm;
+        if tables.at(b) |dispatch| {
+            if dispatch.miss >= 0 and dispatch.miss < nb {
+                table_target[dispatch.miss] = true;
             }
-            if !end_ok and in_loop.get_or_panic(b) and !tables.has(b) and
-                (blk.term == Term::Flags or blk.term == Term::Zero or blk.term == Term::NonZero) and
-                blk.succ0 != blk.succ1 {
-                let ft = following_of.get_or_panic(b);
-                if ft >= 0 and ft < nb and (blk.succ0 == ft or blk.succ1 == ft) and
-                    !has_ymm.get_or_panic(ft) and ymm_live_in.get_or_panic(ft) == 0 and in_loop.get_or_panic(ft) {
-                    ft_ok = true;
+            for dispatch.start..dispatch.start + dispatch.count |ti| {
+                let s = tables.targets.get_or_panic(ti);
+                if s >= 0 and s < nb {
+                    table_target[s] = true;
                 }
             }
         }
-        can_clear_end.push(var mem_r, end_ok);
-        can_clear_fallthrough.push(var mem_r, ft_ok);
+    }
+    var must_dirty_in = array::new<bool>(var mem_r);
+    var must_dirty_out = array::new<bool>(var mem_r);
+    for 0..nb |b| {
+        let ok = place.get_or_panic(b) >= 0 and b != entry and !table_target.get_or_panic(b) and
+            pred_start.len() > b + 1 and pred_start.get_or_panic(b) < pred_start.get_or_panic(b + 1);
+        must_dirty_in.push(var mem_r, ok);
+        must_dirty_out.push(var mem_r, ends_dirty_local.get_or_panic(b) or (ok and !has_call.get_or_panic(b) and !tables.has(b)));
+    }
+    changed = true;
+    while changed {
+        changed = false;
+        for 0..nb |b| {
+            if !must_dirty_in.get_or_panic(b) {
+                let out_d = ends_dirty_local.get_or_panic(b) and !tables.has(b);
+                if out_d != must_dirty_out.get_or_panic(b) {
+                    must_dirty_out[b] = out_d;
+                    changed = true;
+                }
+                continue;
+            }
+            var all_dirty = true;
+            var any_pred = false;
+            for pred_start.get_or_panic(b)..pred_start.get_or_panic(b + 1) |pi| {
+                let p = preds.get_or_panic(pi);
+                if place.get_or_panic(p) < 0 {
+                    continue;
+                }
+                any_pred = true;
+                if !must_dirty_out.get_or_panic(p) {
+                    all_dirty = false;
+                    break;
+                }
+            }
+            let in_d = any_pred and all_dirty;
+            let out_d = if tables.has(b) {
+                false
+            } else {
+                ends_dirty_local.get_or_panic(b) or (in_d and !has_call.get_or_panic(b))
+            };
+            if in_d != must_dirty_in.get_or_panic(b) or out_d != must_dirty_out.get_or_panic(b) {
+                must_dirty_in[b] = in_d;
+                must_dirty_out[b] = out_d;
+                changed = true;
+            }
+        }
+    }
+    var can_reach_ymm = array::new<bool>(var mem_r);
+    for 0..nb |b| {
+        can_reach_ymm.push(var mem_r, has_ymm.get_or_panic(b));
+    }
+    changed = true;
+    while changed {
+        changed = false;
+        var b = nb - 1;
+        while b >= 0 {
+            if !can_reach_ymm.get_or_panic(b) and !has_call.get_or_panic(b) and !tables.has(b) {
+                if func.blocks.at(b) |blk| {
+                    if blk.term != Term::Return and blk.term != Term::TailCall and blk.term != Term::Open and blk.term != Term::Stop {
+                        var reaches = false;
+                        for 0..2 |pos| {
+                            let s = func.successor(b, pos);
+                            if s >= 0 and s < nb and can_reach_ymm.get_or_panic(s) {
+                                reaches = true;
+                                break;
+                            }
+                        }
+                        if reaches {
+                            can_reach_ymm[b] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            b = b - 1;
+        }
+    }
+    var ymm_region = array::new<bool>(var mem_r);
+    var clear_entry = array::new<bool>(var mem_r);
+    for 0..nb |b| {
+        var is_term_exit = false;
+        if func.blocks.at(b) |blk| {
+            is_term_exit = blk.term == Term::Return or blk.term == Term::TailCall or blk.term == Term::Open or blk.term == Term::Stop;
+        }
+        let in_reg = has_ymm.get_or_panic(b) or ymm_live_in.get_or_panic(b) != 0 or
+            (must_dirty_in.get_or_panic(b) and can_reach_ymm.get_or_panic(b) and !has_call.get_or_panic(b) and !tables.has(b) and !is_term_exit);
+        ymm_region.push(var mem_r, in_reg);
+        clear_entry.push(var mem_r, !in_reg and must_dirty_in.get_or_panic(b) and !in_loop.get_or_panic(b) and !has_ymm.get_or_panic(b) and ymm_live_in.get_or_panic(b) == 0);
     }
     var dirty_end = array::new<bool>(var mem_r);
     for 0..nb |_b| {
@@ -458,8 +565,11 @@ fn plan_ymm_vzeroupper(var mem_r: mem::Region, func: MFunction, layout: array::A
     while changed {
         changed = false;
         for 0..nb |b| {
+            if place.get_or_panic(b) < 0 {
+                continue;
+            }
             var d = dirty_in.get_or_panic(b);
-            if d and can_clear_entry.get_or_panic(b) {
+            if d and clear_entry.get_or_panic(b) {
                 d = false;
             }
             if func.blocks.at(b) |blk| {
@@ -473,18 +583,31 @@ fn plan_ymm_vzeroupper(var mem_r: mem::Region, func: MFunction, layout: array::A
                     }
                 }
                 dirty_end[b] = d;
-                if d and (can_clear_end.get_or_panic(b) or blk.term == Term::Return or blk.term == Term::TailCall) {
+                if d and (blk.term == Term::Return or blk.term == Term::TailCall or blk.term == Term::Open or blk.term == Term::Stop) {
+                    d = false;
+                }
+                if d and tables.has(b) {
+                    if ymm_live_out.get_or_panic(b) != 0 {
+                        if tables.at(b) |dispatch| {
+                            if dispatch.miss >= 0 and dispatch.miss < nb and !dirty_in.get_or_panic(dispatch.miss) {
+                                dirty_in[dispatch.miss] = true;
+                                changed = true;
+                            }
+                            for dispatch.start..dispatch.start + dispatch.count |ti| {
+                                let s = tables.targets.get_or_panic(ti);
+                                if s >= 0 and s < nb and !dirty_in.get_or_panic(s) {
+                                    dirty_in[s] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
                     d = false;
                 }
                 if d {
-                    let ft = following_of.get_or_panic(b);
-                    let ft_clear = can_clear_fallthrough.get_or_panic(b);
                     for 0..2 |pos| {
                         let s = func.successor(b, pos);
-                        if s >= 0 and s < nb {
-                            if ft_clear and s == ft {
-                                continue;
-                            }
+                        if s >= 0 and s < nb and (ymm_region.get_or_panic(s) or clear_entry.get_or_panic(s)) {
                             if !dirty_in.get_or_panic(s) {
                                 dirty_in[s] = true;
                                 changed = true;
@@ -499,16 +622,43 @@ fn plan_ymm_vzeroupper(var mem_r: mem::Region, func: MFunction, layout: array::A
         var flags = 0;
         if dirty_in.get_or_panic(b) {
             flags = flags | 1;
-            if can_clear_entry.get_or_panic(b) {
+            if clear_entry.get_or_panic(b) {
                 flags = flags | 2;
             }
         }
         if dirty_end.get_or_panic(b) {
-            if can_clear_end.get_or_panic(b) {
-                flags = flags | 4;
-            }
-            if can_clear_fallthrough.get_or_panic(b) {
-                flags = flags | 8;
+            if func.blocks.at(b) |blk| {
+                if tables.has(b) {
+                    if ymm_live_out.get_or_panic(b) == 0 {
+                        flags = flags | 4;
+                    }
+                } else if blk.term != Term::Return and blk.term != Term::TailCall and blk.term != Term::Open and blk.term != Term::Stop {
+                    let s0 = func.successor(b, 0);
+                    let s1 = func.successor(b, 1);
+                    let exit0 = s0 >= 0 and s0 < nb and !ymm_region.get_or_panic(s0) and !clear_entry.get_or_panic(s0);
+                    let exit1 = s1 >= 0 and s1 < nb and s1 != s0 and !ymm_region.get_or_panic(s1) and !clear_entry.get_or_panic(s1);
+                    let stay0 = s0 >= 0 and s0 < nb and (ymm_region.get_or_panic(s0) or clear_entry.get_or_panic(s0));
+                    let stay1 = s1 >= 0 and s1 < nb and s1 != s0 and (ymm_region.get_or_panic(s1) or clear_entry.get_or_panic(s1));
+                    if (exit0 or exit1) and !stay0 and !stay1 and ymm_live_out.get_or_panic(b) == 0 {
+                        flags = flags | 4;
+                    } else if exit0 or exit1 {
+                        let ft = following_of.get_or_panic(b);
+                        if exit0 {
+                            if s0 == ft {
+                                flags = flags | 8;
+                            } else {
+                                flags = flags | 16;
+                            }
+                        }
+                        if exit1 {
+                            if s1 == ft {
+                                flags = flags | 8;
+                            } else {
+                                flags = flags | 32;
+                            }
+                        }
+                    }
+                }
             }
         }
         plan.push(var mem_r, flags);
@@ -773,7 +923,33 @@ fn amd64_slot_cache_note_inst(amd: Amd, var sc: SlotCache, inst: MInst, escaped:
     }
 }
 
-fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, following: i64, saved: array::Array<i64>, volatile_saves: i64, syms: SymTable, var restore: array::Array<i64>, var wrap: array::Array<bool>, var reads_buf: array::Array<i64>, after: array::Array<i64>, live_out: i64, dispatch: bool, literal_operands: bool, byte_test: bool, byte_update: MInst, byte_pair: bool, ymm_flags: i64, escaped_slots: array::Array<bool>) -> void {
+fn (var self: Amd) get_ymm_clear_stub(var mem_r: mem::Region, var stubs: array::Array<YmmClearStub>, target: i64) -> i64 {
+    for 0..stubs.len() |i| {
+        let stub = stubs.get_or_panic(i);
+        if stub.target == target {
+            return stub.label;
+        }
+    }
+    let label = self.new_label();
+    stubs.push(var mem_r, YmmClearStub { label: label, target: target });
+    return label;
+}
+
+fn (self: Amd) jcc_to(var mem_r: mem::Region, var out: Out, cond: Cond, target: i64, stub_label: i64) -> void {
+    if stub_label >= 0 {
+        return self.local_jump(var mem_r, var out, self.cc(cond), stub_label);
+    }
+    return self.jcc(var mem_r, var out, cond, target);
+}
+
+fn (self: Amd) jump_to(var mem_r: mem::Region, var out: Out, target: i64, stub_label: i64) -> void {
+    if stub_label >= 0 {
+        return self.local_jmp(var mem_r, var out, stub_label);
+    }
+    return self.jump(var mem_r, var out, target);
+}
+
+fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, following: i64, saved: array::Array<i64>, volatile_saves: i64, syms: SymTable, var restore: array::Array<i64>, var wrap: array::Array<bool>, var reads_buf: array::Array<i64>, after: array::Array<i64>, live_out: i64, dispatch: bool, literal_operands: bool, byte_test: bool, byte_update: MInst, byte_pair: bool, ymm_flags: i64, var ymm_stubs: array::Array<YmmClearStub>, escaped_slots: array::Array<bool>) -> void {
     let unsafe_window = plan_flags(var mem_r, block, func.copies, var restore, var wrap, var reads_buf);
     if unsafe_window {
         self.fail(var mem_r, var out, "amd64: flags live across a call");
@@ -784,6 +960,8 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
     }
     let clear_ymm_end = (ymm_flags & 4) != 0;
     let clear_ymm_ft = (ymm_flags & 8) != 0;
+    let clear_ymm_taken0 = (ymm_flags & 16) != 0;
+    let clear_ymm_taken1 = (ymm_flags & 32) != 0;
     self.invalidate_flags();
     self.flags_live = true;
     var flag_live_at = array::with_capacity<bool>(var mem_r, block.insts.len());
@@ -1142,7 +1320,7 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             }
         }
         if inst.op == MOp::CSet and index + 3 == compare_index and out.optimized and !out.obj.debug_active and !dispatch and
-            !wrapped and !clear_ymm_end and !clear_ymm_ft and self.branch_on_comparisons(var mem_r, var out, func, block, index, inst, following, live_out, syms) {
+            !wrapped and !clear_ymm_end and !clear_ymm_ft and !clear_ymm_taken0 and !clear_ymm_taken1 and self.branch_on_comparisons(var mem_r, var out, func, block, index, inst, following, live_out, syms) {
             return;
         }
         if wrapped {
@@ -1164,7 +1342,12 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             self.zf = 0 - 1;
         }
     }
-    if dispatch { return; }
+    if dispatch {
+        if clear_ymm_end {
+            self.vzeroupper_if_needed(var mem_r, var out);
+        }
+        return;
+    }
     let again = restore.get_or_panic(block.insts.len());
     if again >= 0 {
         if block.insts.at(again) |producer| {
@@ -1179,27 +1362,44 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
     if clear_ymm_end {
         self.vzeroupper_if_needed(var mem_r, var out);
     }
+    let stub0 = if clear_ymm_taken0 and self.ymm_dirty {
+        self.get_ymm_clear_stub(var mem_r, var ymm_stubs, block.succ0)
+    } else {
+        0 - 1
+    };
+    let stub1 = if clear_ymm_taken1 and self.ymm_dirty {
+        self.get_ymm_clear_stub(var mem_r, var ymm_stubs, block.succ1)
+    } else {
+        0 - 1
+    };
     match block.term {
         Open => self.bare(var mem_r, var out, X86Op::Ud2),
         Jump => {
             if block.succ0 != following {
-                self.jump(var mem_r, var out, block.succ0);
+                self.jump_to(var mem_r, var out, block.succ0, stub0);
+            } else if clear_ymm_ft {
+                self.vzeroupper_if_needed(var mem_r, var out);
             }
         },
         Flags => {
             if self.fcmp == 3 {
                 let unordered = if block.cond == Cond::Eq { block.succ1 } else { block.succ0 };
-                out.obj.x86_jump(var mem_r, x86_cc_code(X86Cc::P), unordered, false);
+                let unord_stub = if block.cond == Cond::Eq { stub1 } else { stub0 };
+                if unord_stub >= 0 {
+                    out.obj.x86_jump(var mem_r, x86_cc_code(X86Cc::P), unord_stub, true);
+                } else {
+                    out.obj.x86_jump(var mem_r, x86_cc_code(X86Cc::P), unordered, false);
+                }
             }
             if block.succ0 == following {
-                self.jcc(var mem_r, var out, invert(block.cond), block.succ1);
+                self.jcc_to(var mem_r, var out, invert(block.cond), block.succ1, stub1);
                 if clear_ymm_ft {
                     self.vzeroupper_if_needed(var mem_r, var out);
                 }
             } else {
-                self.jcc(var mem_r, var out, block.cond, block.succ0);
+                self.jcc_to(var mem_r, var out, block.cond, block.succ0, stub0);
                 if block.succ1 != following {
-                    self.jump(var mem_r, var out, block.succ1);
+                    self.jump_to(var mem_r, var out, block.succ1, stub1);
                 } else if clear_ymm_ft {
                     self.vzeroupper_if_needed(var mem_r, var out);
                 }
@@ -1209,7 +1409,7 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             self.fcmp = 0;
             if is_zr(block.treg) {
                 if block.succ0 != following {
-                    self.jump(var mem_r, var out, block.succ0);
+                    self.jump_to(var mem_r, var out, block.succ0, stub0);
                 } else if clear_ymm_ft {
                     self.vzeroupper_if_needed(var mem_r, var out);
                 }
@@ -1217,9 +1417,18 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
                 if self.zf != block.treg {
                     self.rr(var mem_r, var out, X86Op::Testq, block.treg, block.treg, 8);
                 }
-                self.test_branch(var mem_r, var out, Cond::Eq, block.succ0, block.succ1, following);
-                if clear_ymm_ft and (block.succ0 == following or block.succ1 == following) {
-                    self.vzeroupper_if_needed(var mem_r, var out);
+                if block.succ0 == following {
+                    self.jcc_to(var mem_r, var out, Cond::Ne, block.succ1, stub1);
+                    if clear_ymm_ft {
+                        self.vzeroupper_if_needed(var mem_r, var out);
+                    }
+                } else {
+                    self.jcc_to(var mem_r, var out, Cond::Eq, block.succ0, stub0);
+                    if block.succ1 != following {
+                        self.jump_to(var mem_r, var out, block.succ1, stub1);
+                    } else if clear_ymm_ft {
+                        self.vzeroupper_if_needed(var mem_r, var out);
+                    }
                 }
             }
         },
@@ -1227,7 +1436,7 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             self.fcmp = 0;
             if is_zr(block.treg) {
                 if block.succ1 != following {
-                    self.jump(var mem_r, var out, block.succ1);
+                    self.jump_to(var mem_r, var out, block.succ1, stub1);
                 } else if clear_ymm_ft {
                     self.vzeroupper_if_needed(var mem_r, var out);
                 }
@@ -1235,9 +1444,18 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
                 if self.zf != block.treg {
                     self.rr(var mem_r, var out, X86Op::Testq, block.treg, block.treg, 8);
                 }
-                self.test_branch(var mem_r, var out, Cond::Ne, block.succ0, block.succ1, following);
-                if clear_ymm_ft and (block.succ0 == following or block.succ1 == following) {
-                    self.vzeroupper_if_needed(var mem_r, var out);
+                if block.succ0 == following {
+                    self.jcc_to(var mem_r, var out, Cond::Eq, block.succ1, stub1);
+                    if clear_ymm_ft {
+                        self.vzeroupper_if_needed(var mem_r, var out);
+                    }
+                } else {
+                    self.jcc_to(var mem_r, var out, Cond::Ne, block.succ0, stub0);
+                    if block.succ1 != following {
+                        self.jump_to(var mem_r, var out, block.succ1, stub1);
+                    } else if clear_ymm_ft {
+                        self.vzeroupper_if_needed(var mem_r, var out);
+                    }
                 }
             }
         },

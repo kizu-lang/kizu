@@ -2182,3 +2182,114 @@ test "x86-64 frame slot cache eliminates redundant 16-byte reload after store" {
         testing::expect(!has_hex(bytes, 0, mem::len(bytes), "c5f9280424"));
     }
 }
+
+test "x86_loop_head_align16 aligns inner scalar loop even within a single 64-byte line" {
+    region mem_r(mem::page_backing()) {
+        var syms = new_sym_table(var mem_r);
+        var obj = code_object(var mem_r, var syms);
+        obj.begin_function(var mem_r, 1);
+        fill(var mem_r, var obj, 25);
+        obj.x86_loop_head_align16(var mem_r, 0, 15);
+        obj.place_block(0);
+        fill(var mem_r, var obj, 30);
+        obj.x86_jump(var mem_r, 5, 0, false);
+        obj.x86_bare(var mem_r, X86Op::Ret);
+        obj.end_function(var mem_r);
+        var want = string::new(var mem_r);
+        fill_hex(var mem_r, var want, 25);
+        want.append_bytes(var mem_r, "0f1f8000000000");
+        fill_hex(var mem_r, var want, 30);
+        want.append_bytes(var mem_r, "75e0c3");
+        let want_hex = want.as_bytes();
+        expect_code(var mem_r, var obj, want_hex);
+    }
+}
+
+test "plan_ymm_vzeroupper keeps scalar probe loop clean when outer loop contains inner ymm loop" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b_entry = func.add_block(var mem_r);
+        let b_probe = func.add_block(var mem_r);
+        let b_ymm = func.add_block(var mem_r);
+        let b_ymm_latch = func.add_block(var mem_r);
+        let b_scalar = func.add_block(var mem_r);
+        let b_next = func.add_block(var mem_r);
+        let b_ret = func.add_block(var mem_r);
+
+        let ptr = func.new_vreg();
+        let len = func.new_vreg();
+        let cnt = func.new_vreg();
+        var m0 = blank(MOp::Mov);
+        m0.rd = ptr;
+        m0.rn = 0;
+        func.emit(var mem_r, b_entry, m0);
+        var m1 = blank(MOp::Mov);
+        m1.rd = len;
+        m1.rn = 1;
+        func.emit(var mem_r, b_entry, m1);
+        var m2 = blank(MOp::Mov);
+        m2.rd = cnt;
+        m2.rn = 2;
+        func.emit(var mem_r, b_entry, m2);
+        func.end(b_entry, Term::Jump, Cond::Eq, reg_none(), b_probe, -1);
+
+        var cmp_len = blank(MOp::CmpImm);
+        cmp_len.rn = len;
+        cmp_len.imm = 32;
+        func.emit(var mem_r, b_probe, cmp_len);
+        func.end(b_probe, Term::Flags, Cond::Lt, reg_none(), b_scalar, b_ymm);
+
+        let v0 = func.new_ymm(var mem_r);
+        var pld = blank(MOp::PackedLoad);
+        pld.rd = v0;
+        pld.rn = ptr;
+        pld.width = 32;
+        func.emit(var mem_r, b_ymm, pld);
+        let bm = func.new_vreg();
+        var pbm = blank(MOp::PackedBitmask);
+        pbm.rd = bm;
+        pbm.rn = v0;
+        pbm.width = 32;
+        func.emit(var mem_r, b_ymm, pbm);
+        func.end(b_ymm, Term::Zero, Cond::Eq, bm, b_scalar, b_ymm_latch);
+
+        var dec_len = blank(MOp::SubImm);
+        dec_len.rd = len;
+        dec_len.rn = len;
+        dec_len.imm = 32;
+        func.emit(var mem_r, b_ymm_latch, dec_len);
+        var cmp_rem = blank(MOp::CmpImm);
+        cmp_rem.rn = len;
+        cmp_rem.imm = 32;
+        func.emit(var mem_r, b_ymm_latch, cmp_rem);
+        func.end(b_ymm_latch, Term::Flags, Cond::Ge, reg_none(), b_ymm, b_scalar);
+
+        var add_s = blank(MOp::AddImm);
+        add_s.rd = cnt;
+        add_s.rn = cnt;
+        add_s.imm = -1;
+        func.emit(var mem_r, b_scalar, add_s);
+        func.end(b_scalar, Term::Zero, Cond::Eq, cnt, b_ret, b_next);
+
+        func.end(b_next, Term::Jump, Cond::Eq, reg_none(), b_probe, -1);
+
+        var mret = blank(MOp::Mov);
+        mret.rd = 0;
+        mret.rn = cnt;
+        func.emit(var mem_r, b_ret, mret);
+        func.ret_words = 1;
+        func.end(b_ret, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        let allocation = allocate_for_frame(var mem_r, var func, Arch::Amd64, empty_sym(), true, false, true, true);
+        let tables = plan_jump_tables(var mem_r, func, allocation.order, true);
+        var plan = array::new<i64>(var mem_r);
+        plan_ymm_vzeroupper(var mem_r, func, allocation.order, tables, var plan);
+        testing::expect_equal<i64>(0, plan.get_or_panic(b_entry));
+        testing::expect_equal<i64>(0, plan.get_or_panic(b_probe));
+        testing::expect_equal<i64>(0, plan.get_or_panic(b_scalar));
+        testing::expect_equal<i64>(0, plan.get_or_panic(b_next));
+        testing::expect_equal<i64>(0, plan.get_or_panic(b_ret));
+        testing::expect((plan.get_or_panic(b_ymm) & 24) != 0);
+        testing::expect((plan.get_or_panic(b_ymm_latch) & 40) != 0);
+    }
+}
