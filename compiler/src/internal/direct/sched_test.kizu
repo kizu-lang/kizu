@@ -1,0 +1,439 @@
+import std::array;
+import std::mem;
+import std::testing;
+
+fn sched_test_block(var mem_r: mem::Region, var func: MFunction) -> i64 {
+    let id = func.blocks.len();
+    var insts = array::new<MInst>(var mem_r);
+    func.blocks.push(var mem_r, MBlock {
+        insts: move insts,
+        term: Term::Return,
+        cond: Cond::Eq,
+        treg: reg_none(),
+        succ0: 0 - 1,
+        succ1: 0 - 1,
+        cold: false,
+        loc_id: 0
+    });
+    return id;
+}
+
+test "scheduler hoists independent load above arithmetic chain" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        func.ret_words = 1;
+        let b = sched_test_block(var mem_r, var func);
+        if func.blocks.at_mut(b) |blk| {
+            var add1 = blank(MOp::Add);
+            add1.rd = 1;
+            add1.rn = 1;
+            add1.rm = 2;
+            blk.insts.push(var mem_r, add1);
+
+            var ld = blank(MOp::Load);
+            ld.rd = 3;
+            ld.rn = 4;
+            ld.imm = 0;
+            ld.width = 8;
+            blk.insts.push(var mem_r, ld);
+
+            var add2 = blank(MOp::Add);
+            add2.rd = 0;
+            add2.rn = 1;
+            add2.rm = 3;
+            blk.insts.push(var mem_r, add2);
+        }
+        schedule_function(var mem_r, var func, Arch::Arm64, true);
+        if func.blocks.at(b) |blk| {
+            testing::expect_equal<i64>(3, blk.insts.len());
+            testing::expect(blk.insts.get_or_panic(0).op == MOp::Load);
+            testing::expect(blk.insts.get_or_panic(1).op == MOp::Add);
+            testing::expect(blk.insts.get_or_panic(2).op == MOp::Add);
+            testing::expect_equal<i64>(0, blk.insts.get_or_panic(2).rd);
+        }
+    }
+}
+
+test "scheduler respects general pointer store-load aliasing" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        func.ret_words = 1;
+        let b = sched_test_block(var mem_r, var func);
+        if func.blocks.at_mut(b) |blk| {
+            var st = blank(MOp::Store);
+            st.rd = 1;
+            st.rn = 2;
+            st.imm = 0;
+            st.width = 8;
+            blk.insts.push(var mem_r, st);
+
+            var ld = blank(MOp::Load);
+            ld.rd = 0;
+            ld.rn = 3;
+            ld.imm = 0;
+            ld.width = 8;
+            blk.insts.push(var mem_r, ld);
+        }
+        schedule_function(var mem_r, var func, Arch::Arm64, true);
+        if func.blocks.at(b) |blk| {
+            testing::expect(blk.insts.get_or_panic(0).op == MOp::Store);
+            testing::expect(blk.insts.get_or_panic(1).op == MOp::Load);
+        }
+    }
+}
+
+test "scheduler breaks local anti-dependencies and pairs adjacent loads on arm64" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        func.ret_words = 0;
+        let b = sched_test_block(var mem_r, var func);
+        if func.blocks.at_mut(b) |blk| {
+            var ld0 = blank(MOp::Load);
+            ld0.rd = 57;
+            ld0.rn = 20;
+            ld0.imm = 0;
+            ld0.width = 8;
+            blk.insts.push(var mem_r, ld0);
+
+            var sub0 = blank(MOp::FBin);
+            sub0.imm = float_sub();
+            sub0.rd = 52;
+            sub0.rn = 57;
+            sub0.rm = 52;
+            blk.insts.push(var mem_r, sub0);
+
+            var ld1 = blank(MOp::Load);
+            ld1.rd = 57;
+            ld1.rn = 20;
+            ld1.imm = 8;
+            ld1.width = 8;
+            blk.insts.push(var mem_r, ld1);
+
+            var sub1 = blank(MOp::FBin);
+            sub1.imm = float_sub();
+            sub1.rd = 53;
+            sub1.rn = 57;
+            sub1.rm = 53;
+            blk.insts.push(var mem_r, sub1);
+        }
+        schedule_function(var mem_r, var func, Arch::Arm64, true);
+        if func.blocks.at(b) |blk| {
+            testing::expect_equal<i64>(4, blk.insts.len());
+            testing::expect(blk.insts.get_or_panic(0).op == MOp::Load);
+            testing::expect(blk.insts.get_or_panic(1).op == MOp::Load);
+            testing::expect(blk.insts.get_or_panic(0).rd != blk.insts.get_or_panic(1).rd);
+            testing::expect(blk.insts.get_or_panic(2).op == MOp::FBin);
+            testing::expect(blk.insts.get_or_panic(3).op == MOp::FBin);
+        }
+    }
+}
+
+test "scheduler preserves flags producer before Flags terminator" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = sched_test_block(var mem_r, var func);
+        let b1 = sched_test_block(var mem_r, var func);
+        if func.blocks.at_mut(b0) |blk| {
+            blk.term = Term::Flags;
+            blk.cond = Cond::Lt;
+            blk.succ0 = b1;
+            blk.succ1 = b1;
+
+            var add1 = blank(MOp::Add);
+            add1.rd = 1;
+            add1.rn = 1;
+            add1.rm = 2;
+            blk.insts.push(var mem_r, add1);
+
+            var cmp = blank(MOp::Cmp);
+            cmp.rn = 1;
+            cmp.rm = 3;
+            blk.insts.push(var mem_r, cmp);
+        }
+        schedule_function(var mem_r, var func, Arch::Amd64, true);
+        if func.blocks.at(b0) |blk| {
+            testing::expect(blk.insts.get_or_panic(0).op == MOp::Add);
+            testing::expect(blk.insts.get_or_panic(1).op == MOp::Cmp);
+        }
+    }
+}
+
+test "scheduler preserves adjacent pairable loads on arm64" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b = sched_test_block(var mem_r, var func);
+        if func.blocks.at_mut(b) |blk| {
+            var u0 = blank(MOp::PackedFMAdd);
+            u0.rd = 52;
+            u0.rn = 46;
+            u0.rm = 47;
+            u0.ra = 52;
+            u0.vec = 2;
+            blk.insts.push(var mem_r, u0);
+
+            var u1 = blank(MOp::PackedFMAdd);
+            u1.rd = 53;
+            u1.rn = 46;
+            u1.rm = 32;
+            u1.ra = 53;
+            u1.vec = 2;
+            blk.insts.push(var mem_r, u1);
+
+            var ld0 = blank(MOp::PackedLoad);
+            ld0.rd = 47;
+            ld0.rn = 5;
+            ld0.imm = 64;
+            ld0.width = 16;
+            blk.insts.push(var mem_r, ld0);
+
+            var ld1 = blank(MOp::PackedLoad);
+            ld1.rd = 32;
+            ld1.rn = 5;
+            ld1.imm = 80;
+            ld1.width = 16;
+            blk.insts.push(var mem_r, ld1);
+        }
+        schedule_function(var mem_r, var func, Arch::Arm64, false);
+        if func.blocks.at(b) |blk| {
+            testing::expect_equal<i64>(4, blk.insts.len());
+            testing::expect(blk.insts.get_or_panic(2).op == MOp::PackedLoad);
+            testing::expect(blk.insts.get_or_panic(3).op == MOp::PackedLoad);
+        }
+    }
+}
+
+test "scheduler preserves arm64 8-byte copy runs for ldp stp fusion" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b = sched_test_block(var mem_r, var func);
+        if func.blocks.at_mut(b) |blk| {
+            for 0..4 |k| {
+                var ld = blank(MOp::Load);
+                ld.rd = 8;
+                ld.rn = 21;
+                ld.imm = k * 8;
+                ld.width = 8;
+                blk.insts.push(var mem_r, ld);
+
+                var st = blank(MOp::Store);
+                st.rd = 8;
+                st.rn = reg_frame();
+                st.slot = 0;
+                st.imm = k * 8;
+                st.width = 8;
+                blk.insts.push(var mem_r, st);
+            }
+        }
+        schedule_function(var mem_r, var func, Arch::Arm64, true);
+        if func.blocks.at(b) |blk| {
+            testing::expect_equal<i64>(8, blk.insts.len());
+            for 0..8 |i| {
+                testing::expect_equal<i64>(8, blk.insts.get_or_panic(i).rd);
+            }
+        }
+    }
+}
+
+test "sink_checked_fallback_chains moves trap-checked fallback out of hot jump" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = sched_test_block(var mem_r, var func);
+        let b_fast = sched_test_block(var mem_r, var func);
+        let b_slow = sched_test_block(var mem_r, var func);
+        let b_join = sched_test_block(var mem_r, var func);
+        let b_trap = sched_test_block(var mem_r, var func);
+        if func.blocks.at_mut(b0) |blk| {
+            blk.term = Term::NonZero;
+            blk.treg = 0;
+            blk.succ0 = b_fast;
+            blk.succ1 = b_slow;
+        }
+        if func.blocks.at_mut(b_fast) |blk| {
+            blk.term = Term::Jump;
+            blk.succ0 = b_join;
+        }
+        if func.blocks.at_mut(b_slow) |blk| {
+            blk.term = Term::Flags;
+            blk.cond = Cond::Hs;
+            blk.succ0 = b_trap;
+            blk.succ1 = b_join;
+        }
+        if func.blocks.at_mut(b_join) |blk| {
+            blk.term = Term::Return;
+        }
+        if func.blocks.at_mut(b_trap) |blk| {
+            blk.term = Term::Stop;
+            blk.cold = true;
+        }
+        var cold = array::new<bool>(var mem_r);
+        cold.push(var mem_r, false);
+        cold.push(var mem_r, false);
+        cold.push(var mem_r, false);
+        cold.push(var mem_r, false);
+        cold.push(var mem_r, true);
+        var depth = array::new<i64>(var mem_r);
+        depth.push(var mem_r, 1);
+        depth.push(var mem_r, 1);
+        depth.push(var mem_r, 1);
+        depth.push(var mem_r, 1);
+        depth.push(var mem_r, 0);
+        var order = array::new<i64>(var mem_r);
+        order.push(var mem_r, b0);
+        order.push(var mem_r, b_fast);
+        order.push(var mem_r, b_slow);
+        order.push(var mem_r, b_join);
+        order.push(var mem_r, b_trap);
+        sink_checked_fallback_chains(var mem_r, func, cold, depth, var order);
+        testing::expect_equal<i64>(b0, order.get_or_panic(0));
+        testing::expect_equal<i64>(b_fast, order.get_or_panic(1));
+        testing::expect_equal<i64>(b_join, order.get_or_panic(2));
+        testing::expect_equal<i64>(b_slow, order.get_or_panic(3));
+        testing::expect_equal<i64>(b_trap, order.get_or_panic(4));
+    }
+}
+
+test "improve_fallthrough_layout eliminates branch over branch inside deferred partition" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b_entry = sched_test_block(var mem_r, var func);
+        let b_def = sched_test_block(var mem_r, var func);
+        let b_head = sched_test_block(var mem_r, var func);
+        let b_leaf = sched_test_block(var mem_r, var func);
+        let b_latch = sched_test_block(var mem_r, var func);
+        let b_ret = sched_test_block(var mem_r, var func);
+        if func.blocks.at_mut(b_entry) |blk| {
+            blk.term = Term::NonZero;
+            blk.treg = 0;
+            blk.succ0 = b_def;
+            blk.succ1 = b_ret;
+        }
+        if func.blocks.at_mut(b_def) |blk| {
+            blk.term = Term::NonZero;
+            blk.treg = 19;
+            blk.succ0 = b_latch;
+            blk.succ1 = b_ret;
+        }
+        if func.blocks.at_mut(b_head) |blk| {
+            blk.term = Term::NonZero;
+            blk.treg = 0;
+            blk.succ0 = b_def;
+            blk.succ1 = b_leaf;
+        }
+        if func.blocks.at_mut(b_leaf) |blk| {
+            blk.term = Term::NonZero;
+            blk.treg = 19;
+            blk.succ0 = b_latch;
+            blk.succ1 = b_ret;
+        }
+        if func.blocks.at_mut(b_latch) |blk| {
+            blk.term = Term::Jump;
+            blk.succ0 = b_head;
+        }
+        if func.blocks.at_mut(b_ret) |blk| {
+            blk.term = Term::Return;
+        }
+        var cold = array::new<bool>(var mem_r);
+        var depth = array::new<i64>(var mem_r);
+        var members = array::new<bool>(var mem_r);
+        for 0..6 |i| {
+            cold.push(var mem_r, false);
+            depth.push(var mem_r, 0);
+            members.push(var mem_r, i >= 1);
+        }
+        var order = array::new<i64>(var mem_r);
+        order.push(var mem_r, b_entry);
+        order.push(var mem_r, b_def);
+        order.push(var mem_r, b_head);
+        order.push(var mem_r, b_leaf);
+        order.push(var mem_r, b_latch);
+        order.push(var mem_r, b_ret);
+        improve_fallthrough_layout(var mem_r, func, cold, depth, var order, b_def, members);
+        testing::expect_equal<i64>(b_entry, order.get_or_panic(0));
+        testing::expect_equal<i64>(b_def, order.get_or_panic(1));
+        testing::expect_equal<i64>(b_latch, order.get_or_panic(2));
+        testing::expect_equal<i64>(b_head, order.get_or_panic(3));
+        testing::expect_equal<i64>(b_leaf, order.get_or_panic(4));
+        testing::expect_equal<i64>(b_ret, order.get_or_panic(5));
+    }
+}
+
+test "scheduler keeps scratch0 live range out of arm64 copy runs" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b = sched_test_block(var mem_r, var func);
+        if func.blocks.at_mut(b) |blk| {
+            for 0..2 |k| {
+                var ld = blank(MOp::Load);
+                ld.rd = 9;
+                ld.rn = reg_frame();
+                ld.slot = 0;
+                ld.imm = k * 8;
+                ld.width = 8;
+                blk.insts.push(var mem_r, ld);
+
+                var st = blank(MOp::Store);
+                st.rd = 9;
+                st.rn = 21;
+                st.imm = 16 + k * 8;
+                st.width = 8;
+                blk.insts.push(var mem_r, st);
+            }
+            var tag = blank(MOp::MovImm);
+            tag.rd = scratch0();
+            tag.imm = 1;
+            blk.insts.push(var mem_r, tag);
+
+            var tag_st = blank(MOp::Store);
+            tag_st.rd = scratch0();
+            tag_st.rn = 21;
+            tag_st.imm = 0;
+            tag_st.width = 1;
+            blk.insts.push(var mem_r, tag_st);
+        }
+        schedule_function(var mem_r, var func, Arch::Arm64, true);
+        if func.blocks.at(b) |blk| {
+            testing::expect_equal<i64>(6, blk.insts.len());
+            testing::expect(blk.insts.get_or_panic(4).op == MOp::MovImm);
+            testing::expect_equal<i64>(scratch0(), blk.insts.get_or_panic(4).rd);
+            testing::expect(blk.insts.get_or_panic(5).op == MOp::Store);
+            testing::expect_equal<i64>(scratch0(), blk.insts.get_or_panic(5).rd);
+        }
+    }
+}
+
+test "scheduler does not hoist arm64 vector scratch load across PackedReduce" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b = sched_test_block(var mem_r, var func);
+        if func.blocks.at_mut(b) |blk| {
+            var red = blank(MOp::PackedReduce);
+            red.rd = 9;
+            red.rn = 52;
+            red.width = 4;
+            red.vec = 16;
+            blk.insts.push(var mem_r, red);
+
+            var ld = blank(MOp::PackedLoad);
+            ld.rd = 48;
+            ld.rn = reg_frame();
+            ld.slot = 0;
+            ld.width = 16;
+            blk.insts.push(var mem_r, ld);
+
+            var dot = blank(MOp::PackedSDot);
+            dot.rd = 52;
+            dot.rn = 48;
+            dot.rm = 53;
+            dot.ra = 52;
+            dot.width = 16;
+            blk.insts.push(var mem_r, dot);
+        }
+        schedule_function(var mem_r, var func, Arch::Arm64, true);
+        if func.blocks.at(b) |blk| {
+            testing::expect_equal<i64>(3, blk.insts.len());
+            testing::expect(blk.insts.get_or_panic(0).op == MOp::PackedReduce);
+            testing::expect(blk.insts.get_or_panic(1).op == MOp::PackedLoad);
+            testing::expect(blk.insts.get_or_panic(2).op == MOp::PackedSDot);
+        }
+    }
+}

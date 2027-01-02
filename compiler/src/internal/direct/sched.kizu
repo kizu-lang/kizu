@@ -1,0 +1,1055 @@
+import std::array;
+import std::mem;
+
+fn sched_reg_bit(reg: i64) -> i64 {
+    if reg >= 0 and reg < 64 {
+        return 1 << reg;
+    }
+    return 0;
+}
+
+fn sched_reads_mask(inst: MInst) -> i64 {
+    let t = mop_traits(inst.op);
+    return match t.reg_reads {
+        None => 0,
+        Rn => sched_reg_bit(inst.rn),
+        RnRm => sched_reg_bit(inst.rn) | sched_reg_bit(inst.rm),
+        RnRmRa => sched_reg_bit(inst.rn) | sched_reg_bit(inst.rm) | sched_reg_bit(inst.ra),
+        RnRmRaRx => sched_reg_bit(inst.rn) | sched_reg_bit(inst.rm) | sched_reg_bit(inst.ra) | sched_reg_bit(inst.rx),
+        RdRn => sched_reg_bit(inst.rd) | sched_reg_bit(inst.rn),
+        RdRnRm => sched_reg_bit(inst.rd) | sched_reg_bit(inst.rn) | sched_reg_bit(inst.rm),
+        AtomicSpecial => sched_reg_bit(inst.rn) | sched_reg_bit(inst.rm) | sched_reg_bit(inst.ra),
+        ParCopySpecial => 0,
+    };
+}
+
+fn sched_writes_mask(inst: MInst) -> i64 {
+    let t = mop_traits(inst.op);
+    if t.writes_rd {
+        return sched_reg_bit(inst.rd);
+    }
+    return 0;
+}
+
+fn sched_mem_needs_saddr(inst: MInst) -> bool {
+    if inst.rn == reg_frame() or inst.rn == reg_inarg() {
+        return true;
+    }
+    let w = if inst.width > 0 { inst.width } else { 8 };
+    let off = inst.imm;
+    if off >= 0 and off % w == 0 and off / w < 4096 {
+        return false;
+    }
+    if off >= 0 - 256 and off < 256 {
+        return false;
+    }
+    return true;
+}
+
+fn sched_implicit_writes(inst: MInst, arch: Arch) -> i64 {
+    if is_x86(arch) {
+        return 0;
+    }
+    var mask = 0;
+    let saddr = sched_reg_bit(scratch_addr());
+    let s0 = sched_reg_bit(scratch0());
+    let v16 = sched_reg_bit(first_arg_float_reg() + 16);
+    let v17 = sched_reg_bit(first_arg_float_reg() + 17);
+    let v18 = sched_reg_bit(first_arg_float_reg() + 18);
+    let v19 = sched_reg_bit(first_arg_float_reg() + 19);
+    let vsc = v16 | v17 | v18 | v19;
+    match inst.op {
+        MovImm => {
+            if is_float_reg(inst.rd) {
+                mask = mask | saddr;
+            }
+        },
+        AddImm => {
+            if inst.imm >= 4096 or inst.imm <= 0 - 4096 {
+                mask = mask | saddr;
+            }
+        },
+        SubImm => {
+            if inst.imm >= 4096 or inst.imm <= 0 - 4096 {
+                mask = mask | saddr;
+            }
+        },
+        CmpImm => {
+            if inst.rn == reg_zr() or inst.imm >= 4096 or inst.imm <= 0 - 4096 {
+                mask = mask | saddr;
+            }
+        },
+        CmnImm => {
+            if inst.rn == reg_zr() or inst.imm >= 4096 or inst.imm <= 0 - 4096 {
+                mask = mask | saddr;
+            }
+        },
+        TstImm => { mask = mask | saddr; },
+        FrameAddr => { mask = mask | saddr; },
+        Rol => { mask = mask | saddr; },
+        Blsi => { mask = mask | saddr; },
+        Blsr => { mask = mask | saddr; },
+        Load => {
+            if sched_mem_needs_saddr(inst) {
+                mask = mask | saddr;
+            }
+        },
+        Store => {
+            if sched_mem_needs_saddr(inst) {
+                mask = mask | saddr;
+            }
+        },
+        LoadIdx => { mask = mask | saddr; },
+        StoreIdx => { mask = mask | saddr; },
+        FBinMem => { mask = mask | saddr; },
+        FBinMemIdx => { mask = mask | saddr; },
+        PackedLoad => {
+            if sched_mem_needs_saddr(inst) {
+                mask = mask | saddr;
+            }
+        },
+        PackedLoadF64 => {
+            if sched_mem_needs_saddr(inst) {
+                mask = mask | saddr;
+            }
+        },
+        PackedLoadWiden => { mask = mask | saddr; },
+        PackedLoadI8ToF32 => { mask = mask | saddr; },
+        PackedStore => {
+            if sched_mem_needs_saddr(inst) {
+                mask = mask | saddr;
+            }
+        },
+        PackedStoreNarrow => { mask = mask | saddr | v17; },
+        PackedBroadcastLoad => { mask = mask | s0 | saddr; },
+        PackF64 => { mask = mask | v17 | v18; },
+        PackedFBin => { mask = mask | v17; },
+        PackedFMAdd => {
+            if inst.rd != inst.ra {
+                mask = mask | v17;
+            }
+        },
+        PackedBitmask => { mask = mask | v17; },
+        PackedMaskTest => { mask = mask | v16; },
+        PackedF64ToI32 => { mask = mask | v17 | v18; },
+        PackedFReduceAdd => { mask = mask | v16 | v17; },
+        PackedReduce => { mask = mask | v16 | v17; },
+        PackedSDot => { mask = mask | v17; },
+        PackedUDot => { mask = mask | v17; },
+        Popcnt => { mask = mask | v16; },
+        CSel => {
+            if is_float_reg(inst.rd) or is_float_reg(inst.rn) or is_float_reg(inst.rm) {
+                mask = mask | vsc;
+            }
+        },
+        FSelect => { mask = mask | vsc; },
+        FBin => {
+            if !is_float_reg(inst.rd) or !is_float_reg(inst.rn) or !is_float_reg(inst.rm) {
+                mask = mask | vsc;
+            }
+        },
+        FUn => {
+            if !is_float_reg(inst.rd) or !is_float_reg(inst.rn) {
+                mask = mask | vsc;
+            }
+        },
+        FMAdd => {
+            if !is_float_reg(inst.rd) or !is_float_reg(inst.rn) or !is_float_reg(inst.rm) or !is_float_reg(inst.ra) {
+                mask = mask | vsc;
+            }
+        },
+        FCmp => {
+            if !is_float_reg(inst.rn) or (inst.rm >= 0 and inst.rm != reg_zr() and !is_float_reg(inst.rm)) {
+                mask = mask | vsc;
+            }
+        },
+        FCvt => {
+            if !is_float_reg(inst.rd) or !is_float_reg(inst.rn) {
+                mask = mask | vsc;
+            }
+        },
+        FToInt => {
+            if !is_float_reg(inst.rn) {
+                mask = mask | vsc;
+            }
+        },
+        IntToF => {
+            if !is_float_reg(inst.rd) {
+                mask = mask | vsc;
+            }
+        },
+        _ => {},
+    }
+    return mask;
+}
+
+fn sched_writes_flags(inst: MInst, arch: Arch) -> bool {
+    let t = mop_traits(inst.op);
+    if t.sets_flags {
+        return true;
+    }
+    if inst.op == MOp::AddCarryVal or inst.op == MOp::AddCarryOut or
+        inst.op == MOp::SubBorrowVal or inst.op == MOp::SubBorrowOut {
+        return true;
+    }
+    if is_x86(arch) {
+        return clobbers_flags(inst);
+    }
+    return false;
+}
+
+fn sched_reads_flags(inst: MInst) -> bool {
+    return mop_traits(inst.op).reads_flags;
+}
+
+fn sched_is_barrier(inst: MInst, arch: Arch) -> bool {
+    if inst.volatile {
+        return true;
+    }
+    let t = mop_traits(inst.op);
+    if t.is_barrier_or_call or t.vector_class == 1 {
+        return true;
+    }
+    match inst.op {
+        FArg => return true,
+        FRet => return true,
+        CopyToFrame => return true,
+        CtBarrier => return true,
+        AddCarryVal => return true,
+        AddCarryOut => return true,
+        SubBorrowVal => return true,
+        SubBorrowOut => return true,
+        SDiv => {
+            if inst.division_may_trap or is_x86(arch) {
+                return true;
+            }
+        },
+        UDiv => {
+            if inst.division_may_trap or is_x86(arch) {
+                return true;
+            }
+        },
+        _ => {},
+    }
+    let touched = sched_reads_mask(inst) | sched_writes_mask(inst);
+    let fixed_special = sched_reg_bit(29) | sched_reg_bit(30) | sched_reg_bit(reg_sp()) |
+        sched_reg_bit(scratch0()) | sched_reg_bit(scratch1());
+    if (touched & fixed_special) != 0 {
+        return true;
+    }
+    if !is_x86(arch) {
+        let arm64_vscratch = sched_reg_bit(48) | sched_reg_bit(49) | sched_reg_bit(50) | sched_reg_bit(51);
+        if (touched & arm64_vscratch) != 0 {
+            return true;
+        }
+    }
+    if inst.rn == reg_inarg() or inst.rm == reg_inarg() or inst.ra == reg_inarg() {
+        return true;
+    }
+    if is_x86(arch) {
+        match inst.op {
+            SMulH => return true,
+            UMulH => return true,
+            Lsl => return true,
+            Lsr => return true,
+            Asr => return true,
+            Ror => return true,
+            Rol => return true,
+            FToInt => return true,
+            IntToF => return true,
+            PackedMaskTest => return true,
+            PackedBitmask => return true,
+            PackedReduce => return true,
+            PackedFReduceAdd => return true,
+            PackedSelect => return true,
+            PackedLoadWiden => return true,
+            PackedStoreNarrow => return true,
+            PackedF64ToI32 => return true,
+            PackedI32ToF64 => return true,
+            PackedI8ToF32 => return true,
+            PackedLoadI8ToF32 => return true,
+            PackedI32ToF32 => return true,
+            PackedSDot => return true,
+            PackedUDot => return true,
+            _ => {},
+        }
+        let x86_scratch = sched_reg_bit(8) | sched_reg_bit(scratch0()) | sched_reg_bit(scratch1()) |
+            sched_reg_bit(54) | sched_reg_bit(55);
+        if (touched & x86_scratch) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn sched_latency(inst: MInst) -> i64 {
+    let t = mop_traits(inst.op);
+    if t.reads_mem {
+        return 4;
+    }
+    return match inst.op {
+        SDiv => 10,
+        UDiv => 10,
+        PackedFSqrt => 10,
+        FUn => if inst.imm == float_sqrt() { 10 } else { 3 },
+        FBin => if inst.imm == float_div() { 10 } else { 3 },
+        PackedFBin => if inst.imm == float_div() { 10 } else { 3 },
+        FMAdd => 4,
+        PackedFMAdd => 4,
+        PackedFMAddBcast => 4,
+        Mul => 3,
+        MAdd => 3,
+        MSub => 3,
+        SMulH => 3,
+        UMulH => 3,
+        FCvt => 3,
+        FToInt => 3,
+        IntToF => 3,
+        PackedI32ToF64 => 3,
+        PackedF64ToI32 => 3,
+        PackedI8ToF32 => 3,
+        PackedI32ToF32 => 3,
+        PackedSDot => 3,
+        PackedUDot => 3,
+        Popcnt => 3,
+        _ => 1,
+    };
+}
+
+fn sched_mem_kind(inst: MInst, escaped_slots: array::Array<bool>) -> i64 {
+    let t = mop_traits(inst.op);
+    if !t.reads_mem and !t.writes_mem {
+        return 0;
+    }
+    let is_frame = inst.rn == reg_frame() and inst.slot >= 0 and inst.slot < escaped_slots.len() and
+        !escaped_slots.get_or_panic(inst.slot) and inst.rm < 0;
+    if t.reads_mem and !t.writes_mem {
+        if is_frame {
+            return 1;
+        }
+        return 3;
+    }
+    if t.writes_mem and !t.reads_mem {
+        if is_frame {
+            return 2;
+        }
+        return 4;
+    }
+    return 4;
+}
+
+fn sched_mem_dep(
+    kind_a: i64, slot_a: i64, off_a: i64, w_a: i64,
+    kind_b: i64, slot_b: i64, off_b: i64, w_b: i64
+) -> i64 {
+    if kind_a == 0 or kind_b == 0 {
+        return 0 - 1;
+    }
+    if (kind_a == 1 or kind_a == 3) and (kind_b == 1 or kind_b == 3) {
+        return 0 - 1;
+    }
+    let frame_a = kind_a == 1 or kind_a == 2;
+    let frame_b = kind_b == 1 or kind_b == 2;
+    if frame_a != frame_b {
+        return 0 - 1;
+    }
+    if frame_a and frame_b {
+        if slot_a != slot_b {
+            return 0 - 1;
+        }
+        if w_a > 0 and w_b > 0 and (off_a + w_a <= off_b or off_b + w_b <= off_a) {
+            return 0 - 1;
+        }
+        if kind_a == 2 and kind_b == 1 {
+            return 4;
+        }
+        return 0;
+    }
+    if kind_a == 4 and kind_b == 3 {
+        return 1;
+    }
+    return 0;
+}
+
+fn sched_inst_liveness_rw(inst: MInst, func: MFunction, arch: Arch, has_farg: bool, var reads_out: i64, var writes_out: i64) -> void {
+    if inst.op == MOp::ParCopy {
+        var r = 0;
+        var w = 0;
+        for 0..inst.imm |ci| {
+            let copy = func.copies.get_or_panic(inst.slot + ci);
+            if !copy.src_imm {
+                r = r | sched_reg_bit(copy.src);
+            }
+            w = w | sched_reg_bit(copy.dst);
+        }
+        reads_out = r;
+        writes_out = w;
+        return;
+    }
+    if inst.op == MOp::Call or inst.op == MOp::CallReg {
+        let gp_args = if is_x86(arch) {
+            if arch == Arch::Amd64Windows { 0x0F } else { 0x13F }
+        } else {
+            0x1FF
+        };
+        var fp_args = 0;
+        if has_farg {
+            fp_args = if is_x86(arch) {
+                if arch == Arch::Amd64Windows { 0xF << first_arg_float_reg() } else { 0xFF << first_arg_float_reg() }
+            } else {
+                0xFF << first_arg_float_reg()
+            };
+        }
+        var r = gp_args | fp_args;
+        if inst.op == MOp::CallReg {
+            r = r | sched_reg_bit(inst.rn);
+        }
+        if inst.ra != reg_none() {
+            r = r | sched_reg_bit(inst.ra);
+        }
+        var w = 0;
+        if is_x86(arch) {
+            w = 0x7FFFF;
+            if arch == Arch::Amd64Windows {
+                w = w | (0x3F << first_arg_float_reg()) | (0x3FFF << (first_float_reg() + 10));
+            } else {
+                w = w | (0xFFFFFFFF << first_arg_float_reg());
+            }
+        } else {
+            w = 0x7FFFF | (0xFF << first_arg_float_reg()) | (0xFFFF << (first_float_reg() + 8));
+        }
+        reads_out = r;
+        writes_out = w;
+        return;
+    }
+    if inst.op == MOp::FArg {
+        reads_out = sched_reg_bit(inst.rn);
+        writes_out = sched_reg_bit(first_arg_float_reg() + inst.imm);
+        return;
+    }
+    if inst.op == MOp::FRet {
+        reads_out = sched_reg_bit(first_arg_float_reg() + inst.imm);
+        writes_out = sched_reg_bit(inst.rd);
+        return;
+    }
+    reads_out = sched_reads_mask(inst);
+    writes_out = sched_writes_mask(inst) | sched_implicit_writes(inst, arch);
+    return;
+}
+
+fn sched_func_has_farg(func: MFunction) -> bool {
+    var bi = 0;
+    while func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            ii = ii + 1;
+            if inst.op == MOp::FArg {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn sched_compute_liveness(var mem_r: mem::Region, func: MFunction, arch: Arch, var live_out: array::Array<i64>) -> void {
+    let nblocks = func.blocks.len();
+    let has_farg = sched_func_has_farg(func);
+    var live_in = array::with_capacity<i64>(var mem_r, nblocks);
+    var blk_use = array::with_capacity<i64>(var mem_r, nblocks);
+    var blk_def = array::with_capacity<i64>(var mem_r, nblocks);
+    let ret_mask = func.return_mask(arch);
+    let tail_mask = 0x1FF | (if has_farg { 0xFF << first_arg_float_reg() } else { 0 });
+    for 0..nblocks |bi| {
+        live_in.push(var mem_r, 0);
+        live_out.push(var mem_r, 0);
+        var u = 0;
+        var d = 0;
+        if func.blocks.at(bi) |block| {
+            var ii = 0;
+            while block.insts.at(ii) |inst| {
+                ii = ii + 1;
+                var ir = 0;
+                var iw = 0;
+                sched_inst_liveness_rw(inst, func, arch, has_farg, var ir, var iw);
+                u = u | (ir & (~d));
+                d = d | iw;
+            }
+            if block.term == Term::Zero or block.term == Term::NonZero {
+                u = u | (sched_reg_bit(block.treg) & (~d));
+            } else if block.term == Term::Return {
+                u = u | (ret_mask & (~d));
+            } else if block.term == Term::TailCall {
+                u = u | (tail_mask & (~d));
+            }
+        }
+        blk_use.push(var mem_r, u);
+        blk_def.push(var mem_r, d);
+    }
+    var changed = true;
+    var iters = 0;
+    while changed and iters < 64 {
+        changed = false;
+        iters = iters + 1;
+        var bi = nblocks - 1;
+        while bi >= 0 {
+            var out_m = 0;
+            if func.blocks.at(bi) |block| {
+                if block.succ0 >= 0 and block.succ0 < nblocks {
+                    out_m = out_m | live_in.get_or_panic(block.succ0);
+                }
+                if block.succ1 >= 0 and block.succ1 < nblocks {
+                    out_m = out_m | live_in.get_or_panic(block.succ1);
+                }
+                if block.term == Term::Zero or block.term == Term::NonZero {
+                    out_m = out_m | sched_reg_bit(block.treg);
+                } else if block.term == Term::Return {
+                    out_m = out_m | ret_mask;
+                } else if block.term == Term::TailCall {
+                    out_m = out_m | tail_mask;
+                }
+            }
+            let in_m = blk_use.get_or_panic(bi) | (out_m & (~blk_def.get_or_panic(bi)));
+            if out_m != live_out.get_or_panic(bi) or in_m != live_in.get_or_panic(bi) {
+                live_out[bi] = out_m;
+                live_in[bi] = in_m;
+                changed = true;
+            }
+            bi = bi - 1;
+        }
+    }
+    if changed {
+        for 0..nblocks |bi| {
+            live_out[bi] = -1;
+        }
+    }
+    return;
+}
+
+fn sched_replace_reads(var inst: MInst, old_reg: i64, new_reg: i64) -> void {
+    let t = mop_traits(inst.op);
+    match t.reg_reads {
+        None => {},
+        Rn => {
+            if inst.rn == old_reg { inst.rn = new_reg; }
+        },
+        RnRm => {
+            if inst.rn == old_reg { inst.rn = new_reg; }
+            if inst.rm == old_reg { inst.rm = new_reg; }
+        },
+        RnRmRa => {
+            if inst.rn == old_reg { inst.rn = new_reg; }
+            if inst.rm == old_reg { inst.rm = new_reg; }
+            if inst.ra == old_reg { inst.ra = new_reg; }
+        },
+        RnRmRaRx => {
+            if inst.rn == old_reg { inst.rn = new_reg; }
+            if inst.rm == old_reg { inst.rm = new_reg; }
+            if inst.ra == old_reg { inst.ra = new_reg; }
+            if inst.rx == old_reg { inst.rx = new_reg; }
+        },
+        RdRn => {
+            if inst.rd == old_reg { inst.rd = new_reg; }
+            if inst.rn == old_reg { inst.rn = new_reg; }
+        },
+        RdRnRm => {
+            if inst.rd == old_reg { inst.rd = new_reg; }
+            if inst.rn == old_reg { inst.rn = new_reg; }
+            if inst.rm == old_reg { inst.rm = new_reg; }
+        },
+        AtomicSpecial => {},
+        ParCopySpecial => {},
+    }
+    return;
+}
+
+fn sched_pick_free_arm64_reg(is_fp: bool, forbidden: i64) -> i64 {
+    if !is_fp {
+        for 9..15 |r| {
+            if (forbidden & sched_reg_bit(r)) == 0 {
+                return r;
+            }
+        }
+        return 0 - 1;
+    }
+    for 52..64 |r| {
+        if (forbidden & sched_reg_bit(r)) == 0 {
+            return r;
+        }
+    }
+    var r = 39;
+    while r >= 32 {
+        if (forbidden & sched_reg_bit(r)) == 0 {
+            return r;
+        }
+        r = r - 1;
+    }
+    return 0 - 1;
+}
+
+fn sched_is_copy_pair(ld: MInst, st: MInst) -> bool {
+    return ld.op == MOp::Load and !ld.volatile and ld.width == 8 and !is_float_reg(ld.rd) and
+        st.op == MOp::Store and !st.volatile and st.width == 8 and
+        st.rd == ld.rd and st.rn != ld.rd and ld.rn != ld.rd;
+}
+
+fn sched_is_copy_run_load(win: array::Array<MInst>, w: i64, d: i64) -> bool {
+    if d + 1 >= w {
+        return false;
+    }
+    let ld = win.get_or_panic(d);
+    let st = win.get_or_panic(d + 1);
+    if !sched_is_copy_pair(ld, st) {
+        return false;
+    }
+    if d >= 2 {
+        let pld = win.get_or_panic(d - 2);
+        let pst = win.get_or_panic(d - 1);
+        if sched_is_copy_pair(pld, pst) and pld.rd == ld.rd and
+            pld.rn == ld.rn and pld.slot == ld.slot and pld.imm + 8 == ld.imm and
+            pst.rn == st.rn and pst.slot == st.slot and pst.imm + 8 == st.imm {
+            return true;
+        }
+    }
+    if d + 3 < w {
+        let nld = win.get_or_panic(d + 2);
+        let nst = win.get_or_panic(d + 3);
+        if sched_is_copy_pair(nld, nst) and nld.rd == ld.rd and
+            nld.rn == ld.rn and nld.slot == ld.slot and ld.imm + 8 == nld.imm and
+            nst.rn == st.rn and nst.slot == st.slot and st.imm + 8 == nst.imm {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn sched_rename_window(
+    var win: array::Array<MInst>,
+    w: i64,
+    var reads_m: [64]i64,
+    var writes_m: [64]i64,
+    live_before: i64,
+    live_after: i64,
+    arch: Arch
+) -> void {
+    if is_x86(arch) or w < 4 {
+        return;
+    }
+    var window_touched = live_before | live_after;
+    for 0..w |i| {
+        window_touched = window_touched | reads_m[i] | writes_m[i];
+    }
+    var seen_before = 0;
+    for 0..w |d| {
+        let inst = win.get_or_panic(d);
+        let t = mop_traits(inst.op);
+        let r = inst.rd;
+        let rbit = sched_reg_bit(r);
+        let prior = seen_before;
+        seen_before = seen_before | reads_m[d] | writes_m[d];
+        if !t.writes_rd or r < 0 or r >= 64 or r == scratch0() or r == scratch1() or r == scratch_addr() or r == reg_sp() or r == 29 or r == 30 {
+            continue;
+        }
+        if is_float_reg(r) and r >= 48 and r <= 51 {
+            continue;
+        }
+        if (prior & rbit) == 0 {
+            continue;
+        }
+        if (reads_m[d] & rbit) != 0 or inst.op == MOp::Mov or inst.op == MOp::PackedFMAdd {
+            continue;
+        }
+        if sched_is_copy_run_load(win, w, d) {
+            continue;
+        }
+        var last_use = d;
+        var killed = false;
+        var ok = true;
+        for d + 1..w |k| {
+            let k_reads = (reads_m[k] & rbit) != 0;
+            let k_writes = (writes_m[k] & rbit) != 0;
+            if k_writes {
+                if k_reads {
+                    ok = false;
+                }
+                killed = true;
+                break;
+            }
+            if k_reads {
+                if win.get_or_panic(k).op == MOp::PackedFMAdd and win.get_or_panic(k).ra == r {
+                    ok = false;
+                    break;
+                }
+                last_use = k;
+            }
+        }
+        if !ok or last_use <= d {
+            continue;
+        }
+        if !killed and (live_after & rbit) != 0 {
+            continue;
+        }
+        let cand = sched_pick_free_arm64_reg(is_float_reg(r), window_touched);
+        if cand < 0 {
+            continue;
+        }
+        let cbit = sched_reg_bit(cand);
+        var d_inst = inst;
+        d_inst.rd = cand;
+        win[d] = d_inst;
+        writes_m[d] = (writes_m[d] & (~rbit)) | cbit;
+        for d + 1..last_use + 1 |k| {
+            if (reads_m[k] & rbit) != 0 {
+                var u = win.get_or_panic(k);
+                sched_replace_reads(var u, r, cand);
+                win[k] = u;
+                reads_m[k] = (reads_m[k] & (~rbit)) | cbit;
+            }
+        }
+        window_touched = window_touched | cbit;
+        seen_before = seen_before | cbit;
+    }
+    return;
+}
+
+fn sched_mem_pair_compatible(a: MInst, b: MInst, kind_a: i64, kind_b: i64) -> bool {
+    if kind_a == 0 or kind_a != kind_b {
+        return false;
+    }
+    if (a.op != MOp::Load and a.op != MOp::Store and a.op != MOp::PackedLoad and a.op != MOp::PackedStore) or
+        a.op != b.op {
+        return false;
+    }
+    if a.width != b.width or (a.width != 8 and a.width != 16) {
+        return false;
+    }
+    if a.rn != b.rn or a.slot != b.slot or a.rm >= 0 or b.rm >= 0 or a.signed != b.signed {
+        return false;
+    }
+    if is_float_reg(a.rd) != is_float_reg(b.rd) {
+        return false;
+    }
+    let diff = b.imm - a.imm;
+    return diff == a.width or diff == 0 - a.width;
+}
+
+fn sched_window(
+    var mem_r: mem::Region,
+    var win: array::Array<MInst>,
+    var block: MBlock,
+    start: i64,
+    end: i64,
+    live_before: i64,
+    live_after: i64,
+    escaped_slots: array::Array<bool>,
+    arch: Arch,
+    allow_rename: bool
+) -> void {
+    let w = end - start;
+    if w < 2 or w > 62 {
+        return;
+    }
+    win.clear(mem::page_allocator());
+    var reads_m = [64]i64{};
+    var writes_m = [64]i64{};
+    var rflags = [64]bool{};
+    var wflags = [64]bool{};
+    var mkind = [64]i64{};
+    var mslot = [64]i64{};
+    var moff = [64]i64{};
+    var mw = [64]i64{};
+    var lat = [64]i64{};
+    for 0..w |i| {
+        let inst = block.insts.get_or_panic(start + i);
+        win.push(var mem_r, inst);
+        reads_m[i] = sched_reads_mask(inst);
+        writes_m[i] = sched_writes_mask(inst) | sched_implicit_writes(inst, arch);
+        rflags[i] = sched_reads_flags(inst);
+        wflags[i] = sched_writes_flags(inst, arch);
+        mkind[i] = sched_mem_kind(inst, escaped_slots);
+        mslot[i] = inst.slot;
+        moff[i] = inst.imm;
+        mw[i] = inst.width;
+        lat[i] = sched_latency(inst);
+    }
+    if allow_rename {
+        sched_rename_window(var win, w, var reads_m, var writes_m, live_before, live_after, arch);
+    }
+    var succ_mask = [64]i64{};
+    var raw_mask = [64]i64{};
+    var in_deg = [64]i64{};
+    for 0..w |i| {
+        succ_mask[i] = 0;
+        raw_mask[i] = 0;
+        in_deg[i] = 0;
+    }
+    for 0..w |i| {
+        let ri = reads_m[i];
+        let wi = writes_m[i];
+        let rfi = rflags[i];
+        let wfi = wflags[i];
+        let mki = mkind[i];
+        let msi = mslot[i];
+        let moi = moff[i];
+        let mwi = mw[i];
+        var sm = 0;
+        var rm = 0;
+        for i + 1..w |j| {
+            let rj = reads_m[j];
+            let wj = writes_m[j];
+            let raw = (wi & rj) != 0;
+            let war = (ri & wj) != 0;
+            let waw = (wi & wj) != 0;
+            let fdep = (wfi and rflags[j]) or (rfi and wflags[j]) or (wfi and wflags[j]);
+            let mdep = sched_mem_dep(mki, msi, moi, mwi, mkind[j], mslot[j], moff[j], mw[j]);
+            if raw or war or waw or fdep or mdep >= 0 {
+                let jbit = 1 << j;
+                sm = sm | jbit;
+                if raw or (wfi and rflags[j]) or mdep > 0 {
+                    rm = rm | jbit;
+                }
+                in_deg[j] = in_deg[j] + 1;
+            }
+        }
+        succ_mask[i] = sm;
+        raw_mask[i] = rm;
+    }
+    let arm64 = !is_x86(arch);
+    var pair_mate = [64]i64{};
+    for 0..w |i| {
+        pair_mate[i] = 0 - 1;
+    }
+    if arm64 {
+        var pi = 0;
+        while pi + 1 < w {
+            let p1 = pi + 1;
+            let p1bit = 1 << p1;
+            let p0bit = 1 << pi;
+            if (succ_mask[pi] & p1bit) == 0 and
+                sched_mem_pair_compatible(win.get_or_panic(pi), win.get_or_panic(p1), mkind[pi], mkind[p1]) {
+                pair_mate[pi] = p1;
+                pair_mate[p1] = pi;
+                for 0..pi |pred| {
+                    if (succ_mask[pred] & p1bit) != 0 and (succ_mask[pred] & p0bit) == 0 {
+                        succ_mask[pred] = succ_mask[pred] | p0bit;
+                        in_deg[pi] = in_deg[pi] + 1;
+                    }
+                    if (succ_mask[pred] & p0bit) != 0 and (succ_mask[pred] & p1bit) == 0 {
+                        succ_mask[pred] = succ_mask[pred] | p1bit;
+                        in_deg[p1] = in_deg[p1] + 1;
+                    }
+                }
+                pi = pi + 2;
+                continue;
+            }
+            pi = pi + 1;
+        }
+    }
+    var height = [64]i64{};
+    var hi = w - 1;
+    while hi >= 0 {
+        var best_h = lat[hi];
+        let sm = succ_mask[hi];
+        if sm != 0 {
+            let rm = raw_mask[hi];
+            let li = lat[hi];
+            for hi + 1..w |j| {
+                let jbit = 1 << j;
+                if (sm & jbit) != 0 {
+                    let edge_l = if (rm & jbit) != 0 { li } else { 0 };
+                    let cand_h = height[j] + edge_l;
+                    if cand_h > best_h {
+                        best_h = cand_h;
+                    }
+                }
+            }
+        }
+        height[hi] = best_h;
+        hi = hi - 1;
+    }
+    if arm64 {
+        for 0..w |i| {
+            let m = pair_mate[i];
+            if m > i {
+                if height[m] > height[i] {
+                    height[i] = height[m];
+                } else {
+                    height[m] = height[i];
+                }
+            }
+        }
+    }
+    var earliest = [64]i64{};
+    var ready = 0;
+    for 0..w |i| {
+        earliest[i] = 0;
+        if in_deg[i] == 0 {
+            ready = ready | (1 << i);
+        }
+    }
+    var order = [64]i64{};
+    var cycle = 0;
+    var prev_pair_idx = 0 - 1;
+    for 0..w |step| {
+        var min_early = 1000000;
+        for 0..w |i| {
+            if (ready & (1 << i)) != 0 {
+                if earliest[i] < min_early {
+                    min_early = earliest[i];
+                }
+            }
+        }
+        if min_early > cycle {
+            cycle = min_early;
+        }
+        var pick = 0 - 1;
+        var pick_pair = false;
+        var pick_height = 0 - 1;
+        var pick_load = false;
+        for 0..w |i| {
+            if (ready & (1 << i)) == 0 or earliest[i] > cycle {
+                continue;
+            }
+            let is_pair = arm64 and prev_pair_idx >= 0 and (
+                pair_mate[prev_pair_idx] == i or
+                (pair_mate[prev_pair_idx] < 0 and pair_mate[i] < 0 and
+                    sched_mem_pair_compatible(win.get_or_panic(prev_pair_idx), win.get_or_panic(i), mkind[prev_pair_idx], mkind[i]))
+            );
+            let h = height[i];
+            let is_load = mkind[i] == 1 or mkind[i] == 3;
+            var better = false;
+            if pick < 0 {
+                better = true;
+            } else if is_pair != pick_pair {
+                better = is_pair;
+            } else if h != pick_height {
+                better = h > pick_height;
+            } else if is_load != pick_load {
+                better = is_load;
+            }
+            if better {
+                pick = i;
+                pick_pair = is_pair;
+                pick_height = h;
+                pick_load = is_load;
+            }
+        }
+        order[step] = pick;
+        ready = ready & (~(1 << pick));
+        if pick_pair {
+            prev_pair_idx = 0 - 1;
+        } else if arm64 and mkind[pick] != 0 and (win.get_or_panic(pick).width == 8 or win.get_or_panic(pick).width == 16) {
+            prev_pair_idx = pick;
+        } else {
+            prev_pair_idx = 0 - 1;
+        }
+        let sm = succ_mask[pick];
+        if sm != 0 {
+            let rm = raw_mask[pick];
+            let li = lat[pick];
+            for pick + 1..w |j| {
+                let jbit = 1 << j;
+                if (sm & jbit) != 0 {
+                    if (rm & jbit) != 0 {
+                        let ready_at = cycle + li;
+                        if ready_at > earliest[j] {
+                            earliest[j] = ready_at;
+                        }
+                    }
+                    in_deg[j] = in_deg[j] - 1;
+                    if in_deg[j] == 0 {
+                        ready = ready | jbit;
+                    }
+                }
+            }
+        }
+        cycle = cycle + 1;
+    }
+    for 0..w |step| {
+        block.insts[start + step] = win.get_or_panic(order[step]);
+    }
+    return;
+}
+
+pub fn schedule_function(var mem_r: mem::Region, var func: MFunction, arch: Arch, allow_rename: bool) -> void {
+    let nblocks = func.blocks.len();
+    if nblocks == 0 {
+        return;
+    }
+    let escaped_slots = collect_escaped_slots(var mem_r, func);
+    let has_farg = sched_func_has_farg(func);
+    var live_out = array::new<i64>(var mem_r);
+    sched_compute_liveness(var mem_r, func, arch, var live_out);
+    var live_at = array::new<i64>(var mem_r);
+    var win = array::with_capacity<MInst>(var mem_r, 64);
+    var bi = 0;
+    while bi < nblocks {
+        var n = 0;
+        var cold = true;
+        var pin_flags = 0;
+        var limit = 0;
+        if func.blocks.at(bi) |block| {
+            n = block.insts.len();
+            cold = block.cold;
+            if !cold and n >= 2 {
+                pin_flags = n;
+                if block.term == Term::Flags {
+                    var fk = n - 1;
+                    while fk >= 0 {
+                        if sched_writes_flags(block.insts.get_or_panic(fk), arch) {
+                            pin_flags = fk;
+                            break;
+                        }
+                        fk = fk - 1;
+                    }
+                }
+                limit = if block.term == Term::TailCall and n > 0 { n - 1 } else { n };
+                live_at.clear(mem::page_allocator());
+                for 0..n + 1 |_| {
+                    live_at.push(var mem_r, 0);
+                }
+                var cur_live = live_out.get_or_panic(bi);
+                live_at[n] = cur_live;
+                var k = n - 1;
+                while k >= 0 {
+                    var kr = 0;
+                    var kw = 0;
+                    sched_inst_liveness_rw(block.insts.get_or_panic(k), func, arch, has_farg, var kr, var kw);
+                    cur_live = (cur_live & (~kw)) | kr;
+                    live_at[k] = cur_live;
+                    k = k - 1;
+                }
+            }
+        }
+        if !cold and n >= 2 {
+            if func.blocks.at_mut(bi) |block| {
+                var pos = 0;
+                while pos < limit {
+                    let cur = block.insts.get_or_panic(pos);
+                    if pos >= pin_flags or sched_is_barrier(cur, arch) {
+                        pos = pos + 1;
+                        continue;
+                    }
+                    let start = pos;
+                    var end = pos + 1;
+                    while end < limit and end < pin_flags and end - start < 62 {
+                        if sched_is_barrier(block.insts.get_or_panic(end), arch) {
+                            break;
+                        }
+                        end = end + 1;
+                    }
+                    if end - start >= 2 {
+                        sched_window(
+                            var mem_r, var win, var block, start, end,
+                            live_at.get_or_panic(start), live_at.get_or_panic(end),
+                            escaped_slots, arch, allow_rename
+                        );
+                    }
+                    pos = end;
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    return;
+}
