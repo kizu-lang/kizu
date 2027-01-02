@@ -1894,3 +1894,150 @@ test "ir bounds proves alignment and bounds for cp.async and prefetch and reject
         return run_gpu_cp_async_bounds_test(io::blocking(), var r);
     }
 }
+
+fn compact_version_ir_source() -> []u8 {
+    return
+        \\import std::simd;
+        \\
+        \\fn vec_dot_kernel(n: i64, ap: ptr<const f32>, bp: ptr<const f32>) -> f32 {
+        \\    let a = unsafe view_from_ptr(ap, n);
+        \\    let b = unsafe view_from_ptr(bp, n);
+        \\    var s0 = simd::splat_f32x8(0.0);
+        \\    var s1 = simd::splat_f32x8(0.0);
+        \\    var i: i64 = 0;
+        \\    while i <= n - 16 {
+        \\        s0 = simd::fma_f32x8(simd::load_f32x8(a, i), simd::load_f32x8(b, i), s0);
+        \\        s1 = simd::fma_f32x8(simd::load_f32x8(a, i + 8), simd::load_f32x8(b, i + 8), s1);
+        \\        i = i + 16;
+        \\    }
+        \\    var sum = simd::reduce_add_f32x8(s0 + s1);
+        \\    while i < n {
+        \\        sum = simd::fma_f32(a[i], b[i], sum);
+        \\        i = i + 1;
+        \\    }
+        \\    return sum;
+        \\}
+        \\
+        \\fn vec_row_scale(rows: i64, d: i64, xp: ptr<const f32>, wp: ptr<const f32>, yp: ptr<f32>) -> void {
+        \\    let x = unsafe view_from_ptr(xp, rows * d);
+        \\    let w = unsafe view_from_ptr(wp, d);
+        \\    let y = unsafe mut_view_from_ptr(yp, rows * d);
+        \\    for 0..rows |r| {
+        \\        let base = r * d;
+        \\        var j: i64 = 0;
+        \\        while j <= d - 16 {
+        \\            let a0 = simd::load_f32x8(x, base + j) * simd::load_f32x8(w, j);
+        \\            simd::store_f32x8(var y, base + j, a0);
+        \\            let a1 = simd::load_f32x8(x, base + j + 8) * simd::load_f32x8(w, j + 8);
+        \\            simd::store_f32x8(var y, base + j + 8, a1);
+        \\            j = j + 16;
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    return;
+        \\}
+    ;
+}
+
+fn max_phi_arity_in_function(module: ir::Module, fn_name: []u8) -> i64 {
+    var fi = 0;
+    while module.functions.get(fi) |func| {
+        fi = fi + 1;
+        if !module.names.is(module.function_name(func), fn_name) {
+            continue;
+        }
+        var max_arity = 0;
+        let fnode = module.function_nodes.at(func.node);
+        var bi = 0;
+        while fnode.blocks.get(bi) |blk| {
+            bi = bi + 1;
+            let bnode = module.blocks.at(blk.node);
+            var ii = 0;
+            while bnode.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let inode = module.instrs.at(instr.node);
+                if inode.op == ir::Op::Phi and inode.incoming.len() > max_arity {
+                    max_arity = inode.incoming.len();
+                }
+            }
+        }
+        return max_arity;
+    }
+    return -1;
+}
+
+fn count_blocks_matching(module: ir::Module, fn_name: []u8, prefix: []u8, suffix: []u8) -> i64 {
+    var fi = 0;
+    while module.functions.get(fi) |func| {
+        fi = fi + 1;
+        if !module.names.is(module.function_name(func), fn_name) {
+            continue;
+        }
+        var count = 0;
+        let fnode = module.function_nodes.at(func.node);
+        var bi = 0;
+        while fnode.blocks.get(bi) |blk| {
+            bi = bi + 1;
+            let bname = module.block_name(blk);
+            if module.names.starts_with(bname, prefix) and module.names.ends_with(bname, suffix) {
+                count = count + 1;
+            }
+        }
+        return count;
+    }
+    return -1;
+}
+
+fn run_compact_version_ir_test(io: Io, var r: mem::Region) -> CliError!void {
+    let target = stdtarget::host();
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => testing::expect(false),
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "", compact_version_ir_source(), std_cache);
+            match loaded {
+                Error(_) => testing::expect(false),
+                Program(program) => {
+                    if types::check_for_target_in_region(var r, var tree, program, target, stdtarget::Cpu::Baseline) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    var checker = ownership::new_checker_for_target(var r, tree, program, target, stdtarget::Cpu::Baseline);
+                    if checker.check_program(var r, var tree, program) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, stdtarget::Cpu::Baseline);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    if ir::optimize_in_region(var r, var lowerer.module, target) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    testing::expect_equal<i64>(0, count_cond_fail_in_versioned_fast(lowerer.module, "vec_dot_kernel"));
+                    testing::expect_equal<i64>(1, count_blocks_matching(lowerer.module, "vec_dot_kernel", "ver1.check", ""));
+                    testing::expect_equal<i64>(0, count_blocks_matching(lowerer.module, "vec_dot_kernel", "ver2.", ""));
+                    testing::expect_equal<i64>(2, max_phi_arity_in_function(lowerer.module, "vec_dot_kernel"));
+                    testing::expect_equal<i64>(0, count_cond_fail_in_versioned_fast(lowerer.module, "vec_row_scale"));
+                    testing::expect_equal<i64>(1, count_blocks_matching(lowerer.module, "vec_row_scale", "ver1.", ".slow"));
+                    testing::expect_equal<i64>(4, count_blocks_matching(lowerer.module, "vec_row_scale", "ver1.check", ""));
+                    testing::expect_equal<i64>(2, max_phi_arity_in_function(lowerer.module, "vec_row_scale"));
+                },
+            }
+        },
+    }
+    return;
+}
+
+test "bounds versioning shares slow landing block, merges limit-minus-span guards, and hoists runtime-start pure tails" {
+    region r(mem::page_backing()) {
+        return run_compact_version_ir_test(io::blocking(), var r);
+    }
+}
