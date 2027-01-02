@@ -4434,6 +4434,287 @@ fn place_loop_test_after_latch(func: MFunction, cold: array::Array<bool>, depth:
     return;
 }
 
+fn block_has_cold_succ(func: MFunction, cold: array::Array<bool>, id: i64) -> bool {
+    let s0 = func.successor(id, 0);
+    if s0 >= 0 and (cold.get(s0) orelse false) {
+        return true;
+    }
+    let s1 = func.successor(id, 1);
+    return s1 >= 0 and (cold.get(s1) orelse false);
+}
+
+fn sink_checked_fallback_chains(var mem_r: mem::Region, func: MFunction, cold: array::Array<bool>, depth: array::Array<i64>, var order: array::Array<i64>) -> void {
+    let n = order.len();
+    var hot_end = n;
+    for 0..n |i| {
+        if cold.get(order.get_or_panic(i)) orelse false {
+            hot_end = i;
+            break;
+        }
+    }
+    if hot_end < 3 {
+        return;
+    }
+    var scratch = array::with_capacity<i64>(var mem_r, 32);
+    var limit = hot_end;
+    var k = 0;
+    while k + 2 < limit {
+        let a = order.get_or_panic(k);
+        var moved = false;
+        if !block_has_cold_succ(func, cold, a) {
+            if func.blocks.at(a) |ab| {
+                if ab.term == Term::Jump and ab.succ0 >= 0 and !(cold.get(ab.succ0) orelse false) {
+                    let target = ab.succ0;
+                    var t_pos = -1;
+                    let max_t = min(limit, k + 34);
+                    for (k + 2)..max_t |scan| {
+                        if order.get_or_panic(scan) == target {
+                            t_pos = scan;
+                            break;
+                        }
+                    }
+                    if t_pos >= 0 {
+                        let a_depth = depth.get(a) orelse 0;
+                        var has_checked = false;
+                        var ok = true;
+                        for (k + 1)..t_pos |m| {
+                            let mb = order.get_or_panic(m);
+                            if (depth.get(mb) orelse 0) < a_depth {
+                                ok = false;
+                                break;
+                            }
+                            if block_has_cold_succ(func, cold, mb) {
+                                has_checked = true;
+                            }
+                        }
+                        if ok and has_checked {
+                            let slice_len = t_pos - (k + 1);
+                            scratch.clear(mem::page_allocator());
+                            for (k + 1)..t_pos |m| {
+                                scratch.push(var mem_r, order.get_or_panic(m));
+                            }
+                            for t_pos..hot_end |m| {
+                                order[m - slice_len] = order.get_or_panic(m);
+                            }
+                            for 0..slice_len |m| {
+                                order[hot_end - slice_len + m] = scratch.get_or_panic(m);
+                            }
+                            limit = limit - slice_len;
+                            moved = true;
+                        }
+                    }
+                }
+            }
+        }
+        k = k + 1;
+        let _ = moved;
+    }
+    return;
+}
+
+fn layout_falls(func: MFunction, u: i64, v: i64) -> i64 {
+    if u < 0 or v < 0 {
+        return 0;
+    }
+    if func.blocks.at(u) |ub| {
+        if ub.term == Term::Jump {
+            return if ub.succ0 == v { 1 } else { 0 };
+        }
+        if ub.term == Term::Flags or ub.term == Term::Zero or ub.term == Term::NonZero {
+            return if ub.succ0 == v or ub.succ1 == v { 1 } else { 0 };
+        }
+    }
+    return 0;
+}
+
+fn layout_fall_score(func: MFunction, depth: array::Array<i64>, u: i64, v: i64) -> i64 {
+    if u < 0 or v < 0 {
+        return 0;
+    }
+    if func.blocks.at(u) |ub| {
+        let d = depth.get(u) orelse 0;
+        let clamped = if d > 4 { 4 } else if d < 0 { 0 } else { d };
+        let w = 1 << clamped;
+        if ub.term == Term::Jump {
+            return if ub.succ0 == v { 2 * w } else { 0 };
+        }
+        if ub.term == Term::Flags or ub.term == Term::Zero or ub.term == Term::NonZero {
+            return if ub.succ0 == v or ub.succ1 == v { w } else { 0 };
+        }
+    }
+    return 0;
+}
+
+fn improve_fallthrough_layout(
+    var mem_r: mem::Region,
+    func: MFunction,
+    cold: array::Array<bool>,
+    depth: array::Array<i64>,
+    var order: array::Array<i64>,
+    deferred_entry: i64,
+    deferred_members: array::Array<bool>
+) -> void {
+    let n = order.len();
+    let nblocks = func.blocks.len();
+    if n < 4 or nblocks < 4 {
+        return;
+    }
+    var pos = array::with_capacity<i64>(var mem_r, nblocks);
+    var pred0 = array::with_capacity<i64>(var mem_r, nblocks);
+    var pred1 = array::with_capacity<i64>(var mem_r, nblocks);
+    for 0..nblocks |_| {
+        pos.push(var mem_r, -1);
+        pred0.push(var mem_r, -1);
+        pred1.push(var mem_r, -1);
+    }
+    for 0..n |i| {
+        let b = order.get_or_panic(i);
+        pos[b] = i;
+        let s0 = func.successor(b, 0);
+        if s0 >= 0 and s0 < nblocks {
+            if pred0.get_or_panic(s0) < 0 {
+                pred0[s0] = b;
+            } else if pred1.get_or_panic(s0) < 0 and pred0.get_or_panic(s0) != b {
+                pred1[s0] = b;
+            }
+        }
+        let s1 = func.successor(b, 1);
+        if s1 >= 0 and s1 < nblocks and s1 != s0 {
+            if pred0.get_or_panic(s1) < 0 {
+                pred0[s1] = b;
+            } else if pred1.get_or_panic(s1) < 0 and pred0.get_or_panic(s1) != b {
+                pred1[s1] = b;
+            }
+        }
+    }
+    let max_moves = min(n, 32);
+    for 0..max_moves |_| {
+        let def_entry_pos = if deferred_entry >= 0 and deferred_entry < nblocks { pos.get_or_panic(deferred_entry) } else { -1 };
+        var best_gain = 0;
+        var best_i = -1;
+        var best_j = -1;
+        for 1..n |i| {
+            let blk = order.get_or_panic(i);
+            if (cold.get(blk) orelse false) or blk == deferred_entry {
+                continue;
+            }
+            let p = order.get_or_panic(i - 1);
+            let nxt = order.get(i + 1) orelse -1;
+            if layout_falls(func, p, blk) == 1 and layout_falls(func, blk, nxt) == 1 {
+                continue;
+            }
+            let blk_framed = deferred_entry >= 0 and (deferred_members.get(blk) orelse false);
+            var cands = [4]i64{};
+            var ncands = 0;
+            let s0 = func.successor(blk, 0);
+            if s0 >= 0 and s0 < nblocks and pos.get_or_panic(s0) > 0 {
+                cands[ncands] = pos.get_or_panic(s0);
+                ncands = ncands + 1;
+            }
+            let s1 = func.successor(blk, 1);
+            if s1 >= 0 and s1 < nblocks and s1 != s0 and pos.get_or_panic(s1) > 0 {
+                cands[ncands] = pos.get_or_panic(s1);
+                ncands = ncands + 1;
+            }
+            let pr0 = pred0.get_or_panic(blk);
+            if pr0 >= 0 and pos.get_or_panic(pr0) >= 0 {
+                cands[ncands] = pos.get_or_panic(pr0) + 1;
+                ncands = ncands + 1;
+            }
+            let pr1 = pred1.get_or_panic(blk);
+            if pr1 >= 0 and pos.get_or_panic(pr1) >= 0 {
+                cands[ncands] = pos.get_or_panic(pr1) + 1;
+                ncands = ncands + 1;
+            }
+            let old_pf = layout_falls(func, p, blk) + layout_falls(func, blk, nxt);
+            let old_ps = layout_fall_score(func, depth, p, blk) + layout_fall_score(func, depth, blk, nxt);
+            let new_pn_f = layout_falls(func, p, nxt);
+            let new_pn_s = layout_fall_score(func, depth, p, nxt);
+            for 0..ncands |ci| {
+                let j = cands[ci];
+                if j <= 0 or j > n or j == i or j == i + 1 {
+                    continue;
+                }
+                let a = order.get_or_panic(j - 1);
+                let b = order.get(j) orelse -1;
+                if cold.get(a) orelse false {
+                    continue;
+                }
+                if deferred_entry >= 0 {
+                    let a_framed = deferred_members.get(a) orelse false;
+                    if blk_framed {
+                        if !a_framed or j <= def_entry_pos {
+                            continue;
+                        }
+                    } else {
+                        if a_framed {
+                            continue;
+                        }
+                        if b >= 0 and (deferred_members.get(b) orelse false) and b != deferred_entry {
+                            continue;
+                        }
+                    }
+                }
+                let old_f = old_pf + layout_falls(func, a, b);
+                let new_f = new_pn_f + layout_falls(func, a, blk) + layout_falls(func, blk, b);
+                if new_f < old_f {
+                    continue;
+                }
+                let old_s = old_ps + layout_fall_score(func, depth, a, b);
+                let new_s = new_pn_s + layout_fall_score(func, depth, a, blk) + layout_fall_score(func, depth, blk, b);
+                if new_s > old_s {
+                    let gain = (new_s - old_s) * 4 + (new_f - old_f);
+                    if gain > best_gain {
+                        best_gain = gain;
+                        best_i = i;
+                        best_j = j;
+                    }
+                }
+            }
+        }
+        if best_i < 0 {
+            break;
+        }
+        let moved = order.get_or_panic(best_i);
+        if best_j < best_i {
+            var idx = best_i;
+            while idx > best_j {
+                order[idx] = order.get_or_panic(idx - 1);
+                idx = idx - 1;
+            }
+            order[best_j] = moved;
+        } else {
+            for best_i..(best_j - 1) |idx| {
+                order[idx] = order.get_or_panic(idx + 1);
+            }
+            order[best_j - 1] = moved;
+        }
+        for 0..n |i| {
+            pos[order.get_or_panic(i)] = i;
+        }
+    }
+    return;
+}
+
+fn copy_emit_order(var mem_r: mem::Region, func: MFunction, allocation: Allocation, optimized: bool) -> array::Array<i64> {
+    var out = array::with_capacity<i64>(var mem_r, allocation.order.len());
+    for 0..allocation.order.len() |i| {
+        out.push(var mem_r, allocation.order.get_or_panic(i));
+    }
+    if optimized and allocation.deferred.entry >= 0 {
+        var cold_flags = array::with_capacity<bool>(var mem_r, func.blocks.len());
+        var depth = array::with_capacity<i64>(var mem_r, func.blocks.len());
+        var bi = 0;
+        while func.blocks.at(bi) |block| {
+            bi = bi + 1;
+            cold_flags.push(var mem_r, block.cold);
+            depth.push(var mem_r, 0);
+        }
+        improve_fallthrough_layout(var mem_r, func, cold_flags, depth, var out, allocation.deferred.entry, allocation.deferred.members);
+    }
+    return move out;
+}
+
 fn prefer_hot_branches(var func: MFunction, order: array::Array<i64>, cold: array::Array<bool>, depth: array::Array<i64>) -> void {
     for 0..order.len() |i| {
         let id = order.get_or_panic(i);
@@ -4733,7 +5014,15 @@ fn allocate_for_frame_evex_core<collect: bool>(
     var result = allocate_laid_out_evex(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch, use_x86_bp, split_float_calls, optimized, vex, evex);
     result.split_entry = split_entry;
     place_loop_test_after_latch(func, cold_flags, allocation_depth, var result.order);
+    if optimized {
+        sink_checked_fallback_chains(var mem_r, func, cold_flags, allocation_depth, var result.order);
+        let empty_deferred = array::new<bool>(var mem_r);
+        improve_fallthrough_layout(var mem_r, func, cold_flags, allocation_depth, var result.order, -1, empty_deferred);
+    }
     prefer_hot_branches(var func, result.order, cold_flags, allocation_depth);
+    if optimized {
+        schedule_function(var mem_r, var func, arch, result.deferred.entry < 0);
+    }
     return move result;
 }
 
