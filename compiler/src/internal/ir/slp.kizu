@@ -3,6 +3,7 @@ import compiler::internal::stdtarget;
 import std::array;
 import std::map;
 import std::mem;
+import std::string;
 
 struct SlpAccess {
     base: Value,
@@ -863,7 +864,7 @@ fn vectorize_native_slp(
 }
 
 fn vectorize_native_slp_core<collect: bool>(
-    var r: mem::Region, var module: Module, function: Function, target: stdtarget::Target, arm64: bool,
+    var r: mem::Region, var module: Module in r, function: Function, target: stdtarget::Target, arm64: bool,
     var log: IrFnLog in _
 ) -> bool {
     if !stdtarget::is_native(target) and target != stdtarget::Target::FreestandingArm64 {
@@ -871,7 +872,16 @@ fn vectorize_native_slp_core<collect: bool>(
     }
     let cpu = module.function_nodes.at(function.node).cpu;
     let fma = arm64 or stdtarget::is_arm64(target) or stdtarget::is_x86_64_v3(cpu);
-    return vectorize_slp_in_core<collect>(var r, var module, function, fma, var log);
+    var changed = false;
+    if stdtarget::pointer_width(target) == 64 {
+        if vectorize_counted_float_loops(var r, var module, function, fma) {
+            changed = true;
+        }
+    }
+    if vectorize_slp_in_core<collect>(var r, var module, function, fma, var log) {
+        changed = true;
+    }
+    return changed;
 }
 
 fn slp_insert(
@@ -1013,4 +1023,1399 @@ fn slp_emit_plan(
     }
     slp_emit_sink(var r, var scratch, var module, var work, var emitter, seed, last);
     return;
+}
+
+enum FloatLoopIdxKind {
+    Invariant,
+    Unit,
+    Strided,
+}
+
+struct FloatLoopIdx {
+    kind: FloatLoopIdxKind,
+    terms: [4]Value,
+    term_count: i64,
+    stride: Value,
+}
+
+struct FloatLoopMem {
+    instr_pos: i64,
+    is_store: bool,
+    slice: Value,
+    idx: FloatLoopIdx,
+}
+
+struct FloatLoopPlan {
+    header: i64,
+    preheader: i64,
+    body: i64,
+    exit_name: Name,
+    iv: Value,
+    start: Value,
+    limit: Value,
+    iv_next: Value,
+    scalar_ty: Name,
+    width: i64,
+    elem_bytes: i64,
+    mems: array::Array<FloatLoopMem>,
+    written_slices: array::Array<Value>,
+    all_slices: array::Array<Value>,
+}
+
+fn empty_float_loop_idx() -> FloatLoopIdx {
+    return FloatLoopIdx {
+        kind: FloatLoopIdxKind::Invariant,
+        terms: empty_bases(),
+        term_count: 0,
+        stride: empty_value()
+    };
+}
+
+fn sort_idx_terms(var idx: FloatLoopIdx) -> void {
+    var i = 0;
+    while i < idx.term_count {
+        var j = i + 1;
+        while j < idx.term_count {
+            if name_id(idx.terms[j].name) < name_id(idx.terms[i].name) {
+                let tmp = idx.terms[i];
+                idx.terms[i] = idx.terms[j];
+                idx.terms[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+fn same_idx_terms(a: FloatLoopIdx, b: FloatLoopIdx) -> bool {
+    if a.term_count != b.term_count {
+        return false;
+    }
+    for 0..a.term_count |i| {
+        if !same_value(a.terms[i], b.terms[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn same_strided_idx(a: FloatLoopIdx, b: FloatLoopIdx) -> bool {
+    return a.kind == FloatLoopIdxKind::Strided and b.kind == FloatLoopIdxKind::Strided and
+        same_value(a.stride, b.stride) and same_idx_terms(a, b);
+}
+
+fn unit_idx_diff_equals(a: FloatLoopIdx, b: FloatLoopIdx, target: Value) -> bool {
+    var small = a;
+    var large = b;
+    if a.term_count == b.term_count + 1 {
+        small = b;
+        large = a;
+    } else if b.term_count != a.term_count + 1 {
+        return false;
+    }
+    var used = [4]bool{};
+    for 0..small.term_count |si| {
+        var matched = false;
+        for 0..large.term_count |li| {
+            if !used[li] and same_value(small.terms[si], large.terms[li]) {
+                used[li] = true;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    for 0..large.term_count |li| {
+        if !used[li] {
+            return same_value(large.terms[li], target);
+        }
+    }
+    return false;
+}
+
+fn add_idx_terms(a: FloatLoopIdx, b: FloatLoopIdx, var out: FloatLoopIdx) -> bool {
+    if a.term_count + b.term_count > 4 {
+        return false;
+    }
+    out.term_count = 0;
+    for 0..a.term_count |i| {
+        out.terms[out.term_count] = a.terms[i];
+        out.term_count = out.term_count + 1;
+    }
+    for 0..b.term_count |i| {
+        out.terms[out.term_count] = b.terms[i];
+        out.term_count = out.term_count + 1;
+    }
+    sort_idx_terms(var out);
+    return true;
+}
+
+fn classify_loop_idx(
+    module: Module,
+    value: Value,
+    iv_name: Name,
+    defs: map::Map<i64, Instr>,
+    inside_defs: map::Map<i64, bool>,
+    depth: i64
+) -> ?FloatLoopIdx {
+    if depth > 8 or !module.names.is(value.type_name, "i64") {
+        return null;
+    }
+    if same_name(value.name, iv_name) {
+        var res = empty_float_loop_idx();
+        res.kind = FloatLoopIdxKind::Unit;
+        return res;
+    }
+    if !inside_defs.contains(name_id(value.name)) {
+        var res = empty_float_loop_idx();
+        res.kind = FloatLoopIdxKind::Invariant;
+        res.terms[0] = value;
+        res.term_count = 1;
+        return res;
+    }
+    let def = defs.get(name_id(value.name)) orelse return null;
+    let node = module.instrs.at(def.node);
+    if node.op == Op::Const {
+        var res = empty_float_loop_idx();
+        res.kind = FloatLoopIdxKind::Invariant;
+        res.terms[0] = value;
+        res.term_count = 1;
+        return res;
+    }
+    if node.op != Op::Binary or node.args.len() != 2 {
+        return null;
+    }
+    let lhs = node.args.get_or_panic(0);
+    let rhs = node.args.get_or_panic(1);
+    if module.names.is(node.operand, "+") {
+        let la = classify_loop_idx(module, lhs, iv_name, defs, inside_defs, depth + 1) orelse return null;
+        let rb = classify_loop_idx(module, rhs, iv_name, defs, inside_defs, depth + 1) orelse return null;
+        if la.kind == FloatLoopIdxKind::Invariant and rb.kind == FloatLoopIdxKind::Invariant {
+            var res = empty_float_loop_idx();
+            res.kind = FloatLoopIdxKind::Invariant;
+            if !add_idx_terms(la, rb, var res) {
+                return null;
+            }
+            return res;
+        }
+        if la.kind == FloatLoopIdxKind::Invariant and rb.kind != FloatLoopIdxKind::Invariant {
+            var res = rb;
+            if !add_idx_terms(la, rb, var res) {
+                return null;
+            }
+            return res;
+        }
+        if rb.kind == FloatLoopIdxKind::Invariant and la.kind != FloatLoopIdxKind::Invariant {
+            var res = la;
+            if !add_idx_terms(la, rb, var res) {
+                return null;
+            }
+            return res;
+        }
+        return null;
+    }
+    if module.names.is(node.operand, "*") {
+        let l_is_iv = same_name(lhs.name, iv_name);
+        let r_is_iv = same_name(rhs.name, iv_name);
+        if l_is_iv and !inside_defs.contains(name_id(rhs.name)) {
+            var res = empty_float_loop_idx();
+            res.kind = FloatLoopIdxKind::Strided;
+            res.stride = rhs;
+            return res;
+        }
+        if r_is_iv and !inside_defs.contains(name_id(lhs.name)) {
+            var res = empty_float_loop_idx();
+            res.kind = FloatLoopIdxKind::Strided;
+            res.stride = lhs;
+            return res;
+        }
+    }
+    return null;
+}
+
+fn value_list_contains(list: array::Array<Value>, target: Value) -> bool {
+    var i = 0;
+    while list.get(i) |v| {
+        i = i + 1;
+        if same_value(v, target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn next_vl_site(module: Module, function: Function) -> i64 {
+    var next = 1;
+    var index = 0;
+    while function_block_at(module, function, index) |block| {
+        index = index + 1;
+        let text = name_text(module.names, module.block_name(block));
+        let bytes = text.as_bytes();
+        if mem::starts_with(bytes, "vl") {
+            var pos = 2;
+            while pos < mem::len(bytes) and bytes[pos] >= '0' and bytes[pos] <= '9' {
+                pos = pos + 1;
+            }
+            if pos > 2 and pos < mem::len(bytes) and bytes[pos] == '.' {
+                if parse_i64(bytes[2..pos]) |site| {
+                    if site >= next {
+                        next = site + 1;
+                    }
+                }
+            }
+        }
+    }
+    return next;
+}
+
+fn has_counted_float_loop_candidate(module: Module, function: Function) -> bool {
+    let count = function_block_count(module, function);
+    if count < 3 {
+        return false;
+    }
+    for 0..count |pos| {
+        let block = function_block_at(module, function, pos) orelse return false;
+        let node = module.blocks.at(block.node);
+        for 0..node.instrs.len() |ii| {
+            let instr = node.instrs.get_or_panic(ii);
+            if module.instr_op(instr) == Op::SliceStore {
+                let st = module.instrs.at(instr.node);
+                if st.args.len() == 3 {
+                    let vty = st.args.get_or_panic(2).type_name;
+                    if module.names.is(vty, "f64") or module.names.is(vty, "f32") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn analyze_counted_float_loop(
+    var scratch: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    defs: map::Map<i64, Instr>,
+    header: i64,
+    allow_fma: bool
+) -> ?FloatLoopPlan {
+    let header_block = blocks.block_at(header);
+    let header_name = blocks.name_at(header);
+    var p0 = -1;
+    var p1 = -1;
+    if preds.at(header) |hpreds| {
+        if hpreds.len() != 2 {
+            return null;
+        }
+        p0 = hpreds.get_or_panic(0);
+        p1 = hpreds.get_or_panic(1);
+    } else {
+        return null;
+    }
+    let hterm = module.block_terminator(header_block);
+    if hterm.op != TermOp::Branch {
+        return null;
+    }
+    let body = blocks.position_of(hterm.target) orelse return null;
+    let exit_pos = blocks.position_of(hterm.else_target) orelse return null;
+    if body == header or exit_pos == header or body == exit_pos {
+        return null;
+    }
+    if preds.at(body) |bpreds| {
+        if bpreds.len() != 1 or bpreds.get_or_panic(0) != header {
+            return null;
+        }
+    } else {
+        return null;
+    }
+    let body_block = blocks.block_at(body);
+    let bterm = module.block_terminator(body_block);
+    if bterm.op != TermOp::Jump {
+        return null;
+    }
+    var step_pos = -1;
+    var latch = body;
+    if !same_name(bterm.target, header_name) {
+        let cand_step = blocks.position_of(bterm.target) orelse return null;
+        if cand_step == header or cand_step == body or cand_step == exit_pos {
+            return null;
+        }
+        if preds.at(cand_step) |spreds| {
+            if spreds.len() != 1 or spreds.get_or_panic(0) != body {
+                return null;
+            }
+        } else {
+            return null;
+        }
+        let step_block = blocks.block_at(cand_step);
+        let sterm = module.block_terminator(step_block);
+        if sterm.op != TermOp::Jump or !same_name(sterm.target, header_name) {
+            return null;
+        }
+        step_pos = cand_step;
+        latch = cand_step;
+    }
+    var preheader = -1;
+    if p0 == latch and p1 != latch {
+        preheader = p1;
+    } else if p1 == latch and p0 != latch {
+        preheader = p0;
+    } else {
+        return null;
+    }
+    if preheader == header or preheader == body or preheader == step_pos {
+        return null;
+    }
+    let pre_name = blocks.name_at(preheader);
+    let latch_name = blocks.name_at(latch);
+
+    var iv = empty_value();
+    var start = empty_value();
+    var iv_next = empty_value();
+    var limit = empty_value();
+    var phi_count = 0;
+    var saw_cmp = false;
+    var inside_defs = map::new<i64, bool>(var scratch);
+
+    let hnode = module.blocks.at(header_block.node);
+    for 0..hnode.instrs.len() |hi| {
+        let instr = hnode.instrs.get_or_panic(hi);
+        let node = module.instrs.at(instr.node);
+        if !is_empty(node.result.name) {
+            let _ = inside_defs.put(var scratch, name_id(node.result.name), true);
+        }
+        if node.op == Op::Phi {
+            phi_count = phi_count + 1;
+            if phi_count > 1 or !module.names.is(node.result.type_name, "i64") or node.incoming.len() != 2 {
+                return null;
+            }
+            iv = node.result;
+            start = loop_phi_input(module, instr, pre_name) orelse return null;
+            iv_next = loop_phi_input(module, instr, latch_name) orelse return null;
+        } else if node.op == Op::Const {
+            continue;
+        } else if node.op == Op::Binary and module.names.is(node.operand, "<") and
+            same_name(node.result.name, hterm.cond.name) and node.args.len() == 2 {
+            if saw_cmp {
+                return null;
+            }
+            saw_cmp = true;
+            if !same_value(node.args.get_or_panic(0), iv) {
+                return null;
+            }
+            limit = node.args.get_or_panic(1);
+            if !module.names.is(limit.type_name, "i64") {
+                return null;
+            }
+        } else {
+            return null;
+        }
+    }
+    if phi_count != 1 or !saw_cmp {
+        return null;
+    }
+
+    let bnode = module.blocks.at(body_block.node);
+    if bnode.instrs.len() < 2 or bnode.instrs.len() > 96 {
+        return null;
+    }
+    for 0..bnode.instrs.len() |bi| {
+        let instr = bnode.instrs.get_or_panic(bi);
+        let res = module.instr_result(instr);
+        if !is_empty(res.name) {
+            let _ = inside_defs.put(var scratch, name_id(res.name), true);
+        }
+    }
+    if step_pos >= 0 {
+        let snode = module.blocks.at(blocks.block_at(step_pos).node);
+        for 0..snode.instrs.len() |si| {
+            let instr = snode.instrs.get_or_panic(si);
+            let node = module.instrs.at(instr.node);
+            if node.cleanups.len() != 0 {
+                return null;
+            }
+            if node.op != Op::Const and !same_name(node.result.name, iv_next.name) {
+                return null;
+            }
+            if !is_empty(node.result.name) {
+                let _ = inside_defs.put(var scratch, name_id(node.result.name), true);
+            }
+        }
+    }
+    if inside_defs.contains(name_id(start.name)) or inside_defs.contains(name_id(limit.name)) {
+        return null;
+    }
+    if !inside_defs.contains(name_id(iv_next.name)) {
+        return null;
+    }
+    let next_def = defs.get(name_id(iv_next.name)) orelse return null;
+    let next_node = module.instrs.at(next_def.node);
+    if next_node.op != Op::Binary or !module.names.is(next_node.operand, "+") or next_node.args.len() != 2 {
+        return null;
+    }
+    let na0 = next_node.args.get_or_panic(0);
+    let na1 = next_node.args.get_or_panic(1);
+    var step_val = empty_value();
+    if same_value(na0, iv) {
+        step_val = na1;
+    } else if same_value(na1, iv) {
+        step_val = na0;
+    } else {
+        return null;
+    }
+    if (constant_value(module, step_val, defs) orelse 0) != 1 {
+        return null;
+    }
+
+    for 0..blocks.len() |bpos| {
+        if bpos == header or bpos == body or bpos == step_pos {
+            continue;
+        }
+        let blk = blocks.block_at(bpos);
+        let bn = module.blocks.at(blk.node);
+        for 0..bn.instrs.len() |ii| {
+            let in_node = module.instrs.at(bn.instrs.get_or_panic(ii).node);
+            for 0..in_node.args.len() |ai| {
+                if inside_defs.contains(name_id(in_node.args.get_or_panic(ai).name)) {
+                    return null;
+                }
+            }
+            for 0..in_node.incoming.len() |ki| {
+                if inside_defs.contains(name_id(in_node.incoming.get_or_panic(ki).value.name)) {
+                    return null;
+                }
+            }
+            for 0..in_node.fields.len() |fi| {
+                if inside_defs.contains(name_id(in_node.fields.get_or_panic(fi).value.name)) {
+                    return null;
+                }
+            }
+        }
+        let bt = bn.terminator;
+        if inside_defs.contains(name_id(bt.cond.name)) or inside_defs.contains(name_id(bt.value.name)) {
+            return null;
+        }
+    }
+
+    var scalar_ty = empty_name();
+    var width = 0;
+    var elem_bytes = 0;
+    var float_ops = 0;
+    var store_count = 0;
+    var mems = array::new<FloatLoopMem>(var scratch);
+    var written_slices = array::new<Value>(var scratch);
+    var all_slices = array::new<Value>(var scratch);
+    var seen_store_on = map::new<i64, bool>(var scratch);
+
+    for 0..bnode.instrs.len() |ii| {
+        let instr = bnode.instrs.get_or_panic(ii);
+        let node = module.instrs.at(instr.node);
+        if node.cleanups.len() != 0 {
+            return null;
+        }
+        match node.op {
+            Const => {},
+            SliceIndex => {
+                if node.args.len() != 2 {
+                    return null;
+                }
+                let slice = node.args.get_or_panic(0);
+                let idx_val = node.args.get_or_panic(1);
+                if inside_defs.contains(name_id(slice.name)) {
+                    return null;
+                }
+                let elem = vec_slice_elem_type(module, slice.type_name) orelse return null;
+                if !same_name(elem, node.result.type_name) {
+                    return null;
+                }
+                if is_empty(scalar_ty) {
+                    if module.names.is(elem, "f64") {
+                        scalar_ty = elem;
+                        width = 2;
+                        elem_bytes = 8;
+                    } else if module.names.is(elem, "f32") {
+                        scalar_ty = elem;
+                        width = 4;
+                        elem_bytes = 4;
+                    } else {
+                        return null;
+                    }
+                } else if !same_name(elem, scalar_ty) {
+                    return null;
+                }
+                if seen_store_on.contains(name_id(slice.name)) {
+                    return null;
+                }
+                let idx = classify_loop_idx(module, idx_val, iv.name, defs, inside_defs, 0) orelse return null;
+                if idx.kind == FloatLoopIdxKind::Strided and width != 2 {
+                    return null;
+                }
+                if !value_list_contains(all_slices, slice) {
+                    all_slices.push(var scratch, slice);
+                }
+                mems.push(var scratch, FloatLoopMem { instr_pos: ii, is_store: false, slice: slice, idx: idx });
+            },
+            SliceStore => {
+                if node.args.len() != 3 {
+                    return null;
+                }
+                let slice = node.args.get_or_panic(0);
+                let idx_val = node.args.get_or_panic(1);
+                let val = node.args.get_or_panic(2);
+                if inside_defs.contains(name_id(slice.name)) {
+                    return null;
+                }
+                let elem = vec_slice_elem_type(module, slice.type_name) orelse return null;
+                if !same_name(elem, val.type_name) {
+                    return null;
+                }
+                if is_empty(scalar_ty) {
+                    if module.names.is(elem, "f64") {
+                        scalar_ty = elem;
+                        width = 2;
+                        elem_bytes = 8;
+                    } else if module.names.is(elem, "f32") {
+                        scalar_ty = elem;
+                        width = 4;
+                        elem_bytes = 4;
+                    } else {
+                        return null;
+                    }
+                } else if !same_name(elem, scalar_ty) {
+                    return null;
+                }
+                let idx = classify_loop_idx(module, idx_val, iv.name, defs, inside_defs, 0) orelse return null;
+                if idx.kind != FloatLoopIdxKind::Unit {
+                    return null;
+                }
+                let _ = seen_store_on.put(var scratch, name_id(slice.name), true);
+                if !value_list_contains(written_slices, slice) {
+                    written_slices.push(var scratch, slice);
+                }
+                if !value_list_contains(all_slices, slice) {
+                    all_slices.push(var scratch, slice);
+                }
+                store_count = store_count + 1;
+                mems.push(var scratch, FloatLoopMem { instr_pos: ii, is_store: true, slice: slice, idx: idx });
+            },
+            Binary => {
+                if node.args.len() != 2 {
+                    return null;
+                }
+                if module.names.is(node.result.type_name, "i64") {
+                    if !module.names.is(node.operand, "+") and !module.names.is(node.operand, "*") and !module.names.is(node.operand, "-") {
+                        return null;
+                    }
+                } else if !is_empty(scalar_ty) and same_name(node.result.type_name, scalar_ty) {
+                    if !module.names.is(node.operand, "+") and !module.names.is(node.operand, "-") and
+                        !module.names.is(node.operand, "*") and !module.names.is(node.operand, "/") {
+                        return null;
+                    }
+                    float_ops = float_ops + 1;
+                } else if is_empty(scalar_ty) and (module.names.is(node.result.type_name, "f64") or module.names.is(node.result.type_name, "f32")) {
+                    if !module.names.is(node.operand, "+") and !module.names.is(node.operand, "-") and
+                        !module.names.is(node.operand, "*") and !module.names.is(node.operand, "/") {
+                        return null;
+                    }
+                    scalar_ty = node.result.type_name;
+                    width = if module.names.is(scalar_ty, "f64") { 2 } else { 4 };
+                    elem_bytes = if width == 2 { 8 } else { 4 };
+                    float_ops = float_ops + 1;
+                } else {
+                    return null;
+                }
+            },
+            Unary => {
+                if node.args.len() != 1 or !module.names.is(node.operand, "-") or is_empty(scalar_ty) or !same_name(node.result.type_name, scalar_ty) {
+                    return null;
+                }
+                float_ops = float_ops + 1;
+            },
+            FloatSqrt => {
+                if node.args.len() != 1 or is_empty(scalar_ty) or !same_name(node.result.type_name, scalar_ty) {
+                    return null;
+                }
+                float_ops = float_ops + 1;
+            },
+            FloatFma => {
+                if !allow_fma or node.args.len() != 3 or is_empty(scalar_ty) or !same_name(node.result.type_name, scalar_ty) {
+                    return null;
+                }
+                float_ops = float_ops + 1;
+            },
+            _ => return null,
+        }
+    }
+    if store_count == 0 or is_empty(scalar_ty) {
+        return null;
+    }
+    var all_unit = true;
+    for 0..mems.len() |mi| {
+        let m = mems.get_or_panic(mi);
+        if m.idx.kind != FloatLoopIdxKind::Unit {
+            all_unit = false;
+        }
+        if !m.is_store and m.idx.kind != FloatLoopIdxKind::Unit and value_list_contains(written_slices, m.slice) {
+            return null;
+        }
+    }
+    if float_ops == 0 and all_unit {
+        width = width * 2;
+    }
+    return FloatLoopPlan {
+        header: header,
+        preheader: preheader,
+        body: body,
+        exit_name: hterm.else_target,
+        iv: iv,
+        start: start,
+        limit: limit,
+        iv_next: iv_next,
+        scalar_ty: scalar_ty,
+        width: width,
+        elem_bytes: elem_bytes,
+        mems: move mems,
+        written_slices: move written_slices,
+        all_slices: move all_slices
+    };
+}
+
+fn emit_idx_base_expr(
+    var r: mem::Region,
+    var module: Module in r,
+    var ctx: VecEmitCtx,
+    block: Block,
+    idx: FloatLoopIdx,
+    defs: map::Map<i64, Instr>
+) -> Value {
+    if idx.term_count == 0 {
+        let z = ctx.fresh(var r, var module, "z", "i64");
+        let zt = module.names.intern_i64(var r, 0);
+        add_new_instr(var r, var module, block, z, Op::Const, empty_name(), zt, 0, empty_value(), empty_value());
+        return z;
+    }
+    let plus_op = module.names.intern(var r, "+");
+    var acc = idx.terms[0];
+    if defs.get(name_id(acc.name)) |d| {
+        var is_const = false;
+        var imm = empty_name();
+        {
+            let dn = module.instrs.at(d.node);
+            is_const = dn.op == Op::Const;
+            imm = dn.immediate;
+        }
+        if is_const {
+            let c = ctx.fresh(var r, var module, "c", "i64");
+            add_new_instr(var r, var module, block, c, Op::Const, empty_name(), imm, 0, empty_value(), empty_value());
+            acc = c;
+        }
+    }
+    for 1..idx.term_count |ti| {
+        var term = idx.terms[ti];
+        if defs.get(name_id(term.name)) |d| {
+            var is_const = false;
+            var imm = empty_name();
+            {
+                let dn = module.instrs.at(d.node);
+                is_const = dn.op == Op::Const;
+                imm = dn.immediate;
+            }
+            if is_const {
+                let c = ctx.fresh(var r, var module, "c", "i64");
+                add_new_instr(var r, var module, block, c, Op::Const, empty_name(), imm, 0, empty_value(), empty_value());
+                term = c;
+            }
+        }
+        let sum = ctx.fresh(var r, var module, "base", "i64");
+        add_new_instr(var r, var module, block, sum, Op::Binary, plus_op, empty_name(), 2, acc, term);
+        acc = sum;
+    }
+    return acc;
+}
+
+fn dom_depth_of(tree: DominatorTree, pos: i64) -> i64 {
+    var depth = 0;
+    var cur = pos;
+    while cur > 0 and depth < 1024 {
+        let parent = tree.idom.get_or_panic(cur);
+        if parent < 0 or parent == cur {
+            break;
+        }
+        cur = parent;
+        depth = depth + 1;
+    }
+    return depth;
+}
+
+fn find_slices_host_block(
+    module: Module,
+    blocks: BlockIndex,
+    tree: DominatorTree,
+    slices: array::Array<Value>,
+    preheader: i64
+) -> i64 {
+    var host = 0;
+    var host_depth = 0;
+    var def_block = 0;
+    for 0..slices.len() |si| {
+        let s = slices.get_or_panic(si);
+        def_block = 0;
+        for 0..blocks.len() |bpos| {
+            let blk = blocks.block_at(bpos);
+            let bn = module.blocks.at(blk.node);
+            var found = false;
+            for 0..bn.instrs.len() |ii| {
+                let res = module.instr_result(bn.instrs.get_or_panic(ii));
+                if same_name(res.name, s.name) {
+                    def_block = bpos;
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        if !tree.dominates(def_block, preheader) {
+            return preheader;
+        }
+        let d = dom_depth_of(tree, def_block);
+        if d > host_depth {
+            host = def_block;
+            host_depth = d;
+        }
+    }
+    return host;
+}
+
+fn apply_counted_float_loop(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module in r,
+    function: Function,
+    blocks: BlockIndex,
+    tree: DominatorTree,
+    defs: map::Map<i64, Instr>,
+    plan: FloatLoopPlan,
+    site: i64
+) -> void {
+    var prefix_str = string::from_bytes(var scratch, "vl");
+    append_i64(var scratch, var prefix_str, site);
+    prefix_str.append_byte(var scratch, '.');
+    let prefix = module.names.intern(var r, prefix_str.as_bytes());
+    var ctx = VecEmitCtx { prefix: prefix, next: 0 };
+
+    let pre_block = blocks.block_at(plan.preheader);
+    let pre_name = blocks.name_at(plan.preheader);
+    let header_block = blocks.block_at(plan.header);
+    let header_name = blocks.name_at(plan.header);
+    let body_block = blocks.block_at(plan.body);
+
+    let guard_name = ctx.block_name(var r, var module, "guard");
+    let guard_block = new_detached_block(var r, var module, guard_name);
+    let vpre_name = ctx.block_name(var r, var module, "pre");
+    let vpre_block = new_detached_block(var r, var module, vpre_name);
+    let vhdr_name = ctx.block_name(var r, var module, "hdr");
+    let vhdr_block = new_detached_block(var r, var module, vhdr_name);
+    let vbody_name = ctx.block_name(var r, var module, "body");
+    let vbody_block = new_detached_block(var r, var module, vbody_name);
+
+    let lt_op = module.names.intern(var r, "<");
+    let le_op = module.names.intern(var r, "<=");
+    let ge_op = module.names.intern(var r, ">=");
+    let add_op = module.names.intern(var r, "+");
+    let sub_op = module.names.intern(var r, "-");
+    let mul_op = module.names.intern(var r, "*");
+    let and_op = module.names.intern(var r, "&");
+    let or_op = module.names.intern(var r, "|");
+    let u64_ty = module.names.intern(var r, "u64");
+    let suffix = if plan.width == 8 { "x8" } else if plan.width == 4 { "x4" } else { "x2" };
+    let vec_ty = module.names.wrapped(var r, "", plan.scalar_ty, suffix);
+    let start_is_zero = (constant_value(module, plan.start, defs) orelse -1) == 0;
+
+    var all_ok = empty_value();
+    if start_is_zero {
+        let wi_guard = ctx.fresh(var r, var module, "wg", "i64");
+        let wi_text = module.names.intern_i64(var r, plan.width);
+        add_new_instr(var r, var module, guard_block, wi_guard, Op::Const, empty_name(), wi_text, 0, empty_value(), empty_value());
+        all_ok = ctx.fresh(var r, var module, "ok", "bool");
+        add_new_instr(var r, var module, guard_block, all_ok, Op::Binary, ge_op, empty_name(), 2, plan.limit, wi_guard);
+    } else {
+        let has_iters = ctx.fresh(var r, var module, "lt", "bool");
+        add_new_instr(var r, var module, guard_block, has_iters, Op::Binary, lt_op, empty_name(), 2, plan.start, plan.limit);
+        let ustart = ctx.fresh(var r, var module, "us", "u64");
+        add_new_instr(var r, var module, guard_block, ustart, Op::Cast, empty_name(), u64_ty, 1, plan.start, empty_value());
+        let ulimit = ctx.fresh(var r, var module, "ul", "u64");
+        add_new_instr(var r, var module, guard_block, ulimit, Op::Cast, empty_name(), u64_ty, 1, plan.limit, empty_value());
+        let utrip = ctx.fresh(var r, var module, "ut", "u64");
+        add_new_instr(var r, var module, guard_block, utrip, Op::Binary, sub_op, empty_name(), 2, ulimit, ustart);
+        let uw = ctx.fresh(var r, var module, "uw", "u64");
+        let uw_text = module.names.intern_i64(var r, plan.width);
+        add_new_instr(var r, var module, guard_block, uw, Op::Const, empty_name(), uw_text, 0, empty_value(), empty_value());
+        let trip_ok = ctx.fresh(var r, var module, "tok", "bool");
+        add_new_instr(var r, var module, guard_block, trip_ok, Op::Binary, ge_op, empty_name(), 2, utrip, uw);
+        all_ok = ctx.fresh(var r, var module, "ok", "bool");
+        add_new_instr(var r, var module, guard_block, all_ok, Op::Binary, and_op, empty_name(), 2, has_iters, trip_ok);
+    }
+
+    var unique_unit_idxs = array::new<FloatLoopIdx>(var scratch);
+    var unique_unit_bases = array::new<Value>(var scratch);
+    var unit_base_ready = array::new<bool>(var scratch);
+    for 0..plan.mems.len() |mi| {
+        let m = plan.mems.get_or_panic(mi);
+        if m.idx.kind != FloatLoopIdxKind::Unit {
+            continue;
+        }
+        var found = -1;
+        for 0..unique_unit_idxs.len() |ui| {
+            if same_idx_terms(unique_unit_idxs.get_or_panic(ui), m.idx) {
+                found = ui;
+                break;
+            }
+        }
+        if found < 0 {
+            unique_unit_idxs.push(var scratch, m.idx);
+            unique_unit_bases.push(var scratch, empty_value());
+            unit_base_ready.push(var scratch, false);
+        }
+    }
+
+    var uw_sep = empty_value();
+    var checked_pairs = map::new<i64, bool>(var scratch);
+    for 0..plan.written_slices.len() |wi| {
+        let wslice = plan.written_slices.get_or_panic(wi);
+        var slice_base_ids = array::new<i64>(var scratch);
+        for 0..plan.mems.len() |mi| {
+            let m = plan.mems.get_or_panic(mi);
+            if !same_value(m.slice, wslice) or m.idx.kind != FloatLoopIdxKind::Unit {
+                continue;
+            }
+            var uid = -1;
+            for 0..unique_unit_idxs.len() |ui| {
+                if same_idx_terms(unique_unit_idxs.get_or_panic(ui), m.idx) {
+                    uid = ui;
+                    break;
+                }
+            }
+            if uid >= 0 {
+                var dup = false;
+                for 0..slice_base_ids.len() |si| {
+                    if slice_base_ids.get_or_panic(si) == uid {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    slice_base_ids.push(var scratch, uid);
+                }
+            }
+        }
+        for 0..slice_base_ids.len() |p| {
+            for p + 1..slice_base_ids.len() |q| {
+                let id_a = slice_base_ids.get_or_panic(p);
+                let id_b = slice_base_ids.get_or_panic(q);
+                let lo = if id_a < id_b { id_a } else { id_b };
+                let hi = if id_a < id_b { id_b } else { id_a };
+                let pair_key = lo * 256 + hi;
+                if checked_pairs.contains(pair_key) {
+                    continue;
+                }
+                let _ = checked_pairs.put(var scratch, pair_key, true);
+                let idx_lo = unique_unit_idxs.get_or_panic(lo);
+                let idx_hi = unique_unit_idxs.get_or_panic(hi);
+                if start_is_zero and unit_idx_diff_equals(idx_lo, idx_hi, plan.limit) {
+                    continue;
+                }
+                if !unit_base_ready.get_or_panic(lo) {
+                    unique_unit_bases[lo] = emit_idx_base_expr(var r, var module, var ctx, guard_block, idx_lo, defs);
+                    unit_base_ready[lo] = true;
+                }
+                if !unit_base_ready.get_or_panic(hi) {
+                    unique_unit_bases[hi] = emit_idx_base_expr(var r, var module, var ctx, guard_block, idx_hi, defs);
+                    unit_base_ready[hi] = true;
+                }
+                if is_empty(uw_sep.name) {
+                    uw_sep = ctx.fresh(var r, var module, "uw", "u64");
+                    let uw_text = module.names.intern_i64(var r, plan.width);
+                    add_new_instr(var r, var module, guard_block, uw_sep, Op::Const, empty_name(), uw_text, 0, empty_value(), empty_value());
+                }
+                let bp = unique_unit_bases.get_or_panic(lo);
+                let bq = unique_unit_bases.get_or_panic(hi);
+                let ubp = ctx.fresh(var r, var module, "ubp", "u64");
+                add_new_instr(var r, var module, guard_block, ubp, Op::Cast, empty_name(), u64_ty, 1, bp, empty_value());
+                let ubq = ctx.fresh(var r, var module, "ubq", "u64");
+                add_new_instr(var r, var module, guard_block, ubq, Op::Cast, empty_name(), u64_ty, 1, bq, empty_value());
+                let d1 = ctx.fresh(var r, var module, "d1", "u64");
+                add_new_instr(var r, var module, guard_block, d1, Op::Binary, sub_op, empty_name(), 2, ubp, ubq);
+                let d2 = ctx.fresh(var r, var module, "d2", "u64");
+                add_new_instr(var r, var module, guard_block, d2, Op::Binary, sub_op, empty_name(), 2, ubq, ubp);
+                let g1 = ctx.fresh(var r, var module, "g1", "bool");
+                add_new_instr(var r, var module, guard_block, g1, Op::Binary, ge_op, empty_name(), 2, d1, uw_sep);
+                let g2 = ctx.fresh(var r, var module, "g2", "bool");
+                add_new_instr(var r, var module, guard_block, g2, Op::Binary, ge_op, empty_name(), 2, d2, uw_sep);
+                let sep = ctx.fresh(var r, var module, "sep", "bool");
+                add_new_instr(var r, var module, guard_block, sep, Op::Binary, and_op, empty_name(), 2, g1, g2);
+                let nok = ctx.fresh(var r, var module, "ok", "bool");
+                add_new_instr(var r, var module, guard_block, nok, Op::Binary, and_op, empty_name(), 2, all_ok, sep);
+                all_ok = nok;
+            }
+        }
+    }
+
+    var alias_block_opt: ?Block = null;
+    if plan.all_slices.len() > 1 {
+        let host_pos = find_slices_host_block(module, blocks, tree, plan.all_slices, plan.preheader);
+        let hoisted = host_pos != plan.preheader;
+        var alias_block = guard_block;
+        if hoisted {
+            alias_block = blocks.block_at(host_pos);
+        } else {
+            let alias_name = ctx.block_name(var r, var module, "alias");
+            alias_block = new_detached_block(var r, var module, alias_name);
+            alias_block_opt = alias_block;
+        }
+        var ranges = array::new<SliceRangeResult>(var scratch);
+        for 0..plan.all_slices.len() |si| {
+            let sr = ctx.emit_slice_byte_range(var r, var module, alias_block, plan.all_slices.get_or_panic(si), plan.elem_bytes);
+            ranges.push(var scratch, sr);
+        }
+        var slices_ok = empty_value();
+        var has_pair = false;
+        for 0..plan.all_slices.len() |i| {
+            let s1 = plan.all_slices.get_or_panic(i);
+            let w1 = value_list_contains(plan.written_slices, s1);
+            for i + 1..plan.all_slices.len() |j| {
+                let s2 = plan.all_slices.get_or_panic(j);
+                let w2 = value_list_contains(plan.written_slices, s2);
+                if !w1 and !w2 {
+                    continue;
+                }
+                let r1 = ranges.get_or_panic(i);
+                let r2 = ranges.get_or_panic(j);
+                let b1 = ctx.fresh(var r, var module, "b1", "bool");
+                add_new_instr(var r, var module, alias_block, b1, Op::Binary, le_op, empty_name(), 2, r1.end, r2.base);
+                let b2 = ctx.fresh(var r, var module, "b2", "bool");
+                add_new_instr(var r, var module, alias_block, b2, Op::Binary, le_op, empty_name(), 2, r2.end, r1.base);
+                let disj = ctx.fresh(var r, var module, "disj", "bool");
+                add_new_instr(var r, var module, alias_block, disj, Op::Binary, or_op, empty_name(), 2, b1, b2);
+                let rok = ctx.fresh(var r, var module, "rok", "bool");
+                add_new_instr(var r, var module, alias_block, rok, Op::Binary, and_op, empty_name(), 2, r1.ok, r2.ok);
+                let pair_ok = ctx.fresh(var r, var module, "pok", "bool");
+                add_new_instr(var r, var module, alias_block, pair_ok, Op::Binary, and_op, empty_name(), 2, rok, disj);
+                if !has_pair {
+                    slices_ok = pair_ok;
+                    has_pair = true;
+                } else {
+                    let next_sok = ctx.fresh(var r, var module, "sok", "bool");
+                    add_new_instr(var r, var module, alias_block, next_sok, Op::Binary, and_op, empty_name(), 2, slices_ok, pair_ok);
+                    slices_ok = next_sok;
+                }
+            }
+        }
+        if has_pair {
+            if hoisted {
+                let nok = ctx.fresh(var r, var module, "ok", "bool");
+                add_new_instr(var r, var module, guard_block, nok, Op::Binary, and_op, empty_name(), 2, all_ok, slices_ok);
+                all_ok = nok;
+                module.set_terminator(guard_block, branch_terminator(all_ok, vpre_name, header_name));
+            } else {
+                let alias_name = module.block_name(alias_block);
+                module.set_terminator(guard_block, branch_terminator(all_ok, alias_name, header_name));
+                module.set_terminator(alias_block, branch_terminator(slices_ok, vpre_name, header_name));
+            }
+        } else {
+            alias_block_opt = null;
+            module.set_terminator(guard_block, branch_terminator(all_ok, vpre_name, header_name));
+        }
+    } else {
+        module.set_terminator(guard_block, branch_terminator(all_ok, vpre_name, header_name));
+    }
+
+    let wm1 = ctx.fresh(var r, var module, "wm1", "i64");
+    let wm1_text = module.names.intern_i64(var r, plan.width - 1);
+    add_new_instr(var r, var module, vpre_block, wm1, Op::Const, empty_name(), wm1_text, 0, empty_value(), empty_value());
+    let vlimit = ctx.fresh(var r, var module, "vlim", "i64");
+    add_new_instr(var r, var module, vpre_block, vlimit, Op::Binary, sub_op, empty_name(), 2, plan.limit, wm1);
+    let w_i64 = ctx.fresh(var r, var module, "w", "i64");
+    let w_text = module.names.intern_i64(var r, plan.width);
+    add_new_instr(var r, var module, vpre_block, w_i64, Op::Const, empty_name(), w_text, 0, empty_value(), empty_value());
+
+    var unit_inits = array::new<Value>(var scratch);
+    for 0..unique_unit_idxs.len() |ui| {
+        let u = unique_unit_idxs.get_or_panic(ui);
+        if u.term_count == 0 {
+            unit_inits.push(var scratch, plan.start);
+        } else {
+            if !unit_base_ready.get_or_panic(ui) {
+                unique_unit_bases[ui] = emit_idx_base_expr(var r, var module, var ctx, vpre_block, u, defs);
+                unit_base_ready[ui] = true;
+            }
+            var init_u = unique_unit_bases.get_or_panic(ui);
+            if !start_is_zero {
+                let sum = ctx.fresh(var r, var module, "ui0", "i64");
+                add_new_instr(var r, var module, vpre_block, sum, Op::Binary, add_op, empty_name(), 2, init_u, plan.start);
+                init_u = sum;
+            }
+            unit_inits.push(var scratch, init_u);
+        }
+    }
+
+    var strided_idxs = array::new<FloatLoopIdx>(var scratch);
+    var strided_inits = array::new<Value>(var scratch);
+    var strided_steps = array::new<Value>(var scratch);
+    for 0..plan.mems.len() |mi| {
+        let m = plan.mems.get_or_panic(mi);
+        if m.idx.kind != FloatLoopIdxKind::Strided {
+            continue;
+        }
+        var found = -1;
+        for 0..strided_idxs.len() |si| {
+            if same_strided_idx(strided_idxs.get_or_panic(si), m.idx) {
+                found = si;
+                break;
+            }
+        }
+        if found < 0 {
+            let scaled_start = ctx.fresh(var r, var module, "ts", "i64");
+            add_new_instr(var r, var module, vpre_block, scaled_start, Op::Binary, mul_op, empty_name(), 2, plan.start, m.idx.stride);
+            var init_tw = scaled_start;
+            if m.idx.term_count > 0 {
+                let sbase = emit_idx_base_expr(var r, var module, var ctx, vpre_block, m.idx, defs);
+                init_tw = ctx.fresh(var r, var module, "tw0", "i64");
+                add_new_instr(var r, var module, vpre_block, init_tw, Op::Binary, add_op, empty_name(), 2, sbase, scaled_start);
+            }
+            let step_w = ctx.fresh(var r, var module, "tws", "i64");
+            add_new_instr(var r, var module, vpre_block, step_w, Op::Binary, mul_op, empty_name(), 2, m.idx.stride, w_i64);
+            strided_idxs.push(var scratch, m.idx);
+            strided_inits.push(var scratch, init_tw);
+            strided_steps.push(var scratch, step_w);
+        }
+    }
+
+    let vj = ctx.fresh(var r, var module, "vj", "i64");
+    let vj_next = ctx.fresh(var r, var module, "vjn", "i64");
+    var vj_phi = blank_instr_in(var r, vj, Op::Phi, empty_name(), empty_name());
+    vj_phi.incoming.push(var r, Incoming { block: vpre_name, value: plan.start });
+    vj_phi.incoming.push(var r, Incoming { block: vbody_name, value: vj_next });
+    let _ = module.add_instr(var r, vhdr_block, move vj_phi);
+
+    var unit_phis = array::new<Value>(var scratch);
+    var unit_nexts = array::new<Value>(var scratch);
+    for 0..unique_unit_idxs.len() |ui| {
+        let u = unique_unit_idxs.get_or_panic(ui);
+        if u.term_count == 0 {
+            unit_phis.push(var scratch, vj);
+            unit_nexts.push(var scratch, empty_value());
+        } else {
+            let up = ctx.fresh(var r, var module, "vu", "i64");
+            let un = ctx.fresh(var r, var module, "vun", "i64");
+            var pnode = blank_instr_in(var r, up, Op::Phi, empty_name(), empty_name());
+            pnode.incoming.push(var r, Incoming { block: vpre_name, value: unit_inits.get_or_panic(ui) });
+            pnode.incoming.push(var r, Incoming { block: vbody_name, value: un });
+            let _ = module.add_instr(var r, vhdr_block, move pnode);
+            unit_phis.push(var scratch, up);
+            unit_nexts.push(var scratch, un);
+        }
+    }
+
+    var strided_phis = array::new<Value>(var scratch);
+    var strided_nexts = array::new<Value>(var scratch);
+    for 0..strided_idxs.len() |si| {
+        let vp = ctx.fresh(var r, var module, "vtw", "i64");
+        let vn = ctx.fresh(var r, var module, "vtwn", "i64");
+        var pnode = blank_instr_in(var r, vp, Op::Phi, empty_name(), empty_name());
+        pnode.incoming.push(var r, Incoming { block: vpre_name, value: strided_inits.get_or_panic(si) });
+        pnode.incoming.push(var r, Incoming { block: vbody_name, value: vn });
+        let _ = module.add_instr(var r, vhdr_block, move pnode);
+        strided_phis.push(var scratch, vp);
+        strided_nexts.push(var scratch, vn);
+    }
+    let vcond = ctx.fresh(var r, var module, "vc", "bool");
+    add_new_instr(var r, var module, vhdr_block, vcond, Op::Binary, lt_op, empty_name(), 2, vj, vlimit);
+    module.set_terminator(vhdr_block, branch_terminator(vcond, vbody_name, header_name));
+
+    var body_strided_hi = array::new<Value>(var scratch);
+    for 0..strided_idxs.len() |si| {
+        let hi = ctx.fresh(var r, var module, "vtw1", "i64");
+        add_new_instr(var r, var module, vbody_block, hi, Op::Binary, add_op, empty_name(), 2, strided_phis.get_or_panic(si), strided_idxs.get_or_panic(si).stride);
+        body_strided_hi.push(var scratch, hi);
+    }
+
+    var vmap = map::new<i64, Value>(var scratch);
+    var splat_cache = map::new<i64, Value>(var scratch);
+    let body_len = block_instr_count(module, body_block);
+    var mem_cursor = 0;
+    for 0..body_len |ii| {
+        let instr = block_instr_at(module, body_block, ii) orelse break;
+        var op = Op::Const;
+        var res = empty_value();
+        var operand = empty_name();
+        var immediate = empty_name();
+        var arg0 = empty_value();
+        var arg1 = empty_value();
+        var arg2 = empty_value();
+        {
+            let node = module.instrs.at(instr.node);
+            op = node.op;
+            res = node.result;
+            operand = node.operand;
+            immediate = node.immediate;
+            if node.args.len() > 0 { arg0 = node.args.get_or_panic(0); }
+            if node.args.len() > 1 { arg1 = node.args.get_or_panic(1); }
+            if node.args.len() > 2 { arg2 = node.args.get_or_panic(2); }
+        }
+        if op == Op::Const {
+            if same_name(res.type_name, plan.scalar_ty) {
+                let c = ctx.fresh_typed(var r, var module, "fc", plan.scalar_ty);
+                add_new_instr(var r, var module, vpre_block, c, Op::Const, empty_name(), immediate, 0, empty_value(), empty_value());
+                let sv = ctx.fresh_typed(var r, var module, "vs", vec_ty);
+                var sp = blank_instr_in(var r, sv, Op::VectorNew, empty_name(), empty_name());
+                for 0..plan.width |_| {
+                    sp.args.push(var r, c);
+                }
+                let _ = module.add_instr(var r, vpre_block, move sp);
+                let _ = vmap.put(var scratch, name_id(res.name), sv);
+            }
+            continue;
+        }
+        if op == Op::SliceIndex {
+            let m = plan.mems.get_or_panic(mem_cursor);
+            mem_cursor = mem_cursor + 1;
+            let dst = ctx.fresh_typed(var r, var module, "vld", vec_ty);
+            if m.idx.kind == FloatLoopIdxKind::Unit {
+                var uid = 0;
+                for 0..unique_unit_idxs.len() |ui| {
+                    if same_idx_terms(unique_unit_idxs.get_or_panic(ui), m.idx) {
+                        uid = ui;
+                        break;
+                    }
+                }
+                add_new_instr(var r, var module, vbody_block, dst, Op::VectorLoad, empty_name(), empty_name(), 2, m.slice, unit_phis.get_or_panic(uid));
+            } else if m.idx.kind == FloatLoopIdxKind::Strided {
+                var sid = 0;
+                for 0..strided_idxs.len() |si| {
+                    if same_strided_idx(strided_idxs.get_or_panic(si), m.idx) {
+                        sid = si;
+                        break;
+                    }
+                }
+                let l0 = ctx.fresh_typed(var r, var module, "l0", plan.scalar_ty);
+                add_new_instr(var r, var module, vbody_block, l0, Op::SliceIndex, empty_name(), empty_name(), 2, m.slice, strided_phis.get_or_panic(sid));
+                let l1 = ctx.fresh_typed(var r, var module, "l1", plan.scalar_ty);
+                add_new_instr(var r, var module, vbody_block, l1, Op::SliceIndex, empty_name(), empty_name(), 2, m.slice, body_strided_hi.get_or_panic(sid));
+                var pack = blank_instr_in(var r, dst, Op::VectorNew, empty_name(), empty_name());
+                pack.args.push(var r, l0);
+                pack.args.push(var r, l1);
+                let _ = module.add_instr(var r, vbody_block, move pack);
+            } else {
+                let iaddr = emit_idx_base_expr(var r, var module, var ctx, vpre_block, m.idx, defs);
+                let inv_ld = ctx.fresh_typed(var r, var module, "ild", plan.scalar_ty);
+                add_new_instr(var r, var module, vpre_block, inv_ld, Op::SliceIndex, empty_name(), empty_name(), 2, m.slice, iaddr);
+                var sp = blank_instr_in(var r, dst, Op::VectorNew, empty_name(), empty_name());
+                for 0..plan.width |_| {
+                    sp.args.push(var r, inv_ld);
+                }
+                let _ = module.add_instr(var r, vpre_block, move sp);
+            }
+            let _ = vmap.put(var scratch, name_id(res.name), dst);
+            continue;
+        }
+        if op == Op::SliceStore {
+            let m = plan.mems.get_or_panic(mem_cursor);
+            mem_cursor = mem_cursor + 1;
+            var uid = 0;
+            for 0..unique_unit_idxs.len() |ui| {
+                if same_idx_terms(unique_unit_idxs.get_or_panic(ui), m.idx) {
+                    uid = ui;
+                    break;
+                }
+            }
+            let vval = map_or_splat_float(var r, var scratch, var module, var ctx, vpre_block, arg2, vec_ty, plan.width, vmap, var splat_cache);
+            let void_val = Value { name: empty_name(), type_name: module.names.intern(var r, "void") };
+            var st = blank_instr_in(var r, void_val, Op::VectorStore, empty_name(), empty_name());
+            st.args.push(var r, m.slice);
+            st.args.push(var r, unit_phis.get_or_panic(uid));
+            st.args.push(var r, vval);
+            let _ = module.add_instr(var r, vbody_block, move st);
+            continue;
+        }
+        if op == Op::Binary and same_name(res.type_name, plan.scalar_ty) {
+            let va = map_or_splat_float(var r, var scratch, var module, var ctx, vpre_block, arg0, vec_ty, plan.width, vmap, var splat_cache);
+            let vb = map_or_splat_float(var r, var scratch, var module, var ctx, vpre_block, arg1, vec_ty, plan.width, vmap, var splat_cache);
+            let dst = ctx.fresh_typed(var r, var module, "vf", vec_ty);
+            add_new_instr(var r, var module, vbody_block, dst, Op::Binary, operand, empty_name(), 2, va, vb);
+            let _ = vmap.put(var scratch, name_id(res.name), dst);
+            continue;
+        }
+        if op == Op::Unary or op == Op::FloatSqrt {
+            let va = map_or_splat_float(var r, var scratch, var module, var ctx, vpre_block, arg0, vec_ty, plan.width, vmap, var splat_cache);
+            let dst = ctx.fresh_typed(var r, var module, "vu", vec_ty);
+            add_new_instr(var r, var module, vbody_block, dst, op, operand, empty_name(), 1, va, empty_value());
+            let _ = vmap.put(var scratch, name_id(res.name), dst);
+            continue;
+        }
+        if op == Op::FloatFma {
+            let va = map_or_splat_float(var r, var scratch, var module, var ctx, vpre_block, arg0, vec_ty, plan.width, vmap, var splat_cache);
+            let vb = map_or_splat_float(var r, var scratch, var module, var ctx, vpre_block, arg1, vec_ty, plan.width, vmap, var splat_cache);
+            let vc = map_or_splat_float(var r, var scratch, var module, var ctx, vpre_block, arg2, vec_ty, plan.width, vmap, var splat_cache);
+            let dst = ctx.fresh_typed(var r, var module, "vfma", vec_ty);
+            var fma = blank_instr_in(var r, dst, Op::FloatFma, empty_name(), empty_name());
+            fma.args.push(var r, va);
+            fma.args.push(var r, vb);
+            fma.args.push(var r, vc);
+            let _ = module.add_instr(var r, vbody_block, move fma);
+            let _ = vmap.put(var scratch, name_id(res.name), dst);
+            continue;
+        }
+    }
+    module.set_terminator(vpre_block, jump_terminator(vhdr_name));
+
+    add_new_instr(var r, var module, vbody_block, vj_next, Op::Binary, add_op, empty_name(), 2, vj, w_i64);
+    for 0..unique_unit_idxs.len() |ui| {
+        if unique_unit_idxs.get_or_panic(ui).term_count > 0 {
+            add_new_instr(var r, var module, vbody_block, unit_nexts.get_or_panic(ui), Op::Binary, add_op, empty_name(), 2, unit_phis.get_or_panic(ui), w_i64);
+        }
+    }
+    for 0..strided_idxs.len() |si| {
+        add_new_instr(var r, var module, vbody_block, strided_nexts.get_or_panic(si), Op::Binary, add_op, empty_name(), 2, strided_phis.get_or_panic(si), strided_steps.get_or_panic(si));
+    }
+    module.set_terminator(vbody_block, jump_terminator(vhdr_name));
+
+    var pre_term = module.block_terminator(pre_block);
+    if pre_term.op == TermOp::Jump {
+        pre_term.target = guard_name;
+    } else if pre_term.op == TermOp::Branch {
+        if same_name(pre_term.target, header_name) {
+            pre_term.target = guard_name;
+        } else if same_name(pre_term.else_target, header_name) {
+            pre_term.else_target = guard_name;
+        }
+    }
+    module.set_terminator(pre_block, pre_term);
+
+    var alias_name_opt: ?Name = null;
+    if alias_block_opt |ab| {
+        alias_name_opt = module.block_name(ab);
+    }
+
+    let hlen = block_instr_count(module, header_block);
+    for 0..hlen |hi| {
+        let instr = block_instr_at(module, header_block, hi) orelse break;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        if module.instrs.at_mut(instr.node) |pnode| {
+            for 0..pnode.incoming.len() |ki| {
+                var inc = pnode.incoming.get_or_panic(ki);
+                if same_name(inc.block, pre_name) {
+                    inc.block = guard_name;
+                    pnode.incoming[ki] = inc;
+                }
+            }
+            pnode.incoming.push(var r, Incoming { block: vhdr_name, value: vj });
+            if alias_name_opt |an| {
+                pnode.incoming.push(var r, Incoming { block: an, value: plan.start });
+            }
+        }
+    }
+
+    var ordered = array::new<Block>(var scratch);
+    for 0..blocks.len() |pos| {
+        if pos == plan.header {
+            ordered.push(var scratch, guard_block);
+            if alias_block_opt |ab| {
+                ordered.push(var scratch, ab);
+            }
+            ordered.push(var scratch, vpre_block);
+            ordered.push(var scratch, vhdr_block);
+            ordered.push(var scratch, vbody_block);
+        }
+        ordered.push(var scratch, blocks.block_at(pos));
+    }
+    set_function_blocks(var r, var module, function, ordered);
+    return;
+}
+
+fn map_or_splat_float(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module in r,
+    var ctx: VecEmitCtx,
+    vpre_block: Block,
+    val: Value,
+    vec_ty: Name,
+    width: i64,
+    vmap: map::Map<i64, Value>,
+    var splat_cache: map::Map<i64, Value> in scratch
+) -> Value {
+    if vmap.get(name_id(val.name)) |mapped| {
+        return mapped;
+    }
+    if splat_cache.get(name_id(val.name)) |cached| {
+        return cached;
+    }
+    let sv = ctx.fresh_typed(var r, var module, "vsp", vec_ty);
+    var sp = blank_instr_in(var r, sv, Op::VectorNew, empty_name(), empty_name());
+    for 0..width |_| {
+        sp.args.push(var r, val);
+    }
+    let _ = module.add_instr(var r, vpre_block, move sp);
+    let _ = splat_cache.put(var scratch, name_id(val.name), sv);
+    return sv;
+}
+
+fn vectorize_counted_float_loops(
+    var r: mem::Region,
+    var module: Module in r,
+    function: Function,
+    allow_fma: bool
+) -> bool {
+    if !module.optimize_for_speed or module.has_ct_secrets {
+        return false;
+    }
+    if !has_counted_float_loop_candidate(module, function) {
+        return false;
+    }
+    region scratch(r) {
+        let raw = raw_access(var scratch, module, function);
+        if raw.has_unsafe {
+            return false;
+        }
+        var site = next_vl_site(module, function);
+        var changed = false;
+        var rounds = 0;
+        while rounds < 8 {
+            rounds = rounds + 1;
+            var round_changed = false;
+            region round_r(scratch) {
+                let blocks = block_index(var round_r, module, function);
+                let preds = block_predecessors(var round_r, module, function, blocks);
+                let tree = build_dominator_tree(var round_r, module, function, blocks, preds);
+                let defs = instr_definitions(var round_r, module, function);
+                var h = 1;
+                while h < blocks.len() {
+                    let cur_h = h;
+                    h = h + 1;
+                    region attempt(round_r) {
+                        if analyze_counted_float_loop(var attempt, module, blocks, preds, defs, cur_h, allow_fma) |plan| {
+                            apply_counted_float_loop(var r, var attempt, var module, function, blocks, tree, defs, plan, site);
+                            site = site + 1;
+                            round_changed = true;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !round_changed {
+                break;
+            }
+        }
+        return changed;
+    }
 }

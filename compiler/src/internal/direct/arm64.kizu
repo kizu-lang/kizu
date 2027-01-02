@@ -1735,15 +1735,34 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
 }
 
 fn print_function_with_frame(var mem_r: mem::Region, var out: Out, func: MFunction, allocation: Allocation, frame: Frame, syms: SymTable) -> void {
-    let fp_offset = if frame.record { frame.total - 16 } else { -1 };
-    let call_block = if !out.optimized or allocation.deferred.entry >= 0 { -1 } else { isolated_call_block(func, allocation.order, allocation.saved) };
+    var effective_frame = frame;
+    var has_leaf_remap = false;
+    var leaf_remap = [64]i64{};
+    for 0..64 |ri| {
+        leaf_remap[ri] = ri;
+    }
+    var remapped_saved = array::new<i64>(var mem_r);
+    if out.optimized and !out.obj.debug_active and allocation.deferred.entry < 0 and
+        allocation.saved.len() > 0 and !func_has_any_call(func) {
+        if plan_leaf_register_remap(var mem_r, func, allocation.saved, var leaf_remap, var remapped_saved) {
+            has_leaf_remap = true;
+            effective_frame = adjust_leaf_frame(func, frame, allocation.saved.len(), remapped_saved, out.obj.format);
+        }
+    }
+    let escaped_slots = collect_escaped_slots(var mem_r, func);
+    let fp_offset = if effective_frame.record { effective_frame.total - 16 } else { -1 };
+    let call_block = if !out.optimized or allocation.deferred.entry >= 0 { -1 } else if has_leaf_remap { isolated_call_block(func, allocation.order, remapped_saved) } else { isolated_call_block(func, allocation.order, allocation.saved) };
     let tables = plan_jump_tables(var mem_r, func, allocation.order, out.optimized and !out.obj.debug_active);
-    let entry_frame = frame.total > 0 and call_block < 0 and allocation.deferred.entry < 0;
+    let entry_frame = effective_frame.total > 0 and call_block < 0 and allocation.deferred.entry < 0;
     if out.obj.debug_active {
-        out.obj.debug_frame_distance = frame.total - 16;
+        out.obj.debug_frame_distance = effective_frame.total - 16;
     }
     if entry_frame {
-        print_prologue(var mem_r, var out, frame, allocation.saved);
+        if has_leaf_remap {
+            print_prologue(var mem_r, var out, effective_frame, remapped_saved);
+        } else {
+            print_prologue(var mem_r, var out, effective_frame, allocation.saved);
+        }
     }
     var order_index = 0;
     while tables.next(allocation.order, var order_index) |block_id| {
@@ -1757,158 +1776,986 @@ fn print_function_with_frame(var mem_r: mem::Region, var out: Out, func: MFuncti
         if allocation.deferred.entry >= 0 {
             framed = allocation.deferred.members.get_or_panic(block_id);
             if block_id == allocation.deferred.entry {
-                print_prologue(var mem_r, var out, frame, allocation.saved);
+                if has_leaf_remap {
+                    print_prologue(var mem_r, var out, effective_frame, remapped_saved);
+                } else {
+                    print_prologue(var mem_r, var out, effective_frame, allocation.saved);
+                }
             }
         }
-        if func.blocks.at(block_id) |block| {
+        if func.blocks.at(block_id) |raw_block| {
             let table = tables.at(block_id);
-            var cache = empty_cache();
-            var inst_index = 0;
-            var paired_memory = -1;
-            let skip_last = (tables.has(block_id) and block.term == Term::Flags) or block.term == Term::TailCall or
-                (block.term == Term::Flags and out.optimized and !out.obj.debug_active and repeated_branch_compare(block));
-            while block.insts.at(inst_index) |inst| {
-                inst_index = inst_index + 1;
-                if inst_index - 1 == paired_memory {
-                    paired_memory = -1;
-                    cache = empty_cache();
-                    continue;
-                }
-                if skip_last and inst_index == block.insts.len() {
-                    break;
-                }
-                if inst.op == MOp::Mov and inst.rd >= 0 and inst.rd < 8 and inst.rn >= 19 and inst.rn <= 28 and
-                    out.optimized and !out.obj.debug_active and restores_unchanged_argument(block, inst_index - 1, inst) {
-                    continue;
-                }
-                if redundant_spill_load(block, inst_index - 1, inst) {
-                    continue;
-                }
-                if inst.op == MOp::Load and !inst.volatile and inst.rn == reg_frame() and paired_memory < 0 and
-                    out.optimized and !out.obj.debug_active and
-                    print_paired_frame_updates(var mem_r, var out, func, block, inst_index - 1, inst, fp_offset) {
-                    inst_index = inst_index + 7;
-                    cache = empty_cache();
-                    continue;
-                }
-                if inst.op == MOp::FCmp and paired_memory < 0 and out.optimized and !out.obj.debug_active and
-                    print_shared_float_compare(var mem_r, var out, block, inst_index - 1, inst, var cache) {
-                    inst_index = inst_index + 5;
-                    continue;
-                }
-                if out.obj.debug_active {
-                    out.obj.debug_row(var mem_r, inst.loc_id);
-                }
-                if is_float_op(inst.op) {
-                    print_float(var mem_r, var out, inst, var cache);
-                    continue;
-                }
-                cache = empty_cache();
-                if inst.op == MOp::Load and !inst.volatile and inst.width == 8 and out.optimized and !out.obj.debug_active and paired_memory < 0 and
-                    print_load_pair_through_copy(var mem_r, var out, func, block, inst_index, inst, fp_offset) {
-                    inst_index = inst_index + 2;
-                    continue;
-                }
-                if inst.op == MOp::Add and out.optimized and !out.obj.debug_active {
-                    if block.insts.get(inst_index) |next| {
-                        if truncates_add_to_word(inst, next) {
-                            let word = enc_rrr("add", inst.rd, inst.rn, inst.rm) & 0x7FFFFFFF;
-                            out.word(var mem_r, word, "add w");
-                            inst_index = inst_index + 1;
-                            continue;
-                        }
-                    }
-                }
-                if inst.op == MOp::AddCarryOut or inst.op == MOp::SubBorrowOut {
-                    if block.insts.get(inst_index) |next| {
-                        let sub = inst.op == MOp::SubBorrowOut;
-                        let want_val = if sub { MOp::SubBorrowVal } else { MOp::AddCarryVal };
-                        if next.op == want_val and inst.rd != next.rd and
-                            inst.rd != next.rn and inst.rd != next.rm and inst.rd != next.ra and
-                            inst.rn == next.rn and inst.rm == next.rm and inst.ra == next.ra {
-                            print_arm64_carry(var mem_r, var out, sub, next.rd, inst.rd, inst.rn, inst.rm, inst.ra);
-                            inst_index = inst_index + 1;
-                            continue;
-                        }
-                    }
-                }
-                if paired_memory_candidate(inst) {
-                    if inst_index != paired_memory {
-                        if block.insts.at(inst_index) |second| {
-                            let offset = memory_pair_offset(func, inst, second, fp_offset);
-                            if offset >= -1024 {
-                                let place = resolve_base(func, inst);
-                                print_memory_pair(var mem_r, var out, inst, second, place, offset, fp_offset);
-                                inst_index = inst_index + 1;
-                                continue;
-                            }
-                        }
-                    }
-                    if paired_memory < 0 and out.optimized and !out.obj.debug_active {
-                        let other = find_memory_pair(func, block, inst_index, inst, fp_offset);
-                        if other >= 0 {
-                            let second = block.insts.get_or_panic(other);
-                            let place = resolve_base(func, inst);
-                            let offset = memory_pair_offset(func, inst, second, fp_offset);
-                            print_memory_pair(var mem_r, var out, inst, second, place, offset, fp_offset);
-                            paired_memory = other;
-                            continue;
-                        }
-                    }
-                }
-                let save_link = block_id == call_block and (inst.op == MOp::Call or inst.op == MOp::CallReg);
-                if save_link {
-                    print_prologue(var mem_r, var out, frame, allocation.saved);
-                }
-                print_inst(var mem_r, var out, func, inst, syms);
-                if save_link {
-                    print_epilogue(var mem_r, var out, frame, allocation.saved);
-                }
-            }
-            if out.obj.debug_active {
-                out.obj.debug_row(var mem_r, block.loc_id);
-            }
-            if table |dispatch| {
-                print_jump_table(var mem_r, var out, syms, dispatch, tables.targets);
-                continue;
-            }
-            match block.term {
-                Open => bare(var mem_r, var out, "brk", enc_brk()),
-                Jump => {
-                    if block.succ0 != following {
-                        branch(var mem_r, var out, enc_b(), block.succ0);
-                    }
-                },
-                Flags => {
-                    if block.succ0 == following {
-                        branch_if(var mem_r, var out, invert(block.cond), block.succ1);
-                    } else {
-                        branch_if(var mem_r, var out, block.cond, block.succ0);
-                        if block.succ1 != following {
-                            branch(var mem_r, var out, enc_b(), block.succ1);
-                        }
-                    }
-                },
-                Zero => print_test_branch(var mem_r, var out, false, block.treg, block.succ0, block.succ1, following),
-                NonZero => print_test_branch(var mem_r, var out, true, block.treg, block.succ0, block.succ1, following),
-                Return => {
-                    if framed {
-                        print_epilogue(var mem_r, var out, frame, allocation.saved);
-                    }
-                    bare(var mem_r, var out, "ret", enc_ret());
-                },
-                TailCall => {
-                    if framed {
-                        print_epilogue(var mem_r, var out, frame, allocation.saved);
-                    }
-                    let call = block.insts.get_or_panic(block.insts.len() - 1);
-                    out.obj.branch_symbol(var mem_r, syms, call.sym, false);
-                },
-                Stop => {},
+            let save_call = block_id == call_block;
+            if has_leaf_remap {
+                let remapped = remap_mblock(var mem_r, raw_block, leaf_remap);
+                emit_arm64_block(
+                    var mem_r, var out, func, remapped, block_id, following, framed, save_call,
+                    effective_frame, remapped_saved, syms, tables, table, fp_offset, escaped_slots
+                );
+            } else {
+                emit_arm64_block(
+                    var mem_r, var out, func, raw_block, block_id, following, framed, save_call,
+                    effective_frame, allocation.saved, syms, tables, table, fp_offset, escaped_slots
+                );
             }
         }
     }
     return;
+}
+
+fn emit_arm64_block(
+    var mem_r: mem::Region,
+    var out: Out,
+    func: MFunction,
+    block: MBlock,
+    block_id: i64,
+    following: i64,
+    framed: bool,
+    save_call: bool,
+    effective_frame: Frame,
+    effective_saved: array::Array<i64>,
+    syms: SymTable,
+    tables: JumpTables,
+    table: ?JumpTable,
+    fp_offset: i64,
+    escaped_slots: array::Array<bool>
+) -> void {
+    var cache = empty_cache();
+    var slot_cache = empty_slot_cache();
+    var inst_index = 0;
+    var paired_memory = -1;
+    let skip_last = (tables.has(block_id) and block.term == Term::Flags) or block.term == Term::TailCall or
+        (block.term == Term::Flags and out.optimized and !out.obj.debug_active and repeated_branch_compare(block));
+    while block.insts.at(inst_index) |inst| {
+        inst_index = inst_index + 1;
+        if inst_index - 1 == paired_memory {
+            paired_memory = -1;
+            cache = empty_cache();
+            continue;
+        }
+        if skip_last and inst_index == block.insts.len() {
+            break;
+        }
+        if inst.op == MOp::Mov and inst.rd >= 0 and inst.rd < 8 and inst.rn >= 19 and inst.rn <= 28 and
+            out.optimized and !out.obj.debug_active and restores_unchanged_argument(block, inst_index - 1, inst) {
+            continue;
+        }
+        if redundant_spill_load(block, inst_index - 1, inst) {
+            continue;
+        }
+        if out.optimized and !out.obj.debug_active and paired_memory < 0 and
+            inst.op == MOp::Load and !inst.volatile and !inst.signed and
+            inst.rn == reg_frame() and inst.slot >= 0 and (inst.width == 8 or inst.width == 16) and
+            inst.rd >= 0 and inst.rd < 64 {
+            if slot_cache_hit(slot_cache, inst.rd, inst.slot, inst.imm, inst.width) {
+                continue;
+            }
+            let alt = slot_cache_find(slot_cache, inst.rd, inst.slot, inst.imm, inst.width);
+            if alt >= 0 {
+                emit_slot_cache_move(var mem_r, var out, inst.rd, alt, inst.width);
+                slot_cache_record(var slot_cache, inst.rd, inst.slot, inst.imm, inst.width);
+                cache = empty_cache();
+                continue;
+            }
+            if inst_index < block.insts.len() and (!skip_last or inst_index + 1 < block.insts.len()) {
+                let next = block.insts.get_or_panic(inst_index);
+                if next.op == MOp::Load and !next.volatile and !next.signed and
+                    next.rn == reg_frame() and next.slot >= 0 and next.width == inst.width and
+                    next.rd >= 0 and next.rd < 64 and next.rd != inst.rd and
+                    is_float_reg(next.rd) == is_float_reg(inst.rd) and
+                    slot_cache_hit(slot_cache, inst.rd, next.slot, next.imm, next.width) {
+                    emit_slot_cache_move(var mem_r, var out, next.rd, inst.rd, next.width);
+                    slot_cache_record(var slot_cache, next.rd, next.slot, next.imm, next.width);
+                    print_inst(var mem_r, var out, func, inst, syms);
+                    slot_cache_note_inst(var slot_cache, escaped_slots, inst);
+                    cache = empty_cache();
+                    inst_index = inst_index + 1;
+                    continue;
+                }
+            }
+        }
+        if out.optimized and !out.obj.debug_active and paired_memory < 0 and
+            inst.op == MOp::Load and !inst.volatile and inst.width == 8 and !is_float_reg(inst.rd) {
+            let copy_words = print_copy_run(var mem_r, var out, func, block_id, block, inst_index - 1, inst, fp_offset, skip_last, escaped_slots, var slot_cache);
+            if copy_words >= 2 {
+                inst_index = inst_index + copy_words * 2 - 1;
+                cache = empty_cache();
+                continue;
+            }
+        }
+        if inst.op == MOp::Load and !inst.volatile and inst.rn == reg_frame() and paired_memory < 0 and
+            out.optimized and !out.obj.debug_active and
+            print_paired_frame_updates(var mem_r, var out, func, block, inst_index - 1, inst, fp_offset) {
+            inst_index = inst_index + 7;
+            cache = empty_cache();
+            slot_cache = empty_slot_cache();
+            continue;
+        }
+        if inst.op == MOp::FCmp and paired_memory < 0 and out.optimized and !out.obj.debug_active and
+            print_shared_float_compare(var mem_r, var out, block, inst_index - 1, inst, var cache) {
+            for 0..6 |off| {
+                slot_cache_note_inst(var slot_cache, escaped_slots, block.insts.get_or_panic(inst_index - 1 + off));
+            }
+            inst_index = inst_index + 5;
+            continue;
+        }
+        if out.obj.debug_active {
+            out.obj.debug_row(var mem_r, inst.loc_id);
+        }
+        if is_float_op(inst.op) {
+            print_float(var mem_r, var out, inst, var cache);
+            slot_cache_note_inst(var slot_cache, escaped_slots, inst);
+            continue;
+        }
+        cache = empty_cache();
+        if inst.op == MOp::Load and !inst.volatile and inst.width == 8 and out.optimized and !out.obj.debug_active and paired_memory < 0 and
+            print_load_pair_through_copy(var mem_r, var out, func, block, inst_index, inst, fp_offset) {
+            slot_cache_note_inst(var slot_cache, escaped_slots, inst);
+            slot_cache_note_inst(var slot_cache, escaped_slots, block.insts.get_or_panic(inst_index));
+            slot_cache_note_inst(var slot_cache, escaped_slots, block.insts.get_or_panic(inst_index + 1));
+            inst_index = inst_index + 2;
+            continue;
+        }
+        if inst.op == MOp::Add and out.optimized and !out.obj.debug_active {
+            if block.insts.get(inst_index) |next| {
+                if truncates_add_to_word(inst, next) {
+                    let word = enc_rrr("add", inst.rd, inst.rn, inst.rm) & 0x7FFFFFFF;
+                    out.word(var mem_r, word, "add w");
+                    slot_cache_invalidate_reg(var slot_cache, inst.rd);
+                    inst_index = inst_index + 1;
+                    continue;
+                }
+            }
+        }
+        if inst.op == MOp::AddCarryOut or inst.op == MOp::SubBorrowOut {
+            if block.insts.get(inst_index) |next| {
+                let sub = inst.op == MOp::SubBorrowOut;
+                let want_val = if sub { MOp::SubBorrowVal } else { MOp::AddCarryVal };
+                if next.op == want_val and inst.rd != next.rd and
+                    inst.rd != next.rn and inst.rd != next.rm and inst.rd != next.ra and
+                    inst.rn == next.rn and inst.rm == next.rm and inst.ra == next.ra {
+                    print_arm64_carry(var mem_r, var out, sub, next.rd, inst.rd, inst.rn, inst.rm, inst.ra);
+                    slot_cache_invalidate_reg(var slot_cache, inst.rd);
+                    slot_cache_invalidate_reg(var slot_cache, next.rd);
+                    inst_index = inst_index + 1;
+                    continue;
+                }
+            }
+        }
+        if paired_memory_candidate(inst) {
+            if inst_index != paired_memory {
+                if block.insts.at(inst_index) |second| {
+                    let offset = memory_pair_offset(func, inst, second, fp_offset);
+                    if offset >= -1024 {
+                        let place = resolve_base(func, inst);
+                        print_memory_pair(var mem_r, var out, inst, second, place, offset, fp_offset);
+                        slot_cache_note_inst(var slot_cache, escaped_slots, inst);
+                        slot_cache_note_inst(var slot_cache, escaped_slots, second);
+                        inst_index = inst_index + 1;
+                        continue;
+                    }
+                }
+            }
+            if paired_memory < 0 and out.optimized and !out.obj.debug_active {
+                let other = find_memory_pair(func, block, inst_index, inst, fp_offset);
+                if other >= 0 {
+                    let second = block.insts.get_or_panic(other);
+                    let place = resolve_base(func, inst);
+                    let offset = memory_pair_offset(func, inst, second, fp_offset);
+                    print_memory_pair(var mem_r, var out, inst, second, place, offset, fp_offset);
+                    slot_cache_note_inst(var slot_cache, escaped_slots, inst);
+                    slot_cache_note_inst(var slot_cache, escaped_slots, second);
+                    paired_memory = other;
+                    continue;
+                }
+            }
+        }
+        let save_link = save_call and (inst.op == MOp::Call or inst.op == MOp::CallReg);
+        if save_link {
+            print_prologue(var mem_r, var out, effective_frame, effective_saved);
+        }
+        print_inst(var mem_r, var out, func, inst, syms);
+        slot_cache_note_inst(var slot_cache, escaped_slots, inst);
+        if save_link {
+            print_epilogue(var mem_r, var out, effective_frame, effective_saved);
+        }
+    }
+    if out.obj.debug_active {
+        out.obj.debug_row(var mem_r, block.loc_id);
+    }
+    if table |dispatch| {
+        print_jump_table(var mem_r, var out, syms, dispatch, tables.targets);
+        return;
+    }
+    match block.term {
+        Open => bare(var mem_r, var out, "brk", enc_brk()),
+        Jump => {
+            if block.succ0 != following {
+                branch(var mem_r, var out, enc_b(), block.succ0);
+            }
+        },
+        Flags => {
+            if block.succ0 == following {
+                branch_if(var mem_r, var out, invert(block.cond), block.succ1);
+            } else {
+                branch_if(var mem_r, var out, block.cond, block.succ0);
+                if block.succ1 != following {
+                    branch(var mem_r, var out, enc_b(), block.succ1);
+                }
+            }
+        },
+        Zero => print_test_branch(var mem_r, var out, false, block.treg, block.succ0, block.succ1, following),
+        NonZero => print_test_branch(var mem_r, var out, true, block.treg, block.succ0, block.succ1, following),
+        Return => {
+            if framed {
+                print_epilogue(var mem_r, var out, effective_frame, effective_saved);
+            }
+            bare(var mem_r, var out, "ret", enc_ret());
+        },
+        TailCall => {
+            if framed {
+                print_epilogue(var mem_r, var out, effective_frame, effective_saved);
+            }
+            let call = block.insts.get_or_panic(block.insts.len() - 1);
+            out.obj.branch_symbol(var mem_r, syms, call.sym, false);
+        },
+        Stop => {},
+    }
+    return;
+}
+
+struct SlotCache {
+    valid: [64]bool,
+    slot: [64]i64,
+    imm: [64]i64,
+    width: [64]i64,
+}
+
+fn empty_slot_cache() -> SlotCache {
+    return SlotCache { valid: [64]bool{}, slot: [64]i64{}, imm: [64]i64{}, width: [64]i64{} };
+}
+
+fn slot_cache_hit(sc: SlotCache, reg: i64, slot: i64, imm: i64, width: i64) -> bool {
+    if reg < 0 or reg >= 64 {
+        return false;
+    }
+    return sc.valid[reg] and sc.slot[reg] == slot and sc.imm[reg] == imm and sc.width[reg] == width;
+}
+
+fn slot_cache_find(sc: SlotCache, want: i64, slot: i64, imm: i64, width: i64) -> i64 {
+    let want_float = is_float_reg(want);
+    let lo = if want_float { 32 } else { 0 };
+    let hi = if want_float { 64 } else { 31 };
+    for lo..hi |r| {
+        if r == want {
+            continue;
+        }
+        if sc.valid[r] and sc.slot[r] == slot and sc.imm[r] == imm and sc.width[r] == width {
+            return r;
+        }
+    }
+    return -1;
+}
+
+fn slot_cache_record(var sc: SlotCache, reg: i64, slot: i64, imm: i64, width: i64) -> void {
+    if reg >= 0 and reg < 64 and reg != reg_sp() {
+        sc.valid[reg] = true;
+        sc.slot[reg] = slot;
+        sc.imm[reg] = imm;
+        sc.width[reg] = width;
+    }
+    return;
+}
+
+fn slot_cache_invalidate_reg(var sc: SlotCache, reg: i64) -> void {
+    if reg >= 0 and reg < 64 {
+        sc.valid[reg] = false;
+    }
+    return;
+}
+
+fn slot_cache_invalidate_slot(var sc: SlotCache, slot: i64) -> void {
+    for 0..64 |r| {
+        if sc.valid[r] and sc.slot[r] == slot {
+            sc.valid[r] = false;
+        }
+    }
+    return;
+}
+
+fn slot_cache_invalidate_escaped(var sc: SlotCache, escaped: array::Array<bool>) -> void {
+    for 0..64 |r| {
+        if sc.valid[r] {
+            let s = sc.slot[r];
+            if s < 0 or s >= escaped.len() or escaped.get_or_panic(s) {
+                sc.valid[r] = false;
+            }
+        }
+    }
+    return;
+}
+
+fn slot_cache_invalidate_call(var sc: SlotCache, escaped: array::Array<bool>) -> void {
+    for 0..19 |r| {
+        sc.valid[r] = false;
+    }
+    for 32..40 |r| {
+        sc.valid[r] = false;
+    }
+    for 48..64 |r| {
+        sc.valid[r] = false;
+    }
+    slot_cache_invalidate_escaped(var sc, escaped);
+    return;
+}
+
+fn emit_slot_cache_move(var mem_r: mem::Region, var out: Out, dst: i64, src: i64, width: i64) -> void {
+    if dst == src {
+        return;
+    }
+    if width == 16 {
+        let s = float_reg_index(src);
+        let d = float_reg_index(dst);
+        return out.word(var mem_r, 0x4EA01C00 | (s << 16) | (s << 5) | d, "mov v.16b");
+    }
+    if is_float_reg(dst) {
+        return float_move(var mem_r, var out, float_reg_index(dst), float_reg_index(src), 8);
+    }
+    return rr(var mem_r, var out, "mov", dst, src);
+}
+
+fn slot_cache_note_inst(var sc: SlotCache, escaped: array::Array<bool>, inst: MInst) -> void {
+    if is_vector(inst.op) {
+        sc = empty_slot_cache();
+        return;
+    }
+    match inst.op {
+        Call => {
+            slot_cache_invalidate_call(var sc, escaped);
+            return;
+        },
+        CallReg => {
+            slot_cache_invalidate_call(var sc, escaped);
+            return;
+        },
+        Aarch64Call => {
+            sc = empty_slot_cache();
+            return;
+        },
+        Aarch64Sys => {
+            sc = empty_slot_cache();
+            return;
+        },
+        Atomic => {
+            slot_cache_invalidate_reg(var sc, inst.rd);
+            slot_cache_invalidate_reg(var sc, scratch0());
+            slot_cache_invalidate_reg(var sc, scratch1());
+            slot_cache_invalidate_escaped(var sc, escaped);
+            return;
+        },
+        Store => {
+            slot_cache_invalidate_reg(var sc, scratch_addr());
+            if inst.rn == reg_frame() and inst.slot >= 0 {
+                slot_cache_invalidate_slot(var sc, inst.slot);
+                if !inst.volatile and (inst.width == 8 or inst.width == 16) and
+                    inst.rd >= 0 and inst.rd < 64 and inst.rd != scratch_addr() and inst.rd != reg_sp() {
+                    slot_cache_record(var sc, inst.rd, inst.slot, inst.imm, inst.width);
+                }
+            } else {
+                slot_cache_invalidate_escaped(var sc, escaped);
+            }
+            return;
+        },
+        Load => {
+            slot_cache_invalidate_reg(var sc, scratch_addr());
+            slot_cache_invalidate_reg(var sc, inst.rd);
+            if !inst.volatile and !inst.signed and inst.rn == reg_frame() and inst.slot >= 0 and
+                (inst.width == 8 or inst.width == 16) and inst.rd != scratch_addr() {
+                slot_cache_record(var sc, inst.rd, inst.slot, inst.imm, inst.width);
+            }
+            return;
+        },
+        StoreIdx => {
+            slot_cache_invalidate_escaped(var sc, escaped);
+            return;
+        },
+        PackedStore => {
+            slot_cache_invalidate_reg(var sc, scratch_addr());
+            if inst.rn == reg_frame() and inst.slot >= 0 {
+                slot_cache_invalidate_slot(var sc, inst.slot);
+            } else {
+                slot_cache_invalidate_escaped(var sc, escaped);
+            }
+            return;
+        },
+        PackedStoreNarrow => {
+            slot_cache_invalidate_reg(var sc, scratch_addr());
+            slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 17);
+            if inst.rn == reg_frame() and inst.slot >= 0 {
+                slot_cache_invalidate_slot(var sc, inst.slot);
+            } else {
+                slot_cache_invalidate_escaped(var sc, escaped);
+            }
+            return;
+        },
+        CopyToFrame => {
+            slot_cache_invalidate_reg(var sc, scratch0());
+            slot_cache_invalidate_reg(var sc, scratch1());
+            slot_cache_invalidate_reg(var sc, scratch_addr());
+            if inst.slot >= 0 {
+                slot_cache_invalidate_slot(var sc, inst.slot);
+            }
+            return;
+        },
+        FArg => {
+            slot_cache_invalidate_reg(var sc, first_arg_float_reg() + inst.imm);
+            return;
+        },
+        FRet => {
+            slot_cache_invalidate_reg(var sc, inst.rd);
+            return;
+        },
+        Mov => {
+            slot_cache_invalidate_reg(var sc, inst.rd);
+            if inst.rd >= 0 and inst.rd < 64 and inst.rn >= 0 and inst.rn < 64 and
+                is_float_reg(inst.rd) == is_float_reg(inst.rn) and sc.valid[inst.rn] {
+                let want_w = if inst.width == 16 { 16 } else { 8 };
+                if sc.width[inst.rn] == want_w {
+                    let s = sc.slot[inst.rn];
+                    let o = sc.imm[inst.rn];
+                    slot_cache_record(var sc, inst.rd, s, o, want_w);
+                }
+            }
+            return;
+        },
+        _ => {},
+    }
+    if writes_rd(inst.op) {
+        slot_cache_invalidate_reg(var sc, inst.rd);
+    }
+    if is_float_op(inst.op) {
+        if !is_float_reg(inst.rd) or (inst.rn >= 0 and !is_float_reg(inst.rn)) or
+            (inst.rm >= 0 and inst.rm != reg_zr() and !is_float_reg(inst.rm)) or
+            (inst.ra >= 0 and !is_float_reg(inst.ra)) {
+            for 48..52 |r| {
+                slot_cache_invalidate_reg(var sc, r);
+            }
+        }
+    }
+    match inst.op {
+        MovImm => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        AddImm => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        SubImm => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        CmpImm => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        CmnImm => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        TstImm => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        FrameAddr => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        Rol => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        Blsi => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        Blsr => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        PackedBroadcastLoad => {
+            slot_cache_invalidate_reg(var sc, scratch0());
+            slot_cache_invalidate_reg(var sc, scratch_addr());
+        },
+        PackedLoad => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        PackedLoadF64 => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        PackedLoadWiden => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        PackedLoadI8ToF32 => slot_cache_invalidate_reg(var sc, scratch_addr()),
+        PackF64 => {
+            slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 17);
+            slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 18);
+        },
+        PackedFBin => slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 17),
+        PackedFMAdd => slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 17),
+        PackedBitmask => slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 17),
+        PackedMaskTest => slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 16),
+        PackedF64ToI32 => {
+            slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 17);
+            slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 18);
+        },
+        PackedFReduceAdd => {
+            slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 16);
+            slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 17);
+        },
+        PackedSDot => slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 17),
+        Popcnt => slot_cache_invalidate_reg(var sc, first_arg_float_reg() + 16),
+        CSel => {
+            if is_float_reg(inst.rd) or is_float_reg(inst.rn) or is_float_reg(inst.rm) {
+                for 48..52 |r| {
+                    slot_cache_invalidate_reg(var sc, r);
+                }
+            }
+        },
+        _ => {},
+    }
+    return;
+}
+
+fn collect_escaped_slots(var mem_r: mem::Region, func: MFunction) -> array::Array<bool> {
+    var escaped = array::with_capacity<bool>(var mem_r, func.slots.len());
+    for 0..func.slots.len() |_| {
+        escaped.push(var mem_r, false);
+    }
+    var bi = 0;
+    while func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block.insts.get(ii) |inst| {
+            ii = ii + 1;
+            if inst.op == MOp::FrameAddr and inst.slot >= 0 and inst.slot < escaped.len() {
+                escaped[inst.slot] = true;
+            }
+        }
+    }
+    return move escaped;
+}
+
+fn func_has_any_call(func: MFunction) -> bool {
+    if func.returns_from_calls() {
+        return true;
+    }
+    var bi = 0;
+    while func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        if block.term == Term::TailCall {
+            return true;
+        }
+        var ii = 0;
+        while block.insts.get(ii) |inst| {
+            ii = ii + 1;
+            if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Aarch64Call or inst.op == MOp::Aarch64Sys {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn mark_phys_bit(var used: u64, reg: i64) -> void {
+    if reg >= 0 and reg < 64 {
+        used = used | (cast<u64>(1) << cast<u64>(reg));
+    }
+    return;
+}
+
+fn has_phys_bit(used: u64, reg: i64) -> bool {
+    if reg < 0 or reg >= 64 {
+        return false;
+    }
+    return ((used >> cast<u64>(reg)) & 1) != 0;
+}
+
+fn plan_leaf_register_remap(
+    var mem_r: mem::Region,
+    func: MFunction,
+    saved: array::Array<i64>,
+    var remap: [64]i64,
+    var new_saved: array::Array<i64>
+) -> bool {
+    var has_vec = false;
+    var used: u64 = 0;
+    for 0..func.ret_words |r| {
+        mark_phys_bit(var used, r);
+    }
+    for 0..func.ret_fp |r| {
+        mark_phys_bit(var used, first_arg_float_reg() + r);
+    }
+    var arg_float_other_uses: u64 = 0;
+    var entry_fret_count = 0;
+    if func.blocks.at(0) |entry| {
+        var ii = 0;
+        while entry.insts.at(ii) |inst| {
+            if inst.op == MOp::FRet {
+                entry_fret_count = ii + 1;
+            } else if inst.op != MOp::Mov or is_float_reg(inst.rd) or is_float_reg(inst.rn) {
+                break;
+            }
+            ii = ii + 1;
+        }
+    }
+    var bi = 0;
+    while func.blocks.at(bi) |block| {
+        let cur_bi = bi;
+        bi = bi + 1;
+        mark_phys_bit(var used, block.treg);
+        var ii = 0;
+        while block.insts.get(ii) |inst| {
+            let cur_ii = ii;
+            ii = ii + 1;
+            if is_vector(inst.op) {
+                has_vec = true;
+            }
+            mark_phys_bit(var used, inst.rd);
+            mark_phys_bit(var used, inst.rn);
+            mark_phys_bit(var used, inst.rm);
+            mark_phys_bit(var used, inst.ra);
+            mark_phys_bit(var used, inst.rx);
+            if inst.op == MOp::FArg {
+                let freg = first_arg_float_reg() + inst.imm;
+                mark_phys_bit(var used, freg);
+                mark_phys_bit(var arg_float_other_uses, freg);
+            } else if inst.op == MOp::FRet {
+                let freg = first_arg_float_reg() + inst.imm;
+                mark_phys_bit(var used, freg);
+                if cur_bi != 0 or cur_ii >= entry_fret_count {
+                    mark_phys_bit(var arg_float_other_uses, freg);
+                }
+            } else {
+                if inst.rd >= 32 and inst.rd < 40 { mark_phys_bit(var arg_float_other_uses, inst.rd); }
+                if inst.rn >= 32 and inst.rn < 40 { mark_phys_bit(var arg_float_other_uses, inst.rn); }
+                if inst.rm >= 32 and inst.rm < 40 { mark_phys_bit(var arg_float_other_uses, inst.rm); }
+                if inst.ra >= 32 and inst.ra < 40 { mark_phys_bit(var arg_float_other_uses, inst.ra); }
+                if inst.rx >= 32 and inst.rx < 40 { mark_phys_bit(var arg_float_other_uses, inst.rx); }
+            }
+        }
+    }
+    var changed = false;
+    var remapped_mask: u64 = 0;
+    if !has_vec {
+        if func.blocks.at(0) |entry| {
+            var claimed_arg: u64 = 0;
+            var ii = 0;
+            while ii < entry_fret_count {
+                let inst = entry.insts.get_or_panic(ii);
+                ii = ii + 1;
+                if inst.op != MOp::FRet {
+                    continue;
+                }
+                let src = first_arg_float_reg() + inst.imm;
+                let dst = inst.rd;
+                if inst.imm < 0 or inst.imm >= 8 or inst.imm < func.ret_fp or
+                    !is_float_reg(dst) or dst == src or dst < 40 or
+                    has_phys_bit(arg_float_other_uses, src) or has_phys_bit(claimed_arg, src) or
+                    has_phys_bit(remapped_mask, dst) {
+                    continue;
+                }
+                var dst_used_earlier = false;
+                for 0..ii - 1 |pi| {
+                    let prev = entry.insts.get_or_panic(pi);
+                    if prev.rd == dst or prev.rn == dst or prev.rm == dst or prev.ra == dst or prev.rx == dst {
+                        dst_used_earlier = true;
+                        break;
+                    }
+                }
+                if dst_used_earlier {
+                    continue;
+                }
+                remap[dst] = src;
+                mark_phys_bit(var claimed_arg, src);
+                mark_phys_bit(var remapped_mask, dst);
+                mark_phys_bit(var used, src);
+                changed = true;
+            }
+        }
+    }
+    for 0..saved.len() |si| {
+        let reg = saved.get_or_panic(si);
+        if has_phys_bit(remapped_mask, reg) {
+            continue;
+        }
+        var found = -1;
+        if is_float_reg(reg) {
+            if !has_vec and reg >= 40 and reg < 48 {
+                for 52..64 |cand| {
+                    if !has_phys_bit(used, cand) {
+                        found = cand;
+                        break;
+                    }
+                }
+            }
+        } else if reg >= 19 and reg <= 28 {
+            for 9..15 |cand| {
+                if !has_phys_bit(used, cand) {
+                    found = cand;
+                    break;
+                }
+            }
+        }
+        if found >= 0 {
+            remap[reg] = found;
+            mark_phys_bit(var used, found);
+            mark_phys_bit(var remapped_mask, reg);
+            changed = true;
+        } else {
+            new_saved.push(var mem_r, reg);
+        }
+    }
+    return changed;
+}
+
+fn adjust_leaf_frame(func: MFunction, frame: Frame, orig_saved: i64, new_saved: array::Array<i64>, format: Format) -> Frame {
+    if new_saved.len() == orig_saved {
+        return frame;
+    }
+    if func.reads_inarg() or func.out_words != 0 {
+        return frame;
+    }
+    if !func.has_live_slots() {
+        if new_saved.len() == 0 {
+            return Frame { total: 0, saved_at: 0, record: false, save_link: false };
+        }
+        let end = new_saved.len() * 8;
+        if format == Format::Elf and end < 512 {
+            return Frame { total: round_up(end, 16), saved_at: 0, record: false, save_link: false };
+        }
+        return Frame { total: round_up(end + 16, 16), saved_at: 0, record: true, save_link: false };
+    }
+    if frame.saved_at > 0 {
+        let end = frame.saved_at + new_saved.len() * 8;
+        if !frame.record {
+            return Frame { total: round_up(end, 16), saved_at: frame.saved_at, record: false, save_link: false };
+        }
+        return Frame { total: round_up(end + 16, 16), saved_at: frame.saved_at, record: true, save_link: false };
+    }
+    return frame;
+}
+
+fn remap_reg(reg: i64, remap: [64]i64) -> i64 {
+    if reg >= 0 and reg < 64 {
+        return remap[reg];
+    }
+    return reg;
+}
+
+fn remap_mblock(var mem_r: mem::Region, block: MBlock, remap: [64]i64) -> MBlock {
+    var insts = array::with_capacity<MInst>(var mem_r, block.insts.len());
+    var ii = 0;
+    while block.insts.get(ii) |inst| {
+        ii = ii + 1;
+        var next = inst;
+        next.rd = remap_reg(inst.rd, remap);
+        next.rn = remap_reg(inst.rn, remap);
+        next.rm = remap_reg(inst.rm, remap);
+        next.ra = remap_reg(inst.ra, remap);
+        next.rx = remap_reg(inst.rx, remap);
+        insts.push(var mem_r, next);
+    }
+    return MBlock {
+        insts: move insts,
+        term: block.term,
+        cond: block.cond,
+        treg: remap_reg(block.treg, remap),
+        succ0: block.succ0,
+        succ1: block.succ1,
+        cold: block.cold,
+        loc_id: block.loc_id
+    };
+}
+
+fn slot_only_frame_addr_after_in_acyclic(var mem_r: mem::Region, func: MFunction, slot: i64, block_id: i64, block: MBlock, after_idx: i64) -> bool {
+    var count = 0;
+    var bi = 0;
+    while func.blocks.at(bi) |blk| {
+        bi = bi + 1;
+        var ii = 0;
+        while blk.insts.at(ii) |inst| {
+            ii = ii + 1;
+            if inst.op == MOp::FrameAddr and inst.slot == slot {
+                count = count + 1;
+            }
+        }
+    }
+    if count == 0 {
+        return true;
+    }
+    if count > 1 {
+        return false;
+    }
+    var found_after = false;
+    var ii = after_idx;
+    while block.insts.get(ii) |inst| {
+        ii = ii + 1;
+        if inst.op == MOp::FrameAddr and inst.slot == slot {
+            found_after = true;
+            break;
+        }
+    }
+    if !found_after {
+        return false;
+    }
+    let nb = func.blocks.len();
+    var seen = array::with_capacity<bool>(var mem_r, nb);
+    for 0..nb |_| {
+        seen.push(var mem_r, false);
+    }
+    var stack = array::new<i64>(var mem_r);
+    if block.succ0 >= 0 and block.succ0 < nb {
+        stack.push(var mem_r, block.succ0);
+    }
+    if block.succ1 >= 0 and block.succ1 < nb {
+        stack.push(var mem_r, block.succ1);
+    }
+    while stack.pop() |cur| {
+        if cur == block_id {
+            return false;
+        }
+        if seen.get_or_panic(cur) {
+            continue;
+        }
+        seen[cur] = true;
+        if func.blocks.at(cur) |b| {
+            if b.succ0 >= 0 and b.succ0 < nb and !seen.get_or_panic(b.succ0) {
+                stack.push(var mem_r, b.succ0);
+            }
+            if b.succ1 >= 0 and b.succ1 < nb and !seen.get_or_panic(b.succ1) {
+                stack.push(var mem_r, b.succ1);
+            }
+        }
+    }
+    return true;
+}
+
+fn reg_dead_after_in_block(block: MBlock, start: i64, reg: i64, skip_last: bool) -> bool {
+    let limit = if skip_last { block.insts.len() - 1 } else { block.insts.len() };
+    var ii = start;
+    while ii < limit {
+        let inst = block.insts.get_or_panic(ii);
+        ii = ii + 1;
+        if inst.op == MOp::ParCopy or inst.op == MOp::Atomic or inst.op == MOp::Aarch64Call or inst.op == MOp::Aarch64Sys {
+            return false;
+        }
+        if inst.rn == reg or inst.rm == reg or inst.ra == reg or inst.rx == reg {
+            return false;
+        }
+        if (inst.op == MOp::Store or inst.op == MOp::StoreIdx or inst.op == MOp::PackedStore or inst.op == MOp::PackedStoreNarrow) and inst.rd == reg {
+            return false;
+        }
+        if inst.op == MOp::Call or inst.op == MOp::CallReg {
+            return reg >= 9 and reg <= 15;
+        }
+        if writes_rd(inst.op) and inst.rd == reg {
+            return true;
+        }
+    }
+    if (block.term == Term::Zero or block.term == Term::NonZero) and block.treg == reg {
+        return false;
+    }
+    return false;
+}
+
+fn print_copy_run(
+    var mem_r: mem::Region,
+    var out: Out,
+    func: MFunction,
+    block_id: i64,
+    block: MBlock,
+    at: i64,
+    first_ld: MInst,
+    fp_offset: i64,
+    skip_last: bool,
+    escaped_slots: array::Array<bool>,
+    var slot_cache: SlotCache
+) -> i64 {
+    let limit = if skip_last { block.insts.len() - 1 } else { block.insts.len() };
+    if at + 3 >= limit {
+        return 0;
+    }
+    let tmp = first_ld.rd;
+    if tmp < 0 or tmp >= 31 or tmp == first_ld.rn or tmp == scratch0() or tmp == scratch1() or tmp == scratch_addr() {
+        return 0;
+    }
+    let first_st = block.insts.get_or_panic(at + 1);
+    if first_st.op != MOp::Store or first_st.volatile or first_st.width != 8 or first_st.rd != tmp or first_st.rn == tmp {
+        return 0;
+    }
+    let src0 = resolve_base(func, first_ld);
+    let dst0 = resolve_base(func, first_st);
+    if src0.base == scratch_addr() or dst0.base == scratch_addr() or src0.base == tmp or dst0.base == tmp {
+        return 0;
+    }
+    var count = 1;
+    while at + count * 2 + 1 < limit {
+        let ld = block.insts.get_or_panic(at + count * 2);
+        let st = block.insts.get_or_panic(at + count * 2 + 1);
+        if ld.op != MOp::Load or ld.volatile or ld.width != 8 or ld.rd != tmp or ld.slot != first_ld.slot or
+            st.op != MOp::Store or st.volatile or st.width != 8 or st.rd != tmp or st.slot != first_st.slot {
+            break;
+        }
+        let s = resolve_base(func, ld);
+        let d = resolve_base(func, st);
+        if s.base != src0.base or s.offset != src0.offset + count * 8 or
+            d.base != dst0.base or d.offset != dst0.offset + count * 8 {
+            break;
+        }
+        count = count + 1;
+    }
+    if count < 2 {
+        return 0;
+    }
+    let copy_bytes = count * 8;
+    var disjoint = false;
+    if src0.base == dst0.base {
+        let diff = if dst0.offset >= src0.offset { dst0.offset - src0.offset } else { src0.offset - dst0.offset };
+        disjoint = diff >= copy_bytes;
+    } else if first_st.rn == reg_frame() and first_ld.rn != reg_frame() and first_st.slot >= 0 {
+        let esc = first_st.slot < escaped_slots.len() and escaped_slots.get_or_panic(first_st.slot);
+        if !esc or slot_only_frame_addr_after_in_acyclic(var mem_r, func, first_st.slot, block_id, block, at + count * 2) {
+            disjoint = true;
+        }
+    } else if first_ld.rn == reg_frame() and first_st.rn != reg_frame() and first_ld.slot >= 0 {
+        let esc = first_ld.slot < escaped_slots.len() and escaped_slots.get_or_panic(first_ld.slot);
+        if !esc {
+            disjoint = true;
+        }
+    }
+    if !disjoint {
+        return 0;
+    }
+    let use_quad = count >= 2 and reg_dead_after_in_block(block, at + count * 2, tmp, skip_last);
+    if !use_quad and (src0.base == scratch0() or dst0.base == scratch0()) {
+        return 0;
+    }
+    var pos = 0;
+    if use_quad {
+        let q16 = first_arg_float_reg() + 16;
+        let q17 = first_arg_float_reg() + 17;
+        while pos + 4 <= count {
+            let soff = src0.offset + pos * 8;
+            let doff = dst0.offset + pos * 8;
+            if pair_offset_fits_width(src0.base, soff, fp_offset, 16) and
+                pair_offset_fits_width(dst0.base, doff, fp_offset, 16) {
+                let sbase = if soff > 1008 { 29 } else { src0.base };
+                let sdisp = if soff > 1008 { soff - fp_offset } else { soff };
+                let dbase = if doff > 1008 { 29 } else { dst0.base };
+                let ddisp = if doff > 1008 { doff - fp_offset } else { doff };
+                out.word(var mem_r, enc_quad_pair(true, q16, q17, sbase, sdisp), "ldp q");
+                out.word(var mem_r, enc_quad_pair(false, q16, q17, dbase, ddisp), "stp q");
+                pos = pos + 4;
+            } else {
+                break;
+            }
+        }
+        while pos + 2 <= count {
+            let soff = src0.offset + pos * 8;
+            let doff = dst0.offset + pos * 8;
+            print_mem(var mem_r, var out, true, q16, src0.base, soff, 16, false);
+            print_mem(var mem_r, var out, false, q16, dst0.base, doff, 16, false);
+            pos = pos + 2;
+        }
+        slot_cache_invalidate_reg(var slot_cache, q16);
+        slot_cache_invalidate_reg(var slot_cache, q17);
+    } else {
+        while pos + 2 <= count {
+            let soff = src0.offset + pos * 8;
+            let doff = dst0.offset + pos * 8;
+            print_pair(var mem_r, var out, true, scratch0(), tmp, src0.base, soff);
+            print_pair(var mem_r, var out, false, scratch0(), tmp, dst0.base, doff);
+            pos = pos + 2;
+        }
+        slot_cache_invalidate_reg(var slot_cache, scratch0());
+    }
+    if pos < count {
+        print_mem(var mem_r, var out, true, tmp, src0.base, src0.offset + pos * 8, 8, false);
+        print_mem(var mem_r, var out, false, tmp, dst0.base, dst0.offset + pos * 8, 8, false);
+    }
+    slot_cache_invalidate_reg(var slot_cache, tmp);
+    slot_cache_invalidate_reg(var slot_cache, scratch_addr());
+    if first_st.rn == reg_frame() and first_st.slot >= 0 {
+        slot_cache_invalidate_slot(var slot_cache, first_st.slot);
+    } else {
+        slot_cache_invalidate_escaped(var slot_cache, escaped_slots);
+    }
+    return count;
 }
 
 fn repeated_branch_compare(block: MBlock) -> bool {
@@ -2177,6 +3024,12 @@ fn is_packed_pair_op(op: MOp) -> bool {
     return op == MOp::PackedLoad or op == MOp::PackedStore;
 }
 
+fn is_quad_pair_inst(inst: MInst) -> bool {
+    return inst.width == 16 and is_float_reg(inst.rd) and
+        (is_packed_pair_op(inst.op) and inst.rm == reg_none() or
+        inst.op == MOp::Load or inst.op == MOp::Store);
+}
+
 fn enc_quad_pair(load: bool, a: i64, b: i64, base: i64, offset: i64) -> i64 {
     var word = 0xAD000000;
     if load {
@@ -2186,10 +3039,10 @@ fn enc_quad_pair(load: bool, a: i64, b: i64, base: i64, offset: i64) -> i64 {
 }
 
 fn print_memory_pair(var mem_r: mem::Region, var out: Out, first: MInst, second: MInst, place: MemoryAddress, offset: i64, fp_offset: i64) -> void {
-    if is_packed_pair_op(first.op) {
+    if is_quad_pair_inst(first) {
         let base = if offset > 1008 { 29 } else { place.base };
         let disp = if offset > 1008 { offset - fp_offset } else { offset };
-        let load = first.op == MOp::PackedLoad;
+        let load = first.op == MOp::PackedLoad or first.op == MOp::Load;
         let label = if load { "ldp q" } else { "stp q" };
         if offset == place.offset {
             return out.word(var mem_r, enc_quad_pair(load, first.rd, second.rd, base, disp), label);
@@ -2220,7 +3073,7 @@ fn pair_offset_fits(base: i64, offset: i64, fp_offset: i64) -> bool {
 }
 
 fn find_memory_pair(func: MFunction, block: MBlock, start: i64, first: MInst, fp_offset: i64) -> i64 {
-    let packed = is_packed_pair_op(first.op);
+    let packed = is_quad_pair_inst(first);
     let width = if packed { 16 } else { 8 };
     let place = resolve_base(func, first);
     if (!pair_offset_fits_width(place.base, place.offset, fp_offset, width) and
@@ -2305,20 +3158,18 @@ fn paired_memory_candidate(inst: MInst) -> bool {
     if inst.width == 8 and (inst.op == MOp::Load or inst.op == MOp::Store) {
         return true;
     }
-    return inst.width == 16 and is_packed_pair_op(inst.op) and inst.rm == reg_none() and is_float_reg(inst.rd);
+    return is_quad_pair_inst(inst);
 }
 
 fn memory_pair_offset(func: MFunction, first: MInst, second: MInst, fp_offset: i64) -> i64 {
     if first.volatile or second.volatile or first.op != second.op {
         return -1025;
     }
-    if is_packed_pair_op(first.op) {
-        if first.width != 16 or second.width != 16 or
-            !is_float_reg(first.rd) or !is_float_reg(second.rd) or
-            first.rm != reg_none() or second.rm != reg_none() {
+    if is_quad_pair_inst(first) {
+        if !is_quad_pair_inst(second) {
             return -1025;
         }
-        let load = first.op == MOp::PackedLoad;
+        let load = first.op == MOp::PackedLoad or first.op == MOp::Load;
         let a = resolve_base(func, first);
         let b = resolve_base(func, second);
         if a.base != b.base or (load and first.rd == second.rd) {

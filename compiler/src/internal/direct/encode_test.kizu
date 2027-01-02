@@ -766,3 +766,172 @@ test "encode arm64 EorShift 32-bit and 64-bit all 4 shift kinds match clang asse
         testing::expect_equal<i64>(0xCACEFDAC, w64.get_or_panic(0));
     }
 }
+
+test "arm64 leaf register remapping moves callee-saved regs to caller-saved regs" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        func.ret_fp = 0;
+        let b0 = func.add_block(var mem_r);
+        let d8 = first_float_reg() + 0;
+        var fret = blank(MOp::FRet);
+        fret.rd = d8;
+        fret.imm = 0;
+        fret.width = 8;
+        func.emit(var mem_r, b0, fret);
+        var add_inst = blank(MOp::Add);
+        add_inst.rd = 19;
+        add_inst.rn = 0;
+        add_inst.rm = 1;
+        func.emit(var mem_r, b0, add_inst);
+        var mv = blank(MOp::Mov);
+        mv.rd = 0;
+        mv.rn = 19;
+        func.emit(var mem_r, b0, mv);
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var saved = array::new<i64>(var mem_r);
+        saved.push(var mem_r, 19);
+        saved.push(var mem_r, d8);
+        var remap = [64]i64{};
+        var new_saved = array::new<i64>(var mem_r);
+        let changed = plan_leaf_register_remap(var mem_r, func, saved, var remap, var new_saved);
+        testing::expect(changed);
+        testing::expect_equal<i64>(0, new_saved.len());
+        testing::expect_equal<i64>(first_arg_float_reg() + 0, remap[d8]);
+        testing::expect(remap[19] >= 9 and remap[19] <= 14);
+    }
+}
+
+test "arm64 SlotCache tracks frame spills and invalidates on writes and calls" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let s_local = func.add_slot(var mem_r, 16, 16);
+        let s_esc = func.add_slot(var mem_r, 16, 16);
+        let b0 = func.add_block(var mem_r);
+        var fa = blank(MOp::FrameAddr);
+        fa.rd = 0;
+        fa.slot = s_esc;
+        func.emit(var mem_r, b0, fa);
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        let escaped = collect_escaped_slots(var mem_r, func);
+        testing::expect(!escaped.get_or_panic(s_local));
+        testing::expect(escaped.get_or_panic(s_esc));
+
+        var sc = empty_slot_cache();
+        let q20 = first_float_reg() + 12;
+        let q21 = first_float_reg() + 13;
+        slot_cache_record(var sc, q20, s_local, 0, 16);
+        slot_cache_record(var sc, q21, s_esc, 0, 16);
+        testing::expect(slot_cache_hit(sc, q20, s_local, 0, 16));
+        testing::expect_equal<i64>(q20, slot_cache_find(sc, q21, s_local, 0, 16));
+
+        var ext_store = blank(MOp::Store);
+        ext_store.rd = 1;
+        ext_store.rn = 0;
+        ext_store.width = 8;
+        slot_cache_note_inst(var sc, escaped, ext_store);
+        testing::expect(slot_cache_hit(sc, q20, s_local, 0, 16));
+        testing::expect(!slot_cache_hit(sc, q21, s_esc, 0, 16));
+
+        var call = blank(MOp::Call);
+        slot_cache_note_inst(var sc, escaped, call);
+        testing::expect(!slot_cache_hit(sc, q20, s_local, 0, 16));
+    }
+}
+
+test "arm64 find_memory_pair pairs 16-byte frame Load and Store spills" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let s0 = func.add_slot(var mem_r, 32, 16);
+        let b0 = func.add_block(var mem_r);
+        let q20 = first_float_reg() + 12;
+        let q21 = first_float_reg() + 13;
+        var st0 = blank(MOp::Store);
+        st0.rd = q20;
+        st0.rn = reg_frame();
+        st0.slot = s0;
+        st0.imm = 0;
+        st0.width = 16;
+        var st1 = blank(MOp::Store);
+        st1.rd = q21;
+        st1.rn = reg_frame();
+        st1.slot = s0;
+        st1.imm = 16;
+        st1.width = 16;
+        var ld0 = blank(MOp::Load);
+        ld0.rd = q20;
+        ld0.rn = reg_frame();
+        ld0.slot = s0;
+        ld0.imm = 0;
+        ld0.width = 16;
+        var ld1 = blank(MOp::Load);
+        ld1.rd = q21;
+        ld1.rn = reg_frame();
+        ld1.slot = s0;
+        ld1.imm = 16;
+        ld1.width = 16;
+        var tail = blank(MOp::Mov);
+        tail.rd = 0;
+        tail.rn = 1;
+        func.emit(var mem_r, b0, st0);
+        func.emit(var mem_r, b0, st1);
+        func.emit(var mem_r, b0, ld0);
+        func.emit(var mem_r, b0, ld1);
+        func.emit(var mem_r, b0, tail);
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        if func.blocks.at(b0) |blk| {
+            testing::expect_equal<i64>(1, find_memory_pair(func, blk, 1, st0, -1));
+            testing::expect_equal<i64>(3, find_memory_pair(func, blk, 3, ld0, -1));
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "arm64 print_copy_run refuses to clobber scratch0 destination base register" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let s0 = func.add_slot(var mem_r, 16, 8);
+        let b0 = func.add_block(var mem_r);
+        var ld0 = blank(MOp::Load);
+        ld0.rd = 9;
+        ld0.rn = reg_frame();
+        ld0.slot = s0;
+        ld0.imm = 0;
+        ld0.width = 8;
+        var st0 = blank(MOp::Store);
+        st0.rd = 9;
+        st0.rn = scratch0();
+        st0.imm = 0;
+        st0.width = 8;
+        var ld1 = blank(MOp::Load);
+        ld1.rd = 9;
+        ld1.rn = reg_frame();
+        ld1.slot = s0;
+        ld1.imm = 8;
+        ld1.width = 8;
+        var st1 = blank(MOp::Store);
+        st1.rd = 9;
+        st1.rn = scratch0();
+        st1.imm = 8;
+        st1.width = 8;
+        var tail = blank(MOp::Mov);
+        tail.rd = 0;
+        tail.rn = 9;
+        func.emit(var mem_r, b0, ld0);
+        func.emit(var mem_r, b0, st0);
+        func.emit(var mem_r, b0, ld1);
+        func.emit(var mem_r, b0, st1);
+        func.emit(var mem_r, b0, tail);
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        let escaped = collect_escaped_slots(var mem_r, func);
+        var sc = empty_slot_cache();
+        var out = new_out(var mem_r, Format::MachO);
+        if func.blocks.at(b0) |blk| {
+            testing::expect_equal<i64>(0, print_copy_run(var mem_r, var out, func, b0, blk, 0, ld0, -1, false, escaped, var sc));
+        } else {
+            testing::expect(false);
+        }
+    }
+}
