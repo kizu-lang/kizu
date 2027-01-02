@@ -753,6 +753,217 @@ fn sched_bit_get(lo: i64, hi: i64, idx: i64) -> bool {
     return (hi & (1 << (idx - 64))) != 0;
 }
 
+fn sched_add_edge(
+    var succ_lo: [128]i64,
+    var succ_hi: [128]i64,
+    var raw_lo: [128]i64,
+    var raw_hi: [128]i64,
+    var in_deg: [128]i64,
+    u: i64,
+    v: i64,
+    is_raw: bool
+) -> void {
+    if !sched_bit_get(succ_lo[u], succ_hi[u], v) {
+        if v < 64 {
+            succ_lo[u] = succ_lo[u] | (1 << v);
+        } else {
+            succ_hi[u] = succ_hi[u] | (1 << (v - 64));
+        }
+        in_deg[v] = in_deg[v] + 1;
+    }
+    if is_raw {
+        if v < 64 {
+            raw_lo[u] = raw_lo[u] | (1 << v);
+        } else {
+            raw_hi[u] = raw_hi[u] | (1 << (v - 64));
+        }
+    }
+    return;
+}
+
+fn sched_reg_dead_after(reg: i64, u: i64, w: i64, reads_m: [128]i64, writes_m: [128]i64, live_after: i64) -> bool {
+    let bit = sched_reg_bit(reg);
+    if bit == 0 {
+        return false;
+    }
+    for u + 1..w |k| {
+        if (reads_m[k] & bit) != 0 {
+            return false;
+        }
+        if (writes_m[k] & bit) != 0 {
+            return true;
+        }
+    }
+    return (live_after & bit) == 0;
+}
+
+fn sched_x86_fold_load_over_load(
+    load0: MInst,
+    load1: MInst,
+    user: MInst,
+    u_idx: i64,
+    w: i64,
+    reads_m: [128]i64,
+    writes_m: [128]i64,
+    live_after: i64
+) -> bool {
+    if load0.op != MOp::PackedLoad or load0.volatile or load1.op != MOp::PackedLoad or load1.volatile or
+        !is_float_reg(load0.rd) or !is_float_reg(load1.rd) or load0.rd == load1.rd {
+        return false;
+    }
+    if user.op != MOp::PackedFMAdd or user.rm == reg_frame() or load0.width != user.width or
+        (load0.width != 16 and load0.width != 32 and load0.width != 64) or (user.vec != 4 and user.vec != 8) {
+        return false;
+    }
+    if user.rd != load0.rd and !sched_reg_dead_after(load0.rd, u_idx, w, reads_m, writes_m, live_after) {
+        return false;
+    }
+    if user.ra == load0.rd or (user.rn == load0.rd and user.rm == load0.rd) or (user.rn != load0.rd and user.rm != load0.rd) {
+        return false;
+    }
+    let other_reg = if user.rm == load0.rd { user.rn } else { user.rm };
+    if user.rd != user.ra and user.rd != other_reg {
+        return false;
+    }
+    if load0.slot < 0 and !is_zr(load0.rm) and load0.rm != reg_none() and (load0.disp < 0 or load0.disp > 3) {
+        return false;
+    }
+    return true;
+}
+
+fn sched_x86_fold_pair(
+    load: MInst,
+    user: MInst,
+    u_idx: i64,
+    w: i64,
+    reads_m: [128]i64,
+    writes_m: [128]i64,
+    live_after: i64
+) -> bool {
+    if load.volatile {
+        return false;
+    }
+    if !(writes_rd(user.op) and user.rd == load.rd) and !sched_reg_dead_after(load.rd, u_idx, w, reads_m, writes_m, live_after) {
+        return false;
+    }
+    if load.op == MOp::PackedLoad {
+        if !is_float_reg(load.rd) or load.width != user.width or
+            (load.width != 16 and load.width != 32 and load.width != 64) {
+            return false;
+        }
+        if load.slot < 0 and !is_zr(load.rm) and load.rm != reg_none() and (load.disp < 0 or load.disp > 3) {
+            return false;
+        }
+        if user.op == MOp::PackedFBin {
+            if (user.vec != 4 and user.vec != 8) or (user.rn == load.rd and user.rm == load.rd) {
+                return false;
+            }
+            let commute = user.imm == float_add() or user.imm == float_mul();
+            return user.rm == load.rd or (commute and user.rn == load.rd);
+        }
+        if user.op == MOp::PackedFSqrt {
+            return (user.vec == 4 or user.vec == 8) and user.rn == load.rd;
+        }
+        if user.op == MOp::PackedFMAdd {
+            if user.rm == reg_frame() or (user.vec != 4 and user.vec != 8) {
+                return false;
+            }
+            let hit_rn = user.rn == load.rd;
+            let hit_rm = user.rm == load.rd;
+            let hit_ra = user.ra == load.rd;
+            var hits = 0;
+            if hit_rn { hits = hits + 1; }
+            if hit_rm { hits = hits + 1; }
+            if hit_ra { hits = hits + 1; }
+            if hits != 1 {
+                return false;
+            }
+            if hit_ra {
+                return user.rd == user.rn or user.rd == user.rm;
+            }
+            return true;
+        }
+        return false;
+    }
+    if load.op != MOp::Load and load.op != MOp::LoadIdx {
+        return false;
+    }
+    if load.op == MOp::LoadIdx and (load.imm < 0 or load.imm > 3 or !fits_i32(load.disp)) {
+        return false;
+    }
+    if load.rd == user.rn and load.rd == user.rm {
+        return false;
+    }
+    if user.op == MOp::FBin {
+        if load.signed or (load.width != user.width and !(load.width == 8 and user.width == 4)) {
+            return false;
+        }
+        let commute = user.imm == float_add() or user.imm == float_mul();
+        return user.rm == load.rd or (commute and user.rn == load.rd);
+    }
+    if user.op == MOp::FCmp {
+        return !load.signed and load.width == user.width and (user.rn == load.rd or user.rm == load.rd);
+    }
+    if load.width != 8 or is_float_reg(load.rd) {
+        return false;
+    }
+    if user.rm == reg_imm() and user.rn == load.rd and user.ra != load.rd and !is_float_reg(user.rd) and
+        (user.op == MOp::Mul or user.op == MOp::MAdd or user.op == MOp::MSub) {
+        return true;
+    }
+    if user.op == MOp::RorImm and user.rn == load.rd and !is_float_reg(user.rd) {
+        return true;
+    }
+    if user.op == MOp::AndNot and user.rm == load.rd and user.rn != load.rd and !is_zr(user.rn) and !is_float_reg(user.rd) {
+        return true;
+    }
+    if user.rm != reg_imm() and (user.op == MOp::Add or user.op == MOp::Sub or user.op == MOp::And or
+        user.op == MOp::Orr or user.op == MOp::Eor or user.op == MOp::Mul) and
+        (user.rm == load.rd or (user.op != MOp::Sub and user.rn == load.rd)) {
+        let other = if user.rm == load.rd { user.rn } else { user.rm };
+        if is_zr(other) {
+            return false;
+        }
+        if user.op == MOp::Add and user.rd != other {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn sched_fuse_group(
+    h: i64,
+    t: i64,
+    w: i64,
+    var succ_lo: [128]i64,
+    var succ_hi: [128]i64,
+    var raw_lo: [128]i64,
+    var raw_hi: [128]i64,
+    var in_deg: [128]i64
+) -> void {
+    for 0..h |pred| {
+        for h + 1..t + 1 |m| {
+            if sched_bit_get(succ_lo[pred], succ_hi[pred], m) {
+                let is_raw = sched_bit_get(raw_lo[pred], raw_hi[pred], m);
+                sched_add_edge(var succ_lo, var succ_hi, var raw_lo, var raw_hi, var in_deg, pred, h, is_raw);
+            }
+        }
+    }
+    for h..t |m| {
+        sched_add_edge(var succ_lo, var succ_hi, var raw_lo, var raw_hi, var in_deg, m, m + 1, false);
+    }
+    for h..t |m| {
+        for t + 1..w |s| {
+            if sched_bit_get(succ_lo[m], succ_hi[m], s) {
+                let is_raw = sched_bit_get(raw_lo[m], raw_hi[m], s);
+                sched_add_edge(var succ_lo, var succ_hi, var raw_lo, var raw_hi, var in_deg, t, s, is_raw);
+            }
+        }
+    }
+    return;
+}
+
 fn sched_window(
     var mem_r: mem::Region,
     var win: array::Array<MInst>,
@@ -862,9 +1073,11 @@ fn sched_window(
     }
     let arm64 = !is_x86(arch);
     var pair_mate = [128]i64{};
+    var fold_next = [128]i64{};
     var has_pair = false;
     for 0..w |i| {
         pair_mate[i] = 0 - 1;
+        fold_next[i] = 0 - 1;
     }
     if arm64 {
         var pi = 0;
@@ -895,6 +1108,30 @@ fn sched_window(
                         in_deg[p1] = in_deg[p1] + 1;
                     }
                 }
+                pi = pi + 2;
+                continue;
+            }
+            pi = pi + 1;
+        }
+    } else {
+        var pi = 0;
+        while pi + 1 < w {
+            if pi + 2 < w and sched_x86_fold_load_over_load(
+                win.get_or_panic(pi), win.get_or_panic(pi + 1), win.get_or_panic(pi + 2),
+                pi + 2, w, reads_m, writes_m, live_after
+            ) {
+                fold_next[pi] = pi + 1;
+                fold_next[pi + 1] = pi + 2;
+                sched_fuse_group(pi, pi + 2, w, var succ_lo, var succ_hi, var raw_lo, var raw_hi, var in_deg);
+                pi = pi + 3;
+                continue;
+            }
+            if sched_x86_fold_pair(
+                win.get_or_panic(pi), win.get_or_panic(pi + 1),
+                pi + 1, w, reads_m, writes_m, live_after
+            ) {
+                fold_next[pi] = pi + 1;
+                sched_fuse_group(pi, pi + 1, w, var succ_lo, var succ_hi, var raw_lo, var raw_hi, var in_deg);
                 pi = pi + 2;
                 continue;
             }
@@ -955,48 +1192,54 @@ fn sched_window(
     var order = [128]i64{};
     var cycle = 0;
     var prev_pair_idx = 0 - 1;
+    var forced_next = 0 - 1;
     for 0..w |step| {
-        var min_early = 1000000;
-        for 0..w |i| {
-            if sched_bit_get(ready_lo, ready_hi, i) {
-                if earliest[i] < min_early {
-                    min_early = earliest[i];
-                }
-            }
-        }
-        if min_early > cycle {
-            cycle = min_early;
-        }
         var pick = 0 - 1;
         var pick_pair = false;
-        var pick_height = 0 - 1;
-        var pick_load = false;
-        for 0..w |i| {
-            if !sched_bit_get(ready_lo, ready_hi, i) or earliest[i] > cycle {
-                continue;
+        if forced_next >= 0 {
+            pick = forced_next;
+            forced_next = 0 - 1;
+        } else {
+            var min_early = 1000000;
+            for 0..w |i| {
+                if sched_bit_get(ready_lo, ready_hi, i) {
+                    if earliest[i] < min_early {
+                        min_early = earliest[i];
+                    }
+                }
             }
-            let is_pair = arm64 and prev_pair_idx >= 0 and (
-                pair_mate[prev_pair_idx] == i or
-                (pair_mate[prev_pair_idx] < 0 and pair_mate[i] < 0 and
-                    sched_mem_pair_compatible(win.get_or_panic(prev_pair_idx), win.get_or_panic(i), mkind[prev_pair_idx], mkind[i]))
-            );
-            let h = height[i];
-            let is_load = mkind[i] == 1 or mkind[i] == 3;
-            var better = false;
-            if pick < 0 {
-                better = true;
-            } else if is_pair != pick_pair {
-                better = is_pair;
-            } else if h != pick_height {
-                better = h > pick_height;
-            } else if is_load != pick_load {
-                better = is_load;
+            if min_early > cycle {
+                cycle = min_early;
             }
-            if better {
-                pick = i;
-                pick_pair = is_pair;
-                pick_height = h;
-                pick_load = is_load;
+            var pick_height = 0 - 1;
+            var pick_load = false;
+            for 0..w |i| {
+                if !sched_bit_get(ready_lo, ready_hi, i) or earliest[i] > cycle {
+                    continue;
+                }
+                let is_pair = arm64 and prev_pair_idx >= 0 and (
+                    pair_mate[prev_pair_idx] == i or
+                    (pair_mate[prev_pair_idx] < 0 and pair_mate[i] < 0 and
+                        sched_mem_pair_compatible(win.get_or_panic(prev_pair_idx), win.get_or_panic(i), mkind[prev_pair_idx], mkind[i]))
+                );
+                let h = height[i];
+                let is_load = mkind[i] == 1 or mkind[i] == 3;
+                var better = false;
+                if pick < 0 {
+                    better = true;
+                } else if is_pair != pick_pair {
+                    better = is_pair;
+                } else if h != pick_height {
+                    better = h > pick_height;
+                } else if is_load != pick_load {
+                    better = is_load;
+                }
+                if better {
+                    pick = i;
+                    pick_pair = is_pair;
+                    pick_height = h;
+                    pick_load = is_load;
+                }
             }
         }
         order[step] = pick;
@@ -1004,6 +1247,9 @@ fn sched_window(
             ready_lo = ready_lo & (~(1 << pick));
         } else {
             ready_hi = ready_hi & (~(1 << (pick - 64)));
+        }
+        if !arm64 and fold_next[pick] >= 0 {
+            forced_next = fold_next[pick];
         }
         if pick_pair {
             prev_pair_idx = 0 - 1;
@@ -1037,7 +1283,9 @@ fn sched_window(
                 }
             }
         }
-        cycle = cycle + 1;
+        if forced_next < 0 {
+            cycle = cycle + 1;
+        }
     }
     for 0..w |step| {
         block.insts[start + step] = win.get_or_panic(order[step]);
