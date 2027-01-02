@@ -41,6 +41,7 @@ struct VecPromotePlan {
     slice: Value,
     elem_bytes: i64,
     base: VecIndexBase,
+    existing_base: Value,
     slots: array::Array<VecSlot>,
     other_slices: array::Array<Value>,
     slow_pos: i64,
@@ -272,7 +273,7 @@ fn promote_vector_accumulators_in(
                 }
                 region attempt(round_r) {
                     if analyze_vec_promote_loop(var attempt, module, blocks, preds, tree, defs, h, budget, ptr_bytes) |plan| {
-                        let slow_hdr = apply_vec_promote_plan(var r, var attempt, var module, function, blocks, defs, plan, site, ptr_bytes);
+                        let slow_hdr = apply_vec_promote_plan(var r, var attempt, var module, function, blocks, preds, tree, defs, plan, site, ptr_bytes);
                         let _ = skipped.put(var scratch, name_id(h_name), true);
                         if !is_empty(slow_hdr) {
                             let _ = skipped.put(var scratch, name_id(slow_hdr), true);
@@ -392,6 +393,49 @@ fn decompose_invariant_index(
     }
     sort_vec_bases(var out);
     return out;
+}
+
+fn find_existing_invariant_base(
+    module: Module,
+    idx: Value,
+    defs: map::Map<i64, Instr>,
+    inside_defs: map::Map<i64, bool>,
+    target_base: VecIndexBase
+) -> Value {
+    let cur = strip_id_chain(module, defs, idx);
+    if !inside_defs.contains(name_id(cur.name)) {
+        if decompose_invariant_index(module, cur, defs, inside_defs, 0) |d| {
+            if d.offset == 0 and same_vec_base(d, target_base) {
+                return cur;
+            }
+        }
+    }
+    if defs.get(name_id(cur.name)) |instr| {
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "+") {
+            let a0 = strip_id_chain(module, defs, node.args.get_or_panic(0));
+            let a1 = strip_id_chain(module, defs, node.args.get_or_panic(1));
+            if !inside_defs.contains(name_id(a0.name)) {
+                if constant_value(module, a1, defs) |_| {
+                    if decompose_invariant_index(module, a0, defs, inside_defs, 0) |d| {
+                        if d.offset == 0 and same_vec_base(d, target_base) {
+                            return a0;
+                        }
+                    }
+                }
+            }
+            if !inside_defs.contains(name_id(a1.name)) {
+                if constant_value(module, a0, defs) |_| {
+                    if decompose_invariant_index(module, a1, defs, inside_defs, 0) |d| {
+                        if d.offset == 0 and same_vec_base(d, target_base) {
+                            return a1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return empty_value();
 }
 
 fn strip_id_chain(module: Module, defs: map::Map<i64, Instr>, value: Value) -> Value {
@@ -800,6 +844,7 @@ fn analyze_vec_promote_loop(
     var target_slice = empty_value();
     var target_elem_bytes = 0;
     var target_base = VecIndexBase { bases: empty_bases(), base_count: 0, offset: 0 };
+    var existing_base = empty_value();
     var have_target = false;
     var slots = array::new<VecSlot>(var r);
     var other_slices = array::new<Value>(var r);
@@ -832,6 +877,9 @@ fn analyze_vec_promote_loop(
                     if !same_name(slice.name, target_slice.name) or !same_vec_base(decomp, target_base) {
                         return null;
                     }
+                }
+                if is_empty(existing_base.name) and target_base.base_count > 1 {
+                    existing_base = find_existing_invariant_base(module, idx, defs, inside_defs, target_base);
                 }
                 let slot_idx = find_vec_slot(slots, decomp.offset);
                 if slot_idx < 0 {
@@ -1013,6 +1061,7 @@ fn analyze_vec_promote_loop(
         slice: target_slice,
         elem_bytes: target_elem_bytes,
         base: target_base,
+        existing_base: existing_base,
         slots: move slots,
         other_slices: move other_slices,
         slow_pos: slow_pos,
@@ -1139,12 +1188,88 @@ fn clone_instr_mapped(
     return move node;
 }
 
+fn find_value_def_block_pos(module: Module, blocks: BlockIndex, val: Value) -> i64 {
+    if is_empty(val.name) {
+        return 0;
+    }
+    var bi = 0;
+    while bi < blocks.len() {
+        let blk = blocks.block_at(bi);
+        var ii = 0;
+        while block_instr_at(module, blk, ii) |instr| {
+            ii = ii + 1;
+            if same_name(module.instr_result(instr).name, val.name) {
+                return bi;
+            }
+        }
+        bi = bi + 1;
+    }
+    return 0;
+}
+
+fn has_backedge_pred(preds: array::Array<array::Array<i64>>, tree: DominatorTree, pos: i64) -> bool {
+    if preds.at(pos) |p_list| {
+        var pi = 0;
+        while p_list.get(pi) |pred| {
+            pi = pi + 1;
+            if tree.dominates(pos, pred) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn alias_hoist_block(
+    module: Module,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree,
+    plan: VecPromotePlan
+) -> ?Block {
+    var best = find_value_def_block_pos(module, blocks, plan.slice);
+    if !tree.dominates(best, plan.preheader) {
+        return null;
+    }
+    var oi = 0;
+    while plan.other_slices.get(oi) |other| {
+        oi = oi + 1;
+        let pos = find_value_def_block_pos(module, blocks, other);
+        if !tree.dominates(pos, plan.preheader) {
+            return null;
+        }
+        if tree.dominates(best, pos) {
+            best = pos;
+        }
+    }
+    if best == plan.preheader {
+        return null;
+    }
+    var crosses_loop = false;
+    var bi = 0;
+    while bi < blocks.len() {
+        if bi != best and tree.dominates(best, bi) and tree.dominates(bi, plan.preheader) {
+            if has_backedge_pred(preds, tree, bi) {
+                crosses_loop = true;
+                break;
+            }
+        }
+        bi = bi + 1;
+    }
+    if !crosses_loop {
+        return null;
+    }
+    return blocks.block_at(best);
+}
+
 fn apply_vec_promote_plan(
     var r: mem::Region,
     var scratch: mem::Region,
     var module: Module in r,
     function: Function,
     blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree,
     defs: map::Map<i64, Instr>,
     plan: VecPromotePlan,
     site: i64,
@@ -1184,7 +1309,8 @@ fn apply_vec_promote_plan(
         let alias_block = new_detached_block(var r, var module, alias_name);
         first_entry_target = alias_name;
 
-        let c_range = ctx.emit_slice_byte_range(var r, var module, alias_block, plan.slice, plan.elem_bytes);
+        let alias_emit = alias_hoist_block(module, blocks, preds, tree, plan) orelse alias_block;
+        let c_range = ctx.emit_slice_byte_range(var r, var module, alias_emit, plan.slice, plan.elem_bytes);
         var all_ok = c_range.ok;
         let le_op = module.names.intern(var r, "<=");
         let or_op = module.names.intern(var r, "|");
@@ -1193,17 +1319,17 @@ fn apply_vec_promote_plan(
         while plan.other_slices.get(oi) |other| {
             oi = oi + 1;
             let o_elem = strict_slice_elem_size(module, other.type_name, ptr_bytes);
-            let o_range = ctx.emit_slice_byte_range(var r, var module, alias_block, other, o_elem);
+            let o_range = ctx.emit_slice_byte_range(var r, var module, alias_emit, other, o_elem);
             let c_before = ctx.fresh(var r, var module, "cb", "bool");
-            add_new_instr(var r, var module, alias_block, c_before, Op::Binary, le_op, empty_name(), 2, c_range.end, o_range.base);
+            add_new_instr(var r, var module, alias_emit, c_before, Op::Binary, le_op, empty_name(), 2, c_range.end, o_range.base);
             let o_before = ctx.fresh(var r, var module, "ob", "bool");
-            add_new_instr(var r, var module, alias_block, o_before, Op::Binary, le_op, empty_name(), 2, o_range.end, c_range.base);
+            add_new_instr(var r, var module, alias_emit, o_before, Op::Binary, le_op, empty_name(), 2, o_range.end, c_range.base);
             let disj = ctx.fresh(var r, var module, "disj", "bool");
-            add_new_instr(var r, var module, alias_block, disj, Op::Binary, or_op, empty_name(), 2, c_before, o_before);
+            add_new_instr(var r, var module, alias_emit, disj, Op::Binary, or_op, empty_name(), 2, c_before, o_before);
             let step_ok = ctx.fresh(var r, var module, "sok", "bool");
-            add_new_instr(var r, var module, alias_block, step_ok, Op::Binary, and_op, empty_name(), 2, o_range.ok, disj);
+            add_new_instr(var r, var module, alias_emit, step_ok, Op::Binary, and_op, empty_name(), 2, o_range.ok, disj);
             let next_ok = ctx.fresh(var r, var module, "aok", "bool");
-            add_new_instr(var r, var module, alias_block, next_ok, Op::Binary, and_op, empty_name(), 2, all_ok, step_ok);
+            add_new_instr(var r, var module, alias_emit, next_ok, Op::Binary, and_op, empty_name(), 2, all_ok, step_ok);
             all_ok = next_ok;
         }
 
@@ -1356,8 +1482,8 @@ fn apply_vec_promote_plan(
     }
 
     let plus_op = module.names.intern(var r, "+");
-    var base_val = empty_value();
-    if plan.base.base_count > 0 {
+    var base_val = plan.existing_base;
+    if is_empty(base_val.name) and plan.base.base_count > 0 {
         base_val = plan.base.bases[0];
         var bbi = 1;
         while bbi < plan.base.base_count {

@@ -906,3 +906,155 @@ test "loop strength reduction promotes constant-offset indexed accesses to a sha
         testing::expect_equal<i64>(1, ifc_count_op(func, MOp::AddShift));
     }
 }
+
+test "chained affine LSR reduces LslImm + Add + AddShift with hoisted stride constant" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |arch_i| {
+            let arch = if arch_i == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            var func = new_function(var mem_r);
+            let entry = func.add_block(var mem_r);
+            let body = func.add_block(var mem_r);
+            let exit_b = func.add_block(var mem_r);
+            let b_ptr = func.new_vreg();
+            let jj = func.new_vreg();
+            let kk = func.new_vreg();
+            let k_end = func.new_vreg();
+            let k = func.new_vreg();
+            let row = func.new_vreg();
+            let idx = func.new_vreg();
+            let addr = func.new_vreg();
+            let loaded = func.new_vreg();
+            let acc = func.new_vreg();
+            let acc_next = func.new_vreg();
+            let k_next = func.new_vreg();
+
+            func.emit(var mem_r, entry, mov_reg_inst(b_ptr, 0));
+            func.emit(var mem_r, entry, mov_reg_inst(jj, 1));
+            func.emit(var mem_r, entry, mov_reg_inst(kk, 2));
+            func.emit(var mem_r, entry, add_imm_inst(k_end, kk, 32));
+            let c0 = func.copies.len();
+            func.copies.push(var mem_r, Copy { dst: k, src: kk, imm: 0, src_imm: false });
+            func.copies.push(var mem_r, Copy { dst: acc, src: reg_none(), imm: 0, src_imm: true });
+            var epc = blank(MOp::ParCopy);
+            epc.slot = c0;
+            epc.imm = 2;
+            func.emit(var mem_r, entry, epc);
+            func.emit(var mem_r, entry, cmp_inst(k, k_end));
+            func.end(entry, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+
+            var lsl = blank(MOp::LslImm);
+            lsl.rd = row;
+            lsl.rn = k;
+            lsl.imm = 9;
+            func.emit(var mem_r, body, lsl);
+            func.emit(var mem_r, body, add_inst(idx, row, jj));
+            var ash = blank(MOp::AddShift);
+            ash.rd = addr;
+            ash.rn = b_ptr;
+            ash.rm = idx;
+            ash.imm = 3;
+            func.emit(var mem_r, body, ash);
+            func.emit(var mem_r, body, load_inst(loaded, addr, 0, 8, false));
+            func.emit(var mem_r, body, add_inst(acc_next, acc, loaded));
+            func.emit(var mem_r, body, add_imm_inst(k_next, k, 1));
+            let c1 = func.copies.len();
+            func.copies.push(var mem_r, Copy { dst: k, src: k_next, imm: 0, src_imm: false });
+            func.copies.push(var mem_r, Copy { dst: acc, src: acc_next, imm: 0, src_imm: false });
+            var bpc = blank(MOp::ParCopy);
+            bpc.slot = c1;
+            bpc.imm = 2;
+            func.emit(var mem_r, body, bpc);
+            func.emit(var mem_r, body, cmp_inst(k, k_end));
+            func.end(body, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+            func.end(exit_b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+            testing::expect(reduce_loop_strength(var mem_r, var func, arch, true));
+            remove_dead(var mem_r, var func);
+            if verify_mir(var mem_r, func, "chained affine lsr") |failed| {
+                testing::fail(failed.message.as_bytes());
+            }
+            if func.blocks.at(body) |bblk| {
+                var body_lsls = 0;
+                var body_addshifts = 0;
+                for 0..bblk.insts.len() |ii| {
+                    let op = bblk.insts.get_or_panic(ii).op;
+                    if op == MOp::LslImm {
+                        body_lsls = body_lsls + 1;
+                    } else if op == MOp::AddShift {
+                        body_addshifts = body_addshifts + 1;
+                    }
+                }
+                testing::expect_equal<i64>(0, body_lsls);
+                testing::expect_equal<i64>(0, body_addshifts);
+            } else {
+                testing::expect(false);
+            }
+            testing::expect_equal<i64>(1, ifc_count_op(func, MOp::LslImm));
+            testing::expect_equal<i64>(1, ifc_count_op(func, MOp::AddShift));
+        }
+    }
+}
+
+test "select_vector_load and select_vector_store fold constant offsets into packed displacement" {
+    region r(mem::page_backing()) {
+        for 0..2 |arch_i| {
+            let arch = if arch_i == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            var module = ir::new_module(var r);
+            module.optimized = true;
+            let void_ty = module.names.intern(var r, "void");
+            let slice_ty = module.names.intern(var r, "[]f64");
+            let i64_ty = module.names.intern(var r, "i64");
+            let vec_ty = module.names.intern(var r, "f64x8");
+            let function = ifc_add_function(var r, var module, "vec_off_test", void_ty);
+            let src = ifc_add_param(var r, var module, function, "%src", slice_ty);
+            let dst = ifc_add_param(var r, var module, function, "%dst", slice_ty);
+            let base = ifc_add_param(var r, var module, function, "%base", i64_ty);
+            let entry_name = module.names.intern(var r, "entry");
+            let entry = module.add_block(var r, function, entry_name);
+
+            let c8 = ifc_val(var r, var module, "%c8", i64_ty);
+            let idx1 = ifc_val(var r, var module, "%idx1", i64_ty);
+            let v0 = ifc_val(var r, var module, "%v0", vec_ty);
+            let v1 = ifc_val(var r, var module, "%v1", vec_ty);
+            let lit8 = module.names.intern(var r, "8");
+            let op_plus = module.names.intern(var r, "+");
+            let _ = module.emit_instr0(var r, entry, c8, ir::Op::Const, ir::empty_name(), lit8);
+            let _ = module.emit_instr2(var r, entry, idx1, ir::Op::Binary, op_plus, ir::empty_name(), base, c8);
+            let _ = module.emit_instr2(var r, entry, v0, ir::Op::VectorLoad, ir::empty_name(), ir::empty_name(), src, base);
+            let _ = module.emit_instr2(var r, entry, v1, ir::Op::VectorLoad, ir::empty_name(), ir::empty_name(), src, idx1);
+            var st0 = ir::blank_instr_in(var r, ir::empty_value(), ir::Op::VectorStore, ir::empty_name(), ir::empty_name());
+            st0.args.push(var r, dst);
+            st0.args.push(var r, base);
+            st0.args.push(var r, v0);
+            let _ = module.add_instr(var r, entry, move st0);
+            var st1 = ir::blank_instr_in(var r, ir::empty_value(), ir::Op::VectorStore, ir::empty_name(), ir::empty_name());
+            st1.args.push(var r, dst);
+            st1.args.push(var r, idx1);
+            st1.args.push(var r, v1);
+            let _ = module.add_instr(var r, entry, move st1);
+            module.set_terminator(entry, ir::return_terminator(ir::empty_value()));
+
+            var sel = new_selector(var r, arch);
+            if sel.select_function(var r, module, function) |_| {
+                testing::fail("select_function failed on vec_off_test");
+            }
+            var saw_load_64 = false;
+            var saw_store_64 = false;
+            for 0..sel.func.blocks.len() |bid| {
+                if sel.func.blocks.at(bid) |blk| {
+                    for 0..blk.insts.len() |ii| {
+                        let inst = blk.insts.get_or_panic(ii);
+                        if inst.op == MOp::PackedLoad and inst.imm == 64 {
+                            saw_load_64 = true;
+                        }
+                        if inst.op == MOp::PackedStore and inst.imm == 64 {
+                            saw_store_64 = true;
+                        }
+                    }
+                }
+            }
+            testing::expect(saw_load_64);
+            testing::expect(saw_store_64);
+        }
+    }
+}

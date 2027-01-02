@@ -1218,9 +1218,9 @@ fn (var self: Selector) select_vector_load(var mem_r: mem::Region, module: ir::M
         self.set_val(var mem_r, node.result.name, vector_pair_val(lo, hi));
         return null;
     }
-    let address = self.element_addr(var mem_r, module, regs.reg, offset_arg, lane.shape.size) orelse
-        return self.fail_op(var mem_r, module, node);
     if module.names.is(node.immediate, "splat") {
+        let address = self.element_addr(var mem_r, module, regs.reg, offset_arg, lane.shape.size) orelse
+            return self.fail_op(var mem_r, module, node);
         let splat_bytes = if vbytes == 64 {
             if self.has_zmm() { 64 } else if self.has_ymm() { 32 } else { 16 }
         } else if vbytes == 32 and !self.has_ymm() {
@@ -1251,30 +1251,92 @@ fn (var self: Selector) select_vector_load(var mem_r: mem::Region, module: ir::M
         self.set_val(var mem_r, node.result.name, vector_val(rd));
         return null;
     }
+    let parts = self.decompose_vector_offset(module, offset_arg, lane.shape.size, vbytes);
+    let address = self.element_addr(var mem_r, module, regs.reg, parts.base, lane.shape.size) orelse
+        return self.fail_op(var mem_r, module, node);
+    let disp = parts.byte_off;
     let flt_elem = if lane.shape.class == Class::Float { lane.shape.size } else { 0 };
     if vbytes == 64 and !self.has_zmm() {
         if self.has_ymm() {
-            let lo = self.emit_packed_load_typed(var mem_r, address, 0, 32, flt_elem);
-            let hi = self.emit_packed_load_typed(var mem_r, address, 32, 32, flt_elem);
+            let lo = self.emit_packed_load_typed(var mem_r, address, disp, 32, flt_elem);
+            let hi = self.emit_packed_load_typed(var mem_r, address, disp + 32, 32, flt_elem);
             self.set_val(var mem_r, node.result.name, vector_pair_val(lo, hi));
             return null;
         }
-        let q0 = self.emit_packed_load_typed(var mem_r, address, 0, 16, flt_elem);
-        let q1 = self.emit_packed_load_typed(var mem_r, address, 16, 16, flt_elem);
-        let q2 = self.emit_packed_load_typed(var mem_r, address, 32, 16, flt_elem);
-        let q3 = self.emit_packed_load_typed(var mem_r, address, 48, 16, flt_elem);
+        let q0 = self.emit_packed_load_typed(var mem_r, address, disp, 16, flt_elem);
+        let q1 = self.emit_packed_load_typed(var mem_r, address, disp + 16, 16, flt_elem);
+        let q2 = self.emit_packed_load_typed(var mem_r, address, disp + 32, 16, flt_elem);
+        let q3 = self.emit_packed_load_typed(var mem_r, address, disp + 48, 16, flt_elem);
         self.set_val(var mem_r, node.result.name, vector_quad_val(q0, q1, q2, q3));
         return null;
     }
     if vbytes == 32 and !self.has_ymm() {
-        let lo = self.emit_packed_load_typed(var mem_r, address, 0, 16, flt_elem);
-        let hi = self.emit_packed_load_typed(var mem_r, address, 16, 16, flt_elem);
+        let lo = self.emit_packed_load_typed(var mem_r, address, disp, 16, flt_elem);
+        let hi = self.emit_packed_load_typed(var mem_r, address, disp + 16, 16, flt_elem);
         self.set_val(var mem_r, node.result.name, vector_pair_val(lo, hi));
         return null;
     }
-    let reg = self.emit_packed_load_typed(var mem_r, address, 0, vbytes, flt_elem);
+    let reg = self.emit_packed_load_typed(var mem_r, address, disp, vbytes, flt_elem);
     self.set_val(var mem_r, node.result.name, vector_val(reg));
     return null;
+}
+
+struct VectorOffsetParts {
+    base: ir::Value,
+    byte_off: i64,
+}
+
+fn (self: Selector) decompose_vector_offset(
+    module: ir::Module, offset_arg: ir::Value, elem_size: i64, vbytes: i64
+) -> VectorOffsetParts {
+    let fallback = VectorOffsetParts { base: offset_arg, byte_off: 0 };
+    if elem_size <= 0 or self.val(offset_arg.name).kind == ValKind::Const {
+        return fallback;
+    }
+    let def = self.def_of(offset_arg.name) orelse return fallback;
+    let dnode = module.instrs.at(def.node);
+    if dnode.op != ir::Op::Binary or dnode.args.len() != 2 or !module.names.is(dnode.result.type_name, "i64") {
+        return fallback;
+    }
+    let is_add = module.names.is(dnode.operand, "+");
+    let is_sub = !is_add and module.names.is(dnode.operand, "-");
+    if !is_add and !is_sub {
+        return fallback;
+    }
+    let a0 = dnode.args.get_or_panic(0);
+    let a1 = dnode.args.get_or_panic(1);
+    let v0 = self.val(a0.name);
+    let v1 = self.val(a1.name);
+    var base = offset_arg;
+    var delta = 0;
+    if v1.kind == ValKind::Const and v0.kind == ValKind::Reg {
+        base = a0;
+        delta = if is_add { v1.imm } else { 0 - v1.imm };
+    } else if is_add and v0.kind == ValKind::Const and v1.kind == ValKind::Reg {
+        base = a1;
+        delta = v0.imm;
+    } else {
+        return fallback;
+    }
+    if delta < 0 - 134217728 or delta > 134217727 {
+        return fallback;
+    }
+    if self.def_of(base.name) |bdef| {
+        if module.instrs.at(bdef.node).op == ir::Op::Phi {
+            return fallback;
+        }
+    }
+    let byte_off = delta * elem_size;
+    if is_x86(self.arch) {
+        if !fits_i32(byte_off) or !fits_i32(byte_off + vbytes) {
+            return fallback;
+        }
+    } else {
+        if byte_off < 0 or byte_off % 16 != 0 or byte_off + vbytes > 1024 {
+            return fallback;
+        }
+    }
+    return VectorOffsetParts { base: base, byte_off: byte_off };
 }
 
 fn (var self: Selector) select_vector_store(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
@@ -1283,35 +1345,37 @@ fn (var self: Selector) select_vector_store(var mem_r: mem::Region, module: ir::
     let value = node.args.get(2) orelse return self.fail_op(var mem_r, module, node);
     let lane = vector_lane(module, value.type_name) orelse return self.fail_op(var mem_r, module, node);
     let regs = self.slice_regs(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
-    let dst = self.element_addr(var mem_r, module, regs.reg, offset_arg, lane.shape.size) orelse
-        return self.fail_op(var mem_r, module, node);
     let vbytes = vector_bytes_of(module, value.type_name);
+    let parts = self.decompose_vector_offset(module, offset_arg, lane.shape.size, vbytes);
+    let dst = self.element_addr(var mem_r, module, regs.reg, parts.base, lane.shape.size) orelse
+        return self.fail_op(var mem_r, module, node);
+    let disp = parts.byte_off;
     let flt_elem = if lane.shape.class == Class::Float { lane.shape.size } else { 0 };
     if vbytes == 64 and !self.has_zmm() {
         if self.has_ymm() {
             let pair = self.vector_pair(var mem_r, module, value, 32) orelse return self.fail_op(var mem_r, module, node);
-            self.emit_packed_store_typed(var mem_r, pair.lo, dst, 0, 32, flt_elem);
-            self.emit_packed_store_typed(var mem_r, pair.hi, dst, 32, 32, flt_elem);
+            self.emit_packed_store_typed(var mem_r, pair.lo, dst, disp, 32, flt_elem);
+            self.emit_packed_store_typed(var mem_r, pair.hi, dst, disp + 32, 32, flt_elem);
             self.set_val(var mem_r, node.result.name, no_val());
             return null;
         }
         let quad = self.vector_quad(var mem_r, module, value) orelse return self.fail_op(var mem_r, module, node);
-        self.emit_packed_store_typed(var mem_r, quad.q0, dst, 0, 16, flt_elem);
-        self.emit_packed_store_typed(var mem_r, quad.q1, dst, 16, 16, flt_elem);
-        self.emit_packed_store_typed(var mem_r, quad.q2, dst, 32, 16, flt_elem);
-        self.emit_packed_store_typed(var mem_r, quad.q3, dst, 48, 16, flt_elem);
+        self.emit_packed_store_typed(var mem_r, quad.q0, dst, disp, 16, flt_elem);
+        self.emit_packed_store_typed(var mem_r, quad.q1, dst, disp + 16, 16, flt_elem);
+        self.emit_packed_store_typed(var mem_r, quad.q2, dst, disp + 32, 16, flt_elem);
+        self.emit_packed_store_typed(var mem_r, quad.q3, dst, disp + 48, 16, flt_elem);
         self.set_val(var mem_r, node.result.name, no_val());
         return null;
     }
     if vbytes == 32 and !self.has_ymm() {
         let pair = self.vector_pair(var mem_r, module, value, 16) orelse return self.fail_op(var mem_r, module, node);
-        self.emit_packed_store_typed(var mem_r, pair.lo, dst, 0, 16, flt_elem);
-        self.emit_packed_store_typed(var mem_r, pair.hi, dst, 16, 16, flt_elem);
+        self.emit_packed_store_typed(var mem_r, pair.lo, dst, disp, 16, flt_elem);
+        self.emit_packed_store_typed(var mem_r, pair.hi, dst, disp + 16, 16, flt_elem);
         self.set_val(var mem_r, node.result.name, no_val());
         return null;
     }
     let src = self.vector_reg(var mem_r, module, value, vbytes) orelse return self.fail_op(var mem_r, module, node);
-    self.emit_packed_store_typed(var mem_r, src, dst, 0, vbytes, flt_elem);
+    self.emit_packed_store_typed(var mem_r, src, dst, disp, vbytes, flt_elem);
     self.set_val(var mem_r, node.result.name, no_val());
     return null;
 }
