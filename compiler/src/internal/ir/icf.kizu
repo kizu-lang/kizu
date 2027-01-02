@@ -92,6 +92,142 @@ fn icf_is_header_only_fn(module: Module, fnode: FunctionNode) -> bool {
     return has_container_op;
 }
 
+fn icf_is_elem_layout_only_op(op: Op) -> bool {
+    if icf_is_header_only_op(op) {
+        return true;
+    }
+    return match op {
+        ArrayReserve => true,
+        ArrayDeinit => true,
+        Binary => true,
+        Unary => true,
+        Cast => true,
+        PanicFail => true,
+        FuncAddr => true,
+        Call => true,
+        _ => false,
+    };
+}
+
+fn icf_is_array_type_bytes(bytes: []u8) -> bool {
+    let blen = mem::len(bytes);
+    if blen == 0 or bytes[blen - 1] != '>' {
+        return false;
+    }
+    return mem::starts_with(bytes, "std::array::Array<") or
+        mem::starts_with(bytes, "&std::array::Array<") or
+        mem::starts_with(bytes, "&var std::array::Array<");
+}
+
+fn icf_is_elem_layout_only_fn(module: Module, fnode: FunctionNode) -> bool {
+    let ret_text = name_text(module.names, fnode.return_type);
+    let ret_bytes = ret_text.as_bytes();
+    var has_array_type = icf_is_array_type_bytes(ret_bytes);
+    var pi = 0;
+    while !has_array_type {
+        let p = fnode.params.get(pi) orelse break;
+        pi = pi + 1;
+        let pt = name_text(module.names, p.type_name);
+        let pb = pt.as_bytes();
+        if icf_is_array_type_bytes(pb) {
+            has_array_type = true;
+        }
+    }
+    if !has_array_type {
+        return false;
+    }
+    var bi = 0;
+    while fnode.blocks.get(bi) |blk| {
+        bi = bi + 1;
+        let bnode = module.blocks.at(blk.node);
+        var ii = 0;
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let inode = module.instrs.at(instr.node);
+            if !icf_is_elem_layout_only_op(inode.op) or inode.cleanups.len() > 0 {
+                return false;
+            }
+            if inode.op == Op::Call and !is_empty(inode.extern_abi) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn icf_fixed_elem_layout(module: Module, bytes: []u8, depth: i64) -> ?InlineTypeLayout {
+    if depth > 16 or mem::len(bytes) == 0 {
+        return null;
+    }
+    if mem::equal_bytes(bytes, "bool") or mem::equal_bytes(bytes, "u8") or mem::equal_bytes(bytes, "i8") {
+        return InlineTypeLayout { size: 1, align: 1 };
+    }
+    if mem::equal_bytes(bytes, "u16") or mem::equal_bytes(bytes, "i16") {
+        return InlineTypeLayout { size: 2, align: 2 };
+    }
+    if mem::equal_bytes(bytes, "u32") or mem::equal_bytes(bytes, "i32") or mem::equal_bytes(bytes, "f32") {
+        return InlineTypeLayout { size: 4, align: 4 };
+    }
+    if mem::equal_bytes(bytes, "u64") or mem::equal_bytes(bytes, "i64") or mem::equal_bytes(bytes, "f64") {
+        return InlineTypeLayout { size: 8, align: 8 };
+    }
+    if module.structs.at(bytes) |declared| {
+        if module.has_constrained_types {
+            if module.names.lookup(bytes) |found| {
+                if module.constraint_of(found) |_| {
+                    return null;
+                }
+            }
+        }
+        var size = 0;
+        var align = 1;
+        var fi = 0;
+        while declared.fields.get(fi) |fld| {
+            fi = fi + 1;
+            let ft = name_text(module.names, fld.type_name);
+            let fb = ft.as_bytes();
+            let inner = icf_fixed_elem_layout(module, fb, depth + 1) orelse return null;
+            size = clamp_stack_add(inline_round_up(size, inner.align), inner.size);
+            if inner.align > align {
+                align = inner.align;
+            }
+        }
+        if size <= 0 {
+            return null;
+        }
+        return InlineTypeLayout { size: inline_round_up(size, align), align: align };
+    }
+    return null;
+}
+
+fn (var self: IcfTypeCanon) erased_array_layout_id(var r: mem::Region, module: Module, bytes: []u8) -> i64 {
+    let blen = mem::len(bytes);
+    if blen == 0 or bytes[blen - 1] != '>' {
+        return 0;
+    }
+    var prefix: []u8 = "";
+    var inner_start: i64 = -1;
+    if mem::starts_with(bytes, "&var std::array::Array<") {
+        prefix = "&vArL:";
+        inner_start = 23;
+    } else if mem::starts_with(bytes, "&std::array::Array<") {
+        prefix = "&ArL:";
+        inner_start = 19;
+    } else if mem::starts_with(bytes, "std::array::Array<") {
+        prefix = "ArL:";
+        inner_start = 18;
+    } else {
+        return 0;
+    }
+    let inner = bytes[inner_start..blen - 1];
+    let layout = icf_fixed_elem_layout(module, inner, 0) orelse return 0;
+    var key = string::from_bytes(var r, prefix);
+    append_i64(var r, var key, layout.size);
+    key.append_byte(var r, ':');
+    append_i64(var r, var key, layout.align);
+    return self.intern_str(var r, key);
+}
+
 fn icf_has_ct_op(module: Module, fnode: FunctionNode) -> bool {
     var bi = 0;
     while fnode.blocks.get(bi) |blk| {
@@ -592,13 +728,24 @@ fn (var self: IcfTypeCanon) canon_name(
 }
 
 fn (var self: IcfTypeCanon) type_id(var r: mem::Region, module: Module, name: Name, erase_container: bool) -> i64 {
+    return self.type_id_mode(var r, module, name, if erase_container { 1 } else { 0 });
+}
+
+fn (var self: IcfTypeCanon) type_id_mode(var r: mem::Region, module: Module, name: Name, erase_mode: i64) -> i64 {
     if is_empty(name) {
         return 0;
     }
-    if erase_container {
+    if erase_mode == 1 {
         let text = name_text(module.names, name);
         let tbytes = text.as_bytes();
         let erased = icf_erased_container_id(tbytes);
+        if erased != 0 {
+            return erased;
+        }
+    } else if erase_mode == 2 {
+        let text = name_text(module.names, name);
+        let tbytes = text.as_bytes();
+        let erased = self.erased_array_layout_id(var r, module, tbytes);
         if erased != 0 {
             return erased;
         }
@@ -739,11 +886,11 @@ fn icf_coarse_hash(
     var r: mem::Region,
     module: Module,
     fnode: FunctionNode,
-    header_only: bool,
+    erase_mode: i64,
     var tc: IcfTypeCanon
 ) -> u64 {
     var h: u64 = 14695981039346656037;
-    h = icf_mix(h, if header_only { 1 } else { 0 });
+    h = icf_mix(h, cast<u64>(erase_mode));
     h = icf_mix(h, cast<u64>(fnode.params.len()));
     h = icf_mix(h, cast<u64>(fnode.blocks.len()));
     var total_instrs: i64 = 0;
@@ -757,12 +904,12 @@ fn icf_coarse_hash(
     h = icf_mix(h, icf_cpu_code(fnode.cpu));
     h = icf_mix(h, fnode.var_params);
     h = icf_mix(h, if module.unsafe_functions.contains(name_id(fnode.name)) { 1 } else { 0 });
-    h = icf_mix(h, cast<u64>(tc.type_id(var r, module, fnode.return_type, header_only)));
+    h = icf_mix(h, cast<u64>(tc.type_id_mode(var r, module, fnode.return_type, erase_mode)));
     var pi = 0;
     while fnode.params.get(pi) |p| {
         pi = pi + 1;
         h = icf_mix(h, icf_passing_code(p.passing));
-        h = icf_mix(h, cast<u64>(tc.type_id(var r, module, p.type_name, header_only)));
+        h = icf_mix(h, cast<u64>(tc.type_id_mode(var r, module, p.type_name, erase_mode)));
     }
     return h;
 }
@@ -771,7 +918,7 @@ fn icf_prefix_hash(
     var r: mem::Region,
     module: Module,
     fnode: FunctionNode,
-    header_only: bool,
+    erase_mode: i64,
     fn_idx_by_name_id: array::Array<i64>,
     rep_idx: array::Array<i64>,
     var tc: IcfTypeCanon,
@@ -795,7 +942,7 @@ fn icf_prefix_hash(
                 h = icf_mix(h, cast<u64>(op_to_code(inode.op)));
                 h = icf_mix(h, cast<u64>(inode.check_flags));
                 h = icf_mix(h, cast<u64>(res_id));
-                h = icf_mix(h, cast<u64>(tc.type_id(var r, module, inode.result.type_name, header_only)));
+                h = icf_mix(h, cast<u64>(tc.type_id_mode(var r, module, inode.result.type_name, erase_mode)));
                 if (inode.op == Op::Call or (inode.op == Op::FloatFma and !is_empty(inode.operand))) and is_empty(inode.extern_abi) {
                     h = icf_mix(h, cast<u64>(icf_callee_token(inode.operand, fnode.name, fn_idx_by_name_id, rep_idx)));
                 } else if icf_is_field_op(inode.op) and inode.args.len() > 0 {
@@ -820,7 +967,7 @@ fn icf_prefix_hash(
                 while inode.args.get(ai) |arg| {
                     ai = ai + 1;
                     h = icf_mix(h, cast<u64>(alpha.lookup_val(arg.name)));
-                    h = icf_mix(h, cast<u64>(tc.type_id(var r, module, arg.type_name, header_only)));
+                    h = icf_mix(h, cast<u64>(tc.type_id_mode(var r, module, arg.type_name, erase_mode)));
                 }
             }
         }
@@ -839,15 +986,15 @@ fn icf_functions_equal(
     module: Module,
     fa: FunctionNode,
     fb: FunctionNode,
-    header_only_a: bool,
-    header_only_b: bool,
+    erase_mode_a: i64,
+    erase_mode_b: i64,
     fn_idx_by_name_id: array::Array<i64>,
     rep_idx: array::Array<i64>,
     var tc: IcfTypeCanon,
     var aa: IcfAlphaScratch,
     var ab: IcfAlphaScratch
 ) -> bool {
-    if header_only_a != header_only_b {
+    if erase_mode_a != erase_mode_b {
         return false;
     }
     if fa.params.len() != fb.params.len() or fa.blocks.len() != fb.blocks.len() {
@@ -859,8 +1006,8 @@ fn icf_functions_equal(
     if module.unsafe_functions.contains(name_id(fa.name)) != module.unsafe_functions.contains(name_id(fb.name)) {
         return false;
     }
-    let ho = header_only_a;
-    if tc.type_id(var r, module, fa.return_type, ho) != tc.type_id(var r, module, fb.return_type, ho) {
+    let em = erase_mode_a;
+    if tc.type_id_mode(var r, module, fa.return_type, em) != tc.type_id_mode(var r, module, fb.return_type, em) {
         return false;
     }
     var pi = 0;
@@ -870,7 +1017,7 @@ fn icf_functions_equal(
         if pa.passing != pb.passing {
             return false;
         }
-        if tc.type_id(var r, module, pa.type_name, ho) != tc.type_id(var r, module, pb.type_name, ho) {
+        if tc.type_id_mode(var r, module, pa.type_name, em) != tc.type_id_mode(var r, module, pb.type_name, em) {
             return false;
         }
         pi = pi + 1;
@@ -905,7 +1052,7 @@ fn icf_functions_equal(
                 ia.cleanups.len() != ib.cleanups.len() {
                 return false;
             }
-            if tc.type_id(var r, module, ia.result.type_name, ho) != tc.type_id(var r, module, ib.result.type_name, ho) {
+            if tc.type_id_mode(var r, module, ia.result.type_name, em) != tc.type_id_mode(var r, module, ib.result.type_name, em) {
                 return false;
             }
             if (ia.op == Op::Call or (ia.op == Op::FloatFma and (!is_empty(ia.operand) or !is_empty(ib.operand)))) and is_empty(ia.extern_abi) {
@@ -934,7 +1081,7 @@ fn icf_functions_equal(
                 if aa.lookup_val(arg_a.name) != ab.lookup_val(arg_b.name) {
                     return false;
                 }
-                if tc.type_id(var r, module, arg_a.type_name, ho) != tc.type_id(var r, module, arg_b.type_name, ho) {
+                if tc.type_id_mode(var r, module, arg_a.type_name, em) != tc.type_id_mode(var r, module, arg_b.type_name, em) {
                     return false;
                 }
                 ai = ai + 1;
@@ -944,7 +1091,7 @@ fn icf_functions_equal(
                 let cpa = ia.call_params.get_or_panic(cpi);
                 let cpb = ib.call_params.get_or_panic(cpi);
                 if cpa.passing != cpb.passing or
-                    tc.type_id(var r, module, cpa.type_name, ho) != tc.type_id(var r, module, cpb.type_name, ho) {
+                    tc.type_id_mode(var r, module, cpa.type_name, em) != tc.type_id_mode(var r, module, cpb.type_name, em) {
                     return false;
                 }
                 cpi = cpi + 1;
@@ -963,7 +1110,7 @@ fn icf_functions_equal(
                     return false;
                 }
                 if aa.lookup_val(fla.value.name) != ab.lookup_val(flb.value.name) or
-                    tc.type_id(var r, module, fla.value.type_name, ho) != tc.type_id(var r, module, flb.value.type_name, ho) {
+                    tc.type_id_mode(var r, module, fla.value.type_name, em) != tc.type_id_mode(var r, module, flb.value.type_name, em) {
                     return false;
                 }
                 fli = fli + 1;
@@ -976,7 +1123,7 @@ fn icf_functions_equal(
                     return false;
                 }
                 if aa.lookup_val(inca.value.name) != ab.lookup_val(incb.value.name) or
-                    tc.type_id(var r, module, inca.value.type_name, ho) != tc.type_id(var r, module, incb.value.type_name, ho) {
+                    tc.type_id_mode(var r, module, inca.value.type_name, em) != tc.type_id_mode(var r, module, incb.value.type_name, em) {
                     return false;
                 }
                 ini = ini + 1;
@@ -1004,7 +1151,7 @@ fn icf_functions_equal(
                     let va = module.cleanup_args.get_or_panic(cla.args_start + cai);
                     let vb = module.cleanup_args.get_or_panic(clb.args_start + cai);
                     if aa.lookup_val(va.name) != ab.lookup_val(vb.name) or
-                        tc.type_id(var r, module, va.type_name, ho) != tc.type_id(var r, module, vb.type_name, ho) {
+                        tc.type_id_mode(var r, module, va.type_name, em) != tc.type_id_mode(var r, module, vb.type_name, em) {
                         return false;
                     }
                 }
@@ -1012,7 +1159,7 @@ fn icf_functions_equal(
                     let qa = module.cleanup_params.get_or_panic(cla.params_start + cqi);
                     let qb = module.cleanup_params.get_or_panic(clb.params_start + cqi);
                     if qa.passing != qb.passing or
-                        tc.type_id(var r, module, qa.type_name, ho) != tc.type_id(var r, module, qb.type_name, ho) {
+                        tc.type_id_mode(var r, module, qa.type_name, em) != tc.type_id_mode(var r, module, qb.type_name, em) {
                         return false;
                     }
                 }
@@ -1033,11 +1180,11 @@ fn icf_functions_equal(
             return false;
         }
         if aa.lookup_val(ta.cond.name) != ab.lookup_val(tb.cond.name) or
-            tc.type_id(var r, module, ta.cond.type_name, ho) != tc.type_id(var r, module, tb.cond.type_name, ho) {
+            tc.type_id_mode(var r, module, ta.cond.type_name, em) != tc.type_id_mode(var r, module, tb.cond.type_name, em) {
             return false;
         }
         if aa.lookup_val(ta.value.name) != ab.lookup_val(tb.value.name) or
-            tc.type_id(var r, module, ta.value.type_name, ho) != tc.type_id(var r, module, tb.value.type_name, ho) {
+            tc.type_id_mode(var r, module, ta.value.type_name, em) != tc.type_id_mode(var r, module, tb.value.type_name, em) {
             return false;
         }
         bi = bi + 1;
@@ -1272,7 +1419,7 @@ pub fn compute_pre_opt_icf_in_region(var r: mem::Region, var module: Module) -> 
             fn_idx_by_name_id.push(var scratch, -1);
         }
         var eligible = array::with_capacity<bool>(var scratch, fn_count);
-        var header_only = array::with_capacity<bool>(var scratch, fn_count);
+        var erase_modes = array::with_capacity<i64>(var scratch, fn_count);
         var rep_idx = array::with_capacity<i64>(var scratch, fn_count);
         var coarse_hash = array::with_capacity<u64>(var scratch, fn_count);
         var tc = new_icf_type_canon(var scratch, limit);
@@ -1292,10 +1439,17 @@ pub fn compute_pre_opt_icf_in_region(var r: mem::Region, var module: Module) -> 
                 ok = false;
             }
             eligible.push(var scratch, ok);
-            let ho = if ok { icf_is_header_only_fn(module, fnode) } else { false };
-            header_only.push(var scratch, ho);
+            var em: i64 = 0;
             if ok {
-                let ch = icf_coarse_hash(var scratch, module, fnode, ho, var tc);
+                if icf_is_header_only_fn(module, fnode) {
+                    em = 1;
+                } else if icf_is_elem_layout_only_fn(module, fnode) {
+                    em = 2;
+                }
+            }
+            erase_modes.push(var scratch, em);
+            if ok {
+                let ch = icf_coarse_hash(var scratch, module, fnode, em, var tc);
                 coarse_hash.push(var scratch, ch);
             } else {
                 coarse_hash.push(var scratch, 0);
@@ -1367,7 +1521,7 @@ pub fn compute_pre_opt_icf_in_region(var r: mem::Region, var module: Module) -> 
                         let mfi = members.get_or_panic(mi);
                         let mfnode = module.function_nodes.at(module.functions.get_or_panic(mfi).node);
                         let ph = cast<i64>(icf_prefix_hash(
-                            var scratch, module, mfnode, header_only.get_or_panic(mfi),
+                            var scratch, module, mfnode, erase_modes.get_or_panic(mfi),
                             fn_idx_by_name_id, rep_idx, var tc, var aa
                         ));
                         if s2_head.get(ph) |prev| {
@@ -1392,7 +1546,7 @@ pub fn compute_pre_opt_icf_in_region(var r: mem::Region, var module: Module) -> 
                         while pos >= 0 {
                             let mfi = members.get_or_panic(pos);
                             let mfnode = module.function_nodes.at(module.functions.get_or_panic(mfi).node);
-                            let mho = header_only.get_or_panic(mfi);
+                            let mem = erase_modes.get_or_panic(mfi);
                             var matched_rep = -1;
                             var ri = 0;
                             while ri < reps.len() {
@@ -1400,7 +1554,7 @@ pub fn compute_pre_opt_icf_in_region(var r: mem::Region, var module: Module) -> 
                                 let rfnode = module.function_nodes.at(module.functions.get_or_panic(rfi).node);
                                 if icf_functions_equal(
                                     var scratch, module, rfnode, mfnode,
-                                    header_only.get_or_panic(rfi), mho,
+                                    erase_modes.get_or_panic(rfi), mem,
                                     fn_idx_by_name_id, rep_idx, var tc, var aa, var ab
                                 ) {
                                     matched_rep = rfi;

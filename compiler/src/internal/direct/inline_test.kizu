@@ -781,3 +781,104 @@ test "direct inliner bounds stack and wrapper inlining for recursive callers whi
         testing::expect(!has_call_to(nonrec_caller, zero_sym));
     }
 }
+
+fn build_acyclic_mir_leaf(var mem_r: mem::Region, extra_ops: i64) -> MFunction {
+    var func = new_function(var mem_r);
+    func.ret_words = 1;
+    let b0 = func.add_block(var mem_r);
+    var cur = func.new_vreg();
+    func.emit(var mem_r, b0, test_mov_inst(cur, 0));
+    for 0..extra_ops |_i| {
+        let next = func.new_vreg();
+        func.emit(var mem_r, b0, test_add_imm_inst(next, cur, 1));
+        cur = next;
+    }
+    func.emit(var mem_r, b0, test_mov_inst(0, cur));
+    func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    return move func;
+}
+
+test "direct inliner rejects cold-only oversized wrappers, cold medium leaves, and multi-site medium leaves" {
+    region mem_r(mem::page_backing()) {
+        var syms = new_sym_table(var mem_r);
+        let grow_sym = syms.intern(var mem_r, "_ext_grow");
+        let cold_wrap_sym = syms.intern(var mem_r, "_kz_cold_only_wrap");
+        let med_leaf_sym = syms.intern(var mem_r, "_kz_med_leaf");
+        let med_loop_sym = syms.intern(var mem_r, "_kz_med_loop");
+        let caller_sym = syms.intern(var mem_r, "_kz_size_caller");
+
+        var cold_wrap = new_function(var mem_r);
+        cold_wrap.calls = true;
+        cold_wrap.ret_words = 1;
+        let wb0 = cold_wrap.add_block(var mem_r);
+        let wbc = cold_wrap.add_block(var mem_r);
+        let wbok = cold_wrap.add_block(var mem_r);
+        if cold_wrap.blocks.at_mut(wbc) |blk| {
+            blk.cold = true;
+        }
+        var cur = cold_wrap.new_vreg();
+        cold_wrap.emit(var mem_r, wb0, test_mov_inst(cur, 0));
+        for 0..28 |_i| {
+            let next = cold_wrap.new_vreg();
+            cold_wrap.emit(var mem_r, wb0, test_add_imm_inst(next, cur, 1));
+            cur = next;
+        }
+        cold_wrap.end(wb0, Term::Zero, Cond::Eq, cur, wbc, wbok);
+        cold_wrap.emit(var mem_r, wbc, test_call_inst(grow_sym, 1, reg_none()));
+        cold_wrap.end(wbc, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        cold_wrap.emit(var mem_r, wbok, test_mov_inst(0, cur));
+        cold_wrap.end(wbok, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect_equal<i64>(0, classify_inlinable(var mem_r, cold_wrap, cold_wrap_sym));
+
+        let med_leaf = build_acyclic_mir_leaf(var mem_r, 24);
+        let med_loop = build_cyclic_mir_callee(var mem_r, 34);
+        var inliner = new_inliner(var mem_r);
+        testing::expect_equal<i64>(1, inliner.remember_kind(var mem_r, med_leaf, med_leaf_sym, stdtarget::Cpu::Baseline));
+        testing::expect_equal<i64>(1, inliner.remember_kind(var mem_r, med_loop, med_loop_sym, stdtarget::Cpu::Baseline));
+
+        var multi_leaf_caller = new_function(var mem_r);
+        multi_leaf_caller.calls = true;
+        multi_leaf_caller.ret_words = 1;
+        let ml0 = multi_leaf_caller.add_block(var mem_r);
+        multi_leaf_caller.emit(var mem_r, ml0, test_call_inst(med_leaf_sym, 1, reg_none()));
+        multi_leaf_caller.emit(var mem_r, ml0, test_call_inst(med_leaf_sym, 1, reg_none()));
+        multi_leaf_caller.end(ml0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        inliner.inline_into(var mem_r, var multi_leaf_caller, caller_sym, stdtarget::Cpu::Baseline);
+        testing::expect_equal<i64>(2, count_calls_to_sym(multi_leaf_caller, sym_id(med_leaf_sym)));
+
+        var single_leaf_caller = new_function(var mem_r);
+        single_leaf_caller.calls = true;
+        single_leaf_caller.ret_words = 1;
+        let sl0 = single_leaf_caller.add_block(var mem_r);
+        single_leaf_caller.emit(var mem_r, sl0, test_call_inst(med_leaf_sym, 1, reg_none()));
+        single_leaf_caller.end(sl0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        inliner.inline_into(var mem_r, var single_leaf_caller, caller_sym, stdtarget::Cpu::Baseline);
+        testing::expect(!has_call_to(single_leaf_caller, med_leaf_sym));
+
+        var cold_leaf_caller = new_function(var mem_r);
+        cold_leaf_caller.calls = true;
+        cold_leaf_caller.ret_words = 1;
+        let cl0 = cold_leaf_caller.add_block(var mem_r);
+        let clc = cold_leaf_caller.add_block(var mem_r);
+        if cold_leaf_caller.blocks.at_mut(clc) |blk| {
+            blk.cold = true;
+        }
+        let cond = cold_leaf_caller.new_vreg();
+        cold_leaf_caller.emit(var mem_r, cl0, test_mov_inst(cond, 0));
+        cold_leaf_caller.end(cl0, Term::NonZero, Cond::Ne, cond, clc, clc);
+        cold_leaf_caller.emit(var mem_r, clc, test_call_inst(med_leaf_sym, 1, reg_none()));
+        cold_leaf_caller.end(clc, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        inliner.inline_into(var mem_r, var cold_leaf_caller, caller_sym, stdtarget::Cpu::Baseline);
+        testing::expect(has_call_to(cold_leaf_caller, med_leaf_sym));
+
+        var multi_loop_caller = new_function(var mem_r);
+        multi_loop_caller.calls = true;
+        multi_loop_caller.ret_words = 1;
+        let mlo0 = multi_loop_caller.add_block(var mem_r);
+        multi_loop_caller.emit(var mem_r, mlo0, test_call_inst(med_loop_sym, 2, reg_none()));
+        multi_loop_caller.emit(var mem_r, mlo0, test_call_inst(med_loop_sym, 2, reg_none()));
+        multi_loop_caller.end(mlo0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        inliner.inline_into(var mem_r, var multi_loop_caller, caller_sym, stdtarget::Cpu::Baseline);
+        testing::expect_equal<i64>(2, count_calls_to_sym(multi_loop_caller, sym_id(med_loop_sym)));
+    }
+}

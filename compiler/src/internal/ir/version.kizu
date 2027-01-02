@@ -8,6 +8,10 @@ fn version_limit() -> i64 {
     return 256;
 }
 
+fn version_fn_clone_budget() -> i64 {
+    return 512;
+}
+
 fn version_loops_for_bounds_in_region(var r: mem::Region, var module: Module, candidates: array::Array<Function>, compare_bytes: bool) -> void {
     var flog = facts::empty_fact_log();
     defer flog.free_page();
@@ -223,6 +227,7 @@ fn version_loops_in_core<collect: bool>(
     let guard_return = compare_bytes and module.names.is(module.function_nodes.at(function.node).return_type, "void");
     var site = next_version_site(module, function);
     var version_budget = 8;
+    var cloned_instrs = 0;
     var rerun_bce = false;
     region fn_r(r) {
         var seen = map::new<i64, bool>(var fn_r);
@@ -243,6 +248,21 @@ fn version_loops_in_core<collect: bool>(
                     }
                     let _ = seen.put(var fn_r, name_id(name), true);
                     if versionable_loop(var round_r, module, raw, function, blocks, preds, tree, at) |loop| {
+                        if !loop.pure_hoist and !loop.has_vec and cloned_instrs > 0 and cloned_instrs + loop.instr_count > version_fn_clone_budget() {
+                            comptime if collect {
+                                var ev = facts::raw_event(
+                                    facts::PassId::IrBoundsVersion,
+                                    facts::make_site(at, -1, 0),
+                                    facts::Outcome::Rejected,
+                                    facts::Reason::AnalysisLimit,
+                                    facts::DetailKind::BoundsVersioned
+                                );
+                                ev.aux0 = 0;
+                                ev.aux1 = 0;
+                                fn_log.push_event(ev);
+                            }
+                            continue;
+                        }
                         var spelled = string::from_bytes(var round_r, "ver");
                         append_i64(var round_r, var spelled, site);
                         spelled.append_byte(var round_r, '.');
@@ -253,6 +273,7 @@ fn version_loops_in_core<collect: bool>(
                             loop.hoist_pure(var r, var module, blocks, prefix);
                         } else {
                             let _ = seen.put(var fn_r, name_id(copy_header), true);
+                            cloned_instrs = cloned_instrs + loop.instr_count;
                             loop.version(var r, var module, blocks, prefix, copy_header, compare_bytes);
                         }
                         comptime if collect {
@@ -285,6 +306,9 @@ fn version_loops_in_core<collect: bool>(
                         break;
                     }
                     if masked_versionable_loop(var round_r, module, raw, function, blocks, preds, tree, at) |loop| {
+                        if cloned_instrs > 0 and cloned_instrs + loop.instr_count > version_fn_clone_budget() {
+                            continue;
+                        }
                         var spelled = string::from_bytes(var round_r, "ver");
                         append_i64(var round_r, var spelled, site);
                         spelled.append_byte(var round_r, '.');
@@ -292,6 +316,7 @@ fn version_loops_in_core<collect: bool>(
                         let prefix = module.names.intern(var r, spelled_bytes);
                         let copy_header = module.names.joined(var r, prefix, "", name);
                         let _ = seen.put(var fn_r, name_id(copy_header), true);
+                        cloned_instrs = cloned_instrs + loop.instr_count;
                         loop.version(var r, var module, blocks, prefix, copy_header, false);
                         comptime if collect {
                             var ev = facts::raw_event(
@@ -812,6 +837,7 @@ fn masked_versionable_loop(
     if total_instrs > instr_limit or (loop.has_inner_loop and loop.inside.len() > 40) {
         return null;
     }
+    loop.instr_count = total_instrs;
     let pre_name = blocks.name_at(pre);
     let latch_name = blocks.name_at(latch);
     var found = false;
@@ -1343,10 +1369,17 @@ fn (self: VersionedLoop) can_pure_hoist(module: Module, blocks: BlockIndex, tree
     while self.checks.get(ci) |check| {
         ci = ci + 1;
         if !check.view or check.has_const_len or is_empty(check.container.name) or
-            check.base_count != 0 or check.const_scale != 1 or !is_empty(check.dyn_scale.name) or
+            check.base_count < 0 or check.base_count > 1 or check.const_scale != 1 or !is_empty(check.dyn_scale.name) or
             check.span != 1 or check.neg_const != 0 or !is_empty(check.neg_base.name) or
             self.defines(check.container.name) or !module.names.starts_with(check.container.type_name, "[]") {
             return false;
+        }
+        if check.base_count == 1 {
+            let base0 = check.bases[0];
+            if start_c != 0 or is_empty(base0.name) or self.defines(base0.name) or
+                !module.names.is(base0.type_name, "i64") {
+                return false;
+            }
         }
     }
     var pos = 0;
@@ -1375,7 +1408,33 @@ fn (self: VersionedLoop) can_pure_hoist(module: Module, blocks: BlockIndex, tree
                 }
                 let checked_idx = unsigned_of(module, self.defs, cond_node.args.get_or_panic(0)) orelse return false;
                 if !same_name(checked_idx.name, self.counter) {
-                    return false;
+                    var matched_base = false;
+                    if self.defs.get(name_id(checked_idx.name)) |idx_instr| {
+                        let idx_node = module.instrs.at(idx_instr.node);
+                        if idx_node.op == Op::Binary and module.names.is(idx_node.operand, "+") and idx_node.args.len() == 2 {
+                            let a = idx_node.args.get_or_panic(0);
+                            let b = idx_node.args.get_or_panic(1);
+                            var other = empty_value();
+                            if same_name(a.name, self.counter) {
+                                other = b;
+                            } else if same_name(b.name, self.counter) {
+                                other = a;
+                            }
+                            if !is_empty(other.name) {
+                                var cki = 0;
+                                while self.checks.get(cki) |chk| {
+                                    cki = cki + 1;
+                                    if chk.base_count == 1 and same_name(chk.bases[0].name, other.name) {
+                                        matched_base = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !matched_base {
+                        return false;
+                    }
                 }
                 continue;
             }
@@ -2778,11 +2837,14 @@ fn (self: VersionedLoop) hoist_pure(
         const_limit = constant_value(module, self.limit, self.defs);
     }
     var last = empty_value();
+    var limit_val = empty_value();
     var runs = empty_value();
     if const_limit |bound| {
+        limit_val = w.emit_const_i64(var r, var module, check_block, "lim", bound);
         last = w.emit_const_i64(var r, var module, check_block, "last", bound - 1);
     } else {
         let hoisted_limit = w.hoist(var r, var module, self, check_block, self.limit);
+        limit_val = hoisted_limit;
         let start_val = w.emit_const_i64(var r, var module, check_block, "start", start_c);
         let lt_op = module.names.intern(var r, "<");
         runs = w.fresh(var r, var module, "runs", "bool");
@@ -2794,7 +2856,10 @@ fn (self: VersionedLoop) hoist_pure(
     }
     let ulast = w.emit_cast_u64(var r, var module, check_block, "ulast", last);
     let ge_op = module.names.intern(var r, ">=");
+    let le_op = module.names.intern(var r, "<=");
+    let sub_op = module.names.intern(var r, "-");
     let and_op = module.names.intern(var r, "&");
+    let not_op = module.names.intern(var r, "!");
     let bounds_tag = module.names.intern(var r, "bounds");
     var ci = 0;
     while self.checks.get(ci) |check| {
@@ -2803,14 +2868,36 @@ fn (self: VersionedLoop) hoist_pure(
         let length = w.fresh(var r, var module, "len", "i64");
         add_new_instr(var r, var module, check_block, length, Op::SliceLen, empty_name(), empty_name(), 1, container, empty_value());
         let ulen = w.emit_cast_u64(var r, var module, check_block, "ulen", length);
-        let oob = w.fresh(var r, var module, "oob", "bool");
-        add_new_instr(var r, var module, check_block, oob, Op::Binary, ge_op, empty_name(), 2, ulast, ulen);
-        var fail = oob;
-        if !is_empty(runs.name) {
-            fail = w.fresh(var r, var module, "fail", "bool");
-            add_new_instr(var r, var module, check_block, fail, Op::Binary, and_op, empty_name(), 2, runs, oob);
+        if check.base_count == 1 {
+            let base = w.hoist(var r, var module, self, check_block, check.bases[0]);
+            let ulim = w.emit_cast_u64(var r, var module, check_block, "ulim", limit_val);
+            let lfit = w.fresh(var r, var module, "lfit", "bool");
+            add_new_instr(var r, var module, check_block, lfit, Op::Binary, le_op, empty_name(), 2, ulim, ulen);
+            let urem = w.fresh(var r, var module, "urem", "u64");
+            add_new_instr(var r, var module, check_block, urem, Op::Binary, sub_op, empty_name(), 2, ulen, ulim);
+            let ubase = w.emit_cast_u64(var r, var module, check_block, "ubase", base);
+            let bfit = w.fresh(var r, var module, "bfit", "bool");
+            add_new_instr(var r, var module, check_block, bfit, Op::Binary, le_op, empty_name(), 2, ubase, urem);
+            let ok = w.fresh(var r, var module, "ok", "bool");
+            add_new_instr(var r, var module, check_block, ok, Op::Binary, and_op, empty_name(), 2, lfit, bfit);
+            let oob = w.fresh(var r, var module, "oob", "bool");
+            add_new_instr(var r, var module, check_block, oob, Op::Unary, not_op, empty_name(), 1, ok, empty_value());
+            var fail = oob;
+            if !is_empty(runs.name) {
+                fail = w.fresh(var r, var module, "fail", "bool");
+                add_new_instr(var r, var module, check_block, fail, Op::Binary, and_op, empty_name(), 2, runs, oob);
+            }
+            let _ = module.emit_instr3(var r, check_block, empty_value(), Op::CondFail, empty_name(), bounds_tag, fail, base, length);
+        } else {
+            let oob = w.fresh(var r, var module, "oob", "bool");
+            add_new_instr(var r, var module, check_block, oob, Op::Binary, ge_op, empty_name(), 2, ulast, ulen);
+            var fail = oob;
+            if !is_empty(runs.name) {
+                fail = w.fresh(var r, var module, "fail", "bool");
+                add_new_instr(var r, var module, check_block, fail, Op::Binary, and_op, empty_name(), 2, runs, oob);
+            }
+            let _ = module.emit_instr3(var r, check_block, empty_value(), Op::CondFail, empty_name(), bounds_tag, fail, last, length);
         }
-        let _ = module.emit_instr3(var r, check_block, empty_value(), Op::CondFail, empty_name(), bounds_tag, fail, last, length);
     }
     if !inline_in_pre {
         var pre_term = pre_term_orig;
