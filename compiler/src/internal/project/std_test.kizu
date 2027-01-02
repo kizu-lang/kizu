@@ -835,3 +835,95 @@ test "embedded std is discarded before resolving names or reading an overridden 
     }
     return;
 }
+
+fn test_lazy_and_direct_std_loading(io: Io, var r: mem::Region) -> Error!void {
+    let root = try fsutil::create_temp_dir(io, var r, "kizu-std-lazy-direct-test");
+    let root_bytes = root.as_bytes();
+    let lib_dir = fsutil::path_join(var r, root_bytes, "lib");
+    let std_dir = fsutil::path_join(var r, lib_dir.as_bytes(), "std");
+    let src_dir = fsutil::path_join(var r, std_dir.as_bytes(), "src");
+    let alpha_dir = fsutil::path_join(var r, src_dir.as_bytes(), "alpha");
+    let beta_dir = fsutil::path_join(var r, src_dir.as_bytes(), "beta");
+    let unused_dir = fsutil::path_join(var r, src_dir.as_bytes(), "unused");
+    try fsutil::create_dir_all(io, alpha_dir.as_bytes());
+    try fsutil::create_dir_all(io, beta_dir.as_bytes());
+    try fsutil::create_dir_all(io, unused_dir.as_bytes());
+
+    let manifest_path = fsutil::path_join(var r, std_dir.as_bytes(), "kizu.toml");
+    try fs::write_file(io, manifest_path.as_bytes(), "[package]\nname = \"std\"\n\n[modules]\npaths = [\"src\"]\n");
+    let beta_file = fsutil::path_join(var r, beta_dir.as_bytes(), "beta.kizu");
+    try fs::write_file(io, beta_file.as_bytes(), "pub fn base() -> i64 { return 40; }\n");
+    let alpha_file = fsutil::path_join(var r, alpha_dir.as_bytes(), "alpha.kizu");
+    try fs::write_file(io, alpha_file.as_bytes(), "import std::beta;\npub fn answer() -> i64 { return beta::base() + 2; }\n");
+    let unused_file = fsutil::path_join(var r, unused_dir.as_bytes(), "unused.kizu");
+    try fs::write_file(io, unused_file.as_bytes(), "pub fn other() -> i64 { return 9; }\n");
+
+    let plain_path = fsutil::path_join(var r, root_bytes, "plain.kizu");
+    try fs::write_file(io, plain_path.as_bytes(), "fn main() -> i64 { return 1; }\n");
+    var plain_tree = ast::new(var r);
+    var plain_loader = new_loader(io, var r, lib_dir.as_bytes());
+    let plain_res = try plain_loader.load_single_file(var r, var plain_tree, plain_path.as_bytes());
+    match plain_res {
+        Error(_) => testing::fail("plain file should load lazily without scanning std"),
+        Program(_) => {
+            testing::expect(!plain_loader.has_std_imports(plain_tree));
+            testing::expect(!plain_loader.has_std_graph());
+            testing::expect(!plain_loader.std_graph_complete);
+            testing::expect_equal<i64>(0, plain_loader.std_order.len());
+        },
+    }
+
+    let missing_lib = fsutil::path_join(var r, root_bytes, "missing-lib");
+    var missing_tree = ast::new(var r);
+    var missing_loader = new_loader(io, var r, missing_lib.as_bytes());
+    let missing_res = try missing_loader.load_single_file(var r, var missing_tree, plain_path.as_bytes());
+    match missing_res {
+        Error(failed) => {
+            let msg = failed.error_in(var r, missing_loader.sources);
+            testing::expect(mem::index_of(msg.as_bytes(), "std/kizu.toml: no such file or directory") != null);
+        },
+        Program(_) => testing::fail("missing lib-dir must still fail without std imports"),
+    }
+
+    let direct_path = fsutil::path_join(var r, root_bytes, "direct.kizu");
+    try fs::write_file(io, direct_path.as_bytes(), "import std::alpha;\nfn main() -> i64 { return alpha::answer(); }\n");
+    var direct_tree = ast::new(var r);
+    var direct_loader = new_loader(io, var r, lib_dir.as_bytes());
+    let direct_res = try direct_loader.load_single_file(var r, var direct_tree, direct_path.as_bytes());
+    match direct_res {
+        Error(_) => testing::fail("direct std import should load transitive deps"),
+        Program(_) => {
+            testing::expect(direct_loader.has_std_imports(direct_tree));
+            testing::expect(!direct_loader.has_std_graph());
+            testing::expect(!direct_loader.std_graph_complete);
+            testing::expect_equal<i64>(2, direct_loader.std_order.len());
+            testing::expect(direct_loader.std_module("std::alpha"));
+            testing::expect(direct_loader.std_module("std::beta"));
+            testing::expect(!direct_loader.std_module("std::unused"));
+        },
+    }
+
+    let unbound_path = fsutil::path_join(var r, root_bytes, "unbound.kizu");
+    try fs::write_file(io, unbound_path.as_bytes(), "fn main() -> i64 { return std::unused::other(); }\n");
+    var unbound_tree = ast::new(var r);
+    var unbound_loader = new_loader(io, var r, lib_dir.as_bytes());
+    let unbound_res = try unbound_loader.load_single_file(var r, var unbound_tree, unbound_path.as_bytes());
+    match unbound_res {
+        Error(failed) => {
+            let msg = failed.error_in(var r, unbound_loader.sources);
+            testing::expect(mem::index_of(msg.as_bytes(), "is used without an import") != null);
+        },
+        Program(_) => testing::fail("unbound std path must report missing import diagnostic"),
+    }
+
+    try remove_tree_if_present(io, var r, root_bytes);
+    return;
+}
+
+test "std loader skips tree walk without std imports and resolves specific std modules directly" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        try test_lazy_and_direct_std_loading(io, var r);
+    }
+    return;
+}
