@@ -25,14 +25,49 @@ fn sorted_children(var r: mem::Region, entries: array::Array<fs::DirEntry>) -> a
     return move names;
 }
 
-fn directory_hash(var r: mem::Region, children: array::Array<string::String>) -> [32]u8 {
+fn directory_listing_sha256(var r: mem::Region, children: array::Array<string::String>) -> [32]u8 {
     var listing = string::new(var r);
     var i = 0;
     while children.at(i) |child| {
         i = i + 1;
         project::pack_put_bytes(var r, var listing, child.as_bytes());
     }
-    return sha256::blake3_bytes(listing.as_bytes());
+    return buildcache::sha256_bytes(listing.as_bytes());
+}
+
+fn dir_entry_sha256(io: Io, var r: mem::Region, path: []u8, var out: [32]u8) -> bool {
+    region scratch(r) {
+        var stream = fs::open_dir(io, path) catch return false;
+        defer stream.close(io);
+        let name_alloc = mem::page_allocator();
+        var name = string::new_alloc(name_alloc);
+        defer name.deinit(name_alloc);
+        var children = array::new<string::String>(var scratch);
+        var saw_unknown = false;
+        while true {
+            let next_kind = stream.next(io, name_alloc, var name) catch return false;
+            if next_kind |kind| {
+                if kind == fs::EntryKind::Unknown {
+                    saw_unknown = true;
+                    break;
+                }
+                var item = string::from_bytes(var scratch, if kind == fs::EntryKind::Directory { "d" } else { "f" });
+                item.append_bytes(var scratch, name.as_bytes());
+                children.push(var scratch, move item);
+            } else {
+                break;
+            }
+        }
+        if saw_unknown {
+            let entries = fs::read_dir(io, var scratch, path) catch return false;
+            let fallback = sorted_children(var scratch, entries);
+            out = directory_listing_sha256(var scratch, fallback);
+            return true;
+        }
+        if sort::strings(var children) {} else |_| {}
+        out = directory_listing_sha256(var scratch, children);
+        return true;
+    }
 }
 
 fn append_tree(
@@ -41,6 +76,7 @@ fn append_tree(
     root: []u8,
     rel: []u8,
     depth: i64,
+    var merkle_leaves: string::String,
     var out: string::String
 ) -> bool {
     if depth > 64 {
@@ -51,10 +87,10 @@ fn append_tree(
         let dir = path.as_bytes();
         let entries = fs::read_dir(io, var scratch, dir) catch return false;
         let children = sorted_children(var scratch, entries);
-        let digest = directory_hash(var scratch, children);
+        let dir_sha = directory_listing_sha256(var scratch, children);
+        merkle_leaves.append_bytes(var r, dir_sha.as_bytes());
         project::pack_put_uvarint(var r, var out, 1);
         project::pack_put_bytes(var r, var out, rel);
-        out.append_bytes(var r, digest.as_bytes());
         var inputs = buildplan::new_log(io, var scratch, true);
         inputs.add_dir(var scratch, dir, entries);
         var plan = string::new(var scratch);
@@ -71,14 +107,17 @@ fn append_tree(
                 return false;
             }
             if name[0] == 'd' {
-                if !append_tree(io, var r, root, child_rel, depth + 1, var out) {
+                if !append_tree(io, var r, root, child_rel, depth + 1, var merkle_leaves, var out) {
                     return false;
                 }
             } else {
                 region file_r(scratch) {
                     let file = project::pack_join_rel(var file_r, root, child_rel);
                     let data = fsutil::read_file(io, var file_r, file.as_bytes(), mem::Limit::Bytes(16777216)) catch return false;
-                    let sum = sha256::blake3_bytes(data.as_bytes());
+                    let data_bytes = data.as_bytes();
+                    let file_sha = buildcache::sha256_bytes(data_bytes);
+                    merkle_leaves.append_bytes(var r, file_sha.as_bytes());
+                    let sum = sha256::blake3_bytes(data_bytes);
                     project::pack_put_uvarint(var r, var out, 0);
                     project::pack_put_bytes(var r, var out, child_rel);
                     out.append_bytes(var r, sum.as_bytes());
@@ -103,57 +142,59 @@ pub fn build_embedded_std_pack(
 
 pub fn std_tree_manifest(io: Io, var r: mem::Region, lib_dir: []u8) -> ?string::String {
     let root = fsutil::path_join(var r, lib_dir, "std");
-    var tree = string::new(var r);
-    if !append_tree(io, var r, root.as_bytes(), ".", 0, var tree) {
-        return null;
-    }
-    return move tree;
-}
-
-fn matches_tree_entry(io: Io, var r: mem::Region, path: []u8, dir: bool, expected: []u8) -> bool {
     region scratch(r) {
-        if dir {
-            let entries = fs::read_dir(io, var scratch, path) catch return false;
-            let children = sorted_children(var scratch, entries);
-            let digest = directory_hash(var scratch, children);
-            return mem::equal_bytes(digest.as_bytes(), expected);
+        var leaves = string::new(var scratch);
+        var entries = string::new(var scratch);
+        if !append_tree(io, var scratch, root.as_bytes(), ".", 0, var leaves, var entries) {
+            return null;
         }
-        let data = fsutil::read_file(io, var scratch, path, mem::Limit::Bytes(16777216)) catch return false;
-        let digest = sha256::blake3_bytes(data.as_bytes());
-        return mem::equal_bytes(digest.as_bytes(), expected);
+        let merkle = buildcache::sha256_bytes(leaves.as_bytes());
+        var tree = string::new(var r);
+        tree.append_bytes(var r, merkle.as_bytes());
+        tree.append_bytes(var r, entries.as_bytes());
+        return move tree;
     }
 }
 
 struct TreeEntry {
     path: string::String,
-    offset: i64,
     dir: bool,
     stamp: buildcache::FileStamp,
 }
 
+struct TreeWorkItem {
+    index: i64,
+    hash: [32]u8,
+    ok: bool,
+}
+
 struct TreeBatch {
-    manifest: string::String,
     entries: array::Array<TreeEntry>,
 }
 
-fn verify_tree_slice(io: Io, batch: TreeBatch, indices: []i64) -> bool {
-    let tree = batch.manifest.as_bytes();
+fn verify_tree_slice(io: Io, batch: TreeBatch, var slice: []TreeWorkItem) -> bool {
     region r(mem::page_backing()) {
-        for 0..mem::count<i64>(indices) |i| {
-            if batch.entries.at(indices[i]) |entry| {
+        var read_buf = array::with_capacity<u8>(var r, 131072);
+        for 0..mem::count<TreeWorkItem>(slice) |i| {
+            let idx = slice[i].index;
+            if batch.entries.at(idx) |entry| {
                 let name = entry.path.as_bytes();
-                let pos = entry.offset;
-                if !matches_tree_entry(io, var r, name, entry.dir, tree[pos..pos + 32]) {
-                    return false;
-                }
-                let after = if entry.dir {
-                    buildcache::stamp_dir(io, var r, name) orelse return false
+                var h = [32]u8{};
+                if entry.dir {
+                    if !dir_entry_sha256(io, var r, name, var h) {
+                        return false;
+                    }
+                    let after = buildcache::stamp_dir(io, var r, name) orelse return false;
+                    if !buildcache::stamps_equal(entry.stamp, after) {
+                        return false;
+                    }
                 } else {
-                    buildcache::stamp_file(io, var r, name) orelse return false
-                };
-                if !buildcache::stamps_equal(entry.stamp, after) {
-                    return false;
+                    if !buildcache::sha256_file_if_stamp_matches(io, var r, name, entry.stamp, var read_buf, var h) {
+                        return false;
+                    }
                 }
+                slice[i].hash = h;
+                slice[i].ok = true;
             } else {
                 return false;
             }
@@ -165,10 +206,13 @@ fn verify_tree_slice(io: Io, batch: TreeBatch, indices: []i64) -> bool {
 fn verify_tree_worker(
     batch: TreeBatch,
     var valid: bool,
-    var indices: []i64,
+    var items: []TreeWorkItem,
     _chunk: i64
 ) -> parallel::RunError!void {
-    valid = valid and verify_tree_slice(io::blocking(), batch, indices);
+    if !valid {
+        return;
+    }
+    valid = verify_tree_slice(io::blocking(), batch, var items);
     return;
 }
 
@@ -176,33 +220,58 @@ fn verify_tree_contents(
     io: Io,
     var r: mem::Region,
     var pool: parallel::BuildPool in _,
-    tree: []u8,
+    expected_merkle: []u8,
     move entries: array::Array<TreeEntry>
 ) -> bool {
-    let workers = pool.worker_count();
-    var indices = array::with_capacity<i64>(var r, entries.len());
-    for 0..entries.len() |i| {
-        indices.push(var r, i);
+    let count = entries.len();
+    var work = array::with_capacity<TreeWorkItem>(var r, count);
+    for 0..count |i| {
+        work.push(var r, TreeWorkItem { index: i, hash: [32]u8{}, ok: false });
     }
-    let batch = TreeBatch { manifest: string::from_bytes(var r, tree), entries: move entries };
-    let items = indices.as_mut_slice();
-    if workers > 1 {
-        var states = array::with_capacity<bool>(var r, workers);
-        for 0..workers |_| {
-            states.push(var r, true);
+    let batch = TreeBatch { entries: move entries };
+    let workers = pool.worker_count();
+    var ok = false;
+    {
+        let items = work.as_mut_slice();
+        if workers > 1 {
+            var states = array::with_capacity<bool>(var r, workers);
+            for 0..workers |_| {
+                states.push(var r, true);
+            }
+            if parallel::run_with_shared<TreeWorkItem, TreeBatch, bool>(
+                io, var pool, var items, 32, batch, var states, verify_tree_worker
+            ) {
+                ok = true;
+                for 0..workers |i| {
+                    if !states.get_or_panic(i) {
+                        ok = false;
+                    }
+                }
+            } else {
+                ok = verify_tree_slice(io, batch, var items);
+            }
+        } else {
+            ok = verify_tree_slice(io, batch, var items);
         }
-        if parallel::run_with_shared<i64, TreeBatch, bool>(
-            io, var pool, var items, 4, batch, var states, verify_tree_worker
-        ) {
-            for 0..workers |i| {
-                if !states.get_or_panic(i) {
+    }
+    if !ok {
+        return false;
+    }
+    region hash_r(r) {
+        var leaves = string::new(var hash_r);
+        for 0..count |i| {
+            if work.at(i) |item| {
+                if !item.ok {
                     return false;
                 }
+                leaves.append_bytes(var hash_r, item.hash.as_bytes());
+            } else {
+                return false;
             }
-            return true;
         }
+        let actual_merkle = buildcache::sha256_bytes(leaves.as_bytes());
+        return mem::equal_bytes(actual_merkle.as_bytes(), expected_merkle);
     }
-    return verify_tree_slice(io, batch, items);
 }
 
 fn verify_std_tree(
@@ -213,14 +282,18 @@ fn verify_std_tree(
     tree: []u8,
     var hint: project::StdDiskHint
 ) -> bool {
-    var at = 0;
+    if mem::len(tree) < 32 {
+        return false;
+    }
+    let expected_merkle = tree[0..32];
+    var at = 32;
     let now = time::unix_millis(io);
     var settled = true;
     comptime if std::target::is_windows() {
         settled = false;
     }
     var stamps = string::new(var r);
-    let identity = sha256::blake3_bytes(tree);
+    let identity = buildcache::sha256_bytes(tree);
     stamps.append_bytes(var r, identity.as_bytes());
     var entries = array::new<TreeEntry>(var r);
     while at < mem::len(tree) {
@@ -232,7 +305,6 @@ fn verify_std_tree(
         }
         let path = project::pack_join_rel(var r, root, rel);
         let dir = kind == 1;
-        let offset = at;
         var stamp = project::zero_file_stamp();
         with path.as_bytes() |name| {
             stamp = if dir {
@@ -245,9 +317,6 @@ fn verify_std_tree(
             }
             project::pack_put_stamp(var r, var stamps, stamp);
             var digest = string::new(var r);
-            if dir {
-                at = at + 32;
-            }
             if !project::pack_get_hex32(var r, tree, var at, var digest) {
                 return false;
             }
@@ -264,7 +333,7 @@ fn verify_std_tree(
                 if hint.file_stamps.put(var r, name, stamp) |_| {}
             }
         }
-        entries.push(var r, TreeEntry { path: move path, offset: offset, dir: dir, stamp: stamp });
+        entries.push(var r, TreeEntry { path: move path, dir: dir, stamp: stamp });
     }
     if hint.manifest_path.len() == 0 or hint.dir_paths.len() == 0 {
         return false;
@@ -275,12 +344,12 @@ fn verify_std_tree(
     }
     let slot = fsutil::path_join(var r, cache.as_bytes(), "mod-v1");
     var key = string::new(var r);
-    sha256::append_blake3_hex_digest_in(var r, root, var key);
+    buildcache::append_sha256_hex_in(var r, root, var key);
     var file = string::from_bytes(var r, "std-tree-");
     file.append_string(var r, key);
     file.append_bytes(var r, ".v1");
     let record = fsutil::path_join(var r, slot.as_bytes(), file.as_bytes());
-    let proof = sha256::blake3_bytes(stamps.as_bytes());
+    let proof = buildcache::sha256_bytes(stamps.as_bytes());
     if cache.len() > 0 {
         if fsutil::read_file(io, var r, record.as_bytes(), mem::Limit::Bytes(32)) |cached| {
             if mem::equal_bytes(cached.as_bytes(), proof.as_bytes()) {
@@ -288,7 +357,7 @@ fn verify_std_tree(
             }
         } else |_| {}
     }
-    if !verify_tree_contents(io, var r, var pool, tree, move entries) {
+    if !verify_tree_contents(io, var r, var pool, expected_merkle, move entries) {
         return false;
     }
     if cache.len() > 0 {
@@ -326,7 +395,7 @@ pub fn load_embedded_std_pack(
         !decode_std_modules(io, var r, root.as_bytes(), body, at, header.chunks.len(), true, var hint) {
         return null;
     }
-    let identity = sha256::blake3_bytes(tree);
+    let identity = buildcache::sha256_bytes(tree);
     digest.append_bytes(var r, identity.as_bytes());
     hint.pack_bytes = string::from_bytes(var r, bytes);
     hint.pack_header = move header;

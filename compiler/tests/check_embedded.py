@@ -374,8 +374,16 @@ fn main() {
 
     def run_cpu_native_pair():
         cache = tmp / "cache-cpu-native"
-        native("test", "--cpu", "native", sample_ro, cache=cache)
-        miss("build", "--target", "native", "--cpu", "native", "-o", tmp / "local", source, cache=cache)
+        _, test_log = invoke("test", "--cpu", "native", sample_ro, cache=cache)
+        assert [line for line in test_log.splitlines() if line.startswith("KZRT0001 ")] == ["KZRT0001 none"], test_log
+        _, opt_log = hit("build", "--target", "native", "--opt", "--cpu", "native", "-o", tmp / "local-opt", source, cache=cache)
+        assert [line for line in opt_log.splitlines() if line.startswith("KZRT0001 ")] == ["KZRT0001 speed"], opt_log
+        assert not [line for line in opt_log.splitlines() if line.startswith("KZCGPK01 ")], opt_log
+        unit_hit = tmp / "local-native-hit.o"
+        unit_miss = tmp / "local-native-miss.o"
+        hit("build", "--target", "native", "--opt", "--cpu", "native", "--emit", "unit-obj", "-o", unit_hit, source, cache=cache)
+        miss("build", "--target", "native", "--opt", "--cpu", "native", "--emit", "unit-obj", "-o", unit_miss, source, cache=tmp / "cache-cpu-native-disabled", disabled=True)
+        assert unit_hit.read_bytes() == unit_miss.read_bytes()
 
     def run_wasm_pair():
         cache = tmp / "cache-wasm"
@@ -384,9 +392,24 @@ fn main() {
 
     def run_cpu_pair():
         cache = tmp / "cache-cpu"
+        disabled_cpu_cache = tmp / "cache-cpu-disabled"
         cpu = "aarch64-dotprod" if platform.machine().lower() in {"arm64", "aarch64"} else "x86-64-v3"
-        miss("check", "--cpu", cpu, source, cache=cache)
-        miss("build", "--target", "native", "--cpu", cpu, "-o", tmp / "cpu", source, cache=cache)
+        hit("check", "--cpu", cpu, source, cache=cache)
+        _, none_log = hit("build", "--target", "native", "--cpu", cpu, "-o", tmp / "cpu", source, cache=cache)
+        assert [line for line in none_log.splitlines() if line.startswith("KZRT0001 ")] == ["KZRT0001 none"], none_log
+        assert not [line for line in none_log.splitlines() if line.startswith("KZCGPK01 ")], none_log
+        _, speed_log = hit("build", "--target", "native", "--opt", "--cpu", cpu, "-o", tmp / "cpu-opt", source, cache=cache)
+        assert [line for line in speed_log.splitlines() if line.startswith("KZRT0001 ")] == ["KZRT0001 speed"], speed_log
+        assert not [line for line in speed_log.splitlines() if line.startswith("KZCGPK01 ")], speed_log
+        for idx, flags in enumerate([[], ["--opt"]]):
+            u_hit = tmp / f"cpu-unit-hit-{idx}.o"
+            u_miss = tmp / f"cpu-unit-miss-{idx}.o"
+            hit("build", "--target", "native", "--cpu", cpu, *flags, "--emit", "unit-obj", "-o", u_hit, source, cache=cache)
+            miss("build", "--target", "native", "--cpu", cpu, *flags, "--emit", "unit-obj", "-o", u_miss, source, cache=disabled_cpu_cache, disabled=True)
+            assert u_hit.read_bytes() == u_miss.read_bytes(), (cpu, flags)
+        ir_hit = hit("ir", "--cpu", cpu, source, cache=cache)[0].stdout
+        ir_miss = miss("ir", "--cpu", cpu, source, cache=disabled_cpu_cache, disabled=True).stdout
+        assert ir_hit == ir_miss, cpu
 
     def run_cross_group():
         cache = tmp / "cache-cross"
