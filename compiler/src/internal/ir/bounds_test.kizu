@@ -690,3 +690,301 @@ test "masked_versionable_loop versions constant mask loop with jump side exits" 
         }
     }
 }
+
+test "boolean constant fold and identities eliminate dead branch" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "i64");
+        let function = module.functions.get_or_panic(0);
+        let entry = entry_block(module);
+        let then_n = module.names.intern(var r, "then.b");
+        let else_n = module.names.intern(var r, "else.b");
+        let then_b = module.add_block(var r, function, then_n);
+        let else_b = module.add_block(var r, function, else_n);
+
+        let lit_true = module.names.intern(var r, "true");
+        let lit1 = module.names.intern(var r, "1");
+        let lit2 = module.names.intern(var r, "2");
+        let and_op = module.names.intern(var r, "&");
+
+        let t1 = field_test_value(var r, var module, "%t1", "bool");
+        let t2 = field_test_value(var r, var module, "%t2", "bool");
+        let cond = field_test_value(var r, var module, "%cond", "bool");
+        add_new_instr(var r, var module, entry, t1, Op::Const, empty_name(), lit_true, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, t2, Op::Const, empty_name(), lit_true, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, cond, Op::Binary, and_op, empty_name(), 2, t1, t2);
+        module.set_terminator(entry, branch_terminator(cond, then_n, else_n));
+
+        let v1 = field_test_value(var r, var module, "%v1", "i64");
+        let v2 = field_test_value(var r, var module, "%v2", "i64");
+        add_new_instr(var r, var module, then_b, v1, Op::Const, empty_name(), lit1, 0, empty_value(), empty_value());
+        module.set_terminator(then_b, return_terminator(v1));
+        add_new_instr(var r, var module, else_b, v2, Op::Const, empty_name(), lit2, 0, empty_value(), empty_value());
+        module.set_terminator(else_b, return_terminator(v2));
+
+        let types = constant_types_with_ptr_bits(module, 64);
+        testing::expect(fold_constants_in_mode(var r, var module, function, types, false));
+        testing::expect(simplify_branches_in(var r, var module, function));
+        testing::expect_equal<i64>(2, function_block_count(module, function));
+        if verify_in_region(var r, module) |_| {
+            testing::fail("boolean fold failed IR verify");
+        }
+    }
+}
+
+test "unsigned pow2 div and rem lower to shift and mask" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "u64");
+        let function = module.functions.get_or_panic(0);
+        let x = field_test_value(var r, var module, "%x", "u64");
+        field_test_param(var r, var module, function, x);
+        let entry = entry_block(module);
+
+        let lit512 = module.names.intern(var r, "512");
+        let lit16 = module.names.intern(var r, "16");
+        let div_op = module.names.intern(var r, "/");
+        let rem_op = module.names.intern(var r, "%");
+        let plus = module.names.intern(var r, "+");
+
+        let c512 = field_test_value(var r, var module, "%c512", "u64");
+        let c16 = field_test_value(var r, var module, "%c16", "u64");
+        let q = field_test_value(var r, var module, "%q", "u64");
+        let m = field_test_value(var r, var module, "%m", "u64");
+        let sum = field_test_value(var r, var module, "%sum", "u64");
+        add_new_instr(var r, var module, entry, c512, Op::Const, empty_name(), lit512, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, c16, Op::Const, empty_name(), lit16, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, q, Op::Binary, div_op, empty_name(), 2, x, c512);
+        add_new_instr(var r, var module, entry, m, Op::Binary, rem_op, empty_name(), 2, x, c16);
+        add_new_instr(var r, var module, entry, sum, Op::Binary, plus, empty_name(), 2, q, m);
+        module.set_terminator(entry, return_terminator(sum));
+
+        let types = constant_types_with_ptr_bits(module, 64);
+        testing::expect(fold_constants_in_mode(var r, var module, function, types, true));
+        var shr_count = 0;
+        var and_count = 0;
+        var divrem_count = 0;
+        var ii = 0;
+        while block_instr_at(module, entry, ii) |inst| {
+            ii = ii + 1;
+            let node = module.instrs.at(inst.node);
+            if node.op == Op::Binary {
+                if module.names.is(node.operand, ">>") {
+                    shr_count = shr_count + 1;
+                } else if module.names.is(node.operand, "&") {
+                    and_count = and_count + 1;
+                } else if module.names.is(node.operand, "/") or module.names.is(node.operand, "%") {
+                    divrem_count = divrem_count + 1;
+                }
+            }
+        }
+        testing::expect_equal<i64>(1, shr_count);
+        testing::expect_equal<i64>(1, and_count);
+        testing::expect_equal<i64>(0, divrem_count);
+        if verify_in_region(var r, module) |_| {
+            testing::fail("unsigned pow2 div/rem lowering failed IR verify");
+        }
+    }
+}
+
+test "post opt cse normalizes const operands and absorbs bool conjuncts" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "bool");
+        let function = module.functions.get_or_panic(0);
+        let a = field_test_value(var r, var module, "%a", "i64");
+        let b = field_test_value(var r, var module, "%b", "bool");
+        field_test_param(var r, var module, function, a);
+        field_test_param(var r, var module, function, b);
+        let entry = entry_block(module);
+
+        let lit0 = module.names.intern(var r, "0");
+        let ge = module.names.intern(var r, ">=");
+        let and_op = module.names.intern(var r, "&");
+
+        let z1 = field_test_value(var r, var module, "%z1", "i64");
+        let z2 = field_test_value(var r, var module, "%z2", "i64");
+        let c1 = field_test_value(var r, var module, "%c1", "bool");
+        let c2 = field_test_value(var r, var module, "%c2", "bool");
+        let k1 = field_test_value(var r, var module, "%k1", "bool");
+        let k2 = field_test_value(var r, var module, "%k2", "bool");
+        add_new_instr(var r, var module, entry, z1, Op::Const, empty_name(), lit0, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, c1, Op::Binary, ge, empty_name(), 2, a, z1);
+        add_new_instr(var r, var module, entry, k1, Op::Binary, and_op, empty_name(), 2, b, c1);
+        add_new_instr(var r, var module, entry, z2, Op::Const, empty_name(), lit0, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, c2, Op::Binary, ge, empty_name(), 2, a, z2);
+        add_new_instr(var r, var module, entry, k2, Op::Binary, and_op, empty_name(), 2, k1, c2);
+        module.set_terminator(entry, return_terminator(k2));
+
+        testing::expect(eliminate_post_opt_cse_in(var r, var module, function));
+        let ret_val = module.block_terminator(entry).value;
+        testing::expect(same_name(ret_val.name, k1.name));
+        if verify_in_region(var r, module) |_| {
+            testing::fail("post opt cse failed IR verify");
+        }
+    }
+}
+
+test "post opt licm hoists invariant arithmetic but preserves branch compare" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "i64");
+        let function = module.functions.get_or_panic(0);
+        let n = field_test_value(var r, var module, "%n", "i64");
+        let k = field_test_value(var r, var module, "%k", "i64");
+        field_test_param(var r, var module, function, n);
+        field_test_param(var r, var module, function, k);
+
+        let entry = entry_block(module);
+        let entry_n = module.block_name(entry);
+        let head_n = module.names.intern(var r, "loop.h");
+        let body_n = module.names.intern(var r, "loop.b");
+        let exit_n = module.names.intern(var r, "loop.e");
+        let head = module.add_block(var r, function, head_n);
+        let body = module.add_block(var r, function, body_n);
+        let exit = module.add_block(var r, function, exit_n);
+
+        let lit0 = module.names.intern(var r, "0");
+        let lit1 = module.names.intern(var r, "1");
+        let lit32 = module.names.intern(var r, "32");
+        let plus = module.names.intern(var r, "+");
+        let lt = module.names.intern(var r, "<");
+        let eq = module.names.intern(var r, "==");
+
+        let zero = field_test_value(var r, var module, "%zero", "i64");
+        let one = field_test_value(var r, var module, "%one", "i64");
+        add_new_instr(var r, var module, entry, zero, Op::Const, empty_name(), lit0, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, one, Op::Const, empty_name(), lit1, 0, empty_value(), empty_value());
+        module.set_terminator(entry, jump_terminator(head_n));
+
+        let iv = field_test_value(var r, var module, "%iv", "i64");
+        let iv_next = field_test_value(var r, var module, "%iv_next", "i64");
+        let acc = field_test_value(var r, var module, "%acc", "i64");
+        let acc_next = field_test_value(var r, var module, "%acc_next", "i64");
+        var iv_phi = blank_instr_in(var r, iv, Op::Phi, empty_name(), empty_name());
+        iv_phi.incoming.push(var r, Incoming { block: entry_n, value: zero });
+        iv_phi.incoming.push(var r, Incoming { block: body_n, value: iv_next });
+        let _ = module.add_instr(var r, head, move iv_phi);
+        var acc_phi = blank_instr_in(var r, acc, Op::Phi, empty_name(), empty_name());
+        acc_phi.incoming.push(var r, Incoming { block: entry_n, value: zero });
+        acc_phi.incoming.push(var r, Incoming { block: body_n, value: acc_next });
+        let _ = module.add_instr(var r, head, move acc_phi);
+        let c32 = field_test_value(var r, var module, "%c32", "i64");
+        let inv_sum = field_test_value(var r, var module, "%inv_sum", "i64");
+        let keep_cmp = field_test_value(var r, var module, "%keep_cmp", "bool");
+        let cond = field_test_value(var r, var module, "%cond", "bool");
+        add_new_instr(var r, var module, head, c32, Op::Const, empty_name(), lit32, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, head, inv_sum, Op::Binary, plus, empty_name(), 2, k, c32);
+        add_new_instr(var r, var module, head, cond, Op::Binary, lt, empty_name(), 2, iv, inv_sum);
+        module.set_terminator(head, branch_terminator(cond, body_n, exit_n));
+
+        add_new_instr(var r, var module, body, keep_cmp, Op::Binary, eq, empty_name(), 2, k, zero);
+        add_new_instr(var r, var module, body, acc_next, Op::Binary, plus, empty_name(), 2, acc, inv_sum);
+        add_new_instr(var r, var module, body, iv_next, Op::Binary, plus, empty_name(), 2, iv, one);
+        module.set_terminator(body, branch_terminator(keep_cmp, head_n, exit_n));
+        module.set_terminator(exit, return_terminator(acc));
+
+        testing::expect(hoist_loop_invariants_in(var r, var module, function));
+        var inv_in_entry = false;
+        var cmp_in_body = false;
+        var ii = 0;
+        while block_instr_at(module, entry, ii) |inst| {
+            ii = ii + 1;
+            if same_name(module.instr_result(inst).name, inv_sum.name) {
+                inv_in_entry = true;
+            }
+        }
+        ii = 0;
+        while block_instr_at(module, body, ii) |inst| {
+            ii = ii + 1;
+            if same_name(module.instr_result(inst).name, keep_cmp.name) {
+                cmp_in_body = true;
+            }
+        }
+        testing::expect(inv_in_entry);
+        testing::expect(cmp_in_body);
+        if verify_in_region(var r, module) |_| {
+            testing::fail("post opt licm failed IR verify");
+        }
+    }
+}
+
+test "early break loop does not pure hoist final iteration bounds check" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "i64");
+        let function = module.functions.get_or_panic(0);
+        let a = field_test_value(var r, var module, "%a", "[]u8");
+        let b = field_test_value(var r, var module, "%b", "[]u8");
+        field_test_param(var r, var module, function, a);
+        field_test_param(var r, var module, function, b);
+
+        let entry = entry_block(module);
+        let entry_n = module.block_name(entry);
+        let h_n = module.names.intern(var r, "loop.h");
+        let body_n = module.names.intern(var r, "loop.b");
+        let step_n = module.names.intern(var r, "loop.s");
+        let exit_n = module.names.intern(var r, "loop.e");
+        let h = module.add_block(var r, function, h_n);
+        let body = module.add_block(var r, function, body_n);
+        let step = module.add_block(var r, function, step_n);
+        let exit = module.add_block(var r, function, exit_n);
+
+        let lit0 = module.names.intern(var r, "0");
+        let lit1 = module.names.intern(var r, "1");
+        let lit50 = module.names.intern(var r, "50");
+        let lt = module.names.intern(var r, "<");
+        let ne = module.names.intern(var r, "!=");
+        let plus = module.names.intern(var r, "+");
+        let xor_op = module.names.intern(var r, "^");
+
+        let zero = field_test_value(var r, var module, "%zero", "i64");
+        let one = field_test_value(var r, var module, "%one", "i64");
+        let lim = field_test_value(var r, var module, "%lim", "i64");
+        let zero_u = field_test_value(var r, var module, "%zero_u", "u64");
+        add_new_instr(var r, var module, entry, zero, Op::Const, empty_name(), lit0, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, one, Op::Const, empty_name(), lit1, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, lim, Op::Const, empty_name(), lit50, 0, empty_value(), empty_value());
+        add_new_instr(var r, var module, entry, zero_u, Op::Const, empty_name(), lit0, 0, empty_value(), empty_value());
+        module.set_terminator(entry, jump_terminator(h_n));
+
+        let iv = field_test_value(var r, var module, "%iv", "i64");
+        let iv_next = field_test_value(var r, var module, "%iv_next", "i64");
+        var iv_phi = blank_instr_in(var r, iv, Op::Phi, empty_name(), empty_name());
+        iv_phi.incoming.push(var r, Incoming { block: entry_n, value: zero });
+        iv_phi.incoming.push(var r, Incoming { block: step_n, value: iv_next });
+        let _ = module.add_instr(var r, h, move iv_phi);
+        let hcond = field_test_value(var r, var module, "%hcond", "bool");
+        add_new_instr(var r, var module, h, hcond, Op::Binary, lt, empty_name(), 2, iv, lim);
+        module.set_terminator(h, branch_terminator(hcond, body_n, exit_n));
+
+        var cur = zero_u;
+        let t_prefix = module.names.intern(var r, "%pad");
+        let u64_ty = module.names.intern(var r, "u64");
+        for 0..270 |k| {
+            let serial = module.names.intern_i64(var r, k);
+            let nm = module.names.joined(var r, t_prefix, "", serial);
+            let nxt = Value { name: nm, type_name: u64_ty };
+            add_new_instr(var r, var module, body, nxt, Op::Binary, xor_op, empty_name(), 2, cur, zero_u);
+            cur = nxt;
+        }
+        let alen = field_test_value(var r, var module, "%alen", "i64");
+        let blen = field_test_value(var r, var module, "%blen", "i64");
+        let _ = module.emit_instr1(var r, body, alen, Op::SliceLen, empty_name(), empty_name(), a);
+        bounds_test_emit_check(var r, var module, body, iv, alen, "%achk");
+        let av = field_test_value(var r, var module, "%av", "u8");
+        let _ = module.emit_instr2(var r, body, av, Op::SliceIndex, empty_name(), empty_name(), a, iv);
+        let _ = module.emit_instr1(var r, body, blen, Op::SliceLen, empty_name(), empty_name(), b);
+        bounds_test_emit_check(var r, var module, body, iv, blen, "%bchk");
+        let bv = field_test_value(var r, var module, "%bv", "u8");
+        let _ = module.emit_instr2(var r, body, bv, Op::SliceIndex, empty_name(), empty_name(), b, iv);
+        let diff = field_test_value(var r, var module, "%diff", "bool");
+        add_new_instr(var r, var module, body, diff, Op::Binary, ne, empty_name(), 2, av, bv);
+        module.set_terminator(body, branch_terminator(diff, exit_n, step_n));
+
+        add_new_instr(var r, var module, step, iv_next, Op::Binary, plus, empty_name(), 2, iv, one);
+        module.set_terminator(step, jump_terminator(h_n));
+        module.set_terminator(exit, return_terminator(iv));
+
+        version_loops_in(var r, var module, function, false);
+        testing::expect_equal<i64>(0, field_test_count(module, entry, Op::CondFail));
+        if verify_in_region(var r, module) |_| {
+            testing::fail("early break loop versioning failed IR verify");
+        }
+    }
+}
