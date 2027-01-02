@@ -8,6 +8,7 @@ fn section_name(kind: SectionKind) -> []u8 {
         Text => "__text",
         DataConst => "__const",
         Data => "__data",
+        Bss => "__bss",
         TextConst => "__const",
         Cstring => "__cstring",
         Note => "",
@@ -28,6 +29,7 @@ fn segment_name(kind: SectionKind) -> []u8 {
     return match kind {
         DataConst => "__DATA",
         Data => "__DATA",
+        Bss => "__DATA",
         _ => "__TEXT",
     };
 }
@@ -38,6 +40,7 @@ fn section_flags(kind: SectionKind) -> i64 {
     }
     return match kind {
         Text => 0x80000400,
+        Bss => 1,
         Cstring => 2,
         _ => 0,
     };
@@ -90,7 +93,7 @@ pub fn (var self: Obj) write_macho(var mem_r: mem::Region, syms: SymTable, minos
                     unplaced = reloc.symbol;
                     continue;
                 }
-                if kind == SectionKind::Cstring {
+                if kind == SectionKind::Cstring or kind == SectionKind::TextConst or kind == SectionKind::DataConst {
                     continue;
                 }
                 let start_sym = starts.get_or_panic(symbol.section);
@@ -113,7 +116,7 @@ pub fn (var self: Obj) write_macho(var mem_r: mem::Region, syms: SymTable, minos
                     continue;
                 }
                 let kind = kinds.get(symbol.section) orelse SectionKind::Text;
-                if symbol.section < 0 or kind == SectionKind::Text or kind == SectionKind::Cstring {
+                if symbol.section < 0 or kind == SectionKind::Text or kind == SectionKind::Cstring or kind == SectionKind::TextConst or kind == SectionKind::DataConst {
                     continue;
                 }
                 let start_sym = starts.get_or_panic(symbol.section);
@@ -156,12 +159,18 @@ pub fn (var self: Obj) write_macho(var mem_r: mem::Region, syms: SymTable, minos
     }
     var addresses = array::new<i64>(var mem_r);
     var address = 0;
+    var file_size = 0;
     section_index = 0;
     while self.sections.at(section_index) |section| {
         section_index = section_index + 1;
         address = round_up(address, 1 << section.align);
         addresses.push(var mem_r, address);
-        address = address + section.bytes.len();
+        if section.kind == SectionKind::Bss {
+            address = address + section.bss_size;
+        } else {
+            address = address + section.bytes.len();
+            file_size = address;
+        }
     }
     let data_size = address;
     var locals = array::new<i64>(var mem_r);
@@ -176,6 +185,10 @@ pub fn (var self: Obj) write_macho(var mem_r: mem::Region, syms: SymTable, minos
         } else if symbol.global {
             let item_2 = string::from_bytes(var mem_r, bytes);
             defined_names.push(var mem_r, move item_2);
+        } else if symbol_index == starts.get_or_panic(symbol.section) {
+            if symbol.named {
+                locals.push(var mem_r, symbol_index);
+            }
         } else if !symbol.temp or symbol.named {
             locals.push(var mem_r, symbol_index);
         }
@@ -205,7 +218,7 @@ pub fn (var self: Obj) write_macho(var mem_r: mem::Region, syms: SymTable, minos
     let segment_size = 72 + 80 * nsects;
     let commands = segment_size + 24 + 24 + 80;
     let data_start = 32 + commands;
-    let reloc_start = round_up(data_start + data_size, 8);
+    let reloc_start = round_up(data_start + file_size, 8);
     var reloc_at = array::new<i64>(var mem_r);
     var relocs_end = reloc_start;
     section_index = 0;
@@ -235,7 +248,7 @@ pub fn (var self: Obj) write_macho(var mem_r: mem::Region, syms: SymTable, minos
     put(var mem_r, var out, 0, 8);
     put(var mem_r, var out, data_size, 8);
     put(var mem_r, var out, data_start, 8);
-    put(var mem_r, var out, data_size, 8);
+    put(var mem_r, var out, file_size, 8);
     put(var mem_r, var out, 7, 4);
     put(var mem_r, var out, 7, 4);
     put(var mem_r, var out, nsects, 4);
@@ -246,8 +259,13 @@ pub fn (var self: Obj) write_macho(var mem_r: mem::Region, syms: SymTable, minos
         put_field(var mem_r, var out, section_name(section.kind), 16);
         put_field(var mem_r, var out, segment_name(section.kind), 16);
         put(var mem_r, var out, at, 8);
-        put(var mem_r, var out, section.bytes.len(), 8);
-        put(var mem_r, var out, data_start + at, 4);
+        if section.kind == SectionKind::Bss {
+            put(var mem_r, var out, section.bss_size, 8);
+            put(var mem_r, var out, 0, 4);
+        } else {
+            put(var mem_r, var out, section.bytes.len(), 8);
+            put(var mem_r, var out, data_start + at, 4);
+        }
         put(var mem_r, var out, section.align, 4);
         let entries = reloc_entries(section.relocs);
         if entries > 0 {
@@ -389,8 +407,15 @@ fn (self: Obj) string_table(var mem_r: mem::Region, syms: SymTable, table: array
         position = position + 1;
         let symbol = self.symbols.get_or_panic(index);
         let bytes = sym_text(syms, symbol.name);
-        let item_1 = string::from_bytes(var mem_r, bytes);
-        names.push(var mem_r, move item_1);
+        if symbol.temp and mem::len(bytes) > 0 and bytes[0] == 'L' {
+            var local_name = string::new(var mem_r);
+            local_name.append_byte(var mem_r, 'l');
+            local_name.append_bytes(var mem_r, bytes[1..mem::len(bytes)]);
+            names.push(var mem_r, move local_name);
+        } else {
+            let item_1 = string::from_bytes(var mem_r, bytes);
+            names.push(var mem_r, move item_1);
+        }
     }
     merge_strings(var mem_r, names, var out, var offsets);
     let size = round_up(out.len(), 8);
