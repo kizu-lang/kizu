@@ -65,6 +65,7 @@ struct InlineTypeLayout {
 
 struct CalleeShape {
     size: i64,
+    code_cost: i64,
     stack_bytes: i64,
     calls: bool,
     external_calls: i64,
@@ -73,6 +74,8 @@ struct CalleeShape {
     error_try: bool,
     has_buffer_or_io: bool,
     has_loop: bool,
+    has_panic: bool,
+    has_grow_op: bool,
     scalar_ref_write: bool,
     wraps_scalar_ref_write: bool,
     eligible: bool,
@@ -702,6 +705,7 @@ fn inline_into_core<collect: bool>(
         var site = start_site;
         var caller_size = 0 - 1;
         var inlined_stack = 0;
+        var inlined_grow_sites = 0;
         var caller_chain_depth = 0;
         var results = map::new<i64, Value>(var fn_r);
         var constants = InlineConstants {
@@ -767,7 +771,7 @@ fn inline_into_core<collect: bool>(
                     instr_index = instr_index + 1;
                     continue;
                 }
-                if inline_callee_core<collect>(var fn_r, var inline_r, module, function, block, instr_index, call, functions, shapes, recursive_cycle, chain_depths, var type_sizes, callers, call_sites, var constants, results, constant_sites, unlimited, level, in_loop, caller_recursive, var caller_size, inlined_stack, caller_chain_depth) |callee| {
+                if inline_callee_core<collect>(var fn_r, var inline_r, module, function, block, instr_index, call, functions, shapes, recursive_cycle, chain_depths, var type_sizes, callers, call_sites, var constants, results, constant_sites, unlimited, level, in_loop, caller_recursive, var caller_size, inlined_stack, inlined_grow_sites, caller_chain_depth) |callee| {
                     let hoisted = hoist_loads_before_try_call(var module, function, block, instr_index, call);
                     if hoisted > 0 {
                         instr_index = instr_index + hoisted;
@@ -780,6 +784,9 @@ fn inline_into_core<collect: bool>(
                     let callee_info = known_shape(var inline_r, module, shapes, callee, var type_sizes);
                     let inlined_size = callee_info.size;
                     inlined_stack = clamp_stack_add(inlined_stack, callee_info.stack_bytes);
+                    if callee_info.has_grow_op {
+                        inlined_grow_sites = inlined_grow_sites + 1;
+                    }
                     if caller_recursive and recursive_cycle.contains(callee_id) {
                         let next_depth = (chain_depths.get(callee_id) orelse 0) + 1;
                         if next_depth > caller_chain_depth {
@@ -1667,6 +1674,7 @@ fn inline_callee_core<collect: bool>(
     caller_recursive: bool,
     var caller_size: i64,
     inlined_stack: i64,
+    inlined_grow_sites: i64,
     caller_chain_depth: i64
 ) -> ?Function {
     comptime if collect {
@@ -1781,36 +1789,115 @@ fn inline_callee_core<collect: bool>(
         }
         return picked;
     }
+    let cold_exit = !unlimited and block_reaches_cold_exit(var r, module, function, block);
+    if cold_exit and (shape.size > inline_limit() or shape.calls or shape.has_loop or callee_node.blocks.len() > 1) {
+        comptime if collect {
+            constants.last_reason = facts::Reason::ColdCall;
+            constants.last_limit = inline_limit();
+        }
+        return null;
+    }
+    let call_in_cycle = if !unlimited and (shape.has_loop or shape.has_panic or shape.has_grow_op or shape.size > 48 or (sites >= 4 and shape.size > 12)) {
+        block_in_cycle(var r, module, function, block)
+    } else {
+        false
+    };
+    let caller_has_loop = if !unlimited and !call_in_cycle and shape.has_loop and shape.size > leaf_inline_limit() {
+        callee_has_loop(module, function)
+    } else {
+        false
+    };
+    let heavy_cold_outside_loop = !unlimited and !call_in_cycle and caller_has_loop and
+        shape.has_loop and shape.size > leaf_inline_limit() and
+        is_dom_guarded_slow_path(var r, module, function, block);
+    let heavy_cold_inside_loop = !unlimited and call_in_cycle and
+        shape.size > 40 and callee_node.blocks.len() > 8 and
+        (shape.has_loop or shape.has_panic or shape.size > 96) and
+        block_skippable_in_loop(var r, module, function, block);
+    let guarded_slow = heavy_cold_outside_loop or heavy_cold_inside_loop;
+    if guarded_slow and shape.size > inline_limit() {
+        comptime if collect {
+            constants.last_reason = facts::Reason::ColdCall;
+            constants.last_limit = inline_limit();
+        }
+        return null;
+    }
     var limit = inline_limit();
     if !shape.calls {
-        limit = leaf_inline_limit();
-        if shape.eligible and !unlimited and !caller_recursive and shape.size > limit and shape.size <= constant_leaf_inline_limit() and
+        if shape.has_loop {
+            if sites <= 8 {
+                limit = leaf_inline_limit();
+            } else {
+                limit = 0;
+            }
+        } else if shape.has_grow_op {
+            if shape.size <= 4 and !shape.has_panic and callee_node.blocks.len() == 1 {
+                limit = inline_limit();
+            } else if sites == 1 or ((call_in_cycle or caller_recursive) and ((shape.size <= 12 and sites <= 16) or (sites <= 4 and inlined_grow_sites < 2))) {
+                limit = leaf_inline_limit();
+            } else {
+                limit = 0;
+            }
+        } else if shape.has_panic {
+            if sites <= 4 {
+                limit = leaf_inline_limit();
+            } else {
+                limit = 0;
+            }
+        } else if sites >= 2 and callee_node.blocks.len() > 12 {
+            limit = inline_limit();
+        } else if sites >= 4 and !call_in_cycle and !in_loop and callee_node.blocks.len() > 2 and shape.size > 12 {
+            limit = 12;
+        } else if sites >= 8 and !in_loop and callee_node.blocks.len() > 2 {
+            limit = 16;
+        } else {
+            limit = leaf_inline_limit();
+        }
+        if shape.eligible and !unlimited and !caller_recursive and !guarded_slow and shape.size > limit and shape.size <= constant_leaf_inline_limit() and
             constant_sites > 0 and constants.has_argument(var r, module, function, node.args, results) {
             let caller_blocks = caller_node.blocks.len();
             if !shape.has_loop {
-                if caller_blocks <= constant_leaf_acyclic_caller_blocks() {
+                if caller_blocks <= constant_leaf_acyclic_caller_blocks() and (sites <= 4 or shape.size <= 64) {
                     limit = constant_leaf_inline_limit();
                 }
             } else if (sites == 1 and caller_blocks <= constant_leaf_single_site_caller_blocks()) or
-                (caller_blocks <= constant_leaf_loop_caller_blocks() and
+                (sites <= 4 and caller_blocks <= constant_leaf_loop_caller_blocks() and
                 constant_folds_entry_branch(module, callee, node.args, results, constants)) {
                 limit = constant_leaf_inline_limit();
             }
         }
-    } else if !shape.other_calls and shape.external_calls == 0 and shape.builtin_calls <= 1 and (sites <= 24 or in_loop) {
-        limit = builtin_leaf_inline_limit();
+    } else if !shape.other_calls and shape.external_calls == 0 and shape.builtin_calls <= 1 {
+        if shape.has_grow_op {
+            if shape.size <= 4 and !shape.has_panic and callee_node.blocks.len() == 1 {
+                limit = inline_limit();
+            } else if sites == 1 or ((call_in_cycle or caller_recursive) and ((shape.size <= 12 and sites <= 16) or (sites <= 4 and inlined_grow_sites < 2))) {
+                limit = builtin_leaf_inline_limit();
+            } else {
+                limit = 0;
+            }
+        } else if shape.has_panic {
+            if sites <= 4 {
+                limit = builtin_leaf_inline_limit();
+            } else {
+                limit = 0;
+            }
+        } else if sites <= 8 or in_loop {
+            limit = builtin_leaf_inline_limit();
+        }
     } else if in_loop and shape.scalar_ref_write {
         limit = leaf_inline_limit();
     }
     let max_single_blocks = if !shape.calls { 20 } else { 14 };
-    if !caller_recursive and shape.size > limit and shape.size <= 128 and callee_node.blocks.len() <= max_single_blocks and
+    let single_cap = if sites == 1 { 128 } else { 64 };
+    if !caller_recursive and !guarded_slow and shape.size > limit and shape.size <= single_cap and callee_node.blocks.len() <= max_single_blocks and
         !shape.other_calls and shape.external_calls <= 1 and is_empty(callee_node.export_abi) and
-        sites <= 2 and
+        (sites == 1 or (sites == 2 and !shape.has_loop)) and
         same_name(callers.get(name_id(node.operand)) orelse empty_name(), caller_name) and
         has_small_inline_arguments(module, callee_node.params) {
-        limit = 128;
+        limit = single_cap;
     }
-    if !caller_recursive and shape.size > limit and shape.size <= 140 and callee_node.blocks.len() <= 40 and
+    let ref_cap = if sites == 1 { 140 } else { 64 };
+    if !caller_recursive and !guarded_slow and shape.size > limit and shape.size <= ref_cap and callee_node.blocks.len() <= 40 and
         shape.other_calls and shape.external_calls == 0 and !shape.has_buffer_or_io and
         is_empty(callee_node.export_abi) and
         sites >= 1 and sites <= 2 and
@@ -1822,10 +1909,10 @@ fn inline_callee_core<collect: bool>(
             caller_size = function_instr_count(module, function);
         }
         if caller_size + sites * shape.size <= 320 {
-            limit = 140;
+            limit = ref_cap;
         }
     }
-    if !caller_recursive and shape.size > limit and shape.size <= 450 and
+    if !caller_recursive and !guarded_slow and shape.size > limit and shape.size <= 450 and
         shape.external_calls == 0 and !shape.has_buffer_or_io and
         is_empty(callee_node.export_abi) and
         sites == 1 and
@@ -1852,7 +1939,7 @@ fn inline_callee_core<collect: bool>(
         has_small_inline_arguments(module, callee_node.params) and
         !function_directly_calls(module, callee, caller_name) {
         let callee_depth = chain_depths.get(callee_id) orelse 0;
-        let single_or_entry = sites == 1 or (sites == 2 and !block_in_cycle(var r, module, function, block));
+        let single_or_entry = sites == 1 or (sites == 2 and !block_in_cycle(var r, module, function, block) and shape.size <= 110 and callee_depth < 2);
         if single_or_entry and callee_depth < 3 and caller_chain_depth < 3 and shape.size <= 110 {
             if caller_size < 0 {
                 caller_size = function_instr_count(module, function);
@@ -2481,6 +2568,217 @@ fn constant_folds_entry_branch(
     return uses_param;
 }
 
+fn block_reaches_cold_exit(var r: mem::Region, module: Module, function: Function, start: Block) -> bool {
+    region scratch(r) {
+        var visited = map::new<i64, bool>(var scratch);
+        var cur = start;
+        var hops = 0;
+        while hops < 4 {
+            hops = hops + 1;
+            let bname = module.block_name(cur);
+            let bid = name_id(bname);
+            if visited.contains(bid) {
+                return false;
+            }
+            let _ = visited.put(var scratch, bid, true);
+            let bnode = module.blocks.at(cur.node);
+            var ii = 0;
+            while bnode.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                if module.instr_op(instr) == Op::PanicFail {
+                    return true;
+                }
+            }
+            let term = bnode.terminator;
+            if term.op == TermOp::Unreachable {
+                return true;
+            }
+            if term.op == TermOp::Return {
+                let count = bnode.instrs.len();
+                if count > 0 {
+                    let last = module.instrs.at(bnode.instrs.get_or_panic(count - 1).node);
+                    if last.op == Op::ErrorError and same_name(last.result.name, term.value.name) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if term.op != TermOp::Jump {
+                return false;
+            }
+            cur = find_block_by_name(module, function, term.target) orelse return false;
+        }
+        return false;
+    }
+}
+
+fn is_inline_loop_header(preds: array::Array<array::Array<i64>>, tree: DominatorTree, pos: i64) -> bool {
+    if preds.at(pos) |into| {
+        var pi = 0;
+        while into.get(pi) |p| {
+            pi = pi + 1;
+            if tree.dominates(pos, p) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn block_skippable_in_loop(
+    var r: mem::Region, module: Module, function: Function, block: Block
+) -> bool {
+    let fnode = module.function_nodes.at(function.node);
+    if fnode.blocks.len() < 3 {
+        return false;
+    }
+    let bname = module.block_name(block);
+    region scratch(r) {
+        let blocks = block_index(var scratch, module, function);
+        let target = blocks.position_of(bname) orelse return false;
+        let preds = block_predecessors(var scratch, module, function, blocks);
+        let order = reverse_postorder(var scratch, module, function, blocks);
+        let tree = build_dominator_tree_from_order(var scratch, blocks.len(), order, preds);
+        let target_rpo = tree.place.get_or_panic(target);
+        if target_rpo <= 0 {
+            return false;
+        }
+        var header = -1;
+        var cur_rpo = tree.idom.get_or_panic(target_rpo);
+        var steps = 0;
+        while cur_rpo >= 0 and steps < 64 {
+            steps = steps + 1;
+            let cur = order.get_or_panic(cur_rpo);
+            if is_inline_loop_header(preds, tree, cur) {
+                header = cur;
+                break;
+            }
+            let next_rpo = tree.idom.get_or_panic(cur_rpo);
+            if next_rpo < 0 or next_rpo == cur_rpo {
+                break;
+            }
+            cur_rpo = next_rpo;
+        }
+        if header < 0 or header == target {
+            return false;
+        }
+        var is_backedge = flags(var scratch, blocks.len());
+        var has_back = false;
+        if preds.at(header) |into| {
+            var pi = 0;
+            while into.get(pi) |p| {
+                pi = pi + 1;
+                if tree.dominates(header, p) {
+                    is_backedge[p] = true;
+                    has_back = true;
+                }
+            }
+        }
+        if !has_back {
+            return false;
+        }
+        var seen = flags(var scratch, blocks.len());
+        var queue = array::new<i64>(var scratch);
+        seen[header] = true;
+        queue.push(var scratch, header);
+        var qpos = 0;
+        while qpos < queue.len() {
+            let u = queue.get_or_panic(qpos);
+            qpos = qpos + 1;
+            if is_backedge.get_or_panic(u) {
+                return true;
+            }
+            let uterm = module.block_terminator(blocks.block_at(u));
+            var edge = 0;
+            while uterm.successor(edge) |succ| {
+                edge = edge + 1;
+                if blocks.position_of(succ) |pos| {
+                    if pos != target and !seen.get_or_panic(pos) and tree.dominates(header, pos) {
+                        seen[pos] = true;
+                        queue.push(var scratch, pos);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+}
+
+fn is_dom_guarded_slow_path(
+    var r: mem::Region, module: Module, function: Function, block: Block
+) -> bool {
+    let fnode = module.function_nodes.at(function.node);
+    if fnode.blocks.len() < 3 {
+        return false;
+    }
+    let entry = fnode.blocks.get_or_panic(0);
+    let bname = module.block_name(block);
+    if same_name(bname, module.block_name(entry)) {
+        return false;
+    }
+    region scratch(r) {
+        let blocks = block_index(var scratch, module, function);
+        let target = blocks.position_of(bname) orelse return false;
+        let preds = block_predecessors(var scratch, module, function, blocks);
+        let order = reverse_postorder(var scratch, module, function, blocks);
+        let tree = build_dominator_tree_from_order(var scratch, blocks.len(), order, preds);
+        let bterm = module.block_terminator(block);
+        var cur = target;
+        var steps = 0;
+        while cur > 0 and steps < 16 {
+            steps = steps + 1;
+            let rpo = tree.place.get_or_panic(cur);
+            if rpo <= 0 {
+                break;
+            }
+            var pred = -1;
+            if preds.at(cur) |into| {
+                if into.len() == 1 {
+                    pred = into.get_or_panic(0);
+                }
+            }
+            if pred >= 0 and !is_inline_loop_header(preds, tree, pred) {
+                let pblock = blocks.block_at(pred);
+                let pterm = module.block_terminator(pblock);
+                if pterm.op == TermOp::Branch and !same_name(pterm.target, pterm.else_target) {
+                    if block_in_cycle(var scratch, module, function, pblock) {
+                        let parent_rpo = tree.idom.get_or_panic(rpo);
+                        if parent_rpo < 0 or parent_rpo == rpo {
+                            break;
+                        }
+                        cur = order.get_or_panic(parent_rpo);
+                        continue;
+                    }
+                    let cur_name = blocks.name_at(cur);
+                    let other_name = if same_name(pterm.target, cur_name) { pterm.else_target } else { pterm.target };
+                    if blocks.position_of(other_name) |other_pos| {
+                        let other_block = blocks.block_at(other_pos);
+                        let oterm = module.block_terminator(other_block);
+                        let other_bnode = module.blocks.at(other_block.node);
+                        var other_merge = other_name;
+                        if oterm.op == TermOp::Jump and other_bnode.instrs.len() == 0 {
+                            other_merge = oterm.target;
+                        }
+                        if bterm.op == TermOp::Jump and same_name(bterm.target, other_merge) {
+                            return true;
+                        }
+                        if cur == target and bterm.op == TermOp::Return and
+                            oterm.op != TermOp::Return and oterm.op != TermOp::Unreachable {
+                            return true;
+                        }
+                    }
+                }
+            }
+            let parent_rpo = tree.idom.get_or_panic(rpo);
+            if parent_rpo < 0 or parent_rpo == rpo {
+                break;
+            }
+            cur = order.get_or_panic(parent_rpo);
+        }
+        return false;
+    }
+}
+
 fn callee_shape(
     var inline_r: mem::Region,
     module: Module,
@@ -2488,7 +2786,7 @@ fn callee_shape(
     var type_sizes: map::Map<i64, InlineTypeLayout> in inline_r
 ) -> CalleeShape {
     var shape = CalleeShape {
-        size: 0, stack_bytes: 0, calls: false, external_calls: 0, builtin_calls: 0, other_calls: false, error_try: false, has_buffer_or_io: false, has_loop: false, scalar_ref_write: false, wraps_scalar_ref_write: false, eligible: false
+        size: 0, code_cost: 0, stack_bytes: 0, calls: false, external_calls: 0, builtin_calls: 0, other_calls: false, error_try: false, has_buffer_or_io: false, has_loop: false, has_panic: false, has_grow_op: false, scalar_ref_write: false, wraps_scalar_ref_write: false, eligible: false
     };
     let callee_node = module.function_nodes.at(callee.node);
     let entry = callee_node.blocks.get(0) orelse return shape;
@@ -2508,6 +2806,18 @@ fn callee_shape(
             instr_index = instr_index + 1;
             shape.size = shape.size + 1;
             let instr_node = module.instrs.at(instr.node);
+            if instr_node.op == Op::PanicFail {
+                shape.has_panic = true;
+                shape.code_cost = shape.code_cost + 6;
+            } else if instr_node.op == Op::ArrayAppend or instr_node.op == Op::ArrayAppendBytes or
+                instr_node.op == Op::ArrayReserve or instr_node.op == Op::MapInsert or instr_node.op == Op::ArenaAdd {
+                shape.has_grow_op = true;
+                shape.code_cost = shape.code_cost + 14;
+            } else if instr_node.op == Op::Call or instr_node.op == Op::CallIndirect {
+                shape.code_cost = shape.code_cost + 3;
+            } else {
+                shape.code_cost = shape.code_cost + 1;
+            }
             if instr_node.op == Op::LocalSlot {
                 if instr_node.args.get(0) |arg| {
                     let sz = inline_type_size(var inline_r, module, var type_sizes, arg.type_name);
@@ -2542,6 +2852,7 @@ fn callee_shape(
                     continue;
                 }
                 if cold_trap_block and is_c_noreturn_call(module, instr_node) {
+                    shape.has_panic = true;
                     continue;
                 }
                 shape.calls = true;

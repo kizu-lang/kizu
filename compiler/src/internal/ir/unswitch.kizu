@@ -17,6 +17,7 @@ struct UnswitchPlan {
     small_is_true: bool,
     small_target: i64,
     large_target: i64,
+    small_instrs: i64,
     reach_small: map::Map<i64, bool>,
     reach_large: map::Map<i64, bool>,
 }
@@ -118,7 +119,8 @@ fn next_unswitch_site(module: Module, function: Function) -> i64 {
 fn unswitch_invariant_loops_in(var r: mem::Region, var module: Module, function: Function) -> void {
     var site = next_unswitch_site(module, function);
     var done = 0;
-    while done < 4 {
+    var cloned_instrs = 0;
+    while done < 3 and cloned_instrs < 180 {
         var changed = false;
         region scratch(r) {
             let blocks = block_index(var scratch, module, function);
@@ -144,10 +146,11 @@ fn unswitch_invariant_loops_in(var r: mem::Region, var module: Module, function:
                     if unswitch_natural_loop(var loop_r, module, blocks, preds, tree, header) |loop| {
                         var defined = map::new<i64, Instr>(var loop_r);
                         collect_loop_defs(var loop_r, module, blocks, loop.inside, var defined);
-                        if find_unswitch_plan(var loop_r, module, blocks, loop, defined) |plan| {
+                        if find_unswitch_plan(var loop_r, module, blocks, loop, defined, 180 - cloned_instrs) |plan| {
                             let cur_site = site;
                             site = site + 1;
                             done = done + 1;
+                            cloned_instrs = cloned_instrs + plan.small_instrs;
                             apply_unswitch(var r, var loop_r, var module, function, blocks, loop, defined, plan, cur_site);
                             changed = true;
                             break;
@@ -357,7 +360,10 @@ fn reachable_inside(
     return move reach;
 }
 
-fn small_clone_within_budget(module: Module, blocks: BlockIndex, inside: map::Map<i64, bool>, reach: map::Map<i64, bool>) -> bool {
+fn small_clone_instrs_within_budget(
+    module: Module, blocks: BlockIndex, inside: map::Map<i64, bool>, reach: map::Map<i64, bool>, remaining: i64
+) -> i64 {
+    let limit = if remaining < 96 { remaining } else { 96 };
     var total_instrs = 0;
     var pos = 0;
     while pos < blocks.len() {
@@ -366,8 +372,8 @@ fn small_clone_within_budget(module: Module, blocks: BlockIndex, inside: map::Ma
             let bnode = module.blocks.at(block.node);
             if reach.contains(pos) {
                 total_instrs = total_instrs + bnode.instrs.len();
-                if total_instrs > 120 {
-                    return false;
+                if total_instrs > limit {
+                    return -1;
                 }
             }
             var at = 0;
@@ -375,13 +381,13 @@ fn small_clone_within_budget(module: Module, blocks: BlockIndex, inside: map::Ma
                 at = at + 1;
                 let inode = module.instrs.at(instr.node);
                 if inode.op == Op::Call and !is_empty(inode.extern_abi) {
-                    return false;
+                    return -1;
                 }
             }
         }
         pos = pos + 1;
     }
-    return true;
+    return total_instrs;
 }
 
 fn find_unswitch_plan(
@@ -389,7 +395,8 @@ fn find_unswitch_plan(
     module: Module,
     blocks: BlockIndex,
     loop: UnswitchLoop,
-    defined: map::Map<i64, Instr>
+    defined: map::Map<i64, Instr>,
+    remaining_budget: i64
 ) -> ?UnswitchPlan {
     var pos = 0;
     while pos < blocks.len() {
@@ -418,15 +425,15 @@ fn find_unswitch_plan(
         let small_is_true = r_true.len() <= r_false.len();
         let small_len = if small_is_true { r_true.len() } else { r_false.len() };
         let large_len = if small_is_true { r_false.len() } else { r_true.len() };
-        if small_len > 40 or small_len + 2 > loop.inside.len() or large_len >= loop.inside.len() {
+        if small_len > 32 or small_len + 2 > loop.inside.len() or large_len >= loop.inside.len() {
             continue;
         }
-        let budget_ok = if small_is_true {
-            small_clone_within_budget(module, blocks, loop.inside, r_true)
+        let small_instrs = if small_is_true {
+            small_clone_instrs_within_budget(module, blocks, loop.inside, r_true, remaining_budget)
         } else {
-            small_clone_within_budget(module, blocks, loop.inside, r_false)
+            small_clone_instrs_within_budget(module, blocks, loop.inside, r_false, remaining_budget)
         };
-        if !budget_ok {
+        if small_instrs < 0 {
             continue;
         }
         if small_is_true {
@@ -436,6 +443,7 @@ fn find_unswitch_plan(
                 small_is_true: true,
                 small_target: t_true,
                 large_target: t_false,
+                small_instrs: small_instrs,
                 reach_small: move r_true,
                 reach_large: move r_false
             };
@@ -446,6 +454,7 @@ fn find_unswitch_plan(
             small_is_true: false,
             small_target: t_false,
             large_target: t_true,
+            small_instrs: small_instrs,
             reach_small: move r_false,
             reach_large: move r_true
         };

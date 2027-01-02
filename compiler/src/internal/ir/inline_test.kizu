@@ -1362,3 +1362,236 @@ test "specialize_known_args skips extern c function pointers without specializin
         }
     }
 }
+
+test "inline rejects non-tiny calls on cold panic paths while keeping tiny leaves and hot sites" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let entry_name = module.names.intern(var r, "entry");
+        let cold_name = module.names.intern(var r, "cold_blk");
+        let hot_name = module.names.intern(var r, "hot_blk");
+        let i64_ty = module.names.intern(var r, "i64");
+        let void_ty = module.names.intern(var r, "void");
+        let msg_ty = module.names.intern(var r, "[]u8");
+        let msg_lit = module.names.intern(var r, "boom");
+
+        let med = inline_test_fn(var r, var module, "med_leaf", "i64");
+        let mx = inline_test_add_param(var r, var module, med, "%x", "i64");
+        let mb = module.add_block(var r, med, entry_name);
+        let mres = inline_test_emit_pad(var r, var module, mb, mx, 10, "%mp_");
+        module.set_terminator(mb, return_terminator(mres));
+
+        let tiny = inline_test_fn(var r, var module, "tiny_leaf", "i64");
+        let tx = inline_test_add_param(var r, var module, tiny, "%x", "i64");
+        let tb = module.add_block(var r, tiny, entry_name);
+        let tres = inline_test_emit_pad(var r, var module, tb, tx, 1, "%tp_");
+        module.set_terminator(tb, return_terminator(tres));
+
+        let caller = inline_test_fn(var r, var module, "caller_cold_exit", "i64");
+        let flag = inline_test_add_param(var r, var module, caller, "%flag", "bool");
+        let x = inline_test_add_param(var r, var module, caller, "%x", "i64");
+        let ce = module.add_block(var r, caller, entry_name);
+        let cc = module.add_block(var r, caller, cold_name);
+        let ch = module.add_block(var r, caller, hot_name);
+        module.set_terminator(ce, branch_terminator(flag, cold_name, hot_name));
+
+        let c_med = Value { name: module.names.intern(var r, "%cm"), type_name: i64_ty };
+        let c_tiny = Value { name: module.names.intern(var r, "%ct"), type_name: i64_ty };
+        let c_msg = Value { name: module.names.intern(var r, "%cmsg"), type_name: msg_ty };
+        let _ = module.emit_instr1(var r, cc, c_med, Op::Call, module.function_name(med), empty_name(), x);
+        let _ = module.emit_instr1(var r, cc, c_tiny, Op::Call, module.function_name(tiny), empty_name(), c_med);
+        let _ = module.emit_instr0(var r, cc, c_msg, Op::Const, empty_name(), msg_lit);
+        let _ = module.emit_instr1(var r, cc, Value { name: empty_name(), type_name: void_ty }, Op::PanicFail, empty_name(), empty_name(), c_msg);
+        module.set_terminator(cc, unreachable_terminator());
+
+        let h_med = Value { name: module.names.intern(var r, "%hm"), type_name: i64_ty };
+        let _ = module.emit_instr1(var r, ch, h_med, Op::Call, module.function_name(med), empty_name(), x);
+        module.set_terminator(ch, return_terminator(h_med));
+
+        var rec = array::new<Function>(var r);
+        inline_calls_in_region(var r, var module, false, false, OptLevel::Speed, var rec);
+        if verify_in_region(var r, module) |_| {
+            testing::fail("ir verify failed");
+        }
+        testing::expect_equal<i64>(1, inline_test_count_calls(module, caller, "med_leaf"));
+        testing::expect_equal<i64>(0, inline_test_count_calls(module, caller, "tiny_leaf"));
+    }
+}
+
+test "inline outlines dominator-guarded slow-path loop callees and skippable heavy callees inside loops" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let entry_name = module.names.intern(var r, "entry");
+        let slow_name = module.names.intern(var r, "slow_grow");
+        let hdr_name = module.names.intern(var r, "loop_hdr");
+        let body_name = module.names.intern(var r, "loop_body");
+        let exit_name = module.names.intern(var r, "loop_exit");
+        let cold_arm_name = module.names.intern(var r, "cold_arm");
+        let fast_arm_name = module.names.intern(var r, "fast_arm");
+        let i64_ty = module.names.intern(var r, "i64");
+        let bool_ty = module.names.intern(var r, "bool");
+        let void_ty = module.names.intern(var r, "void");
+        let msg_ty = module.names.intern(var r, "[]u8");
+        let msg_lit = module.names.intern(var r, "fail");
+        let lit_zero = module.names.intern(var r, "0");
+        let lit_one = module.names.intern(var r, "1");
+        let lt_op = module.names.intern(var r, "<");
+        let plus_op = module.names.intern(var r, "+");
+
+        let rehash = inline_test_build_loop_callee(var r, var module, "rehash_slow", 40, false);
+
+        let caller1 = inline_test_fn(var r, var module, "put_with_rehash", "i64");
+        let p_need = inline_test_add_param(var r, var module, caller1, "%need", "bool");
+        let p_n = inline_test_add_param(var r, var module, caller1, "%n", "i64");
+        let c1_e = module.add_block(var r, caller1, entry_name);
+        let c1_slow = module.add_block(var r, caller1, slow_name);
+        let c1_hdr = module.add_block(var r, caller1, hdr_name);
+        let c1_body = module.add_block(var r, caller1, body_name);
+        let c1_exit = module.add_block(var r, caller1, exit_name);
+        let z1 = Value { name: module.names.intern(var r, "%z1"), type_name: i64_ty };
+        let _ = module.emit_instr0(var r, c1_e, z1, Op::Const, empty_name(), lit_zero);
+        module.set_terminator(c1_e, branch_terminator(p_need, slow_name, hdr_name));
+        let slow_r = Value { name: module.names.intern(var r, "%sr"), type_name: i64_ty };
+        let _ = module.emit_instr2(var r, c1_slow, slow_r, Op::Call, module.function_name(rehash), empty_name(), p_n, p_need);
+        module.set_terminator(c1_slow, jump_terminator(hdr_name));
+        let iv1 = Value { name: module.names.intern(var r, "%iv1"), type_name: i64_ty };
+        let next1 = Value { name: module.names.intern(var r, "%nx1"), type_name: i64_ty };
+        var phi1 = blank_instr_in(var r, iv1, Op::Phi, empty_name(), empty_name());
+        phi1.incoming.push(var r, Incoming { block: entry_name, value: z1 });
+        phi1.incoming.push(var r, Incoming { block: slow_name, value: slow_r });
+        phi1.incoming.push(var r, Incoming { block: body_name, value: next1 });
+        let _ = module.add_instr(var r, c1_hdr, move phi1);
+        let cond1 = Value { name: module.names.intern(var r, "%cd1"), type_name: bool_ty };
+        let _ = module.emit_instr2(var r, c1_hdr, cond1, Op::Binary, lt_op, empty_name(), iv1, p_n);
+        module.set_terminator(c1_hdr, branch_terminator(cond1, body_name, exit_name));
+        let one1 = Value { name: module.names.intern(var r, "%o1"), type_name: i64_ty };
+        let _ = module.emit_instr0(var r, c1_body, one1, Op::Const, empty_name(), lit_one);
+        let _ = module.emit_instr2(var r, c1_body, next1, Op::Binary, plus_op, empty_name(), iv1, one1);
+        module.set_terminator(c1_body, jump_terminator(hdr_name));
+        module.set_terminator(c1_exit, return_terminator(iv1));
+
+        let heavy = inline_test_fn(var r, var module, "heavy_cold_branch", "i64");
+        let hx = inline_test_add_param(var r, var module, heavy, "%hx", "i64");
+        let hf = inline_test_add_param(var r, var module, heavy, "%hf", "bool");
+        let hb0 = module.add_block(var r, heavy, entry_name);
+        let mut_cur = inline_test_emit_pad(var r, var module, hb0, hx, 44, "%hp_");
+        let trap_name = module.names.intern(var r, "htrap");
+        let ret_name = module.names.intern(var r, "hret");
+        let first_hop = inline_test_name_num(var r, var module, "hop_", 0);
+        module.set_terminator(hb0, branch_terminator(hf, first_hop, trap_name));
+        let htrap = module.add_block(var r, heavy, trap_name);
+        let hmsg = Value { name: module.names.intern(var r, "%hmsg"), type_name: msg_ty };
+        let _ = module.emit_instr0(var r, htrap, hmsg, Op::Const, empty_name(), msg_lit);
+        let _ = module.emit_instr1(var r, htrap, Value { name: empty_name(), type_name: void_ty }, Op::PanicFail, empty_name(), empty_name(), hmsg);
+        module.set_terminator(htrap, unreachable_terminator());
+        for 0..8 |hi| {
+            let hop_name = inline_test_name_num(var r, var module, "hop_", hi);
+            let cur_b = module.add_block(var r, heavy, hop_name);
+            let target_n = if hi + 1 < 8 { inline_test_name_num(var r, var module, "hop_", hi + 1) } else { ret_name };
+            module.set_terminator(cur_b, jump_terminator(target_n));
+        }
+        let hret = module.add_block(var r, heavy, ret_name);
+        module.set_terminator(hret, return_terminator(mut_cur));
+
+        let caller2 = inline_test_fn(var r, var module, "scan_with_cold_arm", "i64");
+        let q_rare = inline_test_add_param(var r, var module, caller2, "%rare", "bool");
+        let q_n = inline_test_add_param(var r, var module, caller2, "%qn", "i64");
+        let c2_e = module.add_block(var r, caller2, entry_name);
+        let c2_hdr = module.add_block(var r, caller2, hdr_name);
+        let c2_body = module.add_block(var r, caller2, body_name);
+        let c2_cold = module.add_block(var r, caller2, cold_arm_name);
+        let c2_fast = module.add_block(var r, caller2, fast_arm_name);
+        let c2_exit = module.add_block(var r, caller2, exit_name);
+        let z2 = Value { name: module.names.intern(var r, "%z2"), type_name: i64_ty };
+        let _ = module.emit_instr0(var r, c2_e, z2, Op::Const, empty_name(), lit_zero);
+        module.set_terminator(c2_e, jump_terminator(hdr_name));
+        let iv2 = Value { name: module.names.intern(var r, "%iv2"), type_name: i64_ty };
+        let cold_v = Value { name: module.names.intern(var r, "%cv2"), type_name: i64_ty };
+        let fast_v = Value { name: module.names.intern(var r, "%fv2"), type_name: i64_ty };
+        var phi2 = blank_instr_in(var r, iv2, Op::Phi, empty_name(), empty_name());
+        phi2.incoming.push(var r, Incoming { block: entry_name, value: z2 });
+        phi2.incoming.push(var r, Incoming { block: cold_arm_name, value: cold_v });
+        phi2.incoming.push(var r, Incoming { block: fast_arm_name, value: fast_v });
+        let _ = module.add_instr(var r, c2_hdr, move phi2);
+        let cond2 = Value { name: module.names.intern(var r, "%cd2"), type_name: bool_ty };
+        let _ = module.emit_instr2(var r, c2_hdr, cond2, Op::Binary, lt_op, empty_name(), iv2, q_n);
+        module.set_terminator(c2_hdr, branch_terminator(cond2, body_name, exit_name));
+        module.set_terminator(c2_body, branch_terminator(q_rare, cold_arm_name, fast_arm_name));
+        let _ = module.emit_instr2(var r, c2_cold, cold_v, Op::Call, module.function_name(heavy), empty_name(), iv2, q_rare);
+        module.set_terminator(c2_cold, jump_terminator(hdr_name));
+        let one2 = Value { name: module.names.intern(var r, "%o2"), type_name: i64_ty };
+        let _ = module.emit_instr0(var r, c2_fast, one2, Op::Const, empty_name(), lit_one);
+        let _ = module.emit_instr2(var r, c2_fast, fast_v, Op::Binary, plus_op, empty_name(), iv2, one2);
+        module.set_terminator(c2_fast, jump_terminator(hdr_name));
+        module.set_terminator(c2_exit, return_terminator(iv2));
+
+        var rec = array::new<Function>(var r);
+        inline_calls_in_region(var r, var module, false, false, OptLevel::Speed, var rec);
+        if verify_in_region(var r, module) |_| {
+            testing::fail("ir verify failed");
+        }
+        testing::expect_equal<i64>(1, inline_test_count_calls(module, caller1, "rehash_slow"));
+        testing::expect_equal<i64>(1, inline_test_count_calls(module, caller2, "heavy_cold_branch"));
+    }
+}
+
+test "inline bounds multi-site grow-op callees while still inlining 1-block pure forwarders" {
+    region r(mem::page_backing()) {
+        var module = new_module(var r);
+        let entry_name = module.names.intern(var r, "entry");
+        let trap_name = module.names.intern(var r, "oom");
+        let ok_name = module.names.intern(var r, "ok");
+        let err_ty = module.names.intern(var r, "std::mem::Error!void");
+        let bool_ty = module.names.intern(var r, "bool");
+        let void_ty = module.names.intern(var r, "void");
+        let msg_ty = module.names.intern(var r, "[]u8");
+        let msg_lit = module.names.intern(var r, "oom");
+
+        let fwd = inline_test_fn(var r, var module, "fwd_append", "std::mem::Error!void");
+        let fa = inline_test_add_param(var r, var module, fwd, "%arr", "&var std::array::Array<i64>");
+        let fal = inline_test_add_param(var r, var module, fwd, "%al", "Allocator");
+        let fv = inline_test_add_param(var r, var module, fwd, "%val", "i64");
+        let fb = module.add_block(var r, fwd, entry_name);
+        let fr = Value { name: module.names.intern(var r, "%fr"), type_name: err_ty };
+        let _ = module.emit_instr3(var r, fb, fr, Op::ArrayAppend, empty_name(), empty_name(), fa, fal, fv);
+        module.set_terminator(fb, return_terminator(fr));
+
+        let heavy_push = inline_test_fn(var r, var module, "heavy_push", "void");
+        let ha = inline_test_add_param(var r, var module, heavy_push, "%arr", "&var std::array::Array<i64>");
+        let hal = inline_test_add_param(var r, var module, heavy_push, "%al", "Allocator");
+        let hv = inline_test_add_param(var r, var module, heavy_push, "%val", "i64");
+        let hb = module.add_block(var r, heavy_push, entry_name);
+        let hok = module.add_block(var r, heavy_push, ok_name);
+        let hoom = module.add_block(var r, heavy_push, trap_name);
+        let hr = Value { name: module.names.intern(var r, "%hr"), type_name: err_ty };
+        let hhas = Value { name: module.names.intern(var r, "%hhas"), type_name: bool_ty };
+        let _ = module.emit_instr3(var r, hb, hr, Op::ArrayAppend, empty_name(), empty_name(), ha, hal, hv);
+        let _ = module.emit_instr1(var r, hb, hhas, Op::ErrorHas, empty_name(), empty_name(), hr);
+        module.set_terminator(hb, branch_terminator(hhas, trap_name, ok_name));
+        let hmsg = Value { name: module.names.intern(var r, "%hm"), type_name: msg_ty };
+        let _ = module.emit_instr0(var r, hoom, hmsg, Op::Const, empty_name(), msg_lit);
+        let _ = module.emit_instr1(var r, hoom, Value { name: empty_name(), type_name: void_ty }, Op::PanicFail, empty_name(), empty_name(), hmsg);
+        module.set_terminator(hoom, unreachable_terminator());
+        module.set_terminator(hok, return_terminator(empty_value()));
+
+        let caller = inline_test_fn(var r, var module, "caller_grow_sites", "void");
+        let ca = inline_test_add_param(var r, var module, caller, "%arr", "&var std::array::Array<i64>");
+        let cal = inline_test_add_param(var r, var module, caller, "%al", "Allocator");
+        let cv = inline_test_add_param(var r, var module, caller, "%val", "i64");
+        let cb = module.add_block(var r, caller, entry_name);
+        let r1 = Value { name: module.names.intern(var r, "%r1"), type_name: err_ty };
+        let r2 = Value { name: module.names.intern(var r, "%r2"), type_name: err_ty };
+        let _ = module.emit_instr3(var r, cb, r1, Op::Call, module.function_name(fwd), empty_name(), ca, cal, cv);
+        let _ = module.emit_instr3(var r, cb, r2, Op::Call, module.function_name(fwd), empty_name(), ca, cal, cv);
+        let _ = module.emit_instr3(var r, cb, Value { name: empty_name(), type_name: void_ty }, Op::Call, module.function_name(heavy_push), empty_name(), ca, cal, cv);
+        let _ = module.emit_instr3(var r, cb, Value { name: empty_name(), type_name: void_ty }, Op::Call, module.function_name(heavy_push), empty_name(), ca, cal, cv);
+        module.set_terminator(cb, return_terminator(empty_value()));
+
+        var rec = array::new<Function>(var r);
+        inline_calls_in_region(var r, var module, false, false, OptLevel::Speed, var rec);
+        if verify_in_region(var r, module) |_| {
+            testing::fail("ir verify failed");
+        }
+        testing::expect_equal<i64>(0, inline_test_count_calls(module, caller, "fwd_append"));
+        testing::expect_equal<i64>(2, inline_test_count_calls(module, caller, "heavy_push"));
+    }
+}
