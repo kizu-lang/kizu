@@ -462,7 +462,7 @@ fn widened(ty: IntType, old: Range, next: Range) -> Range {
     var lo = next.lo;
     var hi = next.hi;
     if lo < old.lo {
-        lo = all.lo;
+        lo = if lo >= 0 { 0 } else { all.lo };
     }
     if hi > old.hi {
         hi = all.hi;
@@ -866,8 +866,96 @@ fn (self: Selector) range_on_edge(module: ir::Module, value: ir::Value, cond: ir
     return self.narrowed_by(module, value, int_type(module, value.type_name), range, cond, sense);
 }
 
+fn (self: Selector) ordered_below(module: ir::Module, low: ir::Value, high: ir::Value, head: i64) -> i64 {
+    var fact = head;
+    var reads = 0;
+    var best = 0 - 1;
+    while fact >= 0 and reads < fact_reads() {
+        reads = reads + 1;
+        let cond = self.ranges.fact_cond.get_or_panic(fact);
+        let sense = self.ranges.fact_sense.get_or_panic(fact);
+        fact = self.ranges.fact_next.get_or_panic(fact);
+        if self.ranges.compare_of(cond) |instr| {
+            let compare = module.instrs.at(instr.node);
+            let left = compare.args.get_or_panic(0);
+            let right = compare.args.get_or_panic(1);
+            var relation = relation_of(module, compare.operand);
+            if !sense {
+                relation = negated(relation);
+            }
+            if ir::same_name(left.name, low.name) and ir::same_name(right.name, high.name) {
+                if relation == Relation::Less {
+                    return 1;
+                }
+                if relation == Relation::LessEqual or relation == Relation::Equal {
+                    best = 0;
+                }
+            } else if ir::same_name(left.name, high.name) and ir::same_name(right.name, low.name) {
+                if relation == Relation::Greater {
+                    return 1;
+                }
+                if relation == Relation::GreaterEqual or relation == Relation::Equal {
+                    best = 0;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+fn (self: Selector) midpoint_range(module: ir::Module, base: ir::Value, shifted: ir::Value, head: i64) -> ?Range {
+    let shift_instr = self.def_of(shifted.name) orelse return null;
+    let shift_node = module.instrs.at(shift_instr.node);
+    if shift_node.op != ir::Op::Binary or !module.names.is(shift_node.operand, ">>") or shift_node.args.len() != 2 {
+        return null;
+    }
+    let shift_ty = int_type(module, shift_node.result.type_name);
+    if shift_ty.bits != 64 or !shift_ty.signed {
+        return null;
+    }
+    let amount = shift_node.args.get_or_panic(1);
+    let amount_range = self.range_under(module, amount, head);
+    if amount_range.kind != RangeKind::Known or amount_range.lo != 1 or amount_range.hi != 1 {
+        return null;
+    }
+    let diff = shift_node.args.get_or_panic(0);
+    let diff_instr = self.def_of(diff.name) orelse return null;
+    let diff_node = module.instrs.at(diff_instr.node);
+    if diff_node.op != ir::Op::Binary or !module.names.is(diff_node.operand, "-") or diff_node.args.len() != 2 {
+        return null;
+    }
+    let hi_val = diff_node.args.get_or_panic(0);
+    let lo_val = diff_node.args.get_or_panic(1);
+    if !ir::same_name(lo_val.name, base.name) {
+        return null;
+    }
+    let a = self.range_under(module, base, head);
+    let b = self.range_under(module, hi_val, head);
+    if a.kind == RangeKind::Bottom or b.kind == RangeKind::Bottom {
+        return bottom();
+    }
+    if a.kind != RangeKind::Known or b.kind != RangeKind::Known or a.lo < 0 or b.lo < 0 {
+        return null;
+    }
+    let lo = cast<i64>((cast<u64>(a.lo) + cast<u64>(b.lo)) >> 1);
+    let hi = cast<i64>((cast<u64>(a.hi) + cast<u64>(b.hi)) >> 1);
+    return interval(lo, hi);
+}
+
+fn (self: Selector) value_non_negative(module: ir::Module, value: ir::Value) -> bool {
+    let head = if self.current >= 0 and self.current < self.ranges.facts_at.len() {
+        self.ranges.facts_at.get_or_panic(self.current)
+    } else {
+        0 - 1
+    };
+    let range = self.range_under(module, value, head);
+    return range.kind == RangeKind::Known and range.lo >= 0;
+}
+
 fn (var self: Selector) instr_range(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, head: i64, ty: IntType) -> Range {
     match node.op {
+        SliceLen => return interval(0, i64_max()),
+        ArrayLen => return interval(0, i64_max()),
         Const => {
             let text = ir::name_text(module.names, node.immediate);
             let bytes = text.as_bytes();
@@ -943,7 +1031,28 @@ fn (var self: Selector) instr_range(var mem_r: mem::Region, module: ir::Module, 
             } else if module.optimized and (module.names.is(node.operand, "<<") or module.names.is(node.operand, ">>")) {
                 store_range(var mem_r, var self.ranges.dividends, self.ranges.gen, node.result.name, right);
             }
-            return binary_range(module, node.operand, ty, left, right);
+            if module.names.is(node.operand, "+") and ty.bits == 64 and ty.signed {
+                if self.midpoint_range(module, left_value, right_value, head) |mid_range| {
+                    return mid_range;
+                }
+                if self.midpoint_range(module, right_value, left_value, head) |mid_range| {
+                    return mid_range;
+                }
+            }
+            var out = binary_range(module, node.operand, ty, left, right);
+            if module.names.is(node.operand, "-") and ty.signed and
+                left.kind == RangeKind::Known and right.kind == RangeKind::Known and
+                left.lo >= 0 and right.lo >= 0 {
+                let min_diff = self.ordered_below(module, right_value, left_value, head);
+                if min_diff >= 0 {
+                    let hi_val = if out.kind == RangeKind::Known { out.hi } else { left.hi };
+                    let lo_val = if out.kind == RangeKind::Known { max(out.lo, min_diff) } else { min_diff };
+                    if lo_val <= hi_val {
+                        out = fitted(ty, lo_val, hi_val);
+                    }
+                }
+            }
+            return out;
         },
         _ => return whole(ty),
     }
