@@ -41,6 +41,14 @@ struct Expressions {
     fields: map::Map<i64, i64>,
     results: array::Array<Value>,
     held: array::Array<bool>,
+    origin_block: array::Array<i64>,
+}
+
+struct AddedSlot {
+    slot: i64,
+    prev_held: bool,
+    prev_result: Value,
+    prev_block: i64,
 }
 
 struct ExpressionVisit {
@@ -122,20 +130,23 @@ fn eliminate_common_subexpressions_mode(var r: mem::Region, var module: Module, 
             slots: map::new<[]u8, i64>(var scratch),
             fields: map::new<i64, i64>(var scratch),
             results: array::new<Value>(var scratch),
-            held: array::new<bool>(var scratch)
+            held: array::new<bool>(var scratch),
+            origin_block: array::new<i64>(var scratch)
         };
         var bool_and_left = map::new<i64, i64>(var scratch);
         var bool_and_right = map::new<i64, i64>(var scratch);
         var const_immediates = map::new<i64, Name>(var scratch);
-        var added = array::new<i64>(var scratch);
+        var added = array::new<AddedSlot>(var scratch);
         var key = string::new(var scratch);
         var visits = array::new<ExpressionVisit>(var scratch);
         visits.push(var scratch, ExpressionVisit { position: order.get_or_panic(0), mark: 0, leave: false });
         while visits.pop() |visit| {
             if visit.leave {
                 while added.len() > visit.mark {
-                    let slot = added.pop_or_panic();
-                    available.held[slot] = false;
+                    let entry = added.pop_or_panic();
+                    available.held[entry.slot] = entry.prev_held;
+                    available.results[entry.slot] = entry.prev_result;
+                    available.origin_block[entry.slot] = entry.prev_block;
                 }
                 continue;
             }
@@ -202,15 +213,44 @@ fn eliminate_common_subexpressions_mode(var r: mem::Region, var module: Module, 
                 if slot == next {
                     available.results.push(var scratch, result);
                     available.held.push(var scratch, true);
+                    available.origin_block.push(var scratch, visit.position);
+                    added.push(var scratch, AddedSlot {
+                        slot: slot,
+                        prev_held: false,
+                        prev_result: empty_value(),
+                        prev_block: -1
+                    });
                 } else {
                     if available.held.get_or_panic(slot) {
+                        let prev_block = available.origin_block.get_or_panic(slot);
+                        if mode == 3 and prev_block != visit.position and
+                            is_cheap_remat_op(module, module.instrs.at(instr.node)) {
+                            let prev_result = available.results.get_or_panic(slot);
+                            added.push(var scratch, AddedSlot {
+                                slot: slot,
+                                prev_held: true,
+                                prev_result: prev_result,
+                                prev_block: prev_block
+                            });
+                            available.results[slot] = result;
+                            available.origin_block[slot] = visit.position;
+                            continue;
+                        }
                         let _ = replacements.put(var scratch, name_id(result.name), available.results.get_or_panic(slot));
                         continue;
                     }
+                    let prev_result = available.results.get_or_panic(slot);
+                    let prev_block = available.origin_block.get_or_panic(slot);
+                    added.push(var scratch, AddedSlot {
+                        slot: slot,
+                        prev_held: false,
+                        prev_result: prev_result,
+                        prev_block: prev_block
+                    });
                     available.results[slot] = result;
                     available.held[slot] = true;
+                    available.origin_block[slot] = visit.position;
                 }
-                added.push(var scratch, slot);
             }
             visits.push(var scratch, ExpressionVisit { position: visit.position, mark: mark, leave: true });
             if children.at(visit.position) |list| {
@@ -273,6 +313,48 @@ fn is_address_cse_op(module: Module, node: InstrNode) -> bool {
         Cast => module.names.starts_with(node.result.type_name, "&"),
         _ => false,
     };
+}
+
+fn is_cheap_remat_op(module: Module, node: InstrNode) -> bool {
+    match node.op {
+        SliceLen => return true,
+        SlicePtr => return true,
+        PtrOffset => return true,
+        Cast => {
+            if node.args.len() != 1 {
+                return false;
+            }
+            let src = node.args.get_or_panic(0).type_name;
+            return is_licm_plain_scalar_or_ptr(module, src) and
+                is_licm_plain_scalar_or_ptr(module, node.result.type_name);
+        },
+        Unary => {
+            if node.args.len() != 1 {
+                return false;
+            }
+            let src = node.args.get_or_panic(0).type_name;
+            return (is_licm_plain_int(module, src) or module.names.is(src, "bool")) and
+                (is_licm_plain_int(module, node.result.type_name) or module.names.is(node.result.type_name, "bool"));
+        },
+        Binary => {
+            if node.args.len() != 2 {
+                return false;
+            }
+            let a0 = node.args.get_or_panic(0).type_name;
+            let a1 = node.args.get_or_panic(1).type_name;
+            let a0_int = is_licm_plain_int(module, a0) or module.names.is(a0, "bool");
+            let a1_int = is_licm_plain_int(module, a1) or module.names.is(a1, "bool");
+            if !a0_int or !a1_int {
+                return false;
+            }
+            if module.names.is(node.operand, "*") or module.names.is(node.operand, "/") or
+                module.names.is(node.operand, "%") {
+                return false;
+            }
+            return true;
+        },
+        _ => return false,
+    }
 }
 
 fn is_post_opt_cse_op(module: Module, node: InstrNode) -> bool {
@@ -519,14 +601,18 @@ fn hoist_loop_invariants_in(var r: mem::Region, var module: Module, function: Fu
                     in_loop.push(var loop_r, false);
                 }
                 in_loop[header] = true;
+                var latches = array::new<i64>(var loop_r);
                 var worklist = array::new<i64>(var loop_r);
                 if preds.at(header) |incoming| {
                     var pi = 0;
                     while incoming.get(pi) |pred| {
                         pi = pi + 1;
-                        if dom.place.get_or_panic(pred) >= 0 and dom.dominates(header, pred) and !in_loop.get_or_panic(pred) {
-                            in_loop[pred] = true;
-                            worklist.push(var loop_r, pred);
+                        if dom.place.get_or_panic(pred) >= 0 and dom.dominates(header, pred) {
+                            latches.push(var loop_r, pred);
+                            if !in_loop.get_or_panic(pred) {
+                                in_loop[pred] = true;
+                                worklist.push(var loop_r, pred);
+                            }
                         }
                     }
                 }
@@ -598,27 +684,41 @@ fn hoist_loop_invariants_in(var r: mem::Region, var module: Module, function: Fu
                 var moved_ids = map::new<i64, bool>(var loop_r);
                 var hoisted_non_const = 0;
                 for 0..loop_blocks.len() |li| {
-                    if hoisted_non_const >= 24 {
+                    if hoisted_non_const >= 12 {
                         break;
                     }
                     let pos = loop_blocks.get_or_panic(li);
+                    var must_exec = true;
+                    var lti = 0;
+                    while latches.get(lti) |latch_pos| {
+                        lti = lti + 1;
+                        if !dom.dominates(pos, latch_pos) {
+                            must_exec = false;
+                            break;
+                        }
+                    }
+                    if !must_exec {
+                        continue;
+                    }
                     let blk = blocks.block_at(pos);
                     var ii = 0;
                     while block_instr_at(module, blk, ii) |instr| {
                         ii = ii + 1;
-                        if hoisted_non_const >= 24 {
+                        if hoisted_non_const >= 12 {
                             break;
                         }
                         let node = module.instrs.at(instr.node);
                         if !is_safe_licm_op(module, node) {
                             continue;
                         }
+                        if node.op == Op::SliceLen or node.op == Op::SlicePtr or node.op == Op::Cast {
+                            continue;
+                        }
                         let rid = name_id(node.result.name);
                         if rid <= 0 {
                             continue;
                         }
-                        if node.op == Op::Binary and branch_cond_ids.contains(rid) and
-                            is_licm_compare_op(module, node.operand) {
+                        if node.op == Op::Binary and is_licm_compare_op(module, node.operand) {
                             continue;
                         }
                         var all_inv = true;

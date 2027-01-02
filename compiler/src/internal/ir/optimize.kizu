@@ -905,6 +905,7 @@ fn fold_constants_in_mode(var r: mem::Region, var module: Module, function: Func
     var made_ids = false;
     region scratch(r) {
         var scalar_defs = map::new<i64, Instr>(var scratch);
+        var expr_defs = map::new<i64, Instr>(var scratch);
         let fn_constrained = function_has_constrained(module, function);
         if fn_constrained {
             fill_instr_definitions(var scratch, module, function, var scalar_defs);
@@ -931,6 +932,9 @@ fn fold_constants_in_mode(var r: mem::Region, var module: Module, function: Func
                         let _ = slice_lens.put(var scratch, name_id(node.result.name), count);
                     }
                     continue;
+                }
+                if (node.op == Op::Binary or node.op == Op::Unary) and !is_empty(node.result.name) {
+                    let _ = expr_defs.put(var scratch, name_id(node.result.name), instr);
                 }
                 if fold_casts and !has_unsigned_divrem and node.op == Op::Binary and node.args.len() == 2 and
                     (module.names.is(node.operand, "/") or module.names.is(node.operand, "%")) {
@@ -992,12 +996,12 @@ fn fold_constants_in_mode(var r: mem::Region, var module: Module, function: Func
                         if fold_slice_len_const(var r, var scratch, var module, instr, types, slice_lens, var consts) {
                             changed = true;
                         }
-                    } else if op == Op::Binary and fold_instr(var r, var scratch, var module, instr, types, var consts, var round_ids) {
+                    } else if op == Op::Binary and fold_instr(var r, var scratch, var module, instr, types, var consts, expr_defs, var round_ids) {
                         changed = true;
                     } else if op == Op::Binary and fn_constrained and
                         fold_scalar_comparison(var r, var module, scalar_defs, instr, types, consts) {
                         changed = true;
-                    } else if op == Op::Unary and fold_unary_int(var r, var scratch, var module, instr, types, var consts) {
+                    } else if op == Op::Unary and fold_unary_int(var r, var scratch, var module, instr, types, var consts, expr_defs, var round_ids) {
                         changed = true;
                     } else if fold_casts and op == Op::Cast and fold_cast_int(var r, var scratch, var module, instr, types, var consts) {
                         changed = true;
@@ -2428,7 +2432,7 @@ fn typed_int_operand(module: Module, name: Name, kind: IntKind, consts: map::Map
 
 fn fold_unary_int(
     var r: mem::Region, var scratch: mem::Region, var module: Module in r, instr: Instr, types: ConstantTypes,
-    var consts: map::Map<i64, i64> in scratch
+    var consts: map::Map<i64, i64> in scratch, expr_defs: map::Map<i64, Instr>, var made_ids: bool
 ) -> bool {
     var arg = empty_value();
     var result = empty_value();
@@ -2443,20 +2447,54 @@ fn fold_unary_int(
         return false;
     }
     if same_name(result.type_name, types.boolean) and module.names.is(operand, "!") {
-        let bval = consts.get(name_id(arg.name)) orelse return false;
-        return set_bool_constant_recorded(var r, var scratch, var module, instr, bval == 0, var consts);
-    }
-    let kind = int_kind_of(types, module.scalar_type(result.type_name)) orelse return false;
-    let val = typed_int_operand(module, arg.name, kind, consts) orelse return false;
-    var out = 0;
-    if module.names.is(operand, "-") {
-        out = norm_int(cast<i64>(0 - cast<u64>(val)), kind);
-    } else if module.names.is(operand, "~") {
-        out = norm_int(~val, kind);
-    } else {
+        if consts.get(name_id(arg.name)) |bval| {
+            return set_bool_constant_recorded(var r, var scratch, var module, instr, bval == 0, var consts);
+        }
+        var dbl_src = empty_value();
+        if expr_defs.get(name_id(arg.name)) |inner_instr| {
+            let inner = module.instrs.at(inner_instr.node);
+            if inner.op == Op::Unary and inner.args.len() == 1 and module.names.is(inner.operand, "!") {
+                let src = inner.args.get_or_panic(0);
+                if same_name(src.type_name, result.type_name) {
+                    dbl_src = src;
+                }
+            }
+        }
+        if !is_empty(dbl_src.name) {
+            made_ids = true;
+            return become_id(var r, var module, instr, dbl_src);
+        }
         return false;
     }
-    return set_typed_int_constant(var r, var scratch, var module, instr, out, kind, var consts);
+    let kind = int_kind_of(types, module.scalar_type(result.type_name)) orelse return false;
+    if typed_int_operand(module, arg.name, kind, consts) |val| {
+        var out = 0;
+        if module.names.is(operand, "-") {
+            out = norm_int(cast<i64>(0 - cast<u64>(val)), kind);
+        } else if module.names.is(operand, "~") {
+            out = norm_int(~val, kind);
+        } else {
+            return false;
+        }
+        return set_typed_int_constant(var r, var scratch, var module, instr, out, kind, var consts);
+    }
+    if module.names.is(operand, "-") or module.names.is(operand, "~") {
+        var dbl_src = empty_value();
+        if expr_defs.get(name_id(arg.name)) |inner_instr| {
+            let inner = module.instrs.at(inner_instr.node);
+            if inner.op == Op::Unary and inner.args.len() == 1 and same_name(inner.operand, operand) {
+                let src = inner.args.get_or_panic(0);
+                if same_name(src.type_name, result.type_name) {
+                    dbl_src = src;
+                }
+            }
+        }
+        if !is_empty(dbl_src.name) {
+            made_ids = true;
+            return become_id(var r, var module, instr, dbl_src);
+        }
+    }
+    return false;
 }
 
 fn fold_cast_int(
@@ -2591,9 +2629,152 @@ fn fold_bool_binary(
     return false;
 }
 
+fn find_algebraic_int_replacement(
+    module: Module,
+    operand: Name,
+    left_arg: Value,
+    right_arg: Value,
+    kind: IntKind,
+    consts: map::Map<i64, i64>,
+    expr_defs: map::Map<i64, Instr>
+) -> ?Value {
+    if module.names.is(operand, "-") {
+        if expr_defs.get(name_id(left_arg.name)) |linstr| {
+            let lnode = module.instrs.at(linstr.node);
+            if lnode.op == Op::Binary and lnode.args.len() == 2 and module.names.is(lnode.operand, "+") {
+                let a = lnode.args.get_or_panic(0);
+                let b = lnode.args.get_or_panic(1);
+                if same_name(a.type_name, left_arg.type_name) and same_name(b.type_name, left_arg.type_name) {
+                    if same_name(a.name, right_arg.name) {
+                        return b;
+                    }
+                    if same_name(b.name, right_arg.name) {
+                        return a;
+                    }
+                    if typed_int_operand(module, right_arg.name, kind, consts) |rc| {
+                        if typed_int_operand(module, b.name, kind, consts) |bc| {
+                            if norm_int(cast<i64>(cast<u64>(bc) - cast<u64>(rc)), kind) == 0 {
+                                return a;
+                            }
+                        }
+                        if typed_int_operand(module, a.name, kind, consts) |ac| {
+                            if norm_int(cast<i64>(cast<u64>(ac) - cast<u64>(rc)), kind) == 0 {
+                                return b;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if expr_defs.get(name_id(right_arg.name)) |rinstr| {
+            let rnode = module.instrs.at(rinstr.node);
+            if rnode.op == Op::Binary and rnode.args.len() == 2 and module.names.is(rnode.operand, "-") {
+                let a = rnode.args.get_or_panic(0);
+                let b = rnode.args.get_or_panic(1);
+                if same_name(a.type_name, left_arg.type_name) and same_name(b.type_name, left_arg.type_name) and
+                    same_name(a.name, left_arg.name) {
+                    return b;
+                }
+            }
+        }
+        return null;
+    }
+    if module.names.is(operand, "+") {
+        if expr_defs.get(name_id(left_arg.name)) |linstr| {
+            let lnode = module.instrs.at(linstr.node);
+            if lnode.op == Op::Binary and lnode.args.len() == 2 and module.names.is(lnode.operand, "-") {
+                let a = lnode.args.get_or_panic(0);
+                let b = lnode.args.get_or_panic(1);
+                if same_name(a.type_name, left_arg.type_name) and same_name(b.type_name, left_arg.type_name) {
+                    if same_name(b.name, right_arg.name) {
+                        return a;
+                    }
+                    if typed_int_operand(module, b.name, kind, consts) |bc| {
+                        if typed_int_operand(module, right_arg.name, kind, consts) |rc| {
+                            if norm_int(cast<i64>(cast<u64>(rc) - cast<u64>(bc)), kind) == 0 {
+                                return a;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if expr_defs.get(name_id(right_arg.name)) |rinstr| {
+            let rnode = module.instrs.at(rinstr.node);
+            if rnode.op == Op::Binary and rnode.args.len() == 2 and module.names.is(rnode.operand, "-") {
+                let a = rnode.args.get_or_panic(0);
+                let b = rnode.args.get_or_panic(1);
+                if same_name(a.type_name, left_arg.type_name) and same_name(b.type_name, left_arg.type_name) {
+                    if same_name(b.name, left_arg.name) {
+                        return a;
+                    }
+                    if typed_int_operand(module, b.name, kind, consts) |bc| {
+                        if typed_int_operand(module, left_arg.name, kind, consts) |lc| {
+                            if norm_int(cast<i64>(cast<u64>(lc) - cast<u64>(bc)), kind) == 0 {
+                                return a;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+    if module.names.is(operand, "^") {
+        if expr_defs.get(name_id(left_arg.name)) |linstr| {
+            let lnode = module.instrs.at(linstr.node);
+            if lnode.op == Op::Binary and lnode.args.len() == 2 and module.names.is(lnode.operand, "^") {
+                let a = lnode.args.get_or_panic(0);
+                let b = lnode.args.get_or_panic(1);
+                if same_name(a.type_name, left_arg.type_name) and same_name(b.type_name, left_arg.type_name) {
+                    if same_name(a.name, right_arg.name) {
+                        return b;
+                    }
+                    if same_name(b.name, right_arg.name) {
+                        return a;
+                    }
+                }
+            }
+        }
+        if expr_defs.get(name_id(right_arg.name)) |rinstr| {
+            let rnode = module.instrs.at(rinstr.node);
+            if rnode.op == Op::Binary and rnode.args.len() == 2 and module.names.is(rnode.operand, "^") {
+                let a = rnode.args.get_or_panic(0);
+                let b = rnode.args.get_or_panic(1);
+                if same_name(a.type_name, left_arg.type_name) and same_name(b.type_name, left_arg.type_name) {
+                    if same_name(a.name, left_arg.name) {
+                        return b;
+                    }
+                    if same_name(b.name, left_arg.name) {
+                        return a;
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn fold_algebraic_int(
+    var r: mem::Region,
+    var module: Module in r,
+    instr: Instr,
+    operand: Name,
+    left_arg: Value,
+    right_arg: Value,
+    kind: IntKind,
+    consts: map::Map<i64, i64>,
+    expr_defs: map::Map<i64, Instr>,
+    var made_ids: bool
+) -> bool {
+    let replacement = find_algebraic_int_replacement(module, operand, left_arg, right_arg, kind, consts, expr_defs) orelse return false;
+    made_ids = true;
+    return become_id(var r, var module, instr, replacement);
+}
+
 fn fold_instr(
     var r: mem::Region, var scratch: mem::Region, var module: Module in r, instr: Instr, types: ConstantTypes,
-    var consts: map::Map<i64, i64> in scratch, var made_ids: bool
+    var consts: map::Map<i64, i64> in scratch, expr_defs: map::Map<i64, Instr>, var made_ids: bool
 ) -> bool {
     var left_arg = empty_value();
     var right_arg = empty_value();
@@ -2729,7 +2910,7 @@ fn fold_instr(
             }
         }
     }
-    return false;
+    return fold_algebraic_int(var r, var module, instr, operand, left_arg, right_arg, left_kind, consts, expr_defs, var made_ids);
 }
 
 fn min_signed_for_bits(bits: i64) -> i64 {
