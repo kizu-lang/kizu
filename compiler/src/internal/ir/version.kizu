@@ -2849,15 +2849,165 @@ fn (self: VersionedLoop) hoist_pure(
     if const_limit == null {
         const_limit = constant_value(module, self.limit, self.defs);
     }
+    var has_base_check = false;
+    var bci = 0;
+    while self.checks.get(bci) |chk| {
+        bci = bci + 1;
+        if chk.base_count == 1 {
+            has_base_check = true;
+            break;
+        }
+    }
+    if has_base_check {
+        let gt_op = module.names.intern(var r, ">");
+        let ge_op = module.names.intern(var r, ">=");
+        let sub_op = module.names.intern(var r, "-");
+        let bounds_tag = module.names.intern(var r, "bounds");
+        var extra_chk: ?Block = null;
+        var emit_block = check_block;
+        var limit_val = empty_value();
+        var last_val = empty_value();
+        if const_limit |bound| {
+            limit_val = w.emit_const_i64(var r, var module, emit_block, "lim", bound);
+            last_val = w.emit_const_i64(var r, var module, emit_block, "last", bound - 1);
+        } else {
+            let hoisted_limit = w.hoist(var r, var module, self, check_block, self.limit);
+            limit_val = hoisted_limit;
+            let start_val = w.emit_const_i64(var r, var module, check_block, "start", start_c);
+            let lt_op = module.names.intern(var r, "<");
+            let runs = w.fresh(var r, var module, "runs", "bool");
+            add_new_instr(var r, var module, check_block, runs, Op::Binary, lt_op, empty_name(), 2, start_val, hoisted_limit);
+            let chk_tag = module.names.intern(var r, "hoist.chk");
+            let chk_name = module.names.joined(var r, prefix, "", chk_tag);
+            let chk_blk = new_detached_block(var r, var module, chk_name);
+            module.set_terminator(check_block, branch_terminator(runs, chk_name, header_name));
+            module.set_terminator(chk_blk, jump_terminator(header_name));
+            extra_chk = chk_blk;
+            emit_block = chk_blk;
+        }
+        let ulim = w.emit_cast_u64(var r, var module, emit_block, "ulim", limit_val);
+        var ulast = empty_value();
+        var ci = 0;
+        while self.checks.get(ci) |check| {
+            ci = ci + 1;
+            let container = w.hoist(var r, var module, self, emit_block, check.container);
+            let length = w.fresh(var r, var module, "len", "i64");
+            add_new_instr(var r, var module, emit_block, length, Op::SliceLen, empty_name(), empty_name(), 1, container, empty_value());
+            let ulen = w.emit_cast_u64(var r, var module, emit_block, "ulen", length);
+            if check.base_count == 1 {
+                let base = w.hoist(var r, var module, self, emit_block, check.bases[0]);
+                let lbad = w.fresh(var r, var module, "lbad", "bool");
+                add_new_instr(var r, var module, emit_block, lbad, Op::Binary, gt_op, empty_name(), 2, ulim, ulen);
+                let _ = module.emit_instr3(var r, emit_block, empty_value(), Op::CondFail, empty_name(), bounds_tag, lbad, base, length);
+                let urem = w.fresh(var r, var module, "urem", "u64");
+                add_new_instr(var r, var module, emit_block, urem, Op::Binary, sub_op, empty_name(), 2, ulen, ulim);
+                let ubase = w.emit_cast_u64(var r, var module, emit_block, "ubase", base);
+                let bbad = w.fresh(var r, var module, "bbad", "bool");
+                add_new_instr(var r, var module, emit_block, bbad, Op::Binary, gt_op, empty_name(), 2, ubase, urem);
+                let _ = module.emit_instr3(var r, emit_block, empty_value(), Op::CondFail, empty_name(), bounds_tag, bbad, base, length);
+            } else {
+                if is_empty(last_val.name) {
+                    let one = w.emit_const_i64(var r, var module, emit_block, "one", 1);
+                    last_val = w.fresh(var r, var module, "last", "i64");
+                    add_new_instr(var r, var module, emit_block, last_val, Op::Binary, sub_op, empty_name(), 2, limit_val, one);
+                }
+                if is_empty(ulast.name) {
+                    ulast = w.emit_cast_u64(var r, var module, emit_block, "ulast", last_val);
+                }
+                let oob = w.fresh(var r, var module, "oob", "bool");
+                add_new_instr(var r, var module, emit_block, oob, Op::Binary, ge_op, empty_name(), 2, ulast, ulen);
+                let _ = module.emit_instr3(var r, emit_block, empty_value(), Op::CondFail, empty_name(), bounds_tag, oob, last_val, length);
+            }
+        }
+        if !inline_in_pre {
+            var pre_term = pre_term_orig;
+            if pre_term.op == TermOp::Branch {
+                if same_name(pre_term.target, header_name) {
+                    pre_term.target = check_name;
+                }
+                if same_name(pre_term.else_target, header_name) {
+                    pre_term.else_target = check_name;
+                }
+            } else {
+                pre_term.target = check_name;
+            }
+            module.set_terminator(pre, pre_term);
+        }
+        if !inline_in_pre or extra_chk != null {
+            var instr_index = 0;
+            while block_instr_at(module, header, instr_index) |instr| {
+                instr_index = instr_index + 1;
+                if module.instr_op(instr) != Op::Phi {
+                    continue;
+                }
+                region scratch(r) {
+                    var incoming = array::new<Incoming>(var scratch);
+                    var index = 0;
+                    while phi_incoming_at(module, instr, index) |edge| {
+                        index = index + 1;
+                        if same_name(edge.block, pre_name) {
+                            let guard_edge = if inline_in_pre { pre_name } else { check_name };
+                            incoming.push(var scratch, Incoming { block: guard_edge, value: edge.value });
+                            if extra_chk |chk_blk| {
+                                incoming.push(var scratch, Incoming { block: module.block_name(chk_blk), value: edge.value });
+                            }
+                        } else {
+                            incoming.push(var scratch, edge);
+                        }
+                    }
+                    set_phi_incoming(var r, var module, instr, incoming);
+                }
+            }
+        }
+        var pos = 0;
+        while pos < blocks.len() {
+            let at = pos;
+            pos = pos + 1;
+            if !self.is_inside(blocks.name_at(at)) {
+                continue;
+            }
+            let block = blocks.block_at(at);
+            var kept = array::new<Instr>(var r);
+            var dropped = false;
+            var ii = 0;
+            while block_instr_at(module, block, ii) |instr| {
+                let key = instr_key(at, ii);
+                ii = ii + 1;
+                if self.answered.contains(key) {
+                    dropped = true;
+                    continue;
+                }
+                kept.push(var r, instr);
+            }
+            if dropped {
+                set_block_instrs(var r, var module, block, kept);
+            }
+        }
+        if !inline_in_pre or extra_chk != null {
+            var ordered = array::new<Block>(var r);
+            pos = 0;
+            while pos < blocks.len() {
+                if pos == self.header {
+                    if !inline_in_pre {
+                        ordered.push(var r, check_block);
+                    }
+                    if extra_chk |chk_blk| {
+                        ordered.push(var r, chk_blk);
+                    }
+                }
+                ordered.push(var r, blocks.block_at(pos));
+                pos = pos + 1;
+            }
+            set_function_blocks(var r, var module, self.function, ordered);
+        }
+        return;
+    }
     var last = empty_value();
-    var limit_val = empty_value();
     var runs = empty_value();
     if const_limit |bound| {
-        limit_val = w.emit_const_i64(var r, var module, check_block, "lim", bound);
         last = w.emit_const_i64(var r, var module, check_block, "last", bound - 1);
     } else {
         let hoisted_limit = w.hoist(var r, var module, self, check_block, self.limit);
-        limit_val = hoisted_limit;
         let start_val = w.emit_const_i64(var r, var module, check_block, "start", start_c);
         let lt_op = module.names.intern(var r, "<");
         runs = w.fresh(var r, var module, "runs", "bool");
@@ -2869,10 +3019,7 @@ fn (self: VersionedLoop) hoist_pure(
     }
     let ulast = w.emit_cast_u64(var r, var module, check_block, "ulast", last);
     let ge_op = module.names.intern(var r, ">=");
-    let le_op = module.names.intern(var r, "<=");
-    let sub_op = module.names.intern(var r, "-");
     let and_op = module.names.intern(var r, "&");
-    let not_op = module.names.intern(var r, "!");
     let bounds_tag = module.names.intern(var r, "bounds");
     var ci = 0;
     while self.checks.get(ci) |check| {
@@ -2881,36 +3028,14 @@ fn (self: VersionedLoop) hoist_pure(
         let length = w.fresh(var r, var module, "len", "i64");
         add_new_instr(var r, var module, check_block, length, Op::SliceLen, empty_name(), empty_name(), 1, container, empty_value());
         let ulen = w.emit_cast_u64(var r, var module, check_block, "ulen", length);
-        if check.base_count == 1 {
-            let base = w.hoist(var r, var module, self, check_block, check.bases[0]);
-            let ulim = w.emit_cast_u64(var r, var module, check_block, "ulim", limit_val);
-            let lfit = w.fresh(var r, var module, "lfit", "bool");
-            add_new_instr(var r, var module, check_block, lfit, Op::Binary, le_op, empty_name(), 2, ulim, ulen);
-            let urem = w.fresh(var r, var module, "urem", "u64");
-            add_new_instr(var r, var module, check_block, urem, Op::Binary, sub_op, empty_name(), 2, ulen, ulim);
-            let ubase = w.emit_cast_u64(var r, var module, check_block, "ubase", base);
-            let bfit = w.fresh(var r, var module, "bfit", "bool");
-            add_new_instr(var r, var module, check_block, bfit, Op::Binary, le_op, empty_name(), 2, ubase, urem);
-            let ok = w.fresh(var r, var module, "ok", "bool");
-            add_new_instr(var r, var module, check_block, ok, Op::Binary, and_op, empty_name(), 2, lfit, bfit);
-            let oob = w.fresh(var r, var module, "oob", "bool");
-            add_new_instr(var r, var module, check_block, oob, Op::Unary, not_op, empty_name(), 1, ok, empty_value());
-            var fail = oob;
-            if !is_empty(runs.name) {
-                fail = w.fresh(var r, var module, "fail", "bool");
-                add_new_instr(var r, var module, check_block, fail, Op::Binary, and_op, empty_name(), 2, runs, oob);
-            }
-            let _ = module.emit_instr3(var r, check_block, empty_value(), Op::CondFail, empty_name(), bounds_tag, fail, base, length);
-        } else {
-            let oob = w.fresh(var r, var module, "oob", "bool");
-            add_new_instr(var r, var module, check_block, oob, Op::Binary, ge_op, empty_name(), 2, ulast, ulen);
-            var fail = oob;
-            if !is_empty(runs.name) {
-                fail = w.fresh(var r, var module, "fail", "bool");
-                add_new_instr(var r, var module, check_block, fail, Op::Binary, and_op, empty_name(), 2, runs, oob);
-            }
-            let _ = module.emit_instr3(var r, check_block, empty_value(), Op::CondFail, empty_name(), bounds_tag, fail, last, length);
+        let oob = w.fresh(var r, var module, "oob", "bool");
+        add_new_instr(var r, var module, check_block, oob, Op::Binary, ge_op, empty_name(), 2, ulast, ulen);
+        var fail = oob;
+        if !is_empty(runs.name) {
+            fail = w.fresh(var r, var module, "fail", "bool");
+            add_new_instr(var r, var module, check_block, fail, Op::Binary, and_op, empty_name(), 2, runs, oob);
         }
+        let _ = module.emit_instr3(var r, check_block, empty_value(), Op::CondFail, empty_name(), bounds_tag, fail, last, length);
     }
     if !inline_in_pre {
         var pre_term = pre_term_orig;
@@ -3035,42 +3160,53 @@ fn (self: VersionedLoop) version(
             self.join_exit(var r, var module, blocks, w, copy_header);
         }
     } else {
-        if self.side_exits and !self.inclusive_limit {
-            if w.prepare_shifted_views(var r, var module, self, blocks, checks, copy_header) |fast| {
-                copies.push(var r, fast);
-                entry = module.block_name(fast);
-            }
-        }
-        if self.fixed_version_extent(module, blocks) |extent| {
+        if self.fixed_version_extent(module, blocks) |fixed_ext| {
             var compared = false;
-            if compare_bytes and extent >= 2 and w.shifted.len() > 0 {
-                if self.byte_comparison(module, blocks, w.shifted) |comparison| {
-                    let fast = copies.get_or_panic(0);
-                    w.compare_fixed_bytes(var r, var module, self, blocks, fast, comparison, extent, var copies);
+            if compare_bytes and fixed_ext >= 2 and self.side_exits and !self.inclusive_limit {
+                if self.byte_comparison_direct(module, blocks, false) |comparison| {
+                    let fast = new_detached_block(var r, var module, copy_header);
+                    copies.push(var r, fast);
+                    w.compare_fixed_bytes_direct(var r, var module, self, blocks, fast, comparison, fixed_ext, var copies);
                     compared = true;
                 }
             }
             if !compared {
+                if self.side_exits and !self.inclusive_limit {
+                    if w.prepare_shifted_views(var r, var module, self, blocks, checks, copy_header) |fast| {
+                        copies.push(var r, fast);
+                        entry = module.block_name(fast);
+                    }
+                }
                 let constants = checks.get_or_panic(checks.len() - 1);
-                w.copy_fixed_loop(var r, var module, self, blocks, constants, entry, pre_name, extent, var copies);
+                w.copy_fixed_loop(var r, var module, self, blocks, constants, entry, pre_name, fixed_ext, var copies);
             }
             self.redirect_header_phis(var r, var module, header, pre_name, checks);
+        } else if self.constant_slice_fill(module, blocks) |fill| {
+            w.emit_slice_fill(var r, var module, self, copy_header, fill, var copies);
+            self.redirect_header_phis(var r, var module, header, pre_name, checks);
         } else {
-            if self.constant_slice_fill(module, blocks) |fill| {
-                w.emit_slice_fill(var r, var module, self, copy_header, fill, var copies);
+            var handled_bytes = false;
+            if compare_bytes and self.side_exits and !self.inclusive_limit {
+                if self.byte_comparison_direct(module, blocks, true) |comparison| {
+                    let fast = new_detached_block(var r, var module, copy_header);
+                    copies.push(var r, fast);
+                    w.compare_bytes_compact(var r, var module, self, blocks, fast, comparison, var copies);
+                    handled_bytes = true;
+                }
+            }
+            if handled_bytes {
                 self.redirect_header_phis(var r, var module, header, pre_name, checks);
             } else {
+                if self.side_exits and !self.inclusive_limit {
+                    if w.prepare_shifted_views(var r, var module, self, blocks, checks, copy_header) |fast| {
+                        copies.push(var r, fast);
+                        entry = module.block_name(fast);
+                    }
+                }
                 w.copy_loop(var r, var module, self, blocks, entry, pre_name, var copies);
                 self.redirect_header_phis(var r, var module, header, pre_name, checks);
                 if self.side_exits {
                     self.extend_side_exit_phis(var r, var module, blocks, w, true);
-                    if compare_bytes and w.shifted.len() == 2 {
-                        if self.byte_comparison(module, blocks, w.shifted) |comparison| {
-                            let fast = copies.get_or_panic(0);
-                            let wide = w.compare_short_bytes(var r, var module, self, blocks, fast, copy_header, comparison);
-                            copies.push(var r, wide);
-                        }
-                    }
                 } else {
                     self.join_exit(var r, var module, blocks, w, copy_header);
                 }
@@ -3463,24 +3599,6 @@ fn known_non_negative(module: Module, value: Value, defs: map::Map<i64, Instr>) 
     return false;
 }
 
-fn (var self: VersionWriter) and_ok(
-    var r: mem::Region,
-    var module: Module,
-    block: Block,
-    var ok: Value,
-    cond: Value
-) -> void {
-    if is_empty(ok.name) {
-        ok = cond;
-        return;
-    }
-    let combined = self.fresh(var r, var module, "ok", "bool");
-    let both = module.names.intern(var r, "&");
-    add_new_instr(var r, var module, block, combined, Op::Binary, both, empty_name(), 2, ok, cond);
-    ok = combined;
-    return;
-}
-
 fn (var self: VersionWriter) emit_const_i64(var r: mem::Region, var module: Module, block: Block, role: []u8, value: i64) -> Value {
     let dest = self.fresh(var r, var module, role, "i64");
     let text = module.names.intern_i64(var r, value);
@@ -3500,28 +3618,6 @@ fn (var self: VersionWriter) emit_cast_u64(var r: mem::Region, var module: Modul
     let u64_type = module.names.intern(var r, "u64");
     add_new_instr(var r, var module, block, dest, Op::Cast, empty_name(), u64_type, 1, value, empty_value());
     return dest;
-}
-
-fn (var self: VersionWriter in r) check_non_negative_in(
-    var r: mem::Region,
-    var scratch: mem::Region,
-    var module: Module in r,
-    loop: VersionedLoop,
-    block: Block,
-    value: Value,
-    var checked: map::Map<i64, bool> in scratch,
-    var ok: Value
-) -> void {
-    if known_non_negative(module, value, loop.defs) or checked.contains(name_id(value.name)) {
-        return;
-    }
-    let _ = checked.put(var scratch, name_id(value.name), true);
-    let zero = self.emit_const_i64(var r, var module, block, "zero", 0);
-    let test = self.fresh(var r, var module, "nonneg", "bool");
-    let hoisted = self.hoist(var r, var module, loop, block, value);
-    let at_least = module.names.intern(var r, ">=");
-    add_new_instr(var r, var module, block, test, Op::Binary, at_least, empty_name(), 2, hoisted, zero);
-    return self.and_ok(var r, var module, block, var ok, test);
 }
 
 fn (var self: VersionWriter) write_overflow_checks(
@@ -3659,17 +3755,62 @@ fn (var self: VersionWriter in r) get_cast_u64(
     return cast_val;
 }
 
-fn (var self: VersionWriter in r) emit_cond_and_ok(
+fn (var self: VersionWriter in r) flush_check_guard(
+    var r: mem::Region,
+    var module: Module in r,
+    slow: Name,
+    var checks: array::Array<Block> in r,
+    var current: Block,
+    var pending: Value
+) -> void {
+    if !is_empty(pending.name) {
+        let next = self.begin_check(var r, var module, var checks);
+        module.set_terminator(current, branch_terminator(pending, module.block_name(next), slow));
+        current = next;
+        pending = empty_value();
+    }
+    return;
+}
+
+fn (var self: VersionWriter in r) check_non_negative_guard(
     var r: mem::Region,
     var scratch: mem::Region,
     var module: Module in r,
-    block: Block,
+    loop: VersionedLoop,
+    slow: Name,
+    var checks: array::Array<Block> in r,
+    var current: Block,
+    value: Value,
+    var checked: map::Map<i64, bool> in scratch,
+    var pending: Value
+) -> void {
+    if known_non_negative(module, value, loop.defs) or checked.contains(name_id(value.name)) {
+        return;
+    }
+    let _ = checked.put(var scratch, name_id(value.name), true);
+    self.flush_check_guard(var r, var module, slow, var checks, var current, var pending);
+    let zero = self.emit_const_i64(var r, var module, current, "zero", 0);
+    let test = self.fresh(var r, var module, "nonneg", "bool");
+    let hoisted = self.hoist(var r, var module, loop, current, value);
+    let at_least = module.names.intern(var r, ">=");
+    add_new_instr(var r, var module, current, test, Op::Binary, at_least, empty_name(), 2, hoisted, zero);
+    pending = test;
+    return;
+}
+
+fn (var self: VersionWriter in r) emit_cond_guard(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module in r,
+    slow: Name,
+    var checks: array::Array<Block> in r,
+    var current: Block,
     role: []u8,
     op: Name,
     lhs: Value,
     rhs: Value,
     var conds: array::Array<CachedCond> in scratch,
-    var ok: Value
+    var pending: Value
 ) -> void {
     let lhs_id = name_id(lhs.name);
     let rhs_id = name_id(rhs.name);
@@ -3681,9 +3822,11 @@ fn (var self: VersionWriter in r) emit_cond_and_ok(
         return;
     }
     conds.push(var scratch, CachedCond { op: op_id, lhs: lhs_id, rhs: rhs_id });
+    self.flush_check_guard(var r, var module, slow, var checks, var current, var pending);
     let test = self.fresh(var r, var module, role, "bool");
-    add_new_instr(var r, var module, block, test, Op::Binary, op, empty_name(), 2, lhs, rhs);
-    return self.and_ok(var r, var module, block, var ok, test);
+    add_new_instr(var r, var module, current, test, Op::Binary, op, empty_name(), 2, lhs, rhs);
+    pending = test;
+    return;
 }
 
 fn is_limit_minus_const(module: Module, defs: map::Map<i64, Instr>, limit: Value, base: Value, span: i64) -> bool {
@@ -3709,7 +3852,7 @@ fn (var self: VersionWriter) write_checks(
     fast: Name,
     var checks: array::Array<Block>
 ) -> void {
-    let current = self.begin_check(var r, var module, var checks);
+    var current = self.begin_check(var r, var module, var checks);
     var ok = empty_value();
     region scratch(r) {
         var checked_nonneg = map::new<i64, bool>(var scratch);
@@ -3719,7 +3862,7 @@ fn (var self: VersionWriter) write_checks(
         var sub_cache = array::new<CachedPrefix>(var scratch);
         var span_cache = array::new<CachedSpan>(var scratch);
         var cond_cache = array::new<CachedCond>(var scratch);
-        self.check_non_negative_in(var r, var scratch, var module, loop, current, loop.start, var checked_nonneg, var ok);
+        self.check_non_negative_guard(var r, var scratch, var module, loop, slow, var checks, var current, loop.start, var checked_nonneg, var ok);
         var limit = self.hoist(var r, var module, loop, current, loop.limit);
         if loop.limit_constant |bound| {
             limit = self.emit_const_i64(var r, var module, current, "limit", bound);
@@ -3727,12 +3870,13 @@ fn (var self: VersionWriter) write_checks(
         }
         let at_most = module.names.intern(var r, "<=");
         if loop.equality_stop {
-            self.emit_cond_and_ok(var r, var scratch, var module, current, "ordered", at_most, loop.start, limit, var cond_cache, var ok);
+            self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "ordered", at_most, loop.start, limit, var cond_cache, var ok);
         }
         let pad = if loop.inclusive_limit { loop.step } else { loop.step - 1 };
         if !loop.non_affine_counter and pad > 0 {
+            self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
             let max_limit = self.emit_const_i64(var r, var module, current, "smax", 9223372036854775807 - pad);
-            self.emit_cond_and_ok(var r, var scratch, var module, current, "step", at_most, limit, max_limit, var cond_cache, var ok);
+            self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "step", at_most, limit, max_limit, var cond_cache, var ok);
         }
         let at_least = module.names.intern(var r, ">=");
         let minus = module.names.intern(var r, "-");
@@ -3754,25 +3898,28 @@ fn (var self: VersionWriter) write_checks(
                 }
                 var u_start_avail = u_start_val;
                 if check.neg_const > 0 {
+                    self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                     let c_val = self.emit_const_i64(var r, var module, current, "nmin", check.neg_const);
-                    self.emit_cond_and_ok(var r, var scratch, var module, current, "nfit", at_least, hoisted_start, c_val, var cond_cache, var ok);
+                    self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "nfit", at_least, hoisted_start, c_val, var cond_cache, var ok);
                     if !is_empty(check.neg_base.name) {
+                        self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                         let u_neg_c = self.emit_const_u64(var r, var module, current, "unmin", check.neg_const);
                         u_start_avail = self.fresh(var r, var module, "usrem", "u64");
                         add_new_instr(var r, var module, current, u_start_avail, Op::Binary, minus, empty_name(), 2, u_start_val, u_neg_c);
                     }
                 }
                 if !is_empty(check.neg_base.name) {
-                    self.check_non_negative_in(var r, var scratch, var module, loop, current, check.neg_base, var checked_nonneg, var ok);
+                    self.check_non_negative_guard(var r, var scratch, var module, loop, slow, var checks, var current, check.neg_base, var checked_nonneg, var ok);
+                    self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                     let hoisted_neg = self.hoist(var r, var module, loop, current, check.neg_base);
                     let u_neg = self.get_cast_u64(var r, var scratch, var module, current, "uneg", hoisted_neg, var u64_casts);
-                    self.emit_cond_and_ok(var r, var scratch, var module, current, "nbfit", at_most, u_neg, u_start_avail, var cond_cache, var ok);
+                    self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "nbfit", at_most, u_neg, u_start_avail, var cond_cache, var ok);
                 }
             }
             if !check.has_const_len and is_empty(check.container.name) {
                 var base_index = 0;
                 while base_index < check.base_count {
-                    self.check_non_negative_in(var r, var scratch, var module, loop, current, check.bases[base_index], var checked_nonneg, var ok);
+                    self.check_non_negative_guard(var r, var scratch, var module, loop, slow, var checks, var current, check.bases[base_index], var checked_nonneg, var ok);
                     base_index = base_index + 1;
                 }
                 continue;
@@ -3828,7 +3975,7 @@ fn (var self: VersionWriter) write_checks(
                     }
                 }
                 let cmp_op = if loop.inclusive_limit { module.names.intern(var r, "<") } else { at_most };
-                self.emit_cond_and_ok(var r, var scratch, var module, current, "fits", cmp_op, limit, length, var cond_cache, var ok);
+                self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "fits", cmp_op, limit, length, var cond_cache, var ok);
                 continue;
             }
             if check.base_count == 1 and check.const_scale == 1 and check.span == 1 and !loop.inclusive_limit {
@@ -3838,14 +3985,17 @@ fn (var self: VersionWriter) write_checks(
                 var remainder = remaining_lengths.get(name_id(length.name)) orelse empty_value();
                 if is_empty(remainder.name) {
                     let u_length = self.get_cast_u64(var r, var scratch, var module, current, "ulen", length, var u64_casts);
-                    self.emit_cond_and_ok(var r, var scratch, var module, current, "lfit", at_most, u_limit, u_length, var cond_cache, var ok);
+                    self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "lfit", at_most, u_limit, u_length, var cond_cache, var ok);
+                    self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                     remainder = self.fresh(var r, var module, "urem", "u64");
                     add_new_instr(var r, var module, current, remainder, Op::Binary, minus, empty_name(), 2, u_length, u_limit);
                     let _ = remaining_lengths.put(var scratch, name_id(length.name), remainder);
+                } else {
+                    self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                 }
                 let base = self.hoist(var r, var module, loop, current, check.bases[0]);
                 let u_base = self.get_cast_u64(var r, var scratch, var module, current, "ubase", base, var u64_casts);
-                self.emit_cond_and_ok(var r, var scratch, var module, current, "bfit", at_most, u_base, remainder, var cond_cache, var ok);
+                self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "bfit", at_most, u_base, remainder, var cond_cache, var ok);
                 continue;
             }
             var u_rem = self.get_cast_u64(var r, var scratch, var module, current, "ulen", length, var u64_casts);
@@ -3856,7 +4006,8 @@ fn (var self: VersionWriter) write_checks(
                 if find_cached_prefix(sub_cache, name_id(u_rem.name), name_id(u_base.name)) |known_rem| {
                     u_rem = known_rem;
                 } else {
-                    self.emit_cond_and_ok(var r, var scratch, var module, current, "bfit", at_most, u_base, u_rem, var cond_cache, var ok);
+                    self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "bfit", at_most, u_base, u_rem, var cond_cache, var ok);
+                    self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                     let next_rem = self.fresh(var r, var module, "urem", "u64");
                     add_new_instr(var r, var module, current, next_rem, Op::Binary, minus, empty_name(), 2, u_rem, u_base);
                     sub_cache.push(var scratch, CachedPrefix { rem: name_id(u_rem.name), sub: name_id(u_base.name), next_rem: next_rem });
@@ -3871,23 +4022,26 @@ fn (var self: VersionWriter) write_checks(
                 if find_cached_span(span_cache, name_id(u_rem.name), check.span) |_| {
                     continue;
                 }
+                self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                 let u_span = self.emit_const_u64(var r, var module, current, "uspan", check.span);
-                self.emit_cond_and_ok(var r, var scratch, var module, current, "sfit", at_least, u_rem, u_span, var cond_cache, var ok);
+                self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "sfit", at_least, u_rem, u_span, var cond_cache, var ok);
                 continue;
             }
             if check.const_scale == 1 and check.span == 1 and !loop.inclusive_limit {
                 if is_empty(u_limit.name) {
                     u_limit = self.get_cast_u64(var r, var scratch, var module, current, "ulim", limit, var u64_casts);
                 }
-                self.emit_cond_and_ok(var r, var scratch, var module, current, "fits", at_most, u_limit, u_rem, var cond_cache, var ok);
+                self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "fits", at_most, u_limit, u_rem, var cond_cache, var ok);
                 continue;
             }
             var u_avail = empty_value();
             if find_cached_span(span_cache, name_id(u_rem.name), check.span) |known_avail| {
                 u_avail = known_avail;
             } else {
+                self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                 let u_span = self.emit_const_u64(var r, var module, current, "uspan", check.span);
-                self.emit_cond_and_ok(var r, var scratch, var module, current, "sfit", at_least, u_rem, u_span, var cond_cache, var ok);
+                self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "sfit", at_least, u_rem, u_span, var cond_cache, var ok);
+                self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                 u_avail = self.fresh(var r, var module, "uavail", "u64");
                 add_new_instr(var r, var module, current, u_avail, Op::Binary, minus, empty_name(), 2, u_rem, u_span);
                 span_cache.push(var scratch, CachedSpan { rem: name_id(u_rem.name), span: check.span, avail: u_avail });
@@ -3900,6 +4054,7 @@ fn (var self: VersionWriter) write_checks(
                 u_max_iter = u_limit;
             } else {
                 if is_empty(u_lim_m1.name) {
+                    self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                     if is_empty(u_limit.name) {
                         u_limit = self.get_cast_u64(var r, var scratch, var module, current, "ulim", limit, var u64_casts);
                     }
@@ -3909,7 +4064,8 @@ fn (var self: VersionWriter) write_checks(
                     if loop.step > 1 {
                         let lt_op = module.names.intern(var r, "<");
                         let start_val = self.hoist(var r, var module, loop, current, loop.start);
-                        self.emit_cond_and_ok(var r, var scratch, var module, current, "trip", lt_op, start_val, limit, var cond_cache, var ok);
+                        self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "trip", lt_op, start_val, limit, var cond_cache, var ok);
+                        self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                         let u_start = self.get_cast_u64(var r, var scratch, var module, current, "ustart", start_val, var u64_casts);
                         let u_diff = self.fresh(var r, var module, "udiff", "u64");
                         add_new_instr(var r, var module, current, u_diff, Op::Binary, minus, empty_name(), 2, u_lim_m1, u_start);
@@ -3937,20 +4093,23 @@ fn (var self: VersionWriter) write_checks(
                 }
                 var u_bound = u_avail;
                 if check.const_scale > 1 {
+                    self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                     let u_scale = self.emit_const_u64(var r, var module, current, "uscale", check.const_scale);
                     u_bound = self.fresh(var r, var module, "umax", "u64");
                     add_new_instr(var r, var module, current, u_bound, Op::Binary, divide, empty_name(), 2, u_avail, u_scale);
                 }
-                self.emit_cond_and_ok(var r, var scratch, var module, current, "fits", at_most, u_max_iter, u_bound, var cond_cache, var ok);
+                self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "fits", at_most, u_max_iter, u_bound, var cond_cache, var ok);
             } else {
+                self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                 let hoisted_scale = self.hoist(var r, var module, loop, current, check.dyn_scale);
                 let u_scale = self.get_cast_u64(var r, var scratch, var module, current, "uscale", hoisted_scale, var u64_casts);
                 let u_cap = self.emit_const_u64(var r, var module, current, "ucap", 2147483647);
-                self.emit_cond_and_ok(var r, var scratch, var module, current, "sok", at_most, u_scale, u_cap, var cond_cache, var ok);
-                self.emit_cond_and_ok(var r, var scratch, var module, current, "lok", at_most, u_max_iter, u_cap, var cond_cache, var ok);
+                self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "sok", at_most, u_scale, u_cap, var cond_cache, var ok);
+                self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "lok", at_most, u_max_iter, u_cap, var cond_cache, var ok);
+                self.flush_check_guard(var r, var module, slow, var checks, var current, var ok);
                 let u_prod = self.fresh(var r, var module, "uprod", "u64");
                 add_new_instr(var r, var module, current, u_prod, Op::Binary, times, empty_name(), 2, u_scale, u_max_iter);
-                self.emit_cond_and_ok(var r, var scratch, var module, current, "fits", at_most, u_prod, u_avail, var cond_cache, var ok);
+                self.emit_cond_guard(var r, var scratch, var module, slow, var checks, var current, "fits", at_most, u_prod, u_avail, var cond_cache, var ok);
             }
         }
     }

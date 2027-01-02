@@ -3,94 +3,25 @@ import std::map;
 import std::mem;
 import std::string;
 
-struct ByteComparison {
-    left: Value,
-    right: Value,
+struct ByteSource {
+    slice: Value,
+    base: Value,
+    has_base: bool,
+}
+
+struct DirectByteComparison {
+    left: ByteSource,
+    right: ByteSource,
     mismatch: Name,
 }
 
-fn (self: VersionedLoop) byte_comparison(module: Module, blocks: BlockIndex, views: map::Map<i64, Value>) -> ?ByteComparison {
-    if self.step != 1 or self.equality_stop or (constant_value(module, self.start, self.defs) orelse -1) != 0 {
-        return null;
-    }
-    let header = blocks.block_at(self.header);
-    let loop_test = module.block_terminator(header);
-    let body = blocks.position_of(loop_test.target) orelse return null;
-    let equal_exit = blocks.block_at(blocks.position_of(self.exit) orelse return null);
-    if !self.comparison_exit(module, header, equal_exit, false) or
-        !self.comparison_block(module, header, self.header, views, true) {
-        return null;
-    }
-    let compare = module.block_terminator(blocks.block_at(body));
-    if compare.op != TermOp::Branch {
-        return null;
-    }
-    let instr = block_last_definition(module, blocks.block_at(body), compare.cond.name) orelse return null;
-    let test = module.instrs.at(instr.node);
-    if test.op != Op::Binary or test.args.len() != 2 {
-        return null;
-    }
-    let left = self.comparison_view(module, views, test.args.get_or_panic(0)) orelse return null;
-    let right = self.comparison_view(module, views, test.args.get_or_panic(1)) orelse return null;
-    if !module.names.is(left.type_name, "[]u8") or !module.names.is(right.type_name, "[]u8") {
-        return null;
-    }
-    var mismatch = compare.target;
-    var next = compare.else_target;
-    if module.names.is(test.operand, "==") {
-        mismatch = compare.else_target;
-        next = compare.target;
-    } else if !module.names.is(test.operand, "!=") {
-        return null;
-    }
-    let mismatch_pos = blocks.position_of(mismatch) orelse return null;
-    if !self.is_inside(mismatch) or same_name(mismatch, next) or mismatch_pos == body or mismatch_pos == self.header {
-        return null;
-    }
-    let mismatch_block = blocks.block_at(mismatch_pos);
-    let mismatch_term = module.block_terminator(mismatch_block);
-    if !self.comparison_block(module, blocks.block_at(body), body, views, false) or
-        !self.comparison_mismatch(module, mismatch_block) {
-        return null;
-    }
-    if mismatch_term.op == TermOp::Jump {
-        if self.is_inside(mismatch_term.target) {
-            return null;
-        }
-        let target = blocks.block_at(blocks.position_of(mismatch_term.target) orelse return null);
-        if !self.comparison_exit(module, mismatch_block, target, true) {
-            return null;
-        }
-    } else if mismatch_term.op != TermOp::Return {
-        return null;
-    }
-    var visited = 3;
-    while !same_name(next, blocks.name_at(self.header)) {
-        if visited >= self.inside.len() or !self.is_inside(next) or same_name(next, mismatch) {
-            return null;
-        }
-        let position = blocks.position_of(next) orelse return null;
-        let block = blocks.block_at(position);
-        let term = module.block_terminator(block);
-        if term.op != TermOp::Jump or !self.comparison_block(module, block, position, views, false) {
-            return null;
-        }
-        next = term.target;
-        visited = visited + 1;
-    }
-    if visited != self.inside.len() {
-        return null;
-    }
-    return ByteComparison { left: left, right: right, mismatch: mismatch };
-}
-
-fn (self: VersionedLoop) comparison_view(module: Module, views: map::Map<i64, Value>, byte: Value) -> ?Value {
+fn (self: VersionedLoop) direct_comparison_source(module: Module, byte: Value) -> ?ByteSource {
     let key = name_id(byte.name);
     let load = self.defs.get(key) orelse return null;
-    if views.get(key) |view| {
-        let check = self.shifted_check(module, load) orelse return null;
-        if is_empty(self.checks.get_or_panic(check).dyn_scale.name) {
-            return view;
+    if self.shifted_check(module, load) |check_idx| {
+        let check = self.checks.get_or_panic(check_idx);
+        if is_empty(check.dyn_scale.name) and module.names.is(check.container.type_name, "[]u8") {
+            return ByteSource { slice: check.container, base: check.bases[0], has_base: true };
         }
         return null;
     }
@@ -101,17 +32,17 @@ fn (self: VersionedLoop) comparison_view(module: Module, views: map::Map<i64, Va
         return null;
     }
     let view = node.args.get_or_panic(0);
-    if self.defines(view.name) {
+    if self.defines(view.name) or !module.names.is(view.type_name, "[]u8") {
         return null;
     }
     let length = fixed_view_length(module, self.function, self.defs, view, 0) orelse return null;
     if length >= extent {
-        return view;
+        return ByteSource { slice: view, base: empty_value(), has_base: false };
     }
     return null;
 }
 
-fn (self: VersionedLoop) comparison_block(module: Module, block: Block, position: i64, views: map::Map<i64, Value>, header: bool) -> bool {
+fn (self: VersionedLoop) direct_comparison_block(module: Module, block: Block, position: i64, header: bool) -> bool {
     var index = 0;
     while block_instr_at(module, block, index) |instr| {
         let answered = self.answered.contains(instr_key(position, index));
@@ -144,12 +75,371 @@ fn (self: VersionedLoop) comparison_block(module: Module, block: Block, position
                 if header {
                     return false;
                 }
-                let _ = self.comparison_view(module, views, module.instr_result(instr)) orelse return false;
+                let _ = self.direct_comparison_source(module, module.instr_result(instr)) orelse return false;
             },
             _ => return false,
         }
     }
     return true;
+}
+
+fn (self: VersionedLoop) byte_comparison_direct(
+    module: Module, blocks: BlockIndex, require_both_shifted: bool
+) -> ?DirectByteComparison {
+    if self.step != 1 or self.equality_stop or (constant_value(module, self.start, self.defs) orelse -1) != 0 {
+        return null;
+    }
+    let header = blocks.block_at(self.header);
+    let loop_test = module.block_terminator(header);
+    let body = blocks.position_of(loop_test.target) orelse return null;
+    let equal_exit = blocks.block_at(blocks.position_of(self.exit) orelse return null);
+    if !self.comparison_exit(module, header, equal_exit, false) or
+        !self.direct_comparison_block(module, header, self.header, true) {
+        return null;
+    }
+    let compare = module.block_terminator(blocks.block_at(body));
+    if compare.op != TermOp::Branch {
+        return null;
+    }
+    let instr = block_last_definition(module, blocks.block_at(body), compare.cond.name) orelse return null;
+    let test = module.instrs.at(instr.node);
+    if test.op != Op::Binary or test.args.len() != 2 {
+        return null;
+    }
+    let left = self.direct_comparison_source(module, test.args.get_or_panic(0)) orelse return null;
+    let right = self.direct_comparison_source(module, test.args.get_or_panic(1)) orelse return null;
+    var shifted_count = 0;
+    if left.has_base {
+        shifted_count = shifted_count + 1;
+    }
+    if right.has_base {
+        shifted_count = shifted_count + 1;
+    }
+    if require_both_shifted {
+        if shifted_count != 2 {
+            return null;
+        }
+    } else if shifted_count == 0 {
+        return null;
+    }
+    var mismatch = compare.target;
+    var next = compare.else_target;
+    if module.names.is(test.operand, "==") {
+        mismatch = compare.else_target;
+        next = compare.target;
+    } else if !module.names.is(test.operand, "!=") {
+        return null;
+    }
+    let mismatch_pos = blocks.position_of(mismatch) orelse return null;
+    if !self.is_inside(mismatch) or same_name(mismatch, next) or mismatch_pos == body or mismatch_pos == self.header {
+        return null;
+    }
+    let mismatch_block = blocks.block_at(mismatch_pos);
+    let mismatch_term = module.block_terminator(mismatch_block);
+    if !self.direct_comparison_block(module, blocks.block_at(body), body, false) or
+        !self.comparison_mismatch(module, mismatch_block) {
+        return null;
+    }
+    if mismatch_term.op == TermOp::Jump {
+        if self.is_inside(mismatch_term.target) {
+            return null;
+        }
+        let target = blocks.block_at(blocks.position_of(mismatch_term.target) orelse return null);
+        if !self.comparison_exit(module, mismatch_block, target, true) {
+            return null;
+        }
+    } else if mismatch_term.op != TermOp::Return {
+        return null;
+    }
+    var visited = 3;
+    while !same_name(next, blocks.name_at(self.header)) {
+        if visited >= self.inside.len() or !self.is_inside(next) or same_name(next, mismatch) {
+            return null;
+        }
+        let position = blocks.position_of(next) orelse return null;
+        let block = blocks.block_at(position);
+        let term = module.block_terminator(block);
+        if term.op != TermOp::Jump or !self.direct_comparison_block(module, block, position, false) {
+            return null;
+        }
+        next = term.target;
+        visited = visited + 1;
+    }
+    if visited != self.inside.len() {
+        return null;
+    }
+    return DirectByteComparison { left: left, right: right, mismatch: mismatch };
+}
+
+fn (var self: VersionWriter) emit_byte_source_ptr(
+    var r: mem::Region,
+    var module: Module,
+    loop: VersionedLoop,
+    block: Block,
+    src: ByteSource,
+    shared_slice: Value,
+    shared_raw: Value
+) -> Value {
+    var raw = shared_raw;
+    if is_empty(raw.name) or !same_name(src.slice.name, shared_slice.name) {
+        let slice_val = self.hoist(var r, var module, loop, block, src.slice);
+        raw = self.fresh(var r, var module, "braw", "ptr<const u8>");
+        add_new_instr(var r, var module, block, raw, Op::SlicePtr, empty_name(), empty_name(), 1, slice_val, empty_value());
+    }
+    if !src.has_base {
+        return raw;
+    }
+    let base = self.hoist(var r, var module, loop, block, src.base);
+    let shifted = self.fresh(var r, var module, "bptr", "ptr<const u8>");
+    add_new_instr(var r, var module, block, shifted, Op::PtrOffset, empty_name(), empty_name(), 2, raw, base);
+    return shifted;
+}
+
+fn (var self: VersionWriter) emit_cloned_mismatch_block(
+    var r: mem::Region,
+    var module: Module,
+    loop: VersionedLoop,
+    blocks: BlockIndex,
+    from: Name,
+    mismatch_orig: Name,
+    mismatch_name: Name,
+    var copies: array::Array<Block>
+) -> void {
+    let old = blocks.block_at(blocks.position_of(mismatch_orig) orelse return);
+    let copy = new_detached_block(var r, var module, mismatch_name);
+    var index = 0;
+    while block_instr_at(module, old, index) |instr| {
+        index = index + 1;
+        let cloned = self.copy_instr(var r, var module, loop, instr, from, blocks.name_at(loop.pre));
+        append_block_instr(var r, var module, copy, cloned);
+    }
+    let old_term = module.block_terminator(old);
+    let term = self.copy_terminator(var r, var module, loop, old_term);
+    module.set_terminator(copy, term);
+    if term.op == TermOp::Jump {
+        if blocks.position_of(term.target) |exit| {
+            self.extend_exit_phis(var r, var module, loop, blocks.block_at(exit), mismatch_orig, mismatch_name);
+        }
+    }
+    copies.push(var r, copy);
+    return;
+}
+
+fn (var self: VersionWriter) compare_fixed_bytes_direct(
+    var r: mem::Region, var module: Module, loop: VersionedLoop, blocks: BlockIndex,
+    block: Block, bytes: DirectByteComparison, extent: i64, var copies: array::Array<Block>
+) -> void {
+    var width = 2;
+    var word = "u16";
+    var pointer = "ptr<const u16>";
+    if extent >= 8 {
+        width = 8;
+        word = "u64";
+        pointer = "ptr<const u64>";
+    } else if extent >= 4 {
+        width = 4;
+        word = "u32";
+        pointer = "ptr<const u32>";
+    }
+    let left_slice = self.hoist(var r, var module, loop, block, bytes.left.slice);
+    let left_raw = self.fresh(var r, var module, "lraw", "ptr<const u8>");
+    add_new_instr(var r, var module, block, left_raw, Op::SlicePtr, empty_name(), empty_name(), 1, left_slice, empty_value());
+    let left = self.emit_byte_source_ptr(var r, var module, loop, block, bytes.left, bytes.left.slice, left_raw);
+    let right = self.emit_byte_source_ptr(var r, var module, loop, block, bytes.right, bytes.left.slice, left_raw);
+    var different = self.compare_word(var r, var module, block, left, right, word, pointer);
+    if extent > width {
+        let tail = self.emit_const_i64(var r, var module, block, "tail", extent - width);
+        let left_tail = self.fresh(var r, var module, "lefttail", "ptr<const u8>");
+        let right_tail = self.fresh(var r, var module, "righttail", "ptr<const u8>");
+        add_new_instr(var r, var module, block, left_tail, Op::PtrOffset, empty_name(), empty_name(), 2, left, tail);
+        add_new_instr(var r, var module, block, right_tail, Op::PtrOffset, empty_name(), empty_name(), 2, right, tail);
+        let last = self.compare_word(var r, var module, block, left_tail, right_tail, word, pointer);
+        different = self.scan_binary(var r, var module, block, "different", "|", word, different, last);
+    }
+    let zero = self.fresh(var r, var module, "zero", word);
+    let zero_name = module.names.intern(var r, "0");
+    add_new_instr(var r, var module, block, zero, Op::Const, empty_name(), zero_name, 0, empty_value(), empty_value());
+    let equal = self.scan_binary(var r, var module, block, "same", "==", "bool", different, zero);
+    let mismatch = self.copied_block(var r, var module, loop, bytes.mismatch);
+    module.set_terminator(block, branch_terminator(equal, loop.exit, mismatch));
+    let from = module.block_name(block);
+    if blocks.position_of(loop.exit) |exit| {
+        self.extend_exit_phis(var r, var module, loop, blocks.block_at(exit), blocks.name_at(loop.header), from);
+    }
+    self.emit_cloned_mismatch_block(var r, var module, loop, blocks, from, bytes.mismatch, mismatch, var copies);
+    return;
+}
+
+fn (var self: VersionWriter) emit_overlap_word_block(
+    var r: mem::Region,
+    var module: Module,
+    block: Block,
+    left: Value,
+    right: Value,
+    tail: Value,
+    word: []u8,
+    pointer: []u8,
+    equal_name: Name,
+    mismatch_name: Name
+) -> void {
+    let left_tail = self.fresh(var r, var module, "lefttail", "ptr<const u8>");
+    let right_tail = self.fresh(var r, var module, "righttail", "ptr<const u8>");
+    add_new_instr(var r, var module, block, left_tail, Op::PtrOffset, empty_name(), empty_name(), 2, left, tail);
+    add_new_instr(var r, var module, block, right_tail, Op::PtrOffset, empty_name(), empty_name(), 2, right, tail);
+    let first = self.compare_word(var r, var module, block, left, right, word, pointer);
+    let last = self.compare_word(var r, var module, block, left_tail, right_tail, word, pointer);
+    let different = self.scan_binary(var r, var module, block, "different", "|", word, first, last);
+    let zero = self.fresh(var r, var module, "zero", word);
+    let zero_lit = module.names.intern(var r, "0");
+    add_new_instr(var r, var module, block, zero, Op::Const, empty_name(), zero_lit, 0, empty_value(), empty_value());
+    let equal = self.scan_binary(var r, var module, block, "same", "==", "bool", different, zero);
+    module.set_terminator(block, branch_terminator(equal, equal_name, mismatch_name));
+    return;
+}
+
+fn (var self: VersionWriter) compare_bytes_compact(
+    var r: mem::Region,
+    var module: Module,
+    loop: VersionedLoop,
+    blocks: BlockIndex,
+    entry: Block,
+    bytes: DirectByteComparison,
+    var copies: array::Array<Block>
+) -> void {
+    let limit = self.hoist(var r, var module, loop, entry, loop.limit);
+    let left_slice = self.hoist(var r, var module, loop, entry, bytes.left.slice);
+    let left_raw = self.fresh(var r, var module, "lraw", "ptr<const u8>");
+    add_new_instr(var r, var module, entry, left_raw, Op::SlicePtr, empty_name(), empty_name(), 1, left_slice, empty_value());
+    let left = self.emit_byte_source_ptr(var r, var module, loop, entry, bytes.left, bytes.left.slice, left_raw);
+    let right = self.emit_byte_source_ptr(var r, var module, loop, entry, bytes.right, bytes.left.slice, left_raw);
+
+    let mismatch = self.copied_block(var r, var module, loop, bytes.mismatch);
+    let cmp8_name = prefix_block_name(var r, var module, self.prefix, "bc.cmp8");
+    let rest_name = prefix_block_name(var r, var module, self.prefix, "bc.rest");
+    let lprep_name = prefix_block_name(var r, var module, self.prefix, "bc.lprep");
+    let lloop_name = prefix_block_name(var r, var module, self.prefix, "bc.lloop");
+    let lstep_name = prefix_block_name(var r, var module, self.prefix, "bc.lstep");
+    let ltail_name = prefix_block_name(var r, var module, self.prefix, "bc.ltail");
+    let chk4_name = prefix_block_name(var r, var module, self.prefix, "bc.chk4");
+    let cmp4_name = prefix_block_name(var r, var module, self.prefix, "bc.cmp4");
+    let chk2_name = prefix_block_name(var r, var module, self.prefix, "bc.chk2");
+    let cmp2_name = prefix_block_name(var r, var module, self.prefix, "bc.cmp2");
+    let chk1_name = prefix_block_name(var r, var module, self.prefix, "bc.chk1");
+    let cmp1_name = prefix_block_name(var r, var module, self.prefix, "bc.cmp1");
+
+    let cmp8 = new_detached_block(var r, var module, cmp8_name);
+    let rest = new_detached_block(var r, var module, rest_name);
+    let lprep = new_detached_block(var r, var module, lprep_name);
+    let lloop = new_detached_block(var r, var module, lloop_name);
+    let lstep = new_detached_block(var r, var module, lstep_name);
+    let ltail = new_detached_block(var r, var module, ltail_name);
+    let chk4 = new_detached_block(var r, var module, chk4_name);
+    let cmp4 = new_detached_block(var r, var module, cmp4_name);
+    let chk2 = new_detached_block(var r, var module, chk2_name);
+    let cmp2 = new_detached_block(var r, var module, cmp2_name);
+    let chk1 = new_detached_block(var r, var module, chk1_name);
+    let cmp1 = new_detached_block(var r, var module, cmp1_name);
+
+    let w8 = self.emit_const_i64(var r, var module, entry, "w8", 8);
+    let tail8 = self.scan_binary(var r, var module, entry, "tail8", "-", "i64", limit, w8);
+    let dist8 = self.emit_cast_u64(var r, var module, entry, "dist8", tail8);
+    let max8 = self.emit_const_u64(var r, var module, entry, "max8", 8);
+    let fits8 = self.scan_binary(var r, var module, entry, "fits8", "<=", "bool", dist8, max8);
+    module.set_terminator(entry, branch_terminator(fits8, cmp8_name, rest_name));
+
+    self.emit_overlap_word_block(var r, var module, cmp8, left, right, tail8, "u64", "ptr<const u64>", loop.exit, mismatch);
+
+    let c16 = self.emit_const_i64(var r, var module, rest, "c16", 16);
+    let is_long = self.scan_binary(var r, var module, rest, "islong", ">", "bool", limit, c16);
+    module.set_terminator(rest, branch_terminator(is_long, lprep_name, chk4_name));
+
+    let z0_long = self.emit_const_i64(var r, var module, lprep, "z0", 0);
+    let lw8 = self.emit_const_i64(var r, var module, lprep, "lw8", 8);
+    let ltail8 = self.scan_binary(var r, var module, lprep, "ltail8", "-", "i64", limit, lw8);
+    module.set_terminator(lprep, jump_terminator(lloop_name));
+
+    let off = self.fresh(var r, var module, "off", "i64");
+    let off_phi_node = blank_instr_in(var r, off, Op::Phi, empty_name(), empty_name());
+    let off_phi = module.add_instr(var r, lloop, move off_phi_node);
+    module.add_incoming(var r, off_phi, lprep_name, z0_long);
+    let lp = self.fresh(var r, var module, "lp", "ptr<const u8>");
+    let rp = self.fresh(var r, var module, "rp", "ptr<const u8>");
+    add_new_instr(var r, var module, lloop, lp, Op::PtrOffset, empty_name(), empty_name(), 2, left, off);
+    add_new_instr(var r, var module, lloop, rp, Op::PtrOffset, empty_name(), empty_name(), 2, right, off);
+    let ldiff = self.compare_word(var r, var module, lloop, lp, rp, "u64", "ptr<const u64>");
+    let zu0 = self.emit_const_u64(var r, var module, lloop, "zu0", 0);
+    let lnz = self.scan_binary(var r, var module, lloop, "lnz", "!=", "bool", ldiff, zu0);
+    module.set_terminator(lloop, branch_terminator(lnz, mismatch, lstep_name));
+
+    let s8 = self.emit_const_i64(var r, var module, lstep, "s8", 8);
+    let off_next = self.scan_binary(var r, var module, lstep, "offn", "+", "i64", off, s8);
+    module.add_incoming(var r, off_phi, lstep_name, off_next);
+    let more = self.scan_binary(var r, var module, lstep, "more", "<", "bool", off_next, ltail8);
+    module.set_terminator(lstep, branch_terminator(more, lloop_name, ltail_name));
+
+    let lt = self.fresh(var r, var module, "lt", "ptr<const u8>");
+    let rt = self.fresh(var r, var module, "rt", "ptr<const u8>");
+    add_new_instr(var r, var module, ltail, lt, Op::PtrOffset, empty_name(), empty_name(), 2, left, ltail8);
+    add_new_instr(var r, var module, ltail, rt, Op::PtrOffset, empty_name(), empty_name(), 2, right, ltail8);
+    let tdiff = self.compare_word(var r, var module, ltail, lt, rt, "u64", "ptr<const u64>");
+    let zu1 = self.emit_const_u64(var r, var module, ltail, "zu1", 0);
+    let tsame = self.scan_binary(var r, var module, ltail, "tsame", "==", "bool", tdiff, zu1);
+    module.set_terminator(ltail, branch_terminator(tsame, loop.exit, mismatch));
+
+    let w4 = self.emit_const_i64(var r, var module, chk4, "w4", 4);
+    let tail4 = self.scan_binary(var r, var module, chk4, "tail4", "-", "i64", limit, w4);
+    let dist4 = self.emit_cast_u64(var r, var module, chk4, "dist4", tail4);
+    let max4 = self.emit_const_u64(var r, var module, chk4, "max4", 3);
+    let fits4 = self.scan_binary(var r, var module, chk4, "fits4", "<=", "bool", dist4, max4);
+    module.set_terminator(chk4, branch_terminator(fits4, cmp4_name, chk2_name));
+
+    self.emit_overlap_word_block(var r, var module, cmp4, left, right, tail4, "u32", "ptr<const u32>", loop.exit, mismatch);
+
+    let w2 = self.emit_const_i64(var r, var module, chk2, "w2", 2);
+    let tail2 = self.scan_binary(var r, var module, chk2, "tail2", "-", "i64", limit, w2);
+    let dist2 = self.emit_cast_u64(var r, var module, chk2, "dist2", tail2);
+    let max2 = self.emit_const_u64(var r, var module, chk2, "max2", 1);
+    let fits2 = self.scan_binary(var r, var module, chk2, "fits2", "<=", "bool", dist2, max2);
+    module.set_terminator(chk2, branch_terminator(fits2, cmp2_name, chk1_name));
+
+    self.emit_overlap_word_block(var r, var module, cmp2, left, right, tail2, "u16", "ptr<const u16>", loop.exit, mismatch);
+
+    let z0_chk1 = self.emit_const_i64(var r, var module, chk1, "z0c", 0);
+    let empty = self.scan_binary(var r, var module, chk1, "empty", "<=", "bool", limit, z0_chk1);
+    module.set_terminator(chk1, branch_terminator(empty, loop.exit, cmp1_name));
+
+    let b0 = self.fresh(var r, var module, "b0", "u8");
+    let b1 = self.fresh(var r, var module, "b1", "u8");
+    add_new_instr(var r, var module, cmp1, b0, Op::RefLoad, empty_name(), empty_name(), 1, left, empty_value());
+    add_new_instr(var r, var module, cmp1, b1, Op::RefLoad, empty_name(), empty_name(), 1, right, empty_value());
+    let same1 = self.scan_binary(var r, var module, cmp1, "same1", "==", "bool", b0, b1);
+    module.set_terminator(cmp1, branch_terminator(same1, loop.exit, mismatch));
+
+    if blocks.position_of(loop.exit) |exit| {
+        let exit_blk = blocks.block_at(exit);
+        let h_name = blocks.name_at(loop.header);
+        self.extend_exit_phis(var r, var module, loop, exit_blk, h_name, cmp8_name);
+        self.extend_exit_phis(var r, var module, loop, exit_blk, h_name, ltail_name);
+        self.extend_exit_phis(var r, var module, loop, exit_blk, h_name, cmp4_name);
+        self.extend_exit_phis(var r, var module, loop, exit_blk, h_name, cmp2_name);
+        self.extend_exit_phis(var r, var module, loop, exit_blk, h_name, chk1_name);
+        self.extend_exit_phis(var r, var module, loop, exit_blk, h_name, cmp1_name);
+    }
+    copies.push(var r, cmp8);
+    copies.push(var r, rest);
+    copies.push(var r, chk4);
+    copies.push(var r, cmp4);
+    copies.push(var r, chk2);
+    copies.push(var r, cmp2);
+    copies.push(var r, chk1);
+    copies.push(var r, cmp1);
+    copies.push(var r, lprep);
+    copies.push(var r, lloop);
+    copies.push(var r, lstep);
+    copies.push(var r, ltail);
+    let entry_name = module.block_name(entry);
+    self.emit_cloned_mismatch_block(var r, var module, loop, blocks, entry_name, bytes.mismatch, mismatch, var copies);
+    return;
 }
 
 fn (self: VersionedLoop) comparison_mismatch(module: Module, block: Block) -> bool {
@@ -192,106 +482,6 @@ fn (self: VersionedLoop) comparison_result(module: Module, source: Block, value:
         }
     }
     return false;
-}
-
-fn (var self: VersionWriter) compare_short_bytes(
-    var r: mem::Region,
-    var module: Module,
-    loop: VersionedLoop,
-    blocks: BlockIndex,
-    entry: Block,
-    fallback: Name,
-    bytes: ByteComparison
-) -> Block {
-    let limit = self.hoisted.get(name_id(loop.limit.name)) orelse loop.limit;
-    let width = self.emit_const_i64(var r, var module, entry, "wordsize", 8);
-    let tail = self.scan_binary(var r, var module, entry, "tail", "-", "i64", limit, width);
-    let distance = self.emit_cast_u64(var r, var module, entry, "distance", tail);
-    let max_distance = self.emit_const_u64(var r, var module, entry, "maxdistance", 8);
-    let fits = self.scan_binary(var r, var module, entry, "wordfits", "<=", "bool", distance, max_distance);
-    let name = self.fresh_name(var r, var module, "wordcompare");
-    let block = new_detached_block(var r, var module, name);
-    module.set_terminator(entry, branch_terminator(fits, name, fallback));
-
-    let left = self.fresh(var r, var module, "left", "ptr<const u8>");
-    let right = self.fresh(var r, var module, "right", "ptr<const u8>");
-    add_new_instr(var r, var module, block, left, Op::SlicePtr, empty_name(), empty_name(), 1, bytes.left, empty_value());
-    add_new_instr(var r, var module, block, right, Op::SlicePtr, empty_name(), empty_name(), 1, bytes.right, empty_value());
-    let left_tail = self.fresh(var r, var module, "lefttail", "ptr<const u8>");
-    let right_tail = self.fresh(var r, var module, "righttail", "ptr<const u8>");
-    add_new_instr(var r, var module, block, left_tail, Op::PtrOffset, empty_name(), empty_name(), 2, left, tail);
-    add_new_instr(var r, var module, block, right_tail, Op::PtrOffset, empty_name(), empty_name(), 2, right, tail);
-    let first = self.compare_word(var r, var module, block, left, right, "u64", "ptr<const u64>");
-    let last = self.compare_word(var r, var module, block, left_tail, right_tail, "u64", "ptr<const u64>");
-    let different = self.scan_binary(var r, var module, block, "different", "|", "u64", first, last);
-    let zero = self.emit_const_u64(var r, var module, block, "equal", 0);
-    let equal = self.scan_binary(var r, var module, block, "same", "==", "bool", different, zero);
-    let mismatch = self.copied_block(var r, var module, loop, bytes.mismatch);
-    module.set_terminator(block, branch_terminator(equal, loop.exit, mismatch));
-    if blocks.position_of(loop.exit) |exit| {
-        self.extend_exit_phis(var r, var module, loop, blocks.block_at(exit), blocks.name_at(loop.header), name);
-    }
-    return block;
-}
-
-fn (var self: VersionWriter) compare_fixed_bytes(
-    var r: mem::Region, var module: Module, loop: VersionedLoop, blocks: BlockIndex,
-    block: Block, bytes: ByteComparison, extent: i64, var copies: array::Array<Block>
-) -> void {
-    var width = 2;
-    var word = "u16";
-    var pointer = "ptr<const u16>";
-    if extent >= 8 {
-        width = 8;
-        word = "u64";
-        pointer = "ptr<const u64>";
-    } else if extent >= 4 {
-        width = 4;
-        word = "u32";
-        pointer = "ptr<const u32>";
-    }
-    let left = self.fresh(var r, var module, "left", "ptr<const u8>");
-    let right = self.fresh(var r, var module, "right", "ptr<const u8>");
-    add_new_instr(var r, var module, block, left, Op::SlicePtr, empty_name(), empty_name(), 1, bytes.left, empty_value());
-    add_new_instr(var r, var module, block, right, Op::SlicePtr, empty_name(), empty_name(), 1, bytes.right, empty_value());
-    var different = self.compare_word(var r, var module, block, left, right, word, pointer);
-    if extent > width {
-        let tail = self.emit_const_i64(var r, var module, block, "tail", extent - width);
-        let left_tail = self.fresh(var r, var module, "lefttail", "ptr<const u8>");
-        let right_tail = self.fresh(var r, var module, "righttail", "ptr<const u8>");
-        add_new_instr(var r, var module, block, left_tail, Op::PtrOffset, empty_name(), empty_name(), 2, left, tail);
-        add_new_instr(var r, var module, block, right_tail, Op::PtrOffset, empty_name(), empty_name(), 2, right, tail);
-        let last = self.compare_word(var r, var module, block, left_tail, right_tail, word, pointer);
-        different = self.scan_binary(var r, var module, block, "different", "|", word, different, last);
-    }
-    let zero = self.fresh(var r, var module, "zero", word);
-    let zero_name = module.names.intern(var r, "0");
-    add_new_instr(var r, var module, block, zero, Op::Const, empty_name(), zero_name, 0, empty_value(), empty_value());
-    let equal = self.scan_binary(var r, var module, block, "same", "==", "bool", different, zero);
-    let mismatch = self.copied_block(var r, var module, loop, bytes.mismatch);
-    module.set_terminator(block, branch_terminator(equal, loop.exit, mismatch));
-    let from = module.block_name(block);
-    if blocks.position_of(loop.exit) |exit| {
-        self.extend_exit_phis(var r, var module, loop, blocks.block_at(exit), blocks.name_at(loop.header), from);
-    }
-    let old = blocks.block_at(blocks.position_of(bytes.mismatch) orelse return);
-    let copy = new_detached_block(var r, var module, mismatch);
-    var index = 0;
-    while block_instr_at(module, old, index) |instr| {
-        index = index + 1;
-        let cloned = self.copy_instr(var r, var module, loop, instr, from, blocks.name_at(loop.pre));
-        append_block_instr(var r, var module, copy, cloned);
-    }
-    let old_term = module.block_terminator(old);
-    let term = self.copy_terminator(var r, var module, loop, old_term);
-    module.set_terminator(copy, term);
-    if term.op == TermOp::Jump {
-        if blocks.position_of(term.target) |exit| {
-            self.extend_exit_phis(var r, var module, loop, blocks.block_at(exit), bytes.mismatch, mismatch);
-        }
-    }
-    copies.push(var r, copy);
-    return;
 }
 
 fn (var self: VersionWriter) compare_word(
@@ -574,7 +764,7 @@ fn match_prefix_loop(
                         return null;
                     }
                 } else if pterm.op == TermOp::Branch {
-                    if same_name(pterm.target, pterm.else_target) {
+                    if is_version_check_block(module, blocks.name_at(pred)) or same_name(pterm.target, pterm.else_target) {
                         return null;
                     }
                     if !same_name(pterm.target, header_name) and !same_name(pterm.else_target, header_name) {
