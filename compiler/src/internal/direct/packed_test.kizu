@@ -2302,3 +2302,402 @@ test "compute_ivec_i16_subdag accepts safe u8 widening sub-DAG and stops before 
         testing::expect(!needs_widen.get_or_panic(1));
     }
 }
+
+fn emit_zmm_widen_bytes(
+    var mem_r: mem::Region,
+    var func: MFunction,
+    arch: Arch,
+    cpu: stdtarget::Cpu,
+    var out_bytes: array::Array<u8>
+) -> void {
+    var syms = new_sym_table(var mem_r);
+    let fn_sym = syms.intern(var mem_r, "_kz_zmm_widen_case");
+    var order = array::new<i64>(var mem_r);
+    for 0..func.blocks.len() |bi| {
+        order.push(var mem_r, bi);
+    }
+    let allocation = Allocation {
+        order: move order,
+        saved: array::new<i64>(var mem_r),
+        deferred: no_deferred_frame(var mem_r),
+        split_entry: -1
+    };
+    let format = if arch == Arch::Amd64Windows { Format::Coff } else { Format::Elf };
+    var out = new_out(var mem_r, format);
+    out.optimized = true;
+    out.cpu = cpu;
+    out.obj.x86 = true;
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    let start = out.obj.here();
+    begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+    let sec_start = out.obj.here();
+    amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    let end = out.obj.here();
+    let _ = start;
+    if out.obj.sections.at(out.obj.current) |section| {
+        let bytes = section.bytes.as_bytes();
+        for sec_start..end |k| {
+            out_bytes.push(var mem_r, bytes[k]);
+        }
+    }
+    testing::expect(out_bytes.len() > 0);
+    return;
+}
+
+fn has_evex_512(bytes: array::Array<u8>) -> bool {
+    var i = 0;
+    while i + 4 < bytes.len() {
+        let b0 = bytes.get_or_panic(i);
+        let b1 = bytes.get_or_panic(i + 1);
+        let b2 = bytes.get_or_panic(i + 2);
+        let b3 = bytes.get_or_panic(i + 3);
+        let prev_vex = i > 0 and bytes.get_or_panic(i - 1) == 0xC4;
+        if b0 == 0x62 and !prev_vex and (b1 & 0x0C) == 0 and (b1 & 0x03) >= 1 and (b1 & 0x03) <= 3 and
+            (b2 & 0x04) == 0x04 and (b3 & 0x67) == 0x40 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn build_dot_ymm_loop_func(var mem_r: mem::Region) -> MFunction {
+    var func = new_function(var mem_r);
+    let b_loop = func.add_block(var mem_r);
+    let b_exit = func.add_block(var mem_r);
+    let s0 = first_float_reg();
+    let s1 = first_float_reg() + 1;
+    let s2 = first_float_reg() + 2;
+    let s3 = first_float_reg() + 3;
+    let t0 = first_float_reg() + 4;
+    let t1 = first_float_reg() + 5;
+    let accs = [4]i64{ s0, s1, s2, s3 };
+    for 0..4 |lane| {
+        var ld0 = blank(MOp::PackedLoad);
+        ld0.rd = t0;
+        ld0.rn = 1;
+        ld0.rm = 0;
+        ld0.imm = lane * 32;
+        ld0.disp = 2;
+        ld0.width = 32;
+        ld0.vec = 4;
+        func.emit(var mem_r, b_loop, ld0);
+
+        var ld1 = blank(MOp::PackedLoad);
+        ld1.rd = t1;
+        ld1.rn = 2;
+        ld1.rm = 0;
+        ld1.imm = lane * 32;
+        ld1.disp = 2;
+        ld1.width = 32;
+        ld1.vec = 4;
+        func.emit(var mem_r, b_loop, ld1);
+
+        var fma = blank(MOp::PackedFMAdd);
+        fma.rd = accs[lane];
+        fma.rn = t0;
+        fma.rm = t1;
+        fma.ra = accs[lane];
+        fma.width = 32;
+        fma.vec = 4;
+        func.emit(var mem_r, b_loop, fma);
+    }
+    var inc = blank(MOp::AddImm);
+    inc.rd = 0;
+    inc.rn = 0;
+    inc.imm = 32;
+    func.emit(var mem_r, b_loop, inc);
+    var cmp = blank(MOp::Cmp);
+    cmp.rn = 0;
+    cmp.rm = 3;
+    func.emit(var mem_r, b_loop, cmp);
+    func.end(b_loop, Term::Flags, Cond::Le, reg_none(), b_loop, b_exit);
+
+    var add0 = blank(MOp::PackedFBin);
+    add0.rd = s0;
+    add0.rn = s0;
+    add0.rm = s1;
+    add0.imm = float_add();
+    add0.width = 32;
+    add0.vec = 4;
+    func.emit(var mem_r, b_exit, add0);
+    var add1 = blank(MOp::PackedFBin);
+    add1.rd = s2;
+    add1.rn = s2;
+    add1.rm = s3;
+    add1.imm = float_add();
+    add1.width = 32;
+    add1.vec = 4;
+    func.emit(var mem_r, b_exit, add1);
+    var add2 = blank(MOp::PackedFBin);
+    add2.rd = s0;
+    add2.rn = s0;
+    add2.rm = s2;
+    add2.imm = float_add();
+    add2.width = 32;
+    add2.vec = 4;
+    func.emit(var mem_r, b_exit, add2);
+    var st = blank(MOp::PackedStore);
+    st.rd = s0;
+    st.rn = 3;
+    st.width = 32;
+    st.vec = 4;
+    func.emit(var mem_r, b_exit, st);
+    func.end(b_exit, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    return move func;
+}
+
+test "avx512 opt-in widens paired 256-bit FMA loops to 512-bit zmm while x86-64-v3 stays 256-bit" {
+    region mem_r(mem::page_backing()) {
+        var f_v3 = build_dot_ymm_loop_func(var mem_r);
+        var bytes_v3 = array::new<u8>(var mem_r);
+        emit_zmm_widen_bytes(var mem_r, var f_v3, Arch::Amd64, stdtarget::Cpu::X86_64V3, var bytes_v3);
+        testing::expect(!has_evex_512(bytes_v3));
+
+        var f_v4 = build_dot_ymm_loop_func(var mem_r);
+        var bytes_v4 = array::new<u8>(var mem_r);
+        emit_zmm_widen_bytes(var mem_r, var f_v4, Arch::Amd64, stdtarget::Cpu::X86_64V4, var bytes_v4);
+        testing::expect(has_evex_512(bytes_v4));
+
+        var f_win = build_dot_ymm_loop_func(var mem_r);
+        var bytes_win = array::new<u8>(var mem_r);
+        emit_zmm_widen_bytes(var mem_r, var f_win, Arch::Amd64Windows, stdtarget::Cpu::X86_64V4, var bytes_win);
+        testing::expect(has_evex_512(bytes_win));
+    }
+}
+
+test "avx512 widens contiguous straight-line i32x8 pair and rejects potentially aliasing interleaved store-load" {
+    region mem_r(mem::page_backing()) {
+        let v0 = first_float_reg();
+        let v1 = first_float_reg() + 1;
+        let v2 = first_float_reg() + 2;
+        let v3 = first_float_reg() + 3;
+
+        var f_ok = new_function(var mem_r);
+        let b0 = f_ok.add_block(var mem_r);
+        for 0..2 |k| {
+            var la = blank(MOp::PackedLoad);
+            la.rd = if k == 0 { v0 } else { v1 };
+            la.rn = 0;
+            la.imm = k * 32;
+            la.width = 32;
+            f_ok.emit(var mem_r, b0, la);
+        }
+        for 0..2 |k| {
+            var lb = blank(MOp::PackedLoad);
+            lb.rd = if k == 0 { v2 } else { v3 };
+            lb.rn = 1;
+            lb.imm = k * 32;
+            lb.width = 32;
+            f_ok.emit(var mem_r, b0, lb);
+        }
+        for 0..2 |k| {
+            var ad = blank(MOp::PackedIBin);
+            ad.rd = if k == 0 { v0 } else { v1 };
+            ad.rn = if k == 0 { v0 } else { v1 };
+            ad.rm = if k == 0 { v2 } else { v3 };
+            ad.imm = packed_add();
+            ad.width = 4;
+            ad.vec = 32;
+            f_ok.emit(var mem_r, b0, ad);
+        }
+        for 0..2 |k| {
+            var st = blank(MOp::PackedStore);
+            st.rd = if k == 0 { v0 } else { v1 };
+            st.rn = 2;
+            st.imm = k * 32;
+            st.width = 32;
+            f_ok.emit(var mem_r, b0, st);
+        }
+        f_ok.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var ok_bytes = array::new<u8>(var mem_r);
+        emit_zmm_widen_bytes(var mem_r, var f_ok, Arch::Amd64, stdtarget::Cpu::X86_64V4, var ok_bytes);
+        testing::expect(has_evex_512(ok_bytes));
+
+        var f_alias = new_function(var mem_r);
+        let b1 = f_alias.add_block(var mem_r);
+        for 0..2 |k| {
+            var la = blank(MOp::PackedLoad);
+            la.rd = v0;
+            la.rn = 0;
+            la.imm = k * 32;
+            la.width = 32;
+            f_alias.emit(var mem_r, b1, la);
+
+            var lb = blank(MOp::PackedLoad);
+            lb.rd = v1;
+            lb.rn = 1;
+            lb.imm = k * 32;
+            lb.width = 32;
+            f_alias.emit(var mem_r, b1, lb);
+
+            var ad = blank(MOp::PackedIBin);
+            ad.rd = v1;
+            ad.rn = v1;
+            ad.rm = v0;
+            ad.imm = packed_add();
+            ad.width = 4;
+            ad.vec = 32;
+            f_alias.emit(var mem_r, b1, ad);
+
+            var st = blank(MOp::PackedStore);
+            st.rd = v1;
+            st.rn = 1;
+            st.imm = k * 32;
+            st.width = 32;
+            f_alias.emit(var mem_r, b1, st);
+        }
+        f_alias.end(b1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var alias_bytes = array::new<u8>(var mem_r);
+        emit_zmm_widen_bytes(var mem_r, var f_alias, Arch::Amd64, stdtarget::Cpu::X86_64V4, var alias_bytes);
+        testing::expect(!has_evex_512(alias_bytes));
+    }
+}
+
+test "avx512 rejects reassociating single accumulator updated twice and allows disjoint in-place loop with invariant" {
+    region mem_r(mem::page_backing()) {
+        let acc = first_float_reg();
+        let inv = first_float_reg() + 1;
+        let tmp = first_float_reg() + 2;
+
+        var f_reassoc = new_function(var mem_r);
+        let b_rloop = f_reassoc.add_block(var mem_r);
+        let b_rexit = f_reassoc.add_block(var mem_r);
+        for 0..2 |k| {
+            var ld = blank(MOp::PackedLoad);
+            ld.rd = tmp;
+            ld.rn = 1;
+            ld.rm = 0;
+            ld.imm = k * 32;
+            ld.disp = 2;
+            ld.width = 32;
+            ld.vec = 4;
+            f_reassoc.emit(var mem_r, b_rloop, ld);
+
+            var fma = blank(MOp::PackedFMAdd);
+            fma.rd = acc;
+            fma.rn = inv;
+            fma.rm = tmp;
+            fma.ra = acc;
+            fma.width = 32;
+            fma.vec = 4;
+            f_reassoc.emit(var mem_r, b_rloop, fma);
+        }
+        var rinc = blank(MOp::AddImm);
+        rinc.rd = 0;
+        rinc.rn = 0;
+        rinc.imm = 16;
+        f_reassoc.emit(var mem_r, b_rloop, rinc);
+        var rcmp = blank(MOp::Cmp);
+        rcmp.rn = 0;
+        rcmp.rm = 3;
+        f_reassoc.emit(var mem_r, b_rloop, rcmp);
+        f_reassoc.end(b_rloop, Term::Flags, Cond::Le, reg_none(), b_rloop, b_rexit);
+        var rred = blank(MOp::PackedFReduceAdd);
+        rred.rd = acc;
+        rred.rn = acc;
+        rred.width = 32;
+        rred.vec = 4;
+        f_reassoc.emit(var mem_r, b_rexit, rred);
+        f_reassoc.end(b_rexit, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var reassoc_bytes = array::new<u8>(var mem_r);
+        emit_zmm_widen_bytes(var mem_r, var f_reassoc, Arch::Amd64, stdtarget::Cpu::X86_64V4, var reassoc_bytes);
+        testing::expect(!has_evex_512(reassoc_bytes));
+
+        var f_inplace = new_function(var mem_r);
+        let b_iloop = f_inplace.add_block(var mem_r);
+        let b_iexit = f_inplace.add_block(var mem_r);
+        for 0..2 |k| {
+            var ld = blank(MOp::PackedLoad);
+            ld.rd = tmp;
+            ld.rn = 1;
+            ld.rm = 0;
+            ld.imm = k * 32;
+            ld.disp = 2;
+            ld.width = 32;
+            ld.vec = 4;
+            f_inplace.emit(var mem_r, b_iloop, ld);
+
+            var mul = blank(MOp::PackedFBin);
+            mul.rd = tmp;
+            mul.rn = tmp;
+            mul.rm = inv;
+            mul.imm = float_mul();
+            mul.width = 32;
+            mul.vec = 4;
+            f_inplace.emit(var mem_r, b_iloop, mul);
+
+            var st = blank(MOp::PackedStore);
+            st.rd = tmp;
+            st.rn = 1;
+            st.rm = 0;
+            st.imm = k * 32;
+            st.disp = 2;
+            st.width = 32;
+            st.vec = 4;
+            f_inplace.emit(var mem_r, b_iloop, st);
+        }
+        var iinc = blank(MOp::AddImm);
+        iinc.rd = 0;
+        iinc.rn = 0;
+        iinc.imm = 16;
+        f_inplace.emit(var mem_r, b_iloop, iinc);
+        var icmp = blank(MOp::Cmp);
+        icmp.rn = 0;
+        icmp.rm = 3;
+        f_inplace.emit(var mem_r, b_iloop, icmp);
+        f_inplace.end(b_iloop, Term::Flags, Cond::Le, reg_none(), b_iloop, b_iexit);
+        f_inplace.end(b_iexit, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var inplace_bytes = array::new<u8>(var mem_r);
+        emit_zmm_widen_bytes(var mem_r, var f_inplace, Arch::Amd64, stdtarget::Cpu::X86_64V4, var inplace_bytes);
+        testing::expect(has_evex_512(inplace_bytes));
+
+        var f_inplace_win = new_function(var mem_r);
+        let b_wloop = f_inplace_win.add_block(var mem_r);
+        let b_wexit = f_inplace_win.add_block(var mem_r);
+        for 0..2 |k| {
+            var ld = blank(MOp::PackedLoad);
+            ld.rd = tmp;
+            ld.rn = 1;
+            ld.rm = 0;
+            ld.imm = k * 32;
+            ld.disp = 2;
+            ld.width = 32;
+            ld.vec = 4;
+            f_inplace_win.emit(var mem_r, b_wloop, ld);
+
+            var mul = blank(MOp::PackedFBin);
+            mul.rd = tmp;
+            mul.rn = tmp;
+            mul.rm = inv;
+            mul.imm = float_mul();
+            mul.width = 32;
+            mul.vec = 4;
+            f_inplace_win.emit(var mem_r, b_wloop, mul);
+
+            var st = blank(MOp::PackedStore);
+            st.rd = tmp;
+            st.rn = 1;
+            st.rm = 0;
+            st.imm = k * 32;
+            st.disp = 2;
+            st.width = 32;
+            st.vec = 4;
+            f_inplace_win.emit(var mem_r, b_wloop, st);
+        }
+        f_inplace_win.emit(var mem_r, b_wloop, iinc);
+        f_inplace_win.emit(var mem_r, b_wloop, icmp);
+        f_inplace_win.end(b_wloop, Term::Flags, Cond::Le, reg_none(), b_wloop, b_wexit);
+        f_inplace_win.end(b_wexit, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var inplace_win_bytes = array::new<u8>(var mem_r);
+        emit_zmm_widen_bytes(var mem_r, var f_inplace_win, Arch::Amd64Windows, stdtarget::Cpu::X86_64V4, var inplace_win_bytes);
+        testing::expect(has_evex_512(inplace_win_bytes));
+    }
+}

@@ -209,7 +209,46 @@ fn amd64_print_prepared(var mem_r: mem::Region, var out: Out, func: MFunction, a
             if amd.uses_ymm {
                 ymm_flags = ymm_plan.get_or_panic(block_id);
             }
-            amd.print_block(var mem_r, var out, func, block, following, allocation.saved, allocation.deferred.volatile_saves, syms, var restore, var wrap, var reads_buf, after, live_out, tables.has(block_id), true, byte_test, byte_update, byte_pair, ymm_flags, var ymm_stubs, escaped_slots);
+            let empty_unpacks = array::new<ZmmUnpack>(var mem_r);
+            if amd.avx512 and out.optimized and !out.obj.debug_active and !block.cold and
+                !tables.has(block_id) and !byte_test and byte_update.op == MOp::Trap and (ymm_flags & 6) == 0 {
+                let plan = zmm_widen_block(
+                    var mem_r, amd, func, block, block_id,
+                    live_in.get_or_panic(block_id), live_out, escaped_slots
+                );
+                if plan.ok {
+                    live_after(var mem_r, func, plan.block, amd.windows, plan.live_out, var after, var reads_buf);
+                    var loop_label = 0 - 1;
+                    var loop_block_id = 0 - 1;
+                    if plan.is_loop and (plan.packs.len() > 0 or plan.unpacks.len() > 0) {
+                        amd.emit_zmm_packs(var mem_r, var out, plan.packs);
+                        loop_label = amd.new_label();
+                        loop_block_id = block_id;
+                        out.obj.x86_local_loop_head_align16(var mem_r, loop_label, 20);
+                        amd.local_label(var mem_r, var out, loop_label);
+                    }
+                    amd.print_block(
+                        var mem_r, var out, func, plan.block, following, allocation.saved,
+                        allocation.deferred.volatile_saves, syms, var restore, var wrap, var reads_buf,
+                        after, plan.live_out, false, true, byte_test, byte_update, byte_pair,
+                        ymm_flags, var ymm_stubs, escaped_slots, loop_label, loop_block_id, plan.unpacks
+                    );
+                } else {
+                    amd.print_block(
+                        var mem_r, var out, func, block, following, allocation.saved,
+                        allocation.deferred.volatile_saves, syms, var restore, var wrap, var reads_buf,
+                        after, live_out, tables.has(block_id), true, byte_test, byte_update, byte_pair,
+                        ymm_flags, var ymm_stubs, escaped_slots, 0 - 1, 0 - 1, empty_unpacks
+                    );
+                }
+            } else {
+                amd.print_block(
+                    var mem_r, var out, func, block, following, allocation.saved,
+                    allocation.deferred.volatile_saves, syms, var restore, var wrap, var reads_buf,
+                    after, live_out, tables.has(block_id), true, byte_test, byte_update, byte_pair,
+                    ymm_flags, var ymm_stubs, escaped_slots, 0 - 1, 0 - 1, empty_unpacks
+                );
+            }
             if table |dispatch| {
                 amd.jump_table(var mem_r, var out, dispatch, tables.targets);
             }
@@ -949,7 +988,7 @@ fn (self: Amd) jump_to(var mem_r: mem::Region, var out: Out, target: i64, stub_l
     return self.jump(var mem_r, var out, target);
 }
 
-fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, following: i64, saved: array::Array<i64>, volatile_saves: i64, syms: SymTable, var restore: array::Array<i64>, var wrap: array::Array<bool>, var reads_buf: array::Array<i64>, after: array::Array<i64>, live_out: i64, dispatch: bool, literal_operands: bool, byte_test: bool, byte_update: MInst, byte_pair: bool, ymm_flags: i64, var ymm_stubs: array::Array<YmmClearStub>, escaped_slots: array::Array<bool>) -> void {
+fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, following: i64, saved: array::Array<i64>, volatile_saves: i64, syms: SymTable, var restore: array::Array<i64>, var wrap: array::Array<bool>, var reads_buf: array::Array<i64>, after: array::Array<i64>, live_out: i64, dispatch: bool, literal_operands: bool, byte_test: bool, byte_update: MInst, byte_pair: bool, ymm_flags: i64, var ymm_stubs: array::Array<YmmClearStub>, escaped_slots: array::Array<bool>, loop_label: i64, loop_block_id: i64, loop_unpacks: array::Array<ZmmUnpack>) -> void {
     let unsafe_window = plan_flags(var mem_r, block, func.copies, var restore, var wrap, var reads_buf);
     if unsafe_window {
         self.fail(var mem_r, var out, "amd64: flags live across a call");
@@ -1382,26 +1421,40 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             }
         },
         Flags => {
-            if self.fcmp == 3 {
-                let unordered = if block.cond == Cond::Eq { block.succ1 } else { block.succ0 };
-                let unord_stub = if block.cond == Cond::Eq { stub1 } else { stub0 };
-                if unord_stub >= 0 {
-                    out.obj.x86_jump(var mem_r, x86_cc_code(X86Cc::P), unord_stub, true);
-                } else {
-                    out.obj.x86_jump(var mem_r, x86_cc_code(X86Cc::P), unordered, false);
-                }
-            }
-            if block.succ0 == following {
-                self.jcc_to(var mem_r, var out, invert(block.cond), block.succ1, stub1);
-                if clear_ymm_ft {
+            if loop_label >= 0 {
+                let back_is_0 = block.succ0 == loop_block_id;
+                let back_cond = if back_is_0 { block.cond } else { invert(block.cond) };
+                let exit_target = if back_is_0 { block.succ1 } else { block.succ0 };
+                let exit_stub = if back_is_0 { stub1 } else { stub0 };
+                self.local_jump(var mem_r, var out, self.cc(back_cond), loop_label);
+                self.emit_zmm_unpacks(var mem_r, var out, loop_unpacks);
+                if exit_target != following {
+                    self.jump_to(var mem_r, var out, exit_target, exit_stub);
+                } else if clear_ymm_ft {
                     self.vzeroupper_if_needed(var mem_r, var out);
                 }
             } else {
-                self.jcc_to(var mem_r, var out, block.cond, block.succ0, stub0);
-                if block.succ1 != following {
-                    self.jump_to(var mem_r, var out, block.succ1, stub1);
-                } else if clear_ymm_ft {
-                    self.vzeroupper_if_needed(var mem_r, var out);
+                if self.fcmp == 3 {
+                    let unordered = if block.cond == Cond::Eq { block.succ1 } else { block.succ0 };
+                    let unord_stub = if block.cond == Cond::Eq { stub1 } else { stub0 };
+                    if unord_stub >= 0 {
+                        out.obj.x86_jump(var mem_r, x86_cc_code(X86Cc::P), unord_stub, true);
+                    } else {
+                        out.obj.x86_jump(var mem_r, x86_cc_code(X86Cc::P), unordered, false);
+                    }
+                }
+                if block.succ0 == following {
+                    self.jcc_to(var mem_r, var out, invert(block.cond), block.succ1, stub1);
+                    if clear_ymm_ft {
+                        self.vzeroupper_if_needed(var mem_r, var out);
+                    }
+                } else {
+                    self.jcc_to(var mem_r, var out, block.cond, block.succ0, stub0);
+                    if block.succ1 != following {
+                        self.jump_to(var mem_r, var out, block.succ1, stub1);
+                    } else if clear_ymm_ft {
+                        self.vzeroupper_if_needed(var mem_r, var out);
+                    }
                 }
             }
         },
@@ -6781,4 +6834,1142 @@ fn (var self: Amd) int_to_float(var mem_r: mem::Region, var out: Out, syms: SymT
     self.float_rr(var mem_r, var out, X86Fp::Add, inst.width, 15, 15);
     self.local_label(var mem_r, var out, done);
     return self.xmm_result(var mem_r, var out, 15, inst.rd, inst.width);
+}
+
+struct ZmmPack {
+    dst: i64,
+    lo: i64,
+    hi: i64,
+    is_int: bool,
+}
+
+struct ZmmUnpack {
+    dst: i64,
+    src: i64,
+    is_int: bool,
+}
+
+struct ZmmWidenPlan {
+    ok: bool,
+    is_loop: bool,
+    block: MBlock,
+    live_out: i64,
+    packs: array::Array<ZmmPack>,
+    unpacks: array::Array<ZmmUnpack>,
+}
+
+fn zmm_empty_plan(var mem_r: mem::Region) -> ZmmWidenPlan {
+    var insts = array::new<MInst>(var mem_r);
+    var packs = array::new<ZmmPack>(var mem_r);
+    var unpacks = array::new<ZmmUnpack>(var mem_r);
+    return ZmmWidenPlan {
+        ok: false,
+        is_loop: false,
+        block: MBlock {
+            insts: move insts,
+            term: Term::Open,
+            cond: Cond::Eq,
+            treg: reg_none(),
+            succ0: 0 - 1,
+            succ1: 0 - 1,
+            cold: false,
+            loc_id: 0
+        },
+        live_out: 0,
+        packs: move packs,
+        unpacks: move unpacks
+    };
+}
+
+fn (self: Amd) emit_zmm_packs(var mem_r: mem::Region, var out: Out, packs: array::Array<ZmmPack>) -> void {
+    for 0..packs.len() |i| {
+        let p = packs.get_or_panic(i);
+        let dst = self.xmm_number(self.xmm_of(p.dst));
+        let lo = self.xmm_number(self.xmm_of(p.lo));
+        let hi = self.xmm_number(self.xmm_of(p.hi));
+        let op = if p.is_int { 0x3A } else { 0x1A };
+        let name = if p.is_int { "vinserti64x4" } else { "vinsertf64x4" };
+        out.obj.x86_evex_rr_imm(var mem_r, 3, 1, 2, true, op, dst, lo, hi, 1, name);
+    }
+    return;
+}
+
+fn (self: Amd) emit_zmm_unpacks(var mem_r: mem::Region, var out: Out, unpacks: array::Array<ZmmUnpack>) -> void {
+    for 0..unpacks.len() |i| {
+        let u = unpacks.get_or_panic(i);
+        let dst = self.xmm_number(self.xmm_of(u.dst));
+        let src = self.xmm_number(self.xmm_of(u.src));
+        let op = if u.is_int { 0x3B } else { 0x1B };
+        let name = if u.is_int { "vextracti64x4" } else { "vextractf64x4" };
+        out.obj.x86_evex_rr_imm(var mem_r, 3, 1, 2, true, op, src, 0, dst, 1, name);
+    }
+    return;
+}
+
+fn zmm_is_valid_reg(reg: i64) -> bool {
+    return reg >= 0 and reg < 64;
+}
+
+fn zmm_is_widenable_bcast(inst: MInst) -> bool {
+    if inst.volatile or !is_float_reg(inst.rd) {
+        return false;
+    }
+    if inst.op == MOp::PackedBroadcastLoad {
+        return inst.vec == 32 and (inst.width == 4 or inst.width == 8) and
+            inst.rn != reg_inarg() and
+            (inst.slot >= 0 or is_zr(inst.rm) or (inst.disp >= 0 and inst.disp <= 3));
+    }
+    if inst.op == MOp::PackedFSplat {
+        return inst.vec == 32 and (inst.width == 4 or inst.width == 8);
+    }
+    if inst.op == MOp::PackedSplat {
+        return inst.vec == 32 and (is_zr(inst.rn) or inst.width == 4 or inst.width == 8);
+    }
+    if inst.op == MOp::PackedZero {
+        return inst.width == 32;
+    }
+    return false;
+}
+
+fn zmm_is_widenable_ibin(inst: MInst) -> bool {
+    if inst.op != MOp::PackedIBin or inst.vec != 32 {
+        return false;
+    }
+    if inst.imm == packed_and() or inst.imm == packed_or() or inst.imm == packed_xor() or inst.imm == packed_andnot() {
+        return true;
+    }
+    if (inst.imm == packed_add() or inst.imm == packed_sub()) and (inst.width == 4 or inst.width == 8) {
+        return true;
+    }
+    return inst.imm == packed_mul() and inst.width == 4;
+}
+
+fn zmm_inst_blocked(inst: MInst) -> bool {
+    if inst.volatile {
+        return true;
+    }
+    let t = mop_traits(inst.op);
+    if t.is_barrier_or_call {
+        return true;
+    }
+    if t.reg_reads == MRegReads::AtomicSpecial or t.reg_reads == MRegReads::ParCopySpecial {
+        return true;
+    }
+    return match inst.op {
+        CopyToFrame => true,
+        FArg => true,
+        FRet => true,
+        FCmp => true,
+        AddCarryOut => true,
+        AddCarryVal => true,
+        SubBorrowOut => true,
+        SubBorrowVal => true,
+        CSet => true,
+        SDiv => true,
+        UDiv => true,
+        SMulH => true,
+        UMulH => true,
+        _ => false,
+    };
+}
+
+fn zmm_mem_disjoint(
+    a: MInst,
+    b: MInst,
+    a_src_rn: i64,
+    a_src_rm: i64,
+    b_src_rn: i64,
+    b_src_rm: i64,
+    escaped_slots: array::Array<bool>
+) -> bool {
+    let a_frame = a.rn == reg_frame() and a.slot >= 0 and a.slot < escaped_slots.len() and
+        !escaped_slots.get_or_panic(a.slot) and is_zr(a.rm);
+    let b_frame = b.rn == reg_frame() and b.slot >= 0 and b.slot < escaped_slots.len() and
+        !escaped_slots.get_or_panic(b.slot) and is_zr(b.rm);
+    if a_frame != b_frame {
+        return true;
+    }
+    if a_frame and b_frame {
+        if a.slot != b.slot {
+            return true;
+        }
+        return a.width > 0 and b.width > 0 and (a.imm + a.width <= b.imm or b.imm + b.width <= a.imm);
+    }
+    if (a.op != MOp::PackedLoad and a.op != MOp::PackedStore) or
+        (b.op != MOp::PackedLoad and b.op != MOp::PackedStore) {
+        return false;
+    }
+    if a.rn != b.rn or a.rm != b.rm or a.slot != b.slot or a.disp != b.disp {
+        return false;
+    }
+    if a_src_rn != b_src_rn {
+        return false;
+    }
+    if a.slot < 0 and !is_zr(a.rm) and a_src_rm != b_src_rm {
+        return false;
+    }
+    return a.width > 0 and b.width > 0 and (a.imm + a.width <= b.imm or b.imm + b.width <= a.imm);
+}
+
+fn zmm_mem_pair_ok(
+    amd: Amd,
+    func: MFunction,
+    block: MBlock,
+    i: i64,
+    j: i64,
+    src_rn: [128]i64,
+    src_rm: [128]i64,
+    escaped_slots: array::Array<bool>
+) -> bool {
+    let a = block.insts.get_or_panic(i);
+    let b = block.insts.get_or_panic(j);
+    if a.op != b.op or a.width != 32 or b.width != 32 or a.vec != b.vec or a.volatile or b.volatile {
+        return false;
+    }
+    if a.rn == reg_inarg() or a.slot != b.slot or a.rn != b.rn or a.rm != b.rm or a.disp != b.disp {
+        return false;
+    }
+    if src_rn[i] != src_rn[j] {
+        return false;
+    }
+    if a.slot < 0 and !is_zr(a.rm) {
+        if src_rm[i] != src_rm[j] or a.disp < 0 or a.disp > 3 {
+            return false;
+        }
+    }
+    if b.imm != a.imm + 32 {
+        return false;
+    }
+    let at_a = amd.packed_mem(func, a);
+    let at_b = amd.packed_mem(func, b);
+    if !fits_i32(at_a.disp) or !fits_i32(at_b.disp) or at_b.disp != at_a.disp + 32 {
+        return false;
+    }
+    if a.op == MOp::PackedLoad {
+        for i + 1..j |k| {
+            let mid = block.insts.get_or_panic(k);
+            if mop_traits(mid.op).writes_mem {
+                if !zmm_mem_disjoint(mid, b, src_rn[k], src_rm[k], src_rn[j], src_rm[j], escaped_slots) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    for i + 1..j |k| {
+        let mid = block.insts.get_or_panic(k);
+        let mt = mop_traits(mid.op);
+        if mt.reads_mem or mt.writes_mem {
+            if !zmm_mem_disjoint(a, mid, src_rn[i], src_rm[i], src_rn[k], src_rm[k], escaped_slots) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn zmm_op_pair_kind(
+    v_lo: i64,
+    v_hi: i64,
+    is_loop: bool,
+    block: MBlock,
+    mate: [128]i64,
+    is_lo: [128]bool,
+    written_in_block: [64]bool,
+    acc_partner: [64]i64,
+    acc_is_lo: [64]bool
+) -> i64 {
+    if v_lo >= 0 and v_hi >= 0 {
+        if mate[v_lo] == v_hi and is_lo[v_lo] {
+            return 1;
+        }
+        if v_lo == v_hi and zmm_is_widenable_bcast(block.insts.get_or_panic(v_lo)) {
+            return 2;
+        }
+        return 0;
+    }
+    if is_loop and v_lo < 0 and v_hi < 0 and v_lo > 0 - 100 and v_hi > 0 - 100 {
+        let rl = 0 - v_lo - 1;
+        let rh = 0 - v_hi - 1;
+        if !is_float_reg(rl) or !is_float_reg(rh) {
+            return 0;
+        }
+        if rl == rh {
+            if !written_in_block[rl] {
+                return 3;
+            }
+            return 0;
+        }
+        if written_in_block[rl] and written_in_block[rh] {
+            let ok_l = acc_partner[rl] < 0 or (acc_partner[rl] == rh and acc_is_lo[rl]);
+            let ok_h = acc_partner[rh] < 0 or (acc_partner[rh] == rl and !acc_is_lo[rh]);
+            if ok_l and ok_h {
+                return 4;
+            }
+        }
+    }
+    return 0;
+}
+
+fn zmm_inst_reads_val(inst: MInst, idx: i64, val: i64, src_rn: [128]i64, src_rm: [128]i64, src_ra: [128]i64, src_rd_in: [128]i64) -> bool {
+    let t = mop_traits(inst.op);
+    return match t.reg_reads {
+        None => false,
+        Rn => src_rn[idx] == val,
+        RnRm => src_rn[idx] == val or src_rm[idx] == val,
+        RnRmRa => src_rn[idx] == val or src_rm[idx] == val or src_ra[idx] == val,
+        RnRmRaRx => src_rn[idx] == val or src_rm[idx] == val or src_ra[idx] == val,
+        RdRn => src_rd_in[idx] == val or src_rn[idx] == val,
+        RdRnRm => src_rd_in[idx] == val or src_rn[idx] == val or src_rm[idx] == val,
+        AtomicSpecial => true,
+        ParCopySpecial => true,
+    };
+}
+
+fn zmm_pick_free_reg(amd: Amd, var forbidden: i64) -> i64 {
+    for 32..64 |r| {
+        if (forbidden & reg_bit(r)) != 0 {
+            continue;
+        }
+        let x = amd.xmm_of(r);
+        if x == 14 or x == 15 {
+            continue;
+        }
+        let xn = amd.xmm_number(x);
+        if amd.windows and xn >= 6 and xn <= 15 {
+            continue;
+        }
+        forbidden = forbidden | reg_bit(r);
+        return r;
+    }
+    return 0 - 1;
+}
+
+fn zmm_resolve_reg(
+    v_lo: i64,
+    v_hi: i64,
+    block: MBlock,
+    mate: [128]i64,
+    is_lo: [128]bool,
+    bcast_widened: [128]bool,
+    z_reg: [128]i64,
+    inv_zmm: [64]i64
+) -> i64 {
+    if v_lo >= 0 and v_hi >= 0 {
+        if mate[v_lo] == v_hi and is_lo[v_lo] {
+            return z_reg[v_lo];
+        }
+        if v_lo == v_hi and bcast_widened[v_lo] {
+            return block.insts.get_or_panic(v_lo).rd;
+        }
+        return 0 - 1;
+    }
+    if v_lo < 0 and v_hi < 0 and v_lo > 0 - 100 and v_hi > 0 - 100 {
+        let rl = 0 - v_lo - 1;
+        let rh = 0 - v_hi - 1;
+        if rl == rh {
+            return inv_zmm[rl];
+        }
+        return rl;
+    }
+    return 0 - 1;
+}
+
+fn zmm_expected_sym(v_lo: i64, v_hi: i64, mate: [128]i64, is_lo: [128]bool, bcast_widened: [128]bool) -> i64 {
+    if v_lo >= 0 and v_hi >= 0 {
+        if mate[v_lo] == v_hi and is_lo[v_lo] {
+            return v_lo;
+        }
+        if v_lo == v_hi and bcast_widened[v_lo] {
+            return v_lo;
+        }
+        return 0 - 9999;
+    }
+    if v_lo < 0 and v_hi < 0 and v_lo > 0 - 100 and v_hi > 0 - 100 {
+        let rl = 0 - v_lo - 1;
+        let rh = 0 - v_hi - 1;
+        if rl == rh {
+            return 10000 + rl;
+        }
+        return 20000 + rl;
+    }
+    return 0 - 9999;
+}
+
+fn zmm_widen_block(
+    var mem_r: mem::Region,
+    amd: Amd,
+    func: MFunction,
+    block: MBlock,
+    block_id: i64,
+    live_in_mask: i64,
+    live_out: i64,
+    escaped_slots: array::Array<bool>
+) -> ZmmWidenPlan {
+    let n = block.insts.len();
+    if n < 4 or n > 128 {
+        return zmm_empty_plan(var mem_r);
+    }
+    var ymm_ops = 0;
+    for 0..n |i| {
+        let inst = block.insts.get_or_panic(i);
+        if zmm_inst_blocked(inst) {
+            return zmm_empty_plan(var mem_r);
+        }
+        if (inst.op == MOp::PackedLoad or inst.op == MOp::PackedStore or
+            inst.op == MOp::PackedFBin or inst.op == MOp::PackedFMAdd or inst.op == MOp::PackedFSqrt) and
+            inst.width == 32 {
+            ymm_ops = ymm_ops + 1;
+        } else if zmm_is_widenable_ibin(inst) {
+            ymm_ops = ymm_ops + 1;
+        }
+    }
+    if ymm_ops < 2 {
+        return zmm_empty_plan(var mem_r);
+    }
+    var check_restore = array::new<i64>(var mem_r);
+    var check_wrap = array::new<bool>(var mem_r);
+    var check_reads = array::new<i64>(var mem_r);
+    if plan_flags(var mem_r, block, func.copies, var check_restore, var check_wrap, var check_reads) {
+        return zmm_empty_plan(var mem_r);
+    }
+    for 0..n |i| {
+        if check_restore.get_or_panic(i) >= 0 or check_wrap.get_or_panic(i) {
+            return zmm_empty_plan(var mem_r);
+        }
+    }
+    if check_restore.get_or_panic(n) >= 0 {
+        return zmm_empty_plan(var mem_r);
+    }
+    let is_loop = block.term == Term::Flags and
+        ((block.succ0 == block_id and block.succ1 != block_id) or
+        (block.succ1 == block_id and block.succ0 != block_id));
+
+    var cur_def = [64]i64{};
+    var written_in_block = [64]bool{};
+    var live_in_read = [64]bool{};
+    var touched_mask = 0;
+    for 0..64 |r| {
+        cur_def[r] = 0 - r - 1;
+        written_in_block[r] = false;
+        live_in_read[r] = false;
+    }
+    var src_rn = [128]i64{};
+    var src_rm = [128]i64{};
+    var src_ra = [128]i64{};
+    var src_rd_in = [128]i64{};
+    for 0..n |i| {
+        src_rn[i] = 0 - 1000;
+        src_rm[i] = 0 - 1000;
+        src_ra[i] = 0 - 1000;
+        src_rd_in[i] = 0 - 1000;
+        let inst = block.insts.get_or_panic(i);
+        let t = mop_traits(inst.op);
+        let rr = t.reg_reads;
+        if rr == MRegReads::Rn or rr == MRegReads::RnRm or rr == MRegReads::RnRmRa or rr == MRegReads::RnRmRaRx or rr == MRegReads::RdRn or rr == MRegReads::RdRnRm {
+            if zmm_is_valid_reg(inst.rn) {
+                src_rn[i] = cur_def[inst.rn];
+                touched_mask = touched_mask | reg_bit(inst.rn);
+                if src_rn[i] < 0 {
+                    live_in_read[inst.rn] = true;
+                }
+            }
+        }
+        if rr == MRegReads::RnRm or rr == MRegReads::RnRmRa or rr == MRegReads::RnRmRaRx or rr == MRegReads::RdRnRm {
+            if zmm_is_valid_reg(inst.rm) {
+                src_rm[i] = cur_def[inst.rm];
+                touched_mask = touched_mask | reg_bit(inst.rm);
+                if src_rm[i] < 0 {
+                    live_in_read[inst.rm] = true;
+                }
+            }
+        }
+        if rr == MRegReads::RnRmRa or rr == MRegReads::RnRmRaRx {
+            if zmm_is_valid_reg(inst.ra) {
+                src_ra[i] = cur_def[inst.ra];
+                touched_mask = touched_mask | reg_bit(inst.ra);
+                if src_ra[i] < 0 {
+                    live_in_read[inst.ra] = true;
+                }
+            }
+        }
+        if rr == MRegReads::RdRn or rr == MRegReads::RdRnRm {
+            if zmm_is_valid_reg(inst.rd) {
+                src_rd_in[i] = cur_def[inst.rd];
+                touched_mask = touched_mask | reg_bit(inst.rd);
+                if src_rd_in[i] < 0 {
+                    live_in_read[inst.rd] = true;
+                }
+            }
+        }
+        if t.writes_rd and zmm_is_valid_reg(inst.rd) {
+            cur_def[inst.rd] = i;
+            written_in_block[inst.rd] = true;
+            touched_mask = touched_mask | reg_bit(inst.rd);
+        }
+    }
+
+    var mate = [128]i64{};
+    var is_lo = [128]bool{};
+    var bcast_widened = [128]bool{};
+    for 0..n |i| {
+        mate[i] = 0 - 1;
+        is_lo[i] = false;
+        bcast_widened[i] = false;
+    }
+    var acc_partner = [64]i64{};
+    var acc_is_lo = [64]bool{};
+    var inv_used = [64]bool{};
+    for 0..64 |r| {
+        acc_partner[r] = 0 - 1;
+        acc_is_lo[r] = false;
+        inv_used[r] = false;
+    }
+
+    for 0..n |i| {
+        if mate[i] >= 0 {
+            continue;
+        }
+        let a = block.insts.get_or_panic(i);
+        if a.op != MOp::PackedLoad or a.width != 32 or !is_float_reg(a.rd) {
+            continue;
+        }
+        for i + 1..n |j| {
+            if mate[j] >= 0 {
+                continue;
+            }
+            let b = block.insts.get_or_panic(j);
+            if b.op == MOp::PackedLoad and is_float_reg(b.rd) and
+                zmm_mem_pair_ok(amd, func, block, i, j, src_rn, src_rm, escaped_slots) {
+                mate[i] = j;
+                mate[j] = i;
+                is_lo[i] = true;
+                break;
+            }
+        }
+    }
+
+    var grew = true;
+    while grew {
+        grew = false;
+        for 0..n |i| {
+            if mate[i] >= 0 {
+                continue;
+            }
+            let a = block.insts.get_or_panic(i);
+            let is_fma = a.op == MOp::PackedFMAdd and a.width == 32 and (a.vec == 4 or a.vec == 8) and a.rm != reg_frame();
+            let is_fbin = a.op == MOp::PackedFBin and a.width == 32 and (a.vec == 4 or a.vec == 8);
+            let is_fsqrt = a.op == MOp::PackedFSqrt and a.width == 32 and (a.vec == 4 or a.vec == 8);
+            let is_ibin = zmm_is_widenable_ibin(a);
+            let is_store = a.op == MOp::PackedStore and a.width == 32 and is_float_reg(a.rd);
+            if !is_fma and !is_fbin and !is_fsqrt and !is_ibin and !is_store {
+                continue;
+            }
+            for i + 1..n |j| {
+                if mate[j] >= 0 {
+                    continue;
+                }
+                let b = block.insts.get_or_panic(j);
+                if a.op != b.op or a.width != b.width or a.vec != b.vec {
+                    continue;
+                }
+                if is_fma {
+                    if b.rm == reg_frame() or !is_float_reg(a.rd) or !is_float_reg(b.rd) {
+                        continue;
+                    }
+                    let k1 = zmm_op_pair_kind(src_rn[i], src_rn[j], is_loop, block, mate, is_lo, written_in_block, acc_partner, acc_is_lo);
+                    let k2 = zmm_op_pair_kind(src_rm[i], src_rm[j], is_loop, block, mate, is_lo, written_in_block, acc_partner, acc_is_lo);
+                    let k3 = zmm_op_pair_kind(src_ra[i], src_ra[j], is_loop, block, mate, is_lo, written_in_block, acc_partner, acc_is_lo);
+                    if k1 == 0 or k2 == 0 or k3 == 0 or (k1 != 1 and k2 != 1 and k3 != 1) {
+                        continue;
+                    }
+                    mate[i] = j;
+                    mate[j] = i;
+                    is_lo[i] = true;
+                    if k1 == 4 {
+                        let rl = 0 - src_rn[i] - 1;
+                        let rh = 0 - src_rn[j] - 1;
+                        acc_partner[rl] = rh;
+                        acc_is_lo[rl] = true;
+                        acc_partner[rh] = rl;
+                        acc_is_lo[rh] = false;
+                    }
+                    if k2 == 4 {
+                        let rl = 0 - src_rm[i] - 1;
+                        let rh = 0 - src_rm[j] - 1;
+                        acc_partner[rl] = rh;
+                        acc_is_lo[rl] = true;
+                        acc_partner[rh] = rl;
+                        acc_is_lo[rh] = false;
+                    }
+                    if k3 == 4 {
+                        let rl = 0 - src_ra[i] - 1;
+                        let rh = 0 - src_ra[j] - 1;
+                        acc_partner[rl] = rh;
+                        acc_is_lo[rl] = true;
+                        acc_partner[rh] = rl;
+                        acc_is_lo[rh] = false;
+                    }
+                    grew = true;
+                    break;
+                }
+                if is_fbin or is_ibin {
+                    if a.imm != b.imm or !is_float_reg(a.rd) or !is_float_reg(b.rd) {
+                        continue;
+                    }
+                    let k1 = zmm_op_pair_kind(src_rn[i], src_rn[j], is_loop, block, mate, is_lo, written_in_block, acc_partner, acc_is_lo);
+                    let k2 = zmm_op_pair_kind(src_rm[i], src_rm[j], is_loop, block, mate, is_lo, written_in_block, acc_partner, acc_is_lo);
+                    if k1 == 0 or k2 == 0 or (k1 != 1 and k2 != 1) {
+                        continue;
+                    }
+                    mate[i] = j;
+                    mate[j] = i;
+                    is_lo[i] = true;
+                    if k1 == 4 {
+                        let rl = 0 - src_rn[i] - 1;
+                        let rh = 0 - src_rn[j] - 1;
+                        acc_partner[rl] = rh;
+                        acc_is_lo[rl] = true;
+                        acc_partner[rh] = rl;
+                        acc_is_lo[rh] = false;
+                    }
+                    if k2 == 4 {
+                        let rl = 0 - src_rm[i] - 1;
+                        let rh = 0 - src_rm[j] - 1;
+                        acc_partner[rl] = rh;
+                        acc_is_lo[rl] = true;
+                        acc_partner[rh] = rl;
+                        acc_is_lo[rh] = false;
+                    }
+                    grew = true;
+                    break;
+                }
+                if is_fsqrt {
+                    if !is_float_reg(a.rd) or !is_float_reg(b.rd) {
+                        continue;
+                    }
+                    let k1 = zmm_op_pair_kind(src_rn[i], src_rn[j], is_loop, block, mate, is_lo, written_in_block, acc_partner, acc_is_lo);
+                    if k1 != 1 {
+                        continue;
+                    }
+                    mate[i] = j;
+                    mate[j] = i;
+                    is_lo[i] = true;
+                    grew = true;
+                    break;
+                }
+                if is_store {
+                    if !is_float_reg(b.rd) or !zmm_mem_pair_ok(amd, func, block, i, j, src_rn, src_rm, escaped_slots) {
+                        continue;
+                    }
+                    let k1 = zmm_op_pair_kind(src_rd_in[i], src_rd_in[j], is_loop, block, mate, is_lo, written_in_block, acc_partner, acc_is_lo);
+                    if k1 == 0 {
+                        continue;
+                    }
+                    mate[i] = j;
+                    mate[j] = i;
+                    is_lo[i] = true;
+                    if k1 == 4 {
+                        let rl = 0 - src_rd_in[i] - 1;
+                        let rh = 0 - src_rd_in[j] - 1;
+                        acc_partner[rl] = rh;
+                        acc_is_lo[rl] = true;
+                        acc_partner[rh] = rl;
+                        acc_is_lo[rh] = false;
+                    }
+                    grew = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    var pruned = true;
+    while pruned {
+        pruned = false;
+        for 0..n |i| {
+            bcast_widened[i] = false;
+        }
+        for 0..64 |r| {
+            acc_partner[r] = 0 - 1;
+            acc_is_lo[r] = false;
+            inv_used[r] = false;
+        }
+        var acc_conflict = false;
+        for 0..n |i| {
+            if !is_lo[i] {
+                continue;
+            }
+            let j = mate[i];
+            let a = block.insts.get_or_panic(i);
+            let b = block.insts.get_or_panic(j);
+            var pair_ok = true;
+            if a.op == MOp::PackedFMAdd or a.op == MOp::PackedFBin or a.op == MOp::PackedIBin or a.op == MOp::PackedFSqrt or a.op == MOp::PackedStore {
+                var olo = [3]i64{};
+                var ohi = [3]i64{};
+                var ocnt = 0;
+                if a.op == MOp::PackedStore {
+                    olo[0] = src_rd_in[i];
+                    ohi[0] = src_rd_in[j];
+                    ocnt = 1;
+                } else if a.op == MOp::PackedFSqrt {
+                    olo[0] = src_rn[i];
+                    ohi[0] = src_rn[j];
+                    ocnt = 1;
+                } else if a.op == MOp::PackedFMAdd {
+                    olo[0] = src_rn[i];
+                    ohi[0] = src_rn[j];
+                    olo[1] = src_rm[i];
+                    ohi[1] = src_rm[j];
+                    olo[2] = src_ra[i];
+                    ohi[2] = src_ra[j];
+                    ocnt = 3;
+                } else {
+                    olo[0] = src_rn[i];
+                    ohi[0] = src_rn[j];
+                    olo[1] = src_rm[i];
+                    ohi[1] = src_rm[j];
+                    ocnt = 2;
+                }
+                for 0..ocnt |oi| {
+                    let vl = olo[oi];
+                    let vh = ohi[oi];
+                    let k = zmm_op_pair_kind(vl, vh, is_loop, block, mate, is_lo, written_in_block, acc_partner, acc_is_lo);
+                    if k == 0 {
+                        pair_ok = false;
+                    } else if k == 2 {
+                        bcast_widened[vl] = true;
+                    } else if k == 3 {
+                        inv_used[0 - vl - 1] = true;
+                    } else if k == 4 {
+                        let rl = 0 - vl - 1;
+                        let rh = 0 - vh - 1;
+                        if (acc_partner[rl] >= 0 and (acc_partner[rl] != rh or !acc_is_lo[rl])) or
+                            (acc_partner[rh] >= 0 and (acc_partner[rh] != rl or acc_is_lo[rh])) {
+                            pair_ok = false;
+                        } else {
+                            acc_partner[rl] = rh;
+                            acc_is_lo[rl] = true;
+                            acc_partner[rh] = rl;
+                            acc_is_lo[rh] = false;
+                        }
+                    }
+                }
+            }
+            if pair_ok and a.op != MOp::PackedStore {
+                for 0..n |u| {
+                    if mate[u] >= 0 {
+                        continue;
+                    }
+                    let uinst = block.insts.get_or_panic(u);
+                    if zmm_inst_reads_val(uinst, u, i, src_rn, src_rm, src_ra, src_rd_in) or
+                        zmm_inst_reads_val(uinst, u, j, src_rn, src_rm, src_ra, src_rd_in) {
+                        pair_ok = false;
+                        break;
+                    }
+                }
+            }
+            if pair_ok and a.op != MOp::PackedStore {
+                let lo_final = cur_def[a.rd] == i and ((live_out & reg_bit(a.rd)) != 0 or (is_loop and live_in_read[a.rd]));
+                let hi_final = cur_def[b.rd] == j and ((live_out & reg_bit(b.rd)) != 0 or (is_loop and live_in_read[b.rd]));
+                if lo_final or hi_final {
+                    if !is_loop or a.rd == b.rd or cur_def[a.rd] != i or cur_def[b.rd] != j {
+                        pair_ok = false;
+                    } else if (acc_partner[a.rd] >= 0 and (acc_partner[a.rd] != b.rd or !acc_is_lo[a.rd])) or
+                        (acc_partner[b.rd] >= 0 and (acc_partner[b.rd] != a.rd or acc_is_lo[b.rd])) {
+                        pair_ok = false;
+                    } else {
+                        acc_partner[a.rd] = b.rd;
+                        acc_is_lo[a.rd] = true;
+                        acc_partner[b.rd] = a.rd;
+                        acc_is_lo[b.rd] = false;
+                    }
+                }
+            }
+            if !pair_ok {
+                mate[i] = 0 - 1;
+                mate[j] = 0 - 1;
+                is_lo[i] = false;
+                pruned = true;
+            }
+        }
+        if pruned {
+            continue;
+        }
+        for 0..n |b_idx| {
+            if !bcast_widened[b_idx] {
+                continue;
+            }
+            var bad_bcast = false;
+            if mate[b_idx] >= 0 {
+                bad_bcast = true;
+            }
+            let binst = block.insts.get_or_panic(b_idx);
+            if cur_def[binst.rd] == b_idx and ((live_out & reg_bit(binst.rd)) != 0 or (is_loop and live_in_read[binst.rd])) {
+                bad_bcast = true;
+            }
+            for 0..n |u| {
+                if mate[u] >= 0 {
+                    continue;
+                }
+                let uinst = block.insts.get_or_panic(u);
+                if zmm_inst_reads_val(uinst, u, b_idx, src_rn, src_rm, src_ra, src_rd_in) {
+                    bad_bcast = true;
+                    break;
+                }
+            }
+            if bad_bcast {
+                for 0..n |i| {
+                    if !is_lo[i] {
+                        continue;
+                    }
+                    let j = mate[i];
+                    if src_rn[i] == b_idx or src_rm[i] == b_idx or src_ra[i] == b_idx or src_rd_in[i] == b_idx {
+                        mate[i] = 0 - 1;
+                        mate[j] = 0 - 1;
+                        is_lo[i] = false;
+                        pruned = true;
+                    }
+                }
+            }
+        }
+        if pruned {
+            continue;
+        }
+        for 0..64 |r| {
+            if acc_partner[r] < 0 or !acc_is_lo[r] {
+                continue;
+            }
+            let rh = acc_partner[r];
+            var bad_acc = false;
+            if inv_used[r] or inv_used[rh] or cur_def[r] < 0 or cur_def[rh] < 0 or
+                mate[cur_def[r]] != cur_def[rh] or !is_lo[cur_def[r]] {
+                bad_acc = true;
+            }
+            if !bad_acc {
+                let v_rl = 0 - r - 1;
+                let v_rh = 0 - rh - 1;
+                for 0..n |u| {
+                    if mate[u] >= 0 {
+                        continue;
+                    }
+                    let uinst = block.insts.get_or_panic(u);
+                    if zmm_inst_reads_val(uinst, u, v_rl, src_rn, src_rm, src_ra, src_rd_in) or
+                        zmm_inst_reads_val(uinst, u, v_rh, src_rn, src_rm, src_ra, src_rd_in) or
+                        (writes_rd(uinst.op) and (uinst.rd == r or uinst.rd == rh)) {
+                        bad_acc = true;
+                        break;
+                    }
+                }
+            }
+            if bad_acc {
+                acc_conflict = true;
+                for 0..n |i| {
+                    if !is_lo[i] {
+                        continue;
+                    }
+                    let j = mate[i];
+                    let ai = block.insts.get_or_panic(i);
+                    let aj = block.insts.get_or_panic(j);
+                    let touches = (writes_rd(ai.op) and (ai.rd == r or ai.rd == rh)) or
+                        (writes_rd(aj.op) and (aj.rd == r or aj.rd == rh)) or
+                        src_rn[i] == 0 - r - 1 or src_rm[i] == 0 - r - 1 or src_ra[i] == 0 - r - 1 or src_rd_in[i] == 0 - r - 1 or
+                        src_rn[j] == 0 - rh - 1 or src_rm[j] == 0 - rh - 1 or src_ra[j] == 0 - rh - 1 or src_rd_in[j] == 0 - rh - 1;
+                    if touches {
+                        mate[i] = 0 - 1;
+                        mate[j] = 0 - 1;
+                        is_lo[i] = false;
+                        pruned = true;
+                    }
+                }
+            }
+        }
+        if acc_conflict and !pruned {
+            return zmm_empty_plan(var mem_r);
+        }
+    }
+
+    var pair_count = 0;
+    for 0..n |i| {
+        if is_lo[i] {
+            pair_count = pair_count + 1;
+        }
+    }
+    if pair_count == 0 or (is_loop and pair_count < 2) {
+        return zmm_empty_plan(var mem_r);
+    }
+
+    var forbidden = live_in_mask | live_out | touched_mask;
+    var inv_zmm = [64]i64{};
+    for 0..64 |r| {
+        inv_zmm[r] = 0 - 1;
+        if inv_used[r] {
+            let free_r = zmm_pick_free_reg(amd, var forbidden);
+            if free_r < 0 {
+                return zmm_empty_plan(var mem_r);
+            }
+            inv_zmm[r] = free_r;
+        }
+    }
+
+    var z_reg = [128]i64{};
+    var place_at = [128]i64{};
+    for 0..n |i| {
+        z_reg[i] = 0 - 1;
+        place_at[i] = 0 - 1;
+    }
+    for 0..n |i| {
+        if mate[i] < 0 {
+            place_at[i] = i;
+            continue;
+        }
+        if !is_lo[i] {
+            continue;
+        }
+        let j = mate[i];
+        let a = block.insts.get_or_panic(i);
+        if a.op == MOp::PackedLoad {
+            z_reg[i] = a.rd;
+            place_at[i] = i;
+        } else if a.op == MOp::PackedStore {
+            place_at[i] = j;
+        } else {
+            z_reg[i] = a.rd;
+            var max_op = 0 - 1;
+            if src_rn[i] >= 0 and place_at[src_rn[i]] > max_op {
+                max_op = place_at[src_rn[i]];
+            }
+            if (a.op == MOp::PackedFMAdd or a.op == MOp::PackedFBin or a.op == MOp::PackedIBin) and
+                src_rm[i] >= 0 and place_at[src_rm[i]] > max_op {
+                max_op = place_at[src_rm[i]];
+            }
+            if a.op == MOp::PackedFMAdd and src_ra[i] >= 0 and place_at[src_ra[i]] > max_op {
+                max_op = place_at[src_ra[i]];
+            }
+            if max_op < i {
+                place_at[i] = i;
+            } else if max_op < j {
+                place_at[i] = j;
+            } else {
+                return zmm_empty_plan(var mem_r);
+            }
+        }
+    }
+
+    var w_insts = array::with_capacity<MInst>(var mem_r, n);
+    var w_orig = [128]i64{};
+    var w_len = 0;
+    for 0..n |pos| {
+        for 0..n |i| {
+            if place_at[i] != pos {
+                continue;
+            }
+            var w_inst = block.insts.get_or_panic(i);
+            if is_lo[i] {
+                let j = mate[i];
+                if w_inst.op == MOp::PackedLoad {
+                    w_inst.width = 64;
+                    w_inst.rd = z_reg[i];
+                } else if w_inst.op == MOp::PackedStore {
+                    let r_val = zmm_resolve_reg(src_rd_in[i], src_rd_in[j], block, mate, is_lo, bcast_widened, z_reg, inv_zmm);
+                    if r_val < 0 {
+                        return zmm_empty_plan(var mem_r);
+                    }
+                    w_inst.width = 64;
+                    w_inst.rd = r_val;
+                } else if w_inst.op == MOp::PackedFMAdd {
+                    let r1 = zmm_resolve_reg(src_rn[i], src_rn[j], block, mate, is_lo, bcast_widened, z_reg, inv_zmm);
+                    let r2 = zmm_resolve_reg(src_rm[i], src_rm[j], block, mate, is_lo, bcast_widened, z_reg, inv_zmm);
+                    let r3 = zmm_resolve_reg(src_ra[i], src_ra[j], block, mate, is_lo, bcast_widened, z_reg, inv_zmm);
+                    if r1 < 0 or r2 < 0 or r3 < 0 {
+                        return zmm_empty_plan(var mem_r);
+                    }
+                    w_inst.width = 64;
+                    w_inst.rd = z_reg[i];
+                    w_inst.rn = r1;
+                    w_inst.rm = r2;
+                    w_inst.ra = r3;
+                } else if w_inst.op == MOp::PackedFBin {
+                    let r1 = zmm_resolve_reg(src_rn[i], src_rn[j], block, mate, is_lo, bcast_widened, z_reg, inv_zmm);
+                    let r2 = zmm_resolve_reg(src_rm[i], src_rm[j], block, mate, is_lo, bcast_widened, z_reg, inv_zmm);
+                    if r1 < 0 or r2 < 0 {
+                        return zmm_empty_plan(var mem_r);
+                    }
+                    w_inst.width = 64;
+                    w_inst.rd = z_reg[i];
+                    w_inst.rn = r1;
+                    w_inst.rm = r2;
+                } else if w_inst.op == MOp::PackedFSqrt {
+                    let r1 = zmm_resolve_reg(src_rn[i], src_rn[j], block, mate, is_lo, bcast_widened, z_reg, inv_zmm);
+                    if r1 < 0 {
+                        return zmm_empty_plan(var mem_r);
+                    }
+                    w_inst.width = 64;
+                    w_inst.rd = z_reg[i];
+                    w_inst.rn = r1;
+                } else if w_inst.op == MOp::PackedIBin {
+                    let r1 = zmm_resolve_reg(src_rn[i], src_rn[j], block, mate, is_lo, bcast_widened, z_reg, inv_zmm);
+                    let r2 = zmm_resolve_reg(src_rm[i], src_rm[j], block, mate, is_lo, bcast_widened, z_reg, inv_zmm);
+                    if r1 < 0 or r2 < 0 {
+                        return zmm_empty_plan(var mem_r);
+                    }
+                    w_inst.vec = 64;
+                    w_inst.rd = z_reg[i];
+                    w_inst.rn = r1;
+                    w_inst.rm = r2;
+                }
+            } else if bcast_widened[i] {
+                if w_inst.op == MOp::PackedZero {
+                    w_inst.width = 64;
+                } else {
+                    w_inst.vec = 64;
+                }
+            }
+            w_insts.push(var mem_r, w_inst);
+            w_orig[w_len] = i;
+            w_len = w_len + 1;
+        }
+    }
+
+    var sym = [64]i64{};
+    for 0..64 |r| {
+        sym[r] = 0 - r - 1;
+    }
+    for 0..64 |r| {
+        if inv_used[r] {
+            sym[inv_zmm[r]] = 10000 + r;
+        }
+        if acc_partner[r] >= 0 {
+            if acc_is_lo[r] {
+                sym[r] = 20000 + r;
+            } else {
+                sym[r] = 0 - 9999;
+            }
+        }
+    }
+    for 0..w_len |wi| {
+        let inst = w_insts.get_or_panic(wi);
+        let oi = w_orig[wi];
+        let t = mop_traits(inst.op);
+        if is_lo[oi] {
+            let oj = mate[oi];
+            if inst.op == MOp::PackedLoad {
+                if zmm_is_valid_reg(inst.rn) and sym[inst.rn] != src_rn[oi] {
+                    return zmm_empty_plan(var mem_r);
+                }
+                if inst.slot < 0 and zmm_is_valid_reg(inst.rm) and sym[inst.rm] != src_rm[oi] {
+                    return zmm_empty_plan(var mem_r);
+                }
+                sym[inst.rd] = oi;
+            } else if inst.op == MOp::PackedStore {
+                if zmm_is_valid_reg(inst.rn) and sym[inst.rn] != src_rn[oi] {
+                    return zmm_empty_plan(var mem_r);
+                }
+                if inst.slot < 0 and zmm_is_valid_reg(inst.rm) and sym[inst.rm] != src_rm[oi] {
+                    return zmm_empty_plan(var mem_r);
+                }
+                if sym[inst.rd] != zmm_expected_sym(src_rd_in[oi], src_rd_in[oj], mate, is_lo, bcast_widened) {
+                    return zmm_empty_plan(var mem_r);
+                }
+            } else if inst.op == MOp::PackedFMAdd {
+                if sym[inst.rn] != zmm_expected_sym(src_rn[oi], src_rn[oj], mate, is_lo, bcast_widened) or
+                    sym[inst.rm] != zmm_expected_sym(src_rm[oi], src_rm[oj], mate, is_lo, bcast_widened) or
+                    sym[inst.ra] != zmm_expected_sym(src_ra[oi], src_ra[oj], mate, is_lo, bcast_widened) {
+                    return zmm_empty_plan(var mem_r);
+                }
+                sym[inst.rd] = oi;
+            } else if inst.op == MOp::PackedFBin or inst.op == MOp::PackedIBin {
+                if sym[inst.rn] != zmm_expected_sym(src_rn[oi], src_rn[oj], mate, is_lo, bcast_widened) or
+                    sym[inst.rm] != zmm_expected_sym(src_rm[oi], src_rm[oj], mate, is_lo, bcast_widened) {
+                    return zmm_empty_plan(var mem_r);
+                }
+                sym[inst.rd] = oi;
+            } else if inst.op == MOp::PackedFSqrt {
+                if sym[inst.rn] != zmm_expected_sym(src_rn[oi], src_rn[oj], mate, is_lo, bcast_widened) {
+                    return zmm_empty_plan(var mem_r);
+                }
+                sym[inst.rd] = oi;
+            }
+        } else {
+            let rr = t.reg_reads;
+            if rr == MRegReads::Rn or rr == MRegReads::RnRm or rr == MRegReads::RnRmRa or rr == MRegReads::RnRmRaRx or rr == MRegReads::RdRn or rr == MRegReads::RdRnRm {
+                if zmm_is_valid_reg(inst.rn) and sym[inst.rn] != src_rn[oi] {
+                    return zmm_empty_plan(var mem_r);
+                }
+            }
+            if rr == MRegReads::RnRm or rr == MRegReads::RnRmRa or rr == MRegReads::RnRmRaRx or rr == MRegReads::RdRnRm {
+                if zmm_is_valid_reg(inst.rm) and sym[inst.rm] != src_rm[oi] {
+                    return zmm_empty_plan(var mem_r);
+                }
+            }
+            if rr == MRegReads::RnRmRa or rr == MRegReads::RnRmRaRx {
+                if zmm_is_valid_reg(inst.ra) and sym[inst.ra] != src_ra[oi] {
+                    return zmm_empty_plan(var mem_r);
+                }
+            }
+            if rr == MRegReads::RdRn or rr == MRegReads::RdRnRm {
+                if zmm_is_valid_reg(inst.rd) and sym[inst.rd] != src_rd_in[oi] {
+                    return zmm_empty_plan(var mem_r);
+                }
+            }
+            if t.writes_rd and zmm_is_valid_reg(inst.rd) {
+                sym[inst.rd] = oi;
+            }
+        }
+    }
+    for 0..64 |r| {
+        if (live_out & reg_bit(r)) != 0 or (is_loop and live_in_read[r]) {
+            if acc_partner[r] >= 0 {
+                if acc_is_lo[r] and sym[r] != cur_def[r] {
+                    return zmm_empty_plan(var mem_r);
+                }
+            } else if inv_used[r] {
+                if sym[r] != 0 - r - 1 or sym[inv_zmm[r]] != 10000 + r {
+                    return zmm_empty_plan(var mem_r);
+                }
+            } else if sym[r] != cur_def[r] {
+                return zmm_empty_plan(var mem_r);
+            }
+        }
+    }
+
+    var packs = array::new<ZmmPack>(var mem_r);
+    var unpacks = array::new<ZmmUnpack>(var mem_r);
+    var widened_live_out = live_out;
+    for 0..64 |r| {
+        if acc_partner[r] >= 0 and acc_is_lo[r] {
+            let rh = acc_partner[r];
+            let is_int = block.insts.get_or_panic(cur_def[r]).op == MOp::PackedIBin;
+            if live_in_read[r] or live_in_read[rh] {
+                packs.push(var mem_r, ZmmPack { dst: r, lo: r, hi: rh, is_int: is_int });
+            }
+            if (live_out & reg_bit(rh)) != 0 {
+                unpacks.push(var mem_r, ZmmUnpack { dst: rh, src: r, is_int: is_int });
+                widened_live_out = (widened_live_out & ~reg_bit(rh)) | reg_bit(r);
+            }
+        }
+    }
+    for 0..64 |r| {
+        if inv_used[r] {
+            packs.push(var mem_r, ZmmPack { dst: inv_zmm[r], lo: r, hi: r, is_int: false });
+            widened_live_out = widened_live_out | reg_bit(inv_zmm[r]);
+        }
+    }
+    return ZmmWidenPlan {
+        ok: true,
+        is_loop: is_loop,
+        block: MBlock {
+            insts: move w_insts,
+            term: block.term,
+            cond: block.cond,
+            treg: block.treg,
+            succ0: block.succ0,
+            succ1: block.succ1,
+            cold: block.cold,
+            loc_id: block.loc_id
+        },
+        live_out: widened_live_out,
+        packs: move packs,
+        unpacks: move unpacks
+    };
 }
