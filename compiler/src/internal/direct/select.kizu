@@ -1620,6 +1620,10 @@ fn select_function_core<collect: bool>(var self: Selector, var mem_r: mem::Regio
         }
     }
     self.place_entry_constants(var mem_r);
+    if !module.debug_info {
+        self.mark_cold_blocks();
+        self.dedup_cold_failures(var mem_r);
+    }
     return verify_mir(var mem_r, self.func, "select_function");
 }
 
@@ -3909,6 +3913,572 @@ pub fn (var self: Selector) mark_cold_blocks() -> void {
     while self.func.blocks.at_mut(index) |block| {
         block.cold = self.cold.get(index) orelse false;
         index = index + 1;
+    }
+    return;
+}
+
+struct ColdFailSite {
+    block: i64,
+    sym: Sym,
+    count: i64,
+    arg_kind: [8]i64,
+    arg_val: [8]i64,
+    dead: bool,
+}
+
+fn cold_arg_slot(arch: Arch, phys: i64, count: i64) -> i64 {
+    var slot = 0;
+    while slot < count {
+        if arg_register(arch, slot) == phys {
+            return slot;
+        }
+        slot = slot + 1;
+    }
+    return 0 - 1;
+}
+
+fn cold_site_hash(site: ColdFailSite) -> i64 {
+    var h = cast<u64>(sym_id(site.sym)) * 0x9e3779b97f4a7c15;
+    h = (h * 1099511628211) ^ cast<u64>(site.count + 2);
+    var s = 0;
+    while s < site.count {
+        h = (h * 1099511628211) ^ cast<u64>(site.arg_kind[s]);
+        h = (h * 1099511628211) ^ cast<u64>(site.arg_val[s]);
+        s = s + 1;
+    }
+    return cast<i64>(h);
+}
+
+fn same_cold_site(a: ColdFailSite, b: ColdFailSite) -> bool {
+    if sym_id(a.sym) != sym_id(b.sym) or a.count != b.count {
+        return false;
+    }
+    var s = 0;
+    while s < a.count {
+        if a.arg_kind[s] != b.arg_kind[s] or a.arg_val[s] != b.arg_val[s] {
+            return false;
+        }
+        s = s + 1;
+    }
+    return true;
+}
+
+fn cold_popcount8(mask: i64) -> i64 {
+    var total = 0;
+    var bit = 0;
+    while bit < 8 {
+        if (mask & (1 << bit)) != 0 {
+            total = total + 1;
+        }
+        bit = bit + 1;
+    }
+    return total;
+}
+
+fn (self: Selector) parse_cold_fail_block(
+    var scratch: mem::Region,
+    b: i64,
+    block: MBlock,
+    max_args: i64,
+    var local_vreg: array::Array<i64> in scratch,
+    var local_kind: array::Array<i64> in scratch,
+    var local_val: array::Array<i64> in scratch
+) -> ?ColdFailSite {
+    let n = block.insts.len();
+    if n == 1 and block.insts.get_or_panic(0).op == MOp::Trap {
+        return ColdFailSite {
+            block: b,
+            sym: empty_sym(),
+            count: 0 - 1,
+            arg_kind: [8]i64{},
+            arg_val: [8]i64{},
+            dead: false
+        };
+    }
+    if n < 2 {
+        return null;
+    }
+    let last = block.insts.get_or_panic(n - 1);
+    if last.op != MOp::Trap {
+        return null;
+    }
+    let call = block.insts.get_or_panic(n - 2);
+    if call.op != MOp::Call or !call.signed or call.ra != reg_none() or call.disp != 0 or
+        call.imm < 0 or call.imm > max_args or call.imm > 8 {
+        return null;
+    }
+    while local_vreg.len() > 0 {
+        let _ = local_vreg.pop();
+        let _ = local_kind.pop();
+        let _ = local_val.pop();
+    }
+    var arg_kind = [8]i64{};
+    var arg_val = [8]i64{};
+    var seen_mask = 0;
+    var idx = 0;
+    while idx < n - 2 {
+        let inst = block.insts.get_or_panic(idx);
+        idx = idx + 1;
+        if inst.op == MOp::MovImm and is_vreg(inst.rd) {
+            var dup = false;
+            var li = 0;
+            while li < local_vreg.len() {
+                if local_vreg.get_or_panic(li) == inst.rd {
+                    dup = true;
+                    break;
+                }
+                li = li + 1;
+            }
+            if dup {
+                return null;
+            }
+            local_vreg.push(var scratch, inst.rd);
+            local_kind.push(var scratch, 2);
+            local_val.push(var scratch, inst.imm);
+            continue;
+        }
+        if inst.op == MOp::SymAddr and is_vreg(inst.rd) {
+            var dup = false;
+            var li = 0;
+            while li < local_vreg.len() {
+                if local_vreg.get_or_panic(li) == inst.rd {
+                    dup = true;
+                    break;
+                }
+                li = li + 1;
+            }
+            if dup {
+                return null;
+            }
+            local_vreg.push(var scratch, inst.rd);
+            local_kind.push(var scratch, 3);
+            local_val.push(var scratch, sym_id(inst.sym));
+            continue;
+        }
+        if inst.op == MOp::Mov {
+            let slot = cold_arg_slot(self.arch, inst.rd, call.imm);
+            if slot < 0 or (seen_mask & (1 << slot)) != 0 {
+                return null;
+            }
+            var found = 0 - 1;
+            var li = 0;
+            while li < local_vreg.len() {
+                if local_vreg.get_or_panic(li) == inst.rn {
+                    found = li;
+                    break;
+                }
+                li = li + 1;
+            }
+            if found >= 0 {
+                arg_kind[slot] = local_kind.get_or_panic(found);
+                arg_val[slot] = local_val.get_or_panic(found);
+            } else if inst.rn == reg_zr() {
+                arg_kind[slot] = 2;
+                arg_val[slot] = 0;
+            } else if is_vreg(inst.rn) {
+                arg_kind[slot] = 1;
+                arg_val[slot] = inst.rn;
+            } else {
+                return null;
+            }
+            seen_mask = seen_mask | (1 << slot);
+            continue;
+        }
+        return null;
+    }
+    if seen_mask != ((1 << call.imm) - 1) {
+        return null;
+    }
+    return ColdFailSite {
+        block: b,
+        sym: call.sym,
+        count: call.imm,
+        arg_kind: arg_kind,
+        arg_val: arg_val,
+        dead: false
+    };
+}
+
+fn (var self: Selector) emit_cold_arg_vreg(var mem_r: mem::Region, kind: i64, val: i64) -> i64 {
+    if kind == 1 {
+        return val;
+    }
+    let reg = self.func.new_vreg();
+    if kind == 2 {
+        self.mov_imm(var mem_r, reg, val);
+        return reg;
+    }
+    var inst = blank(MOp::SymAddr);
+    inst.rd = reg;
+    inst.sym = Sym { id: val };
+    self.inst(var mem_r, inst);
+    return reg;
+}
+
+fn (var self: Selector) rewrite_cold_stub_jump(
+    var mem_r: mem::Region,
+    blk_id: i64,
+    target_blk: i64,
+    count: i64,
+    arg_kind: [8]i64,
+    arg_val: [8]i64,
+    dst_vregs: [8]i64,
+    copy_mask: i64
+) -> void {
+    if self.func.blocks.at_mut(blk_id) |blk| {
+        blk.insts.clear(mem::page_allocator());
+        blk.term = Term::Open;
+        blk.succ0 = 0 - 1;
+        blk.succ1 = 0 - 1;
+    }
+    self.func.loc_id = 0;
+    self.start_block(blk_id);
+    var sym_regs = [8]i64{};
+    var s = 0;
+    while s < count {
+        if (copy_mask & (1 << s)) != 0 and arg_kind[s] == 3 {
+            let tmp = self.func.new_vreg();
+            var inst = blank(MOp::SymAddr);
+            inst.rd = tmp;
+            inst.sym = Sym { id: arg_val[s] };
+            self.inst(var mem_r, inst);
+            sym_regs[s] = tmp;
+        }
+        s = s + 1;
+    }
+    let copy_start = self.func.copies.len();
+    var copy_count = 0;
+    s = 0;
+    while s < count {
+        if (copy_mask & (1 << s)) != 0 {
+            let dst = dst_vregs[s];
+            if arg_kind[s] == 2 {
+                self.func.copies.push(var mem_r, Copy { dst: dst, src: reg_none(), imm: arg_val[s], src_imm: true });
+            } else if arg_kind[s] == 3 {
+                self.func.copies.push(var mem_r, Copy { dst: dst, src: sym_regs[s], imm: 0, src_imm: false });
+            } else {
+                self.func.copies.push(var mem_r, Copy { dst: dst, src: arg_val[s], imm: 0, src_imm: false });
+            }
+            copy_count = copy_count + 1;
+        }
+        s = s + 1;
+    }
+    if copy_count > 0 {
+        var par = blank(MOp::ParCopy);
+        par.slot = copy_start;
+        par.imm = copy_count;
+        self.inst(var mem_r, par);
+    }
+    self.func.end(blk_id, Term::Jump, Cond::Eq, reg_none(), target_blk, 0 - 1);
+    return;
+}
+
+fn (var self: Selector) dedup_cold_failures(var mem_r: mem::Region) -> void {
+    let nb = self.func.blocks.len();
+    if nb < 3 {
+        return;
+    }
+    var stop_count = 0;
+    var b = 1;
+    while b < nb {
+        if (self.cold.get(b) orelse false) {
+            if self.func.blocks.at(b) |blk| {
+                if blk.term == Term::Stop {
+                    stop_count = stop_count + 1;
+                    if stop_count >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        b = b + 1;
+    }
+    if stop_count < 2 {
+        return;
+    }
+    let max_args = arg_regs(self.arch);
+    region scratch(mem_r) {
+        var sites = array::new<ColdFailSite>(var scratch);
+        var local_vreg = array::new<i64>(var scratch);
+        var local_kind = array::new<i64>(var scratch);
+        var local_val = array::new<i64>(var scratch);
+        b = 1;
+        while b < nb {
+            if (self.cold.get(b) orelse false) {
+                if self.func.blocks.at(b) |blk| {
+                    if blk.term == Term::Stop {
+                        if self.parse_cold_fail_block(var scratch, b, blk, max_args, var local_vreg, var local_kind, var local_val) |site| {
+                            sites.push(var scratch, site);
+                        }
+                    }
+                }
+            }
+            b = b + 1;
+        }
+        let ns = sites.len();
+        if ns < 2 {
+            return;
+        }
+        var remap = array::with_capacity<i64>(var scratch, nb);
+        for 0..nb |_i| {
+            remap.push(var scratch, 0 - 1);
+        }
+        var buckets = map::new<i64, i64>(var scratch);
+        var next_site = array::with_capacity<i64>(var scratch, ns);
+        for 0..ns |_i| {
+            next_site.push(var scratch, 0 - 1);
+        }
+        var any_remap = false;
+        var si = 0;
+        while si < ns {
+            let site = sites.get_or_panic(si);
+            let h = cold_site_hash(site);
+            var matched = 0 - 1;
+            if buckets.get(h) |head| {
+                var cur = head;
+                while cur >= 0 {
+                    if same_cold_site(sites.get_or_panic(cur), site) {
+                        matched = cur;
+                        break;
+                    }
+                    cur = next_site.get_or_panic(cur);
+                }
+            }
+            if matched >= 0 {
+                remap[site.block] = sites.get_or_panic(matched).block;
+                if sites.at_mut(si) |ms| {
+                    ms.dead = true;
+                }
+                any_remap = true;
+            } else {
+                if buckets.get(h) |prev_head| {
+                    next_site[si] = prev_head;
+                }
+                let _ = buckets.put(var scratch, h, si);
+            }
+            si = si + 1;
+        }
+        if any_remap {
+            b = 0;
+            while b < nb {
+                if self.func.blocks.at_mut(b) |blk| {
+                    if blk.succ0 >= 0 and blk.succ0 < nb {
+                        let r0 = remap.get_or_panic(blk.succ0);
+                        if r0 >= 0 {
+                            blk.succ0 = r0;
+                        }
+                    }
+                    if blk.succ1 >= 0 and blk.succ1 < nb {
+                        let r1 = remap.get_or_panic(blk.succ1);
+                        if r1 >= 0 {
+                            blk.succ1 = r1;
+                        }
+                    }
+                }
+                b = b + 1;
+            }
+            b = 1;
+            while b < nb {
+                if remap.get_or_panic(b) >= 0 {
+                    if self.func.blocks.at_mut(b) |blk| {
+                        blk.insts.clear(mem::page_allocator());
+                        blk.term = Term::Open;
+                        blk.succ0 = 0 - 1;
+                        blk.succ1 = 0 - 1;
+                    }
+                    self.cold[b] = false;
+                }
+                b = b + 1;
+            }
+        }
+        var grouped = array::with_capacity<bool>(var scratch, ns);
+        for 0..ns |_i| {
+            grouped.push(var scratch, false);
+        }
+        let allow_reg_tail = self.func.returns_from_calls();
+        var members = array::new<i64>(var scratch);
+        var sub_members = array::new<i64>(var scratch);
+        var handled = array::new<bool>(var scratch);
+        si = 0;
+        while si < ns {
+            let first = sites.get_or_panic(si);
+            if first.dead or first.count < 0 or grouped.get_or_panic(si) {
+                si = si + 1;
+                continue;
+            }
+            while members.len() > 0 {
+                let _ = members.pop();
+            }
+            members.push(var scratch, si);
+            grouped[si] = true;
+            var sj = si + 1;
+            while sj < ns {
+                if !grouped.get_or_panic(sj) {
+                    let other = sites.get_or_panic(sj);
+                    if !other.dead and sym_id(other.sym) == sym_id(first.sym) and other.count == first.count {
+                        members.push(var scratch, sj);
+                        grouped[sj] = true;
+                    }
+                }
+                sj = sj + 1;
+            }
+            let k = members.len();
+            if k < 2 {
+                si = si + 1;
+                continue;
+            }
+            let count = first.count;
+            var common_mask = (1 << count) - 1;
+            var mi = 1;
+            while mi < k {
+                let cur = sites.get_or_panic(members.get_or_panic(mi));
+                var s = 0;
+                while s < count {
+                    if (common_mask & (1 << s)) != 0 {
+                        if cur.arg_kind[s] != first.arg_kind[s] or cur.arg_val[s] != first.arg_val[s] {
+                            common_mask = common_mask & ~(1 << s);
+                        }
+                    }
+                    s = s + 1;
+                }
+                mi = mi + 1;
+            }
+            let f_common = cold_popcount8(common_mask);
+            let vary_mask = ((1 << count) - 1) & ~common_mask;
+            let vary_count = cold_popcount8(vary_mask);
+            var vary_all_const = true;
+            mi = 0;
+            while mi < k and vary_all_const {
+                let cur = sites.get_or_panic(members.get_or_panic(mi));
+                var s = 0;
+                while s < count {
+                    if (vary_mask & (1 << s)) != 0 and cur.arg_kind[s] == 1 {
+                        vary_all_const = false;
+                        break;
+                    }
+                    s = s + 1;
+                }
+                mi = mi + 1;
+            }
+            let profitable = if vary_all_const {
+                vary_count <= 2 and (k >= 3 or (k == 2 and (f_common >= 1 or is_x86(self.arch))))
+            } else {
+                allow_reg_tail and k >= 4
+            };
+            if !profitable {
+                si = si + 1;
+                continue;
+            }
+            let t_sym = self.new_cold_block(var mem_r);
+            var tv = [8]i64{};
+            var s = 0;
+            while s < count {
+                if (vary_mask & (1 << s)) != 0 {
+                    tv[s] = self.func.new_vreg();
+                }
+                s = s + 1;
+            }
+            self.func.loc_id = 0;
+            self.start_block(t_sym);
+            var words = array::new<i64>(var scratch);
+            s = 0;
+            while s < count {
+                if (common_mask & (1 << s)) != 0 {
+                    words.push(var scratch, self.emit_cold_arg_vreg(var mem_r, first.arg_kind[s], first.arg_val[s]));
+                } else {
+                    words.push(var scratch, tv[s]);
+                }
+                s = s + 1;
+            }
+            let placed = self.place_words(var mem_r, words);
+            self.call_c_sym(var mem_r, first.sym, placed, reg_none());
+            self.inst(var mem_r, blank(MOp::Trap));
+            self.func.end(t_sym, Term::Stop, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+            while handled.len() > 0 {
+                let _ = handled.pop();
+            }
+            for 0..k |_i| {
+                handled.push(var scratch, false);
+            }
+            if count >= 3 and (vary_mask & (1 << (count - 2))) != 0 and (vary_mask & (1 << (count - 1))) != 0 {
+                let s_a = count - 2;
+                let s_b = count - 1;
+                mi = 0;
+                while mi < k {
+                    if handled.get_or_panic(mi) {
+                        mi = mi + 1;
+                        continue;
+                    }
+                    let base_site = sites.get_or_panic(members.get_or_panic(mi));
+                    while sub_members.len() > 0 {
+                        let _ = sub_members.pop();
+                    }
+                    sub_members.push(var scratch, mi);
+                    var mj = mi + 1;
+                    while mj < k {
+                        if !handled.get_or_panic(mj) {
+                            let cand = sites.get_or_panic(members.get_or_panic(mj));
+                            if cand.arg_kind[s_a] == base_site.arg_kind[s_a] and cand.arg_val[s_a] == base_site.arg_val[s_a] and
+                                cand.arg_kind[s_b] == base_site.arg_kind[s_b] and cand.arg_val[s_b] == base_site.arg_val[s_b] {
+                                sub_members.push(var scratch, mj);
+                            }
+                        }
+                        mj = mj + 1;
+                    }
+                    if sub_members.len() >= 2 {
+                        var sub_common = vary_mask;
+                        var smi = 1;
+                        while smi < sub_members.len() {
+                            let cand = sites.get_or_panic(members.get_or_panic(sub_members.get_or_panic(smi)));
+                            s = 0;
+                            while s < count {
+                                if (sub_common & (1 << s)) != 0 {
+                                    if cand.arg_kind[s] != base_site.arg_kind[s] or cand.arg_val[s] != base_site.arg_val[s] {
+                                        sub_common = sub_common & ~(1 << s);
+                                    }
+                                }
+                                s = s + 1;
+                            }
+                            smi = smi + 1;
+                        }
+                        let sub_vary = vary_mask & ~sub_common;
+                        let t_sub = self.new_cold_block(var mem_r);
+                        var sv = [8]i64{};
+                        var sub_arg_kind = base_site.arg_kind;
+                        var sub_arg_val = base_site.arg_val;
+                        s = 0;
+                        while s < count {
+                            if (sub_vary & (1 << s)) != 0 {
+                                let v = self.func.new_vreg();
+                                sv[s] = v;
+                                sub_arg_kind[s] = 1;
+                                sub_arg_val[s] = v;
+                            }
+                            s = s + 1;
+                        }
+                        self.rewrite_cold_stub_jump(var mem_r, t_sub, t_sym, count, sub_arg_kind, sub_arg_val, tv, vary_mask);
+                        smi = 0;
+                        while smi < sub_members.len() {
+                            let member_pos = sub_members.get_or_panic(smi);
+                            handled[member_pos] = true;
+                            let site = sites.get_or_panic(members.get_or_panic(member_pos));
+                            self.rewrite_cold_stub_jump(var mem_r, site.block, t_sub, count, site.arg_kind, site.arg_val, sv, sub_vary);
+                            smi = smi + 1;
+                        }
+                    }
+                    mi = mi + 1;
+                }
+            }
+            mi = 0;
+            while mi < k {
+                if !handled.get_or_panic(mi) {
+                    let site = sites.get_or_panic(members.get_or_panic(mi));
+                    self.rewrite_cold_stub_jump(var mem_r, site.block, t_sym, count, site.arg_kind, site.arg_val, tv, vary_mask);
+                }
+                mi = mi + 1;
+            }
+            si = si + 1;
+        }
     }
     return;
 }
