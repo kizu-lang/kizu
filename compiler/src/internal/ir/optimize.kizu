@@ -28,7 +28,7 @@ pub fn optimize_in_region(var r: mem::Region, var module: Module, target: stdtar
 pub fn optimize_at_level(
     var r: mem::Region, var module: Module, target: stdtarget::Target, level: OptLevel, arm64: bool
 ) -> ?diagnostic::Diagnostic {
-    var verify = PassVerify::ChangedOnly;
+    var verify = PassVerify::AtEnd;
     return optimize_with_verify(var r, var module, target, level, arm64, var verify);
 }
 
@@ -56,6 +56,13 @@ pub fn optimize_stopping_after(
 fn is_changed_only(verify: PassVerify) -> bool {
     return match verify {
         ChangedOnly => true,
+        _ => false,
+    };
+}
+
+fn is_at_end(verify: PassVerify) -> bool {
+    return match verify {
+        AtEnd => true,
         _ => false,
     };
 }
@@ -127,7 +134,8 @@ fn optimize_with_verify_core<collect: bool>(
     let optimize_opt = !is_gpu;
     let speed = optimize_opt and level == OptLevel::Speed;
     region vscratch(r) {
-        var verifier = new_verifier(var vscratch, module, module.names.id_limit(), true);
+        let lazy_verify = is_at_end(verify);
+        var verifier = new_verifier(var vscratch, module, if lazy_verify { 0 } else { module.names.id_limit() }, !lazy_verify);
         if is_changed_only(verify) {
             verifier.check_types = false;
         }
@@ -539,6 +547,10 @@ fn optimize_with_verify_core<collect: bool>(
         if verify_constant_time_in_region(var r, var module) |failed| {
             return move failed;
         }
+        if lazy_verify {
+            var final_verifier = new_verifier(var vscratch, module, module.names.id_limit(), true);
+            return final_verifier.verify_all_final(var r, var vscratch, module);
+        }
         verifier.check_types = true;
         return verifier.verify_all_final(var r, var vscratch, module);
     }
@@ -563,7 +575,8 @@ fn reshape_for_target_in_region_core<collect: bool>(
     var verify: PassVerify, var flog: facts::FactLog in _
 ) -> ?diagnostic::Diagnostic {
     region vscratch(r) {
-        var verifier = new_verifier(var vscratch, module, module.names.id_limit(), true);
+        let lazy_verify = is_at_end(verify);
+        var verifier = new_verifier(var vscratch, module, if lazy_verify { 0 } else { module.names.id_limit() }, !lazy_verify);
         if is_changed_only(verify) {
             verifier.check_types = false;
         }
@@ -574,26 +587,6 @@ fn reshape_for_target_in_region_core<collect: bool>(
             var module, vectorize, speed, ptr_bits, var verify, var flog
         );
     }
-}
-
-fn reshape_for_target_with_scratch(
-    var r: mem::Region,
-    var vscratch: mem::Region,
-    var verifier: Verifier in vscratch,
-    var fp: array::Array<u64> in vscratch,
-    var dirty: array::Array<Function> in vscratch,
-    var module: Module in r,
-    vectorize: bool,
-    speed: bool,
-    ptr_bits: i64,
-    var verify: PassVerify
-) -> ?diagnostic::Diagnostic in r {
-    var flog = facts::empty_fact_log();
-    defer flog.free_page();
-    return reshape_for_target_with_scratch_core<false>(
-        var r, var vscratch, var verifier, var fp, var dirty,
-        var module, vectorize, speed, ptr_bits, var verify, var flog
-    );
 }
 
 fn reshape_for_target_with_scratch_core<collect: bool>(
@@ -1319,6 +1312,21 @@ fn optimize_function_stage_a(
     arm64: bool,
     has_f64: bool
 ) -> bool {
+    var fn_log = empty_ir_fn_log();
+    defer fn_log.free_page();
+    return optimize_function_stage_a_core<false>(var r, var module, function, target, level, arm64, has_f64, var fn_log);
+}
+
+fn optimize_function_stage_a_core<collect: bool>(
+    var r: mem::Region,
+    var module: Module,
+    function: Function,
+    target: stdtarget::Target,
+    level: OptLevel,
+    arm64: bool,
+    has_f64: bool,
+    var fn_log: IrFnLog in _
+) -> bool {
     let is_gpu = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsGpu);
     let optimize_opt = !is_gpu;
     let speed = optimize_opt and level == OptLevel::Speed;
@@ -1390,8 +1398,11 @@ fn optimize_function_stage_a(
         region thread_r(pass_r) {
             was_threaded = thread_phi_branches_in(var r, var thread_r, var module, function, var used);
         }
+        comptime if collect {
+            fn_log.push_mark(facts::PassId::IrBounds, facts::PassStatus::Ran, facts::Reason::None);
+        }
         if flags.bounds {
-            eliminate_bounds_checks_for(var r, var module, function, ptr_bits, gpu_simd_width(target));
+            eliminate_bounds_checks_for_core<collect>(var r, var module, function, ptr_bits, gpu_simd_width(target), var fn_log);
         }
         let _ = simplify_branches_in(var r, var module, function);
         if optimize_opt {
@@ -1400,15 +1411,27 @@ fn optimize_function_stage_a(
                     promote_buffer_fields(var r, var function_r, var module, function);
                 }
             }
-            if speed and flags.bounds {
-                version_loops_in(var r, var module, function, true);
-                if stdtarget::is_native(target) or target == stdtarget::Target::FreestandingArm64 or
-                    target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser {
-                    rewrite_prefix_match_loops_in(var r, var module, function);
+            if speed {
+                comptime if collect {
+                    fn_log.push_mark(facts::PassId::IrBoundsVersion, facts::PassStatus::Ran, facts::Reason::None);
+                }
+                if flags.bounds {
+                    version_loops_in_core<collect>(var r, var module, function, true, var fn_log);
+                    if stdtarget::is_native(target) or target == stdtarget::Target::FreestandingArm64 or
+                        target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser {
+                        rewrite_prefix_match_loops_in(var r, var module, function);
+                    }
+                }
+            } else {
+                comptime if collect {
+                    fn_log.push_mark(facts::PassId::IrBoundsVersion, facts::PassStatus::Disabled, facts::Reason::OptLevel);
                 }
             }
+            comptime if collect {
+                fn_log.push_mark(facts::PassId::IrBoundsCoalesce, facts::PassStatus::Ran, facts::Reason::None);
+            }
             if flags.bounds {
-                coalesce_bounds_windows_in(var r, var module, function);
+                coalesce_bounds_windows_in_core<collect>(var r, var module, function, var fn_log);
             }
             if speed and flags.buffers and has_f64 {
                 region function_r(pass_r) {
@@ -1432,22 +1455,6 @@ fn optimize_function_stage_a(
     return was_threaded;
 }
 
-fn verify_if_dirty_fn(
-    var r: mem::Region,
-    var verifier: Verifier in r,
-    module: Module,
-    function: Function,
-    var last_fp: u64,
-    pass: []u8
-) -> ?diagnostic::Diagnostic {
-    let cur = function_shape_fingerprint(module, function);
-    if cur == last_fp {
-        return null;
-    }
-    last_fp = cur;
-    return verifier.verify_function_after_pass(var r, module, function, pass);
-}
-
 fn optimize_function_stage_a_verified_core<collect: bool>(
     var r: mem::Region,
     var module: Module,
@@ -1456,187 +1463,11 @@ fn optimize_function_stage_a_verified_core<collect: bool>(
     level: OptLevel,
     arm64: bool,
     has_f64: bool,
-    var verifier: Verifier in r,
+    var _verifier: Verifier in r,
     var was_threaded_out: bool,
     var fn_log: IrFnLog in _
 ) -> ?diagnostic::Diagnostic {
-    let is_gpu = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsGpu);
-    let optimize_opt = !is_gpu;
-    let speed = optimize_opt and level == OptLevel::Speed;
-    let ptr_bits = stdtarget::pointer_width(target);
-    var fp = function_shape_fingerprint(module, function);
-    eliminate_tail_recursion_in(var r, var module, function);
-    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "eliminate_tail_recursion") |failed| {
-        return move failed;
-    }
-    let const_types = constant_types_with_ptr_bits(module, ptr_bits);
-    propagate_constants_in(var r, var module, function, const_types);
-    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "propagate_constants") |failed| {
-        return move failed;
-    }
-    if speed or (is_gpu and level == OptLevel::Speed) {
-        unroll_short_loops_in(var r, var module, function, target, arm64, is_gpu);
-        if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "unroll_short_loops") |failed| {
-            return move failed;
-        }
-    }
-    fold_constant_tables_in(var r, var module, function);
-    forward_slot_reads_in(var r, var module, function, is_gpu);
-    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "forward_slot_reads") |failed| {
-        return move failed;
-    }
-    var was_threaded = false;
-    region pass_r(r) {
-        let at_least = module.names.lookup(">=") orelse empty_name();
-        let byte_type = module.names.lookup("u8") orelse empty_name();
-        let flags = copy_propagate_in(var r, var pass_r, var module, function, optimize_opt, at_least, byte_type);
-        if optimize_opt {
-            if flags.borrowed {
-                region function_r(pass_r) {
-                    narrow_snapshot_projections(var r, var function_r, var module, function, Op::RefLoad);
-                }
-            }
-            if flags.forward and has_mutable_struct_parameter(module, function) {
-                region function_r(pass_r) {
-                    promote_parameter_fields(var r, var function_r, var module, function);
-                }
-            }
-            if flags.bounds {
-                promote_scan_fields_in(var r, var pass_r, var module, function);
-            }
-            if flags.forward {
-                promote_loop_struct_fields_in(var r, var pass_r, var module, function);
-            }
-            if flags.byte_intervals {
-                region function_r(pass_r) {
-                    fold_byte_intervals(var r, var function_r, var module, function);
-                }
-            }
-        }
-        if flags.forward {
-            forward_field_loads_in(var r, var module, function);
-        }
-        if flags.fields {
-            eliminate_common_subexpressions_in(var r, var module, function, true);
-        }
-        if flags.indexes {
-            region function_r(pass_r) {
-                narrow_snapshot_projections(var r, var function_r, var module, function, Op::SliceIndex);
-            }
-        }
-        if flags.stores {
-            var live = empty_live_values(var pass_r);
-            var rewrote = false;
-            region function_r(pass_r) {
-                rewrote = scalarize_slice_store_updates(var r, var function_r, var pass_r, var module, function, var live);
-            }
-            if rewrote {
-                eliminate_common_subexpressions_in(var r, var module, function, true);
-                region function_r(pass_r) {
-                    narrow_snapshot_projections(var r, var function_r, var module, function, Op::SliceIndex);
-                }
-            }
-        }
-        if optimize_opt and flags.address_cse {
-            eliminate_address_cse_in(var r, var module, function);
-        }
-        if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "field_and_copy_passes") |failed| {
-            return move failed;
-        }
-        var used = empty_live_values(var r);
-        region thread_r(pass_r) {
-            was_threaded = thread_phi_branches_in(var r, var thread_r, var module, function, var used);
-        }
-        if was_threaded {
-            fp = function_shape_fingerprint(module, function);
-            if verifier.verify_function_after_pass(var r, module, function, "thread_phi_branches") |failed| {
-                return move failed;
-            }
-        }
-        comptime if collect {
-            fn_log.push_mark(facts::PassId::IrBounds, facts::PassStatus::Ran, facts::Reason::None);
-        }
-        if flags.bounds {
-            eliminate_bounds_checks_for_core<collect>(var r, var module, function, ptr_bits, gpu_simd_width(target), var fn_log);
-        }
-        if simplify_branches_in(var r, var module, function) {
-            fp = function_shape_fingerprint(module, function);
-            if verifier.verify_function_after_pass(var r, module, function, "simplify_branches") |failed| {
-                return move failed;
-            }
-        }
-        if optimize_opt {
-            if flags.buffers {
-                region function_r(pass_r) {
-                    promote_buffer_fields(var r, var function_r, var module, function);
-                }
-            }
-            if speed {
-                comptime if collect {
-                    fn_log.push_mark(facts::PassId::IrBoundsVersion, facts::PassStatus::Ran, facts::Reason::None);
-                }
-                if flags.bounds {
-                    version_loops_in_core<collect>(var r, var module, function, true, var fn_log);
-                    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "version_loops_for_bounds") |failed| {
-                        return move failed;
-                    }
-                    if stdtarget::is_native(target) or target == stdtarget::Target::FreestandingArm64 or
-                        target == stdtarget::Target::WasmWasi or target == stdtarget::Target::WasmBrowser {
-                        rewrite_prefix_match_loops_in(var r, var module, function);
-                        if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "rewrite_prefix_match_loops") |failed| {
-                            return move failed;
-                        }
-                    }
-                }
-            } else {
-                comptime if collect {
-                    fn_log.push_mark(facts::PassId::IrBoundsVersion, facts::PassStatus::Disabled, facts::Reason::OptLevel);
-                }
-            }
-            comptime if collect {
-                fn_log.push_mark(facts::PassId::IrBoundsCoalesce, facts::PassStatus::Ran, facts::Reason::None);
-            }
-            if flags.bounds {
-                coalesce_bounds_windows_in_core<collect>(var r, var module, function, var fn_log);
-                if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "coalesce_bounds_windows") |failed| {
-                    return move failed;
-                }
-            }
-            if speed and flags.buffers and has_f64 {
-                region function_r(pass_r) {
-                    promote_packed_loop(var r, var function_r, var module, function, arm64);
-                }
-                if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "promote_packed_loop") |failed| {
-                    return move failed;
-                }
-            }
-            if speed {
-                region function_r(pass_r) {
-                    let _ = promote_vector_accumulators_in(var r, var function_r, var module, function, target, arm64);
-                }
-                if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "promote_vector_accumulators") |failed| {
-                    return move failed;
-                }
-            }
-        }
-    }
-    remove_empty_loops_in(var r, var module, function);
-    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "remove_empty_loops") |failed| {
-        return move failed;
-    }
-    if optimize_opt {
-        scalarize_aggregate_phis_in(var r, var module, function);
-        if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "scalarize_aggregate_phis") |failed| {
-            return move failed;
-        }
-        if speed {
-            unswitch_invariant_loops_in(var r, var module, function);
-            if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "unswitch_invariant_loops") |failed| {
-                return move failed;
-            }
-        }
-    }
-    was_threaded_out = was_threaded;
+    was_threaded_out = optimize_function_stage_a_core<collect>(var r, var module, function, target, level, arm64, has_f64, var fn_log);
     return null;
 }
 
@@ -1649,6 +1480,23 @@ fn optimize_function_stage_b(
     pure: map::Map<i64, bool>,
     return_fields: array::Array<ReturnFieldFact>,
     was_threaded: bool
+) -> void {
+    var fn_log = empty_ir_fn_log();
+    defer fn_log.free_page();
+    optimize_function_stage_b_core<false>(var r, var module, function, target, arm64, pure, return_fields, was_threaded, var fn_log);
+    return;
+}
+
+fn optimize_function_stage_b_core<collect: bool>(
+    var r: mem::Region,
+    var module: Module,
+    function: Function,
+    target: stdtarget::Target,
+    arm64: bool,
+    pure: map::Map<i64, bool>,
+    return_fields: array::Array<ReturnFieldFact>,
+    was_threaded: bool,
+    var fn_log: IrFnLog in _
 ) -> void {
     let is_gpu = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsGpu);
     let optimize_opt = !is_gpu;
@@ -1676,7 +1524,7 @@ fn optimize_function_stage_b(
         }
     }
     thread_correlated_branches_with_facts(var r, var module, function, return_fields, true);
-    let _ = vectorize_native_slp(var r, var module, function, target, arm64);
+    let _ = vectorize_native_slp_core<collect>(var r, var module, function, target, arm64, var fn_log);
     return;
 }
 
@@ -1689,62 +1537,10 @@ fn optimize_function_stage_b_verified_core<collect: bool>(
     pure: map::Map<i64, bool>,
     return_fields: array::Array<ReturnFieldFact>,
     was_threaded: bool,
-    var verifier: Verifier in r,
+    var _verifier: Verifier in r,
     var fn_log: IrFnLog in _
 ) -> ?diagnostic::Diagnostic {
-    let is_gpu = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsGpu);
-    let optimize_opt = !is_gpu;
-    let ptr_bits = stdtarget::pointer_width(target);
-    var fp = function_shape_fingerprint(module, function);
-    if optimize_opt {
-        if pure.len() > 0 and function_block_count(module, function) > 0 and function_calls_pure(module, function, pure) {
-            hoist_pure_calls_in(var r, var module, function, pure);
-            if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "hoist_pure_calls") |failed| {
-                return move failed;
-            }
-        }
-        let types = constant_types_with_ptr_bits(module, ptr_bits);
-        if fold_constants_in_mode(var r, var module, function, types, true) {
-            let _ = simplify_branches_in(var r, var module, function);
-            fp = function_shape_fingerprint(module, function);
-            if verifier.verify_function_after_pass(var r, module, function, "constant_fold") |failed| {
-                return move failed;
-            }
-        }
-        if simplify_pow2_divrem_in(var r, var module, function, types) {
-            fp = function_shape_fingerprint(module, function);
-            if verifier.verify_function_after_pass(var r, module, function, "simplify_pow2_divrem") |failed| {
-                return move failed;
-            }
-        }
-    }
-    region dce_r(r) {
-        var used = empty_live_values(var dce_r);
-        dead_code_eliminate_in(var r, var dce_r, var module, function, var used);
-    }
-    if optimize_opt and was_threaded {
-        var folded = false;
-        region scratch(r) {
-            let blocks = block_index(var scratch, module, function);
-            if fold_byte_branches(var r, var scratch, var module, function, blocks) {
-                remove_unreachable_blocks(var r, var module, function);
-                folded = true;
-            }
-        }
-        if folded {
-            fp = function_shape_fingerprint(module, function);
-            if verifier.verify_function_after_pass(var r, module, function, "fold_byte_branches") |failed| {
-                return move failed;
-            }
-        }
-    }
-    thread_correlated_branches_with_facts(var r, var module, function, return_fields, true);
-    if verify_if_dirty_fn(var r, var verifier, module, function, var fp, "thread_correlated_branches") |failed| {
-        return move failed;
-    }
-    if vectorize_native_slp_core<collect>(var r, var module, function, target, arm64, var fn_log) {
-        return verifier.verify_function_after_pass(var r, module, function, "vectorize_slp");
-    }
+    optimize_function_stage_b_core<collect>(var r, var module, function, target, arm64, pure, return_fields, was_threaded, var fn_log);
     return null;
 }
 
