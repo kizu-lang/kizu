@@ -1,12 +1,11 @@
-struct LargeBlock {
-    storage: std::array::Array<u64>,
-    header_addr: usize,
-    size: i64,
+fn storage_base_addr(storage: std::array::Array<u64>) -> usize {
+    let view = storage.as_slice();
+    return unsafe int_from_ptr<usize>(ptr_of(view));
 }
 
-fn storage_base_addr(var storage: std::array::Array<u64>) -> usize {
-    let view = storage.as_mut_slice();
-    return unsafe int_from_ptr<usize>(mut_ptr_of(view));
+fn large_header_addr(storage: std::array::Array<u64>) -> usize {
+    let base = cast<u64>(storage_base_addr(storage));
+    return cast<usize>(align_up_u64(base + 16, 16) - 16);
 }
 
 /// Pure-memory bulk-free arena with a 40-class intrusive freelist for slab
@@ -15,10 +14,8 @@ pub struct Region {
     header: std::mem::AllocatorHeader,
     backing: std::mem::Backing,
     freelist: [40]usize,
-    chunks: std::array::Array<std::array::Array<u64>>,
-    large_blocks: std::array::Array<LargeBlock>,
-    fixed_chunks: usize,
-    fixed_large: usize,
+    blocks: std::array::Array<std::array::Array<u64>>,
+    fixed_blocks: usize,
     bump: usize,
     remaining: i64,
     next_chunk_bytes: i64,
@@ -36,10 +33,8 @@ pub fn region(move backing: std::mem::Backing) -> std::mem::Region {
         header: std::mem::allocator_header(),
         backing: move backing,
         freelist: [40]usize{},
-        chunks: std::array::new_alloc<std::array::Array<u64>>(alloc),
-        large_blocks: std::array::new_alloc<LargeBlock>(alloc),
-        fixed_chunks: 0,
-        fixed_large: 0,
+        blocks: std::array::new_alloc<std::array::Array<u64>>(alloc),
+        fixed_blocks: 0,
         bump: 0,
         remaining: 0,
         next_chunk_bytes: 65536,
@@ -109,23 +104,15 @@ pub fn (self: Region) recycled_count() -> i64 {
 pub fn (move self: Region) deinit() -> void {
     let alloc = self.backing.allocator;
     if backing_is_fixed(self.backing) {
-        var large = self.fixed_large;
-        while large != 0 {
-            let next = cast<usize>(unsafe ptr_from_int<ptr<u64>>(large + 8).*);
-            let total = unsafe ptr_from_int<ptr<i64>>(large + 16).*;
-            fixed_free_raw(self.backing.fixed_header, large, total);
-            large = next;
-        }
-        var chunk = self.fixed_chunks;
-        while chunk != 0 {
-            let next = cast<usize>(unsafe ptr_from_int<ptr<u64>>(chunk).*);
-            let total = unsafe ptr_from_int<ptr<i64>>(chunk + 8).*;
-            fixed_free_raw(self.backing.fixed_header, chunk, total);
-            chunk = next;
+        var node = self.fixed_blocks;
+        while node != 0 {
+            let next = cast<usize>(unsafe ptr_from_int<ptr<u64>>(node + 8).*);
+            let total = unsafe ptr_from_int<ptr<i64>>(node + 16).*;
+            fixed_free_raw(self.backing.fixed_header, node, total);
+            node = next;
         }
     }
-    self.large_blocks.deinit(alloc);
-    self.chunks.deinit(alloc);
+    self.blocks.deinit(alloc);
     return;
 }
 
@@ -142,71 +129,35 @@ pub fn region_try_allocator(var region: std::mem::Region) -> Allocator {
 }
 
 fn region_class_of(size: i64) -> i64 {
-    if size < 0 {
-        return -2;
-    }
-    if size == 0 {
-        return 0;
-    }
     if size <= 256 {
-        return (size - 1) / 8;
+        if size <= 0 {
+            return if size == 0 { 0 } else { -2 };
+        }
+        return (size - 1) >> 3;
     }
-    if size <= 512 {
-        return 32;
+    if size > 65536 {
+        return -1;
     }
-    if size <= 1024 {
-        return 33;
+    var index = 32;
+    var limit = 512;
+    while limit < size {
+        limit = limit << 1;
+        index = index + 1;
     }
-    if size <= 2048 {
-        return 34;
-    }
-    if size <= 4096 {
-        return 35;
-    }
-    if size <= 8192 {
-        return 36;
-    }
-    if size <= 16384 {
-        return 37;
-    }
-    if size <= 32768 {
-        return 38;
-    }
-    if size <= 65536 {
-        return 39;
-    }
-    return -1;
+    return index;
 }
 
 fn region_class_bytes(index: i64) -> i64 {
     if index < 32 {
-        return (index + 1) * 8;
+        return (index + 1) << 3;
     }
-    if index == 32 {
-        return 512;
-    }
-    if index == 33 {
-        return 1024;
-    }
-    if index == 34 {
-        return 2048;
-    }
-    if index == 35 {
-        return 4096;
-    }
-    if index == 36 {
-        return 8192;
-    }
-    if index == 37 {
-        return 16384;
-    }
-    if index == 38 {
-        return 32768;
-    }
-    return 65536;
+    return 512 << (index - 32);
 }
 
 fn region_push_free(var self: std::mem::Region, index: i64, addr: usize) -> void {
+    if index < 0 or index >= 40 {
+        return;
+    }
     let head = self.freelist[index];
     unsafe ptr_from_int<ptr<usize>>(addr).* = head;
     self.freelist[index] = addr;
@@ -214,187 +165,143 @@ fn region_push_free(var self: std::mem::Region, index: i64, addr: usize) -> void
 }
 
 fn region_recycle_tail(var self: std::mem::Region) -> void {
-    if self.remaining < 8 {
-        self.remaining = 0;
+    var rem = self.remaining;
+    var addr = self.bump;
+    self.remaining = 0;
+    if rem < 8 {
         return;
     }
-    if (cast<u64>(self.bump) & 15) != 0 {
-        let pad_addr = self.bump;
-        region_push_free(var self, 0, pad_addr);
-        self.bump = pad_addr + 8;
-        self.remaining = self.remaining - 8;
+    if (cast<u64>(addr) & 15) != 0 {
+        region_push_free(var self, 0, addr);
+        addr = addr + 8;
+        rem = rem - 8;
     }
-    var index = 38;
-    while index >= 32 {
-        let size = region_class_bytes(index);
-        while self.remaining >= size {
-            let slot_addr = self.bump;
-            region_push_free(var self, index, slot_addr);
-            self.bump = slot_addr + cast<usize>(size);
-            self.remaining = self.remaining - size;
+    while rem >= 8 {
+        var cls = 0;
+        var sz = 0;
+        if rem < 256 {
+            sz = rem & (0 - 8);
+            cls = (sz >> 3) - 1;
+        } else if rem < 512 {
+            sz = 256;
+            cls = 31;
+        } else {
+            cls = 32;
+            sz = 512;
+            while cls < 38 and (sz << 1) <= rem {
+                sz = sz << 1;
+                cls = cls + 1;
+            }
         }
-        index = index - 1;
+        region_push_free(var self, cls, addr);
+        addr = addr + cast<usize>(sz);
+        rem = rem - sz;
     }
-    while self.remaining >= 256 {
-        let slot_addr = self.bump;
-        region_push_free(var self, 31, slot_addr);
-        self.bump = slot_addr + 256;
-        self.remaining = self.remaining - 256;
-    }
-    let tail = (self.remaining / 8) * 8;
-    if tail >= 8 {
-        let tail_class = (tail / 8) - 1;
-        let tail_addr = self.bump;
-        region_push_free(var self, tail_class, tail_addr);
-        self.bump = tail_addr + cast<usize>(tail);
-        self.remaining = self.remaining - tail;
-    }
-    self.remaining = 0;
+    self.bump = addr;
     return;
 }
 
-fn region_grow_chunk(var self: std::mem::Region, min_want: i64) -> bool {
-    region_recycle_tail(var self);
-    if backing_is_fixed(self.backing) {
-        let avail = fixed_available(self.backing.fixed_header);
-        let min_total = min_want + 16;
-        if avail < min_total {
-            return false;
+fn region_alloc_slow(var self: std::mem::Region, want: i64, is_large: bool) -> ?ptr<u8> {
+    var user_addr: usize = 0;
+    var usable: i64 = 0;
+    let fixed = backing_is_fixed(self.backing);
+    if !is_large {
+        region_recycle_tail(var self);
+    }
+    if !is_large or want <= 9223372036854775744 {
+        var min_bytes = want;
+        if !is_large and !fixed and self.next_chunk_bytes > min_bytes {
+            min_bytes = self.next_chunk_bytes;
         }
-        let cap = fixed_header_cap(self.backing.fixed_header);
-        var target = cap / 4;
-        if target < 256 {
-            target = 256;
+        if fixed {
+            var total = 0;
+            if is_large {
+                total = align_up_i64(min_bytes + 32, 16);
+            } else {
+                let avail = fixed_available(self.backing.fixed_header);
+                let min_total = min_bytes + 32;
+                if avail >= min_total {
+                    let cap = fixed_header_cap(self.backing.fixed_header);
+                    var target = cap / 4;
+                    if target < 256 {
+                        target = 256;
+                    }
+                    if target > 4096 {
+                        target = 4096;
+                    }
+                    if target < min_total {
+                        target = min_total;
+                    }
+                    total = align_up_i64(target, 16);
+                    if total > avail {
+                        total = avail;
+                    }
+                }
+            }
+            if total > 0 {
+                let raw = fixed_alloc_raw(self.backing.fixed_header, total);
+                if raw != 0 {
+                    let old_head = self.fixed_blocks;
+                    let zero: u64 = 0;
+                    unsafe ptr_from_int<ptr<u64>>(raw).* = zero;
+                    unsafe ptr_from_int<ptr<u64>>(raw + 8).* = cast<u64>(old_head);
+                    unsafe ptr_from_int<ptr<i64>>(raw + 16).* = total;
+                    if old_head != 0 {
+                        unsafe ptr_from_int<ptr<u64>>(old_head).* = cast<u64>(raw);
+                    }
+                    self.fixed_blocks = raw;
+                    self.reserved_bytes = self.reserved_bytes + total;
+                    user_addr = raw + 32;
+                    usable = total - 32;
+                }
+            }
+        } else {
+            let alloc = self.backing.allocator;
+            let request_words = (min_bytes + 39) / 8;
+            var storage = std::array::new_alloc<u64>(alloc);
+            if storage.reserve_alloc(alloc, request_words) {
+                let cap = storage.capacity() * 8;
+                let base = cast<u64>(storage_base_addr(storage));
+                let user_u64 = align_up_u64(base + 16, 16);
+                let pad = cast<i64>(user_u64 - base);
+                usable = cap - pad;
+                if base != 0 and usable >= min_bytes {
+                    let header_addr = cast<usize>(user_u64 - 16);
+                    unsafe ptr_from_int<ptr<i64>>(header_addr).* = self.blocks.len();
+                    unsafe ptr_from_int<ptr<i64>>(header_addr + 8).* = cap;
+                    if self.blocks.push_alloc(alloc, move storage) {
+                        self.reserved_bytes = self.reserved_bytes + cap;
+                        user_addr = cast<usize>(user_u64);
+                    } else |_| {}
+                } else {
+                    storage.deinit(alloc);
+                }
+            } else |_| {
+                storage.deinit(alloc);
+            }
         }
-        if target > 4096 {
-            target = 4096;
-        }
-        if target < min_total {
-            target = min_total;
-        }
-        target = align_up_i64(target, 16);
-        if target > avail {
-            target = avail;
-        }
-        let raw = fixed_alloc_raw(self.backing.fixed_header, target);
-        if raw == 0 {
-            return false;
-        }
-        unsafe ptr_from_int<ptr<u64>>(raw).* = cast<u64>(self.fixed_chunks);
-        unsafe ptr_from_int<ptr<i64>>(raw + 8).* = target;
-        self.fixed_chunks = raw;
-        self.bump = raw + 16;
-        self.remaining = target - 16;
+    }
+    if user_addr == 0 {
+        return null;
+    }
+    if is_large {
+        self.large_owned = self.large_owned + 1;
+    } else {
+        self.bump = user_addr + cast<usize>(want);
+        self.remaining = usable - want;
         self.chunks_owned = self.chunks_owned + 1;
-        self.reserved_bytes = self.reserved_bytes + target;
-        return true;
-    }
-    let alloc = self.backing.allocator;
-    if self.chunks.reserve_alloc(alloc, 1) {} else |_| {
-        return false;
-    }
-    var want_chunk = self.next_chunk_bytes;
-    if want_chunk < min_want {
-        want_chunk = min_want;
-    }
-    let request_words = (want_chunk + 23) / 8;
-    var storage = std::array::new_alloc<u64>(alloc);
-    if storage.reserve_alloc(alloc, request_words) {} else |_| {
-        storage.deinit(alloc);
-        return false;
-    }
-    if storage.push_alloc(alloc, 0) {} else |_| {
-        storage.deinit(alloc);
-        return false;
-    }
-    let cap = storage.capacity() * 8;
-    let base = storage_base_addr(var storage);
-    let base_u64 = cast<u64>(base);
-    let aligned_u64 = align_up_u64(base_u64, 16);
-    let pad = cast<i64>(aligned_u64 - base_u64);
-    let usable = cap - pad;
-    if usable < min_want {
-        storage.deinit(alloc);
-        return false;
-    }
-    if self.chunks.push_alloc(alloc, move storage) {} else |_| {
-        return false;
-    }
-    self.bump = cast<usize>(aligned_u64);
-    self.remaining = usable;
-    self.chunks_owned = self.chunks_owned + 1;
-    self.reserved_bytes = self.reserved_bytes + cap;
-    if self.next_chunk_bytes < 1048576 {
-        self.next_chunk_bytes = self.next_chunk_bytes * 2;
-        if self.next_chunk_bytes > 1048576 {
-            self.next_chunk_bytes = 1048576;
+        if !fixed and self.next_chunk_bytes < 1048576 {
+            self.next_chunk_bytes = self.next_chunk_bytes * 2;
+            if self.next_chunk_bytes > 1048576 {
+                self.next_chunk_bytes = 1048576;
+            }
         }
     }
-    return true;
+    return unsafe ptr_from_int<ptr<u8>>(user_addr);
 }
 
 fn region_alloc_large(var self: std::mem::Region, size: i64) -> ?ptr<u8> {
-    if size > 9223372036854775744 {
-        return null;
-    }
-    if backing_is_fixed(self.backing) {
-        let total = align_up_i64(size + 32, 16);
-        let raw = fixed_alloc_raw(self.backing.fixed_header, total);
-        if raw == 0 {
-            return null;
-        }
-        let old_head = self.fixed_large;
-        let zero: u64 = 0;
-        unsafe ptr_from_int<ptr<u64>>(raw).* = zero;
-        unsafe ptr_from_int<ptr<u64>>(raw + 8).* = cast<u64>(old_head);
-        unsafe ptr_from_int<ptr<i64>>(raw + 16).* = total;
-        unsafe ptr_from_int<ptr<i64>>(raw + 24).* = size;
-        if old_head != 0 {
-            unsafe ptr_from_int<ptr<u64>>(old_head).* = cast<u64>(raw);
-        }
-        self.fixed_large = raw;
-        self.large_owned = self.large_owned + 1;
-        self.reserved_bytes = self.reserved_bytes + total;
-        return unsafe ptr_from_int<ptr<u8>>(raw + 32);
-    }
-    let alloc = self.backing.allocator;
-    if self.large_blocks.reserve_alloc(alloc, 1) {} else |_| {
-        return null;
-    }
-    let request_words = (size + 39) / 8;
-    var storage = std::array::new_alloc<u64>(alloc);
-    if storage.reserve_alloc(alloc, request_words) {} else |_| {
-        storage.deinit(alloc);
-        return null;
-    }
-    if storage.push_alloc(alloc, 0) {} else |_| {
-        storage.deinit(alloc);
-        return null;
-    }
-    let cap = storage.capacity() * 8;
-    let base = storage_base_addr(var storage);
-    let base_u64 = cast<u64>(base);
-    let user_u64 = align_up_u64(base_u64 + 16, 16);
-    let header_addr = cast<usize>(user_u64 - 16);
-    let pad = cast<i64>(user_u64 - base_u64);
-    if cap - pad < size {
-        storage.deinit(alloc);
-        return null;
-    }
-    let slot_index = self.large_blocks.len();
-    unsafe ptr_from_int<ptr<i64>>(header_addr).* = slot_index;
-    unsafe ptr_from_int<ptr<i64>>(header_addr + 8).* = cap;
-    let entry = LargeBlock {
-        storage: move storage,
-        header_addr: header_addr,
-        size: cap,
-    };
-    if self.large_blocks.push_alloc(alloc, move entry) {} else |_| {
-        return null;
-    }
-    self.large_owned = self.large_owned + 1;
-    self.reserved_bytes = self.reserved_bytes + cap;
-    return unsafe ptr_from_int<ptr<u8>>(cast<usize>(user_u64));
+    return region_alloc_slow(var self, size, true);
 }
 
 fn region_free_large(var self: std::mem::Region, block: ptr<u8>) -> void {
@@ -410,7 +317,7 @@ fn region_free_large(var self: std::mem::Region, block: ptr<u8>) -> void {
         if prev != 0 {
             unsafe ptr_from_int<ptr<u64>>(prev + 8).* = cast<u64>(next);
         } else {
-            self.fixed_large = next;
+            self.fixed_blocks = next;
         }
         if next != 0 {
             unsafe ptr_from_int<ptr<u64>>(next).* = cast<u64>(prev);
@@ -420,9 +327,31 @@ fn region_free_large(var self: std::mem::Region, block: ptr<u8>) -> void {
         self.reserved_bytes = self.reserved_bytes - total;
         return;
     }
-    let freed_bytes = release_block_entry<LargeBlock>(var self.large_blocks, self.backing.allocator, user_addr - 16);
-    if freed_bytes == 0 {
+    let header_addr = user_addr - 16;
+    let slot_index = unsafe ptr_from_int<ptr<i64>>(header_addr).*;
+    let count = self.blocks.len();
+    if slot_index < 0 or slot_index >= count {
         return;
+    }
+    var matches = false;
+    if self.blocks.at(slot_index) |entry| {
+        matches = large_header_addr(entry) == header_addr;
+    }
+    if !matches {
+        return;
+    }
+    let freed_bytes = unsafe ptr_from_int<ptr<i64>>(header_addr + 8).*;
+    let last_index = count - 1;
+    if slot_index != last_index {
+        if self.blocks.swap(slot_index, last_index) {} else |_| {
+            return;
+        }
+        if self.blocks.at(slot_index) |moved| {
+            unsafe ptr_from_int<ptr<i64>>(large_header_addr(moved)).* = slot_index;
+        }
+    }
+    if self.blocks.pop() |dead| {
+        dead.deinit(self.backing.allocator);
     }
     self.large_owned = self.large_owned - 1;
     self.reserved_bytes = self.reserved_bytes - freed_bytes;
@@ -462,11 +391,11 @@ fn release_block_entry<T>(
 
 fn region_try_alloc_raw(var self: std::mem::Region, size: i64) -> ?ptr<u8> {
     let index = region_class_of(size);
-    if index == -2 {
+    if index < 0 or index >= 40 {
+        if index == -1 {
+            return region_alloc_slow(var self, size, true);
+        }
         return null;
-    }
-    if index < 0 {
-        return region_alloc_large(var self, size);
     }
     let head = self.freelist[index];
     if head != 0 {
@@ -476,16 +405,14 @@ fn region_try_alloc_raw(var self: std::mem::Region, size: i64) -> ?ptr<u8> {
         return unsafe ptr_from_int<ptr<u8>>(head);
     }
     let want = region_class_bytes(index);
-    var need = want;
+    var pad = 0;
     if want >= 16 and (cast<u64>(self.bump) & 15) != 0 {
-        need = want + 8;
+        pad = 8;
     }
-    if self.remaining < need {
-        if !region_grow_chunk(var self, want) {
-            return null;
-        }
+    if self.remaining < want + pad {
+        return region_alloc_slow(var self, want, false);
     }
-    if want >= 16 and (cast<u64>(self.bump) & 15) != 0 {
+    if pad != 0 {
         let pad_addr = self.bump;
         region_push_free(var self, 0, pad_addr);
         self.bump = pad_addr + 8;
@@ -503,11 +430,10 @@ fn region_free_raw(var self: std::mem::Region, block: ptr<u8>, size: i64) -> voi
         return;
     }
     let index = region_class_of(size);
-    if index == -2 {
-        return;
-    }
-    if index < 0 {
-        region_free_large(var self, block);
+    if index < 0 or index >= 40 {
+        if index == -1 {
+            region_free_large(var self, block);
+        }
         return;
     }
     region_push_free(var self, index, addr);
