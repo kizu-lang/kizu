@@ -949,6 +949,24 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
                                                 fixed.disp = base_disp + (parts.const_elems << shift);
                                             }
                                         }
+                                        if is_scalar_idx and shift == 0 and is_vreg(fixed.rm) and
+                                            !(fixed.op == MOp::StoreIdx and fixed.rd == fixed.rm) {
+                                            let mid = fixed.rm - first_vreg();
+                                            if mid >= 0 and mid < old_nv and def_count.get_or_panic(mid) == 1 and
+                                                !early_read.get_or_panic(mid) and def_block.get_or_panic(mid) == b and
+                                                def_pos.get_or_panic(mid) < inst_index {
+                                                let mpos = def_pos.get_or_panic(mid);
+                                                if func.blocks.at(b) |blk| {
+                                                    let sh = blk.insts.get_or_panic(mpos);
+                                                    if sh.op == MOp::LslImm and sh.imm > 0 and valid_index_reg(sh.rn) and
+                                                        indexed_shift_valid(arch, fixed.width, sh.imm) and
+                                                        !reg_written_between(blk, mpos + 1, inst_index, sh.rn) {
+                                                        fixed.rm = sh.rn;
+                                                        fixed.imm = sh.imm;
+                                                    }
+                                                }
+                                            }
+                                        }
                                         if func.blocks.at_mut(b) |blk| {
                                             blk.insts[inst_index] = fixed;
                                         }
@@ -968,6 +986,152 @@ fn optimize_loop_core<collect: bool>(var mem_r: mem::Region, var func: MFunction
                 }
             }
             inst_index = inst_index + 1;
+        }
+    }
+    if has_any_biv and added < max_added {
+        var idx_base = array::new<i64>(var mem_r);
+        var idx_iv = array::new<i64>(var mem_r);
+        var idx_shift = array::new<i64>(var mem_r);
+        var idx_step = array::new<i64>(var mem_r);
+        var idx_nonzero = array::new<bool>(var mem_r);
+        var idx_ptr = array::new<i64>(var mem_r);
+        var cand_blk = array::new<i64>(var mem_r);
+        var cand_pos = array::new<i64>(var mem_r);
+        var cand_grp = array::new<i64>(var mem_r);
+        var cand_off = array::new<i64>(var mem_r);
+        li = 0;
+        while loop_blocks_list.get(li) |b| {
+            li = li + 1;
+            if !dom_latches.get_or_panic(b) {
+                continue;
+            }
+            var end_pos = 0;
+            var is_cold = false;
+            if func.blocks.at(b) |block| {
+                end_pos = block.insts.len();
+                is_cold = block.cold;
+            }
+            if is_cold {
+                continue;
+            }
+            let par_pos = latch_parcopy.get_or_panic(b);
+            if par_pos >= 0 and par_pos < end_pos {
+                end_pos = par_pos;
+            }
+            for 0..end_pos |ii| {
+                var inst = blank(MOp::Trap);
+                if func.blocks.at(b) |blk| {
+                    inst = blk.insts.get_or_panic(ii);
+                }
+                if (inst.op != MOp::LoadIdx and inst.op != MOp::StoreIdx) or inst.disp != 0 or
+                    inst.imm < 0 or inst.imm > 3 or inst.width <= 0 or !is_vreg(inst.rn) or !is_vreg(inst.rm) or
+                    !is_loop_inv_reg(inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) {
+                    continue;
+                }
+                let shift = inst.imm;
+                var iv = reg_none();
+                var elem_off = 0;
+                if is_biv_reg(inst.rm, old_nv, stamp, biv_stamp) {
+                    iv = inst.rm;
+                } else {
+                    let idx_id = inst.rm - first_vreg();
+                    if idx_id >= 0 and idx_id < old_nv and def_count.get_or_panic(idx_id) == 1 and
+                        !early_read.get_or_panic(idx_id) and def_block.get_or_panic(idx_id) == b and
+                        def_pos.get_or_panic(idx_id) < ii {
+                        let dp = def_pos.get_or_panic(idx_id);
+                        var dinst = blank(MOp::Trap);
+                        if func.blocks.at(b) |blk| {
+                            dinst = blk.insts.get_or_panic(dp);
+                        }
+                        if (dinst.op == MOp::AddImm or dinst.op == MOp::SubImm) and
+                            is_biv_reg(dinst.rn, old_nv, stamp, biv_stamp) {
+                            iv = dinst.rn;
+                            elem_off = if dinst.op == MOp::AddImm { dinst.imm } else { 0 - dinst.imm };
+                        }
+                    }
+                }
+                if iv == reg_none() {
+                    continue;
+                }
+                if elem_off < 0 - 134217728 or elem_off > 134217727 {
+                    continue;
+                }
+                let byte_off = elem_off << shift;
+                if !encodable_displacement(arch, inst.width, byte_off) {
+                    continue;
+                }
+                let step = biv_step.get_or_panic(iv - first_vreg());
+                if step < 0 - 134217728 or step > 134217727 {
+                    continue;
+                }
+                let ptr_step = wrapping_mul(step, 1 << shift);
+                if !delta_fits_imm(arch, ptr_step) {
+                    continue;
+                }
+                var grp = 0 - 1;
+                for 0..idx_base.len() |gi| {
+                    if idx_base.get_or_panic(gi) == inst.rn and idx_iv.get_or_panic(gi) == iv and
+                        idx_shift.get_or_panic(gi) == shift {
+                        grp = gi;
+                        break;
+                    }
+                }
+                if grp < 0 {
+                    grp = idx_base.len();
+                    idx_base.push(var mem_r, inst.rn);
+                    idx_iv.push(var mem_r, iv);
+                    idx_shift.push(var mem_r, shift);
+                    idx_step.push(var mem_r, ptr_step);
+                    idx_nonzero.push(var mem_r, elem_off != 0);
+                    idx_ptr.push(var mem_r, reg_none());
+                } else if elem_off != 0 {
+                    idx_nonzero[grp] = true;
+                }
+                cand_blk.push(var mem_r, b);
+                cand_pos.push(var mem_r, ii);
+                cand_grp.push(var mem_r, grp);
+                cand_off.push(var mem_r, byte_off);
+            }
+        }
+        for 0..idx_base.len() |gi| {
+            if added >= max_added {
+                break;
+            }
+            if !idx_nonzero.get_or_panic(gi) {
+                continue;
+            }
+            let ptr = func.new_vreg();
+            let shift = idx_shift.get_or_panic(gi);
+            var init_inst = blank(if shift == 0 { MOp::Add } else { MOp::AddShift });
+            init_inst.rd = ptr;
+            init_inst.rn = idx_base.get_or_panic(gi);
+            init_inst.rm = idx_iv.get_or_panic(gi);
+            init_inst.imm = shift;
+            preheader_insts.push(var mem_r, init_inst);
+            lsr_old.push(var mem_r, ptr);
+            lsr_new.push(var mem_r, ptr);
+            lsr_deltas.push(var mem_r, idx_step.get_or_panic(gi));
+            lsr_delta_regs.push(var mem_r, reg_none());
+            idx_ptr[gi] = ptr;
+            added = added + 1;
+        }
+        for 0..cand_blk.len() |ci| {
+            let ptr = idx_ptr.get_or_panic(cand_grp.get_or_panic(ci));
+            if ptr == reg_none() {
+                continue;
+            }
+            let b = cand_blk.get_or_panic(ci);
+            let pos = cand_pos.get_or_panic(ci);
+            let byte_off = cand_off.get_or_panic(ci);
+            if func.blocks.at_mut(b) |blk| {
+                var fixed = blk.insts.get_or_panic(pos);
+                fixed.op = if fixed.op == MOp::LoadIdx { MOp::Load } else { MOp::Store };
+                fixed.rn = ptr;
+                fixed.rm = reg_none();
+                fixed.imm = byte_off;
+                fixed.disp = 0;
+                blk.insts[pos] = fixed;
+            }
         }
     }
     if has_any_biv and added < max_added {
