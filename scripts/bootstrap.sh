@@ -125,7 +125,45 @@ if [ "$mode" != full ]; then
   exit 0
 fi
 
+detect_ncpu() {
+  n=''
+  if command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || true)"
+  elif command -v getconf >/dev/null 2>&1; then
+    n="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+  elif command -v sysctl >/dev/null 2>&1; then
+    n="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+  fi
+  case "$n" in
+    '' | *[!0-9]* | 0) n=4 ;;
+  esac
+  echo "$n"
+}
+
+clamp_int() {
+  val="$1"
+  lo="$2"
+  hi="$3"
+  if [ "$val" -lt "$lo" ]; then
+    echo "$lo"
+  elif [ "$val" -gt "$hi" ]; then
+    echo "$hi"
+  else
+    echo "$val"
+  fi
+}
+
+ncpu="$(detect_ncpu)"
+lane_jobs="$(clamp_int $((ncpu / 4)) 1 2)"
+test_jobs="$lane_jobs"
+if [ "$ncpu" -ge 2 ] && [ "$test_jobs" -lt 2 ]; then
+  test_jobs=2
+fi
+bootstrap_jobs="$(clamp_int $((ncpu / 4)) "$test_jobs" 4)"
+setup_jobs="$(clamp_int $((ncpu - lane_jobs)) 1 6)"
+
 seed_test_lane() {
+  export KIZU_JOBS="${KIZU_JOBS:-$lane_jobs}"
   export KIZU_CACHE_DIR="$seed_test_cache"
   export TMPDIR="$lanes/seed-test.tmp"
   mkdir -p "$KIZU_CACHE_DIR" "$TMPDIR"
@@ -133,6 +171,7 @@ seed_test_lane() {
 }
 
 stage1_test_lane() {
+  export KIZU_JOBS="${KIZU_JOBS:-$test_jobs}"
   export KIZU_LIB_DIR="$root/lib/kizu"
   export TMPDIR="$lanes/stage1-test.tmp"
   mkdir -p "$TMPDIR"
@@ -141,11 +180,13 @@ stage1_test_lane() {
 }
 
 stage1_gates_lane() {
+  export KIZU_JOBS="${KIZU_JOBS:-$lane_jobs}"
+  export KIZU_FMT_JOBS="${KIZU_FMT_JOBS:-$lane_jobs}"
   export KIZU_LIB_DIR="$root/lib/kizu"
   export TMPDIR="$lanes/stage1-gates.tmp"
   mkdir -p "$TMPDIR"
 
-  KIZU_FMT_JOBS="${KIZU_FMT_JOBS:-2}" scripts/check-sources.sh "$stage1"
+  scripts/check-sources.sh "$stage1"
 
   scripts/check-parallel-native.sh "$stage1"
   "$stage1" test compiler/tests/harness
@@ -167,6 +208,7 @@ stage1_gates_lane() {
 }
 
 stage1_bootstrap_lane() {
+  export KIZU_JOBS="${KIZU_JOBS:-$bootstrap_jobs}"
   export KIZU_LIB_DIR="$root/lib/kizu"
   export TMPDIR="$lanes/stage1-bootstrap.tmp"
   mkdir -p "$TMPDIR"
@@ -216,6 +258,7 @@ fi
 seed_test_pid=$!
 (
   set -x
+  export KIZU_JOBS="${KIZU_JOBS:-$setup_jobs}"
   build_stage1
   "$stage1" check compiler
   mkdir -p "$(dirname "$harness")"

@@ -7,6 +7,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 export TMPDIR="$work/tmp" TMP="$work/tmp" TEMP="$work/tmp"
 export KIZU_CACHE_DIR="$work/cache"
+export KIZU_JOBS=1
 mkdir -p "$TMPDIR"
 
 misses=0
@@ -20,17 +21,22 @@ while [ "$round" -le "$rounds" ]; do
     printf 'fn main() -> void { print("%s"); return; }\n' "$round-$i" > "$job/main.kizu"
     i=$((i + 1))
   done
-  i=1
-  while [ "$i" -le 16 ]; do
-    job="$work/$round-$i"
-    (
-      status=0
-      "$kizu" build --target native -o "$job/program" "$job/main.kizu" > "$job/build.log" 2>&1 || status=$?
-      printf '%s\n' "$status" > "$job/status"
-    ) &
-    i=$((i + 1))
+  batch=0
+  while [ "$batch" -lt 4 ]; do
+    j=1
+    while [ "$j" -le 4 ]; do
+      i=$((batch * 4 + j))
+      job="$work/$round-$i"
+      (
+        status=0
+        "$kizu" build --target native -o "$job/program" "$job/main.kizu" > "$job/build.log" 2>&1 || status=$?
+        printf '%s\n' "$status" > "$job/status"
+      ) &
+      j=$((j + 1))
+    done
+    wait
+    batch=$((batch + 1))
   done
-  wait
   i=1
   while [ "$i" -le 16 ]; do
     job="$work/$round-$i"
